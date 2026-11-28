@@ -10,6 +10,7 @@ pub mod enumerate;
 pub mod env;
 pub mod error;
 pub mod eval;
+pub mod import;
 pub mod ir;
 pub mod level;
 pub mod lower;

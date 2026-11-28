@@ -410,6 +410,7 @@ version = "0.0.1"
 dependencies = [
  "spock_check",
  "spock_eval",
+ "spock_syntax",
 ]
 
 [[package]]
@@ -436,6 +437,7 @@ dependencies = [
  "rustc-hash",
  "serde_json",
  "spock_eval",
+ "spock_syntax",
  "tempfile",
 ]
 

@@ -5,7 +5,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use spock_syntax::{CfgValue, Config, ConstantRhs, ast::Name, parse_config};
+use spock_syntax::{
+    CfgValue, Config, ConstantRhs, Span,
+    ast::{self, ExprKind, Name, Unit},
+    parse_config, parse_spock,
+    spock::print_spock_type,
+};
 
 use crate::{
     env::{Cx, Env, Slot},
@@ -91,6 +96,54 @@ impl Model {
         Model::load(spec, &config)
     }
 
+    /// The names of the models a `.spock` file declares, in order.
+    pub fn spock_models(spec: &Path) -> Result<Vec<String>> {
+        Ok(Self::spock_configs(spec)?.into_iter().map(|(name, _)| name).collect())
+    }
+
+    fn spock_configs(spec: &Path) -> Result<Vec<(String, Config)>> {
+        let source = std::fs::read_to_string(spec)
+            .map_err(|err| LoadError::new(format!("{}: {err}", spec.display())))?;
+        let modules = parse_spock(&source)
+            .map_err(|err| LoadError::at(err.message, spec.to_path_buf(), err.span))?;
+        Ok(modules[0]
+            .units
+            .iter()
+            .filter_map(|unit| match unit {
+                Unit::Model(model) => Some((model.name.text.clone(), model.config.clone())),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Loads a `.spock` spec with one of its models: `model`, or the only one it has.
+    pub fn load_spock(spec: &Path, model: Option<&str>) -> Result<Model> {
+        let mut configs = Self::spock_configs(spec)?;
+        let names = || configs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+        let index = match model {
+            Some(model) => configs.iter().position(|(name, _)| name == model).ok_or_else(|| {
+                LoadError::new(format!(
+                    "{} has no model {model}; its models: {}",
+                    spec.display(),
+                    names()
+                ))
+            })?,
+            None if configs.len() == 1 => 0,
+            None if configs.is_empty() => {
+                return Err(LoadError::new(format!("{} declares no model", spec.display())));
+            }
+            None => {
+                return Err(LoadError::new(format!(
+                    "{} declares several models ({}); choose one with --model",
+                    spec.display(),
+                    names()
+                )));
+            }
+        };
+        let (_, config) = configs.swap_remove(index);
+        Model::load(spec, &config)
+    }
+
     pub fn load(spec: &Path, config: &Config) -> Result<Model> {
         if !config.experimental.is_empty() || !config.postconditions.is_empty() {
             return Err(LoadError::unsupported("TLC's experimental sections and POSTCONDITION"));
@@ -145,7 +198,36 @@ impl Model {
                 .map(|name| Ok((name.text.clone(), loader.call_root(&name.text)?)))
                 .collect()
         };
-        let invariants = named(&mut loader, &config.invariants)?;
+        // Declared types come first: `var x: T` checks `x \in T` before the model's invariants
+        // (RFD0003, Types).
+        let mut invariants = Vec::new();
+        let typed: Vec<_> = loader
+            .root_modules()
+            .iter()
+            .flat_map(|loaded| {
+                loaded
+                    .module
+                    .units
+                    .iter()
+                    .filter_map(|unit| match unit {
+                        Unit::Variables(decls) => Some(decls),
+                        _ => None,
+                    })
+                    .flatten()
+                    .filter_map(|decl| {
+                        Some((decl.name.clone(), decl.ty.clone()?, loaded.file.clone()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (var, ty, file) in typed {
+            let name = format!("{}: {}", var.text, print_spock_type(&ty));
+            let span = Span { start: var.span.start, end: ty.span.end };
+            let var_expr = ast::Expr::new(ExprKind::Name(var, Vec::new()), span);
+            let member = ast::Expr::new(ExprKind::Op("\\in", vec![var_expr, ty]), span);
+            invariants.push((name, loader.lower_in(&member, ROOT, &file)?));
+        }
+        invariants.extend(named(&mut loader, &config.invariants)?);
         let properties = named(&mut loader, &config.properties)?;
         let constraints = named(&mut loader, &config.constraints)?;
         let action_constraints = named(&mut loader, &config.action_constraints)?;

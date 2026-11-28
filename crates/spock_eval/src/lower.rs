@@ -17,7 +17,7 @@ use std::{
 use spock_syntax::{
     Span,
     ast::{self, DefinitionKind, ExprKind, Step, Unit},
-    parse_module,
+    parse_module, parse_spock,
 };
 
 use crate::{
@@ -163,6 +163,8 @@ pub struct Loader {
     at: Vec<LocalId>,
     /// The tables each module was declared into, for the config's `[M]` bindings.
     module_tables: HashMap<String, Vec<usize>>,
+    /// The spec and the modules it extends, in the order they were declared.
+    root_modules: Vec<Rc<LoadedModule>>,
 }
 
 /// The root table: the spec and the modules it extends.
@@ -186,7 +188,18 @@ impl Loader {
             assumptions: Vec::new(),
             at: Vec::new(),
             module_tables: HashMap::new(),
+            root_modules: Vec::new(),
         }
+    }
+
+    /// Whether the spec is a `.spock` file, whose modules are found as `.spock` files too.
+    fn spock_root(&self) -> bool {
+        self.root_file.as_ref().is_some_and(|file| is_spock(file))
+    }
+
+    /// The spec and the modules it extends, in the order they were declared.
+    pub fn root_modules(&self) -> &[Rc<LoadedModule>] {
+        &self.root_modules
     }
 
     fn fresh(&mut self) -> LocalId {
@@ -200,17 +213,30 @@ impl Loader {
     pub fn load_root(&mut self, file: &Path) -> Result<Rc<LoadedModule>> {
         self.root_file = Some(file.to_path_buf());
         let module = self.parse(file)?;
-        self.modules.insert(module.module.name.text.clone(), module.clone());
         self.declare(module.clone(), ROOT, None)?;
         Ok(module)
     }
 
-    fn parse(&self, file: &Path) -> Result<Rc<LoadedModule>> {
+    /// Parses `file` and registers its modules: a `.tla` file's first, or every module of a
+    /// `.spock` file (RFD0003). Returns the first.
+    fn parse(&mut self, file: &Path) -> Result<Rc<LoadedModule>> {
         let source = std::fs::read_to_string(file)
             .map_err(|err| LoadError::new(format!("{}: {err}", file.display())))?;
-        let module = parse_module(&source)
-            .map_err(|err| LoadError::at(err.message, file.to_path_buf(), err.span))?;
-        Ok(Rc::new(LoadedModule { module, file: file.to_path_buf() }))
+        let at = |err: spock_syntax::ParseError| {
+            LoadError::at(err.message, file.to_path_buf(), err.span)
+        };
+        let modules = if is_spock(file) {
+            parse_spock(&source).map_err(at)?
+        } else {
+            vec![parse_module(&source).map_err(at)?]
+        };
+        let mut first = None;
+        for module in modules {
+            let loaded = Rc::new(LoadedModule { module, file: file.to_path_buf() });
+            self.modules.entry(loaded.module.name.text.clone()).or_insert_with(|| loaded.clone());
+            first.get_or_insert(loaded);
+        }
+        Ok(first.expect("a file parses to at least one module"))
     }
 
     /// The module named `name`: nested in a loaded module, `name.tla` in the spec's directory,
@@ -219,7 +245,8 @@ impl Loader {
         if let Some(module) = self.modules.get(name) {
             return Ok(module.clone());
         }
-        let file = self.dir.join(format!("{name}.tla"));
+        let extension = if self.spock_root() { "spock" } else { "tla" };
+        let file = self.dir.join(format!("{name}.{extension}"));
         let module = if file.exists() {
             self.parse(&file)?
         } else if let Some(source) = standard_source(name) {
@@ -247,6 +274,10 @@ impl Loader {
         let Some(root) = &self.root_file else {
             return Ok(None);
         };
+        // A `.spock` file's modules were all registered when it was parsed.
+        if is_spock(root) {
+            return Ok(None);
+        }
         let source = std::fs::read_to_string(root)
             .map_err(|err| LoadError::new(format!("{}: {err}", root.display())))?;
         let Some(lines) = module_lines(&source, name) else {
@@ -281,6 +312,9 @@ impl Loader {
             return Ok(());
         }
         self.module_tables.entry(name).or_default().push(table);
+        if table == ROOT {
+            self.root_modules.push(loaded.clone());
+        }
         for unit in &loaded.module.units {
             if let Unit::Module(nested) = unit {
                 let nested = LoadedModule { module: nested.clone(), file: loaded.file.clone() };
@@ -380,15 +414,7 @@ impl Loader {
             }
             return Ok(());
         }
-        // Proof modules have nothing a model checker evaluates.
-        if matches!(
-            name,
-            "TLAPS"
-                | "NaturalsInduction"
-                | "FiniteSetTheorems"
-                | "SequenceTheorems"
-                | "WellFoundedInduction"
-        ) {
+        if is_proof_module(name) {
             return Ok(());
         }
         let module = self.module(name)?;
@@ -1404,10 +1430,26 @@ impl Loader {
     }
 }
 
+/// Proof modules have nothing a model checker evaluates, so extending one adds nothing.
+pub(crate) fn is_proof_module(name: &str) -> bool {
+    matches!(
+        name,
+        "TLAPS"
+            | "NaturalsInduction"
+            | "FiniteSetTheorems"
+            | "SequenceTheorems"
+            | "WellFoundedInduction"
+    )
+}
+
+fn is_spock(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e == "spock")
+}
+
 /// The source of a standard module spock takes from TLC's TLA+ definitions rather than
 /// building in: TLC finds standard modules after the spec's directory and before the spec's
 /// file.
-fn standard_source(name: &str) -> Option<&'static str> {
+pub(crate) fn standard_source(name: &str) -> Option<&'static str> {
     match name {
         "Bags" => Some(include_str!("modules/Bags.tla")),
         _ => None,
@@ -1417,7 +1459,7 @@ fn standard_source(name: &str) -> Option<&'static str> {
 /// The bytes of the lines of module `name` in `source`, as `MonolithSpecExtractor.module`
 /// finds them: from a line `---- MODULE name ----` to the next line starting with `====`, or
 /// to the end.
-fn module_lines(source: &str, name: &str) -> Option<std::ops::Range<usize>> {
+pub(crate) fn module_lines(source: &str, name: &str) -> Option<std::ops::Range<usize>> {
     let mut start = None;
     let mut offset = 0;
     for line in source.split_inclusive('\n') {
