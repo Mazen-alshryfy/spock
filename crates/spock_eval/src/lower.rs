@@ -222,6 +222,11 @@ impl Loader {
         let file = self.dir.join(format!("{name}.tla"));
         let module = if file.exists() {
             self.parse(&file)?
+        } else if let Some(source) = standard_source(name) {
+            let file = PathBuf::from(format!("<built in>/{name}.tla"));
+            let module = parse_module(source)
+                .map_err(|err| LoadError::at(err.message, file.clone(), err.span))?;
+            Rc::new(LoadedModule { module, file })
         } else if let Some(module) = self.module_in_root_file(name)? {
             module
         } else {
@@ -1396,6 +1401,16 @@ impl Loader {
         }
         let part = part.clone();
         self.lower_in(&part, table, &slot_file)
+    }
+}
+
+/// The source of a standard module spock takes from TLC's TLA+ definitions rather than
+/// building in: TLC finds standard modules after the spec's directory and before the spec's
+/// file.
+fn standard_source(name: &str) -> Option<&'static str> {
+    match name {
+        "Bags" => Some(include_str!("modules/Bags.tla")),
+        _ => None,
     }
 }
 

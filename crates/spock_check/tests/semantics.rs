@@ -399,3 +399,20 @@ Advance == x < limit /\ x' = x + 1
     let report = run_modules(&[spec, step], "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE");
     assert_eq!(counts(&report), (3, 3, 3));
 }
+
+/// Bags is TLC's standard module, taken from its TLA+ definitions.
+#[test]
+fn bags_are_a_standard_module() {
+    let spec = r"---- MODULE BagSpec ----
+EXTENDS Naturals, Bags
+VARIABLE b
+Init == b = EmptyBag
+Next == BagCardinality(b) < 3 /\ \E e \in {1, 2} : b' = b (+) SetToBag({e})
+Inv == /\ CopiesIn(1, b) + CopiesIn(2, b) = BagCardinality(b)
+       /\ b (-) b = EmptyBag
+       /\ IsABag(b) \/ b = EmptyBag
+====";
+    let report = run_modules(&[spec], "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE");
+    assert!(matches!(report.outcome, Outcome::Ok), "{:?}", report.outcome);
+    assert_eq!(counts(&report), (10, 13, 4));
+}

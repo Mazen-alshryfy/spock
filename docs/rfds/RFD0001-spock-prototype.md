@@ -106,9 +106,12 @@ interp` uses the reference interpreter instead of the compiled engine.
    the module's definitions and names. `spock check` lowers a tree to the IR.
    During development the same lowering runs on trees parsed from TLA+, which
    checks the engine against TLC before the `.spock` parser exists.
-3. **Modules** (`spock_eval`). `EXTENDS` and `INSTANCE` are resolved from the
-   spec's directory. Standard modules (`Naturals`, `Integers`, `Sequences`,
-   `FiniteSets`, `TLC`) are built in. Names are resolved into an IR with
+3. **Modules** (`spock_eval`). `EXTENDS` and `INSTANCE` find a module where
+   TLC does: in the spec's directory, then among the standard modules, then in
+   the spec's own file, which may hold more modules after the spec's
+   (`MonolithSpecExtractor.module`). `Naturals`, `Integers`, `Sequences`,
+   `FiniteSets` and `TLC` are built in. `Bags` is TLC's TLA+ source, whose
+   values TLC's Java overrides share. Names are resolved into an IR with
    variables, constants, bound variables and operators already told apart.
 4. **Model** (`spock_eval`). The `.cfg` binds constants (values, model values,
    `<-` substitutions) and names `Init`, `Next` (or `SPECIFICATION`),
