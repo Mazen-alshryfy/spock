@@ -421,6 +421,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "speck_syntax"
+version = "0.0.1"
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"

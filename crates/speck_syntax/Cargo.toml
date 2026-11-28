@@ -1,0 +1,9 @@
+[package]
+name = "speck_syntax"
+description = "TLA+ and TLC config syntax for speck"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
