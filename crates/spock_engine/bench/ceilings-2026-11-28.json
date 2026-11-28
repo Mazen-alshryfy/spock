@@ -1,0 +1,210 @@
+{
+ "what": "SeenSet inserts per second: `distinct` random states, each inserted about `dup` (5) times, split across `threads` workers. The table is at most half full.",
+ "command": "AHEAD=<prefetch_ahead> cargo gc run --release -p spock_engine --example ceilings -- <width_words> <distinct> 5 <threads...>",
+ "code": "The working tree on 87ce795 before commit 06dd4ec: the same seen set, before the probe limit and before insert moved to Writer. Measured on an idle machine; to be re-measured at the commit that adds this file.",
+ "machine": "Apple M4 Pro (8 performance + 4 efficiency cores, 16 MB L2 per performance cluster, 128-byte lines), 48 GB, macOS",
+ "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)",
+ "date": "2026-11-28",
+ "runs": [
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 100000000,
+   "new": 19865267,
+   "threads": 1,
+   "prefetch_ahead": 0,
+   "seconds": 13.165,
+   "inserts_per_s": 7596139
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 99999996,
+   "new": 19865267,
+   "threads": 12,
+   "prefetch_ahead": 0,
+   "seconds": 0.964,
+   "inserts_per_s": 103748180
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 100000000,
+   "new": 19865267,
+   "threads": 1,
+   "prefetch_ahead": 8,
+   "seconds": 9.001,
+   "inserts_per_s": 11109347
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 99999996,
+   "new": 19865267,
+   "threads": 12,
+   "prefetch_ahead": 8,
+   "seconds": 0.876,
+   "inserts_per_s": 114128310
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 100000000,
+   "new": 19865267,
+   "threads": 1,
+   "prefetch_ahead": 16,
+   "seconds": 8.799,
+   "inserts_per_s": 11364915
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 99999996,
+   "new": 19865267,
+   "threads": 12,
+   "prefetch_ahead": 16,
+   "seconds": 0.786,
+   "inserts_per_s": 127235671
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 100000000,
+   "new": 19865267,
+   "threads": 1,
+   "prefetch_ahead": 32,
+   "seconds": 8.42,
+   "inserts_per_s": 11876853
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 99999996,
+   "new": 19865267,
+   "threads": 12,
+   "prefetch_ahead": 32,
+   "seconds": 0.731,
+   "inserts_per_s": 136785030
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 100000000,
+   "new": 19865267,
+   "threads": 1,
+   "prefetch_ahead": 0,
+   "seconds": 12.695,
+   "inserts_per_s": 7876812
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 100000000,
+   "new": 19865267,
+   "threads": 4,
+   "prefetch_ahead": 0,
+   "seconds": 2.434,
+   "inserts_per_s": 41092301
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 100000000,
+   "new": 19865267,
+   "threads": 8,
+   "prefetch_ahead": 0,
+   "seconds": 1.181,
+   "inserts_per_s": 84703130
+  },
+  {
+   "width_words": 4,
+   "distinct": 20000000,
+   "inserts": 99999996,
+   "new": 19865267,
+   "threads": 12,
+   "prefetch_ahead": 0,
+   "seconds": 0.973,
+   "inserts_per_s": 102781653
+  },
+  {
+   "width_words": 8,
+   "distinct": 20000000,
+   "inserts": 100000000,
+   "new": 19865267,
+   "threads": 1,
+   "prefetch_ahead": 32,
+   "seconds": 9.385,
+   "inserts_per_s": 10654874
+  },
+  {
+   "width_words": 8,
+   "distinct": 20000000,
+   "inserts": 99999996,
+   "new": 19865267,
+   "threads": 12,
+   "prefetch_ahead": 32,
+   "seconds": 1.183,
+   "inserts_per_s": 84505176
+  },
+  {
+   "width_words": 16,
+   "distinct": 20000000,
+   "inserts": 100000000,
+   "new": 19865267,
+   "threads": 1,
+   "prefetch_ahead": 32,
+   "seconds": 10.745,
+   "inserts_per_s": 9306413
+  },
+  {
+   "width_words": 16,
+   "distinct": 20000000,
+   "inserts": 99999996,
+   "new": 19865267,
+   "threads": 12,
+   "prefetch_ahead": 32,
+   "seconds": 1.079,
+   "inserts_per_s": 92648053
+  },
+  {
+   "width_words": 4,
+   "distinct": 1000000,
+   "inserts": 5000000,
+   "new": 993292,
+   "threads": 1,
+   "prefetch_ahead": 32,
+   "seconds": 0.192,
+   "inserts_per_s": 26092612
+  },
+  {
+   "width_words": 4,
+   "distinct": 1000000,
+   "inserts": 4999992,
+   "new": 993292,
+   "threads": 12,
+   "prefetch_ahead": 32,
+   "seconds": 0.034,
+   "inserts_per_s": 147263241
+  },
+  {
+   "width_words": 4,
+   "distinct": 1000000,
+   "inserts": 5000000,
+   "new": 993292,
+   "threads": 1,
+   "prefetch_ahead": 0,
+   "seconds": 0.312,
+   "inserts_per_s": 16029233
+  },
+  {
+   "width_words": 4,
+   "distinct": 1000000,
+   "inserts": 4999992,
+   "new": 993292,
+   "threads": 12,
+   "prefetch_ahead": 0,
+   "seconds": 0.041,
+   "inserts_per_s": 120925005
+  }
+ ]
+}

@@ -1,0 +1,285 @@
+{
+ "what": "MCLamportMutex (N=3, maxClock=6, Nat <- 0..7) compiled by hand: wall time of the search in-process, 5 runs per worker count. Every run found TLC's counts: 724,274 distinct, 2,729,079 generated, depth 61.",
+ "command": "cargo gc run --release -p spock_engine --example lamport_native -- <threads>",
+ "code": "The working tree on 87ce795 before commit 06dd4ec: the same seen set, before the probe limit and before insert moved to Writer. Measured on an idle machine; to be re-measured at the commit that adds this file.",
+ "machine": "Apple M4 Pro (8 performance + 4 efficiency cores), 48 GB, macOS",
+ "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)",
+ "date": "2026-11-28",
+ "baseline": {
+  "source": "bench.py wall times at spock 87ce795, TLC rolling 2026.11.28.004411 (rev 40a7882), java -XX:+UseParallelGC, one run each",
+  "runs": [
+   {
+    "tool": "tlc",
+    "workers": 1,
+    "wall_s": 12.938
+   },
+   {
+    "tool": "tlc",
+    "workers": 12,
+    "wall_s": 3.726
+   },
+   {
+    "tool": "spock interpreter",
+    "workers": 1,
+    "wall_s": 20.935
+   },
+   {
+    "tool": "spock interpreter",
+    "workers": 12,
+    "wall_s": 9.494
+   }
+  ]
+ },
+ "runs": [
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 1,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.1588
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 1,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.159
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 1,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.1571
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 1,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.1518
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 1,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.1537
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 2,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0863
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 2,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.086
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 2,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0869
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 2,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0865
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 2,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0899
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 4,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0482
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 4,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.047
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 4,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.047
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 4,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0464
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 4,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0464
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 8,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0286
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 8,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0285
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 8,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0299
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 8,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0306
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 8,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0327
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 12,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0296
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 12,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0294
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 12,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0295
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 12,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0298
+  },
+  {
+   "model": "MCLamportMutex",
+   "engine": "hand-compiled",
+   "threads": 12,
+   "distinct": 724274,
+   "generated": 2729079,
+   "depth": 61,
+   "failed": false,
+   "seconds": 0.0296
+  }
+ ]
+}
