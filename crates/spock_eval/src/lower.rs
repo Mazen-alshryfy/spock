@@ -133,6 +133,8 @@ impl Locals {
 
 pub struct Loader {
     dir: PathBuf,
+    /// The spec's file, which may hold more modules after the spec's own.
+    root_file: Option<PathBuf>,
     modules: HashMap<String, Rc<LoadedModule>>,
     pub tables: Vec<Table>,
     instances: Vec<InstanceCtx>,
@@ -157,6 +159,7 @@ impl Loader {
     pub fn new(dir: &Path, bindings: HashMap<String, Binding>) -> Self {
         Self {
             dir: dir.to_path_buf(),
+            root_file: None,
             modules: HashMap::new(),
             tables: vec![Table::default()],
             instances: Vec::new(),
@@ -182,6 +185,7 @@ impl Loader {
 
     /// Parses `file` and declares it as the spec.
     pub fn load_root(&mut self, file: &Path) -> Result<Rc<LoadedModule>> {
+        self.root_file = Some(file.to_path_buf());
         let module = self.parse(file)?;
         self.modules.insert(module.module.name.text.clone(), module.clone());
         self.declare(module.clone(), ROOT, None)?;
@@ -196,21 +200,50 @@ impl Loader {
         Ok(Rc::new(LoadedModule { module, file: file.to_path_buf() }))
     }
 
-    /// The module named `name`: nested in a loaded module, or `name.tla` in the spec's directory.
+    /// The module named `name`: nested in a loaded module, `name.tla` in the spec's directory,
+    /// or a module after the spec's own in the spec's file.
     fn module(&mut self, name: &str) -> Result<Rc<LoadedModule>> {
         if let Some(module) = self.modules.get(name) {
             return Ok(module.clone());
         }
         let file = self.dir.join(format!("{name}.tla"));
-        if !file.exists() {
+        let module = if file.exists() {
+            self.parse(&file)?
+        } else if let Some(module) = self.module_in_root_file(name)? {
+            module
+        } else {
             return Err(LoadError::new(format!(
                 "module {name} not found: it isn't next to the spec ({}) and spock doesn't build it in",
                 file.display()
             )));
-        }
-        let module = self.parse(&file)?;
+        };
         self.modules.insert(name.to_string(), module.clone());
         Ok(module)
+    }
+
+    /// The module `name` from the spec's file. TLC looks there for a module it finds nowhere
+    /// else, taking the lines from `---- MODULE name ----` to the next line that starts with
+    /// `====` (`FileUtil.createNamedInputStream`, `MonolithSpecExtractor.module`). The rest
+    /// of the file is blanked, so positions in the module are positions in the file.
+    fn module_in_root_file(&self, name: &str) -> Result<Option<Rc<LoadedModule>>> {
+        let Some(root) = &self.root_file else {
+            return Ok(None);
+        };
+        let source = std::fs::read_to_string(root)
+            .map_err(|err| LoadError::new(format!("{}: {err}", root.display())))?;
+        let Some(lines) = module_lines(&source, name) else {
+            return Ok(None);
+        };
+        let mut bytes = source.into_bytes();
+        for (i, b) in bytes.iter_mut().enumerate() {
+            if !lines.contains(&i) && *b != b'\n' {
+                *b = b' ';
+            }
+        }
+        let source = String::from_utf8(bytes).expect("blanking whole lines keeps UTF-8");
+        let module = parse_module(&source)
+            .map_err(|err| LoadError::at(err.message, root.clone(), err.span))?;
+        Ok(Some(Rc::new(LoadedModule { module, file: root.clone() })))
     }
 
     fn insert(&mut self, table: usize, name: &str, entity: Entity) {
@@ -1344,6 +1377,42 @@ impl Loader {
         let part = part.clone();
         self.lower_in(&part, table, &slot_file)
     }
+}
+
+/// The bytes of the lines of module `name` in `source`, as `MonolithSpecExtractor.module`
+/// finds them: from a line `---- MODULE name ----` to the next line starting with `====`, or
+/// to the end.
+fn module_lines(source: &str, name: &str) -> Option<std::ops::Range<usize>> {
+    let mut start = None;
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\n', '\r']);
+        match start {
+            None if is_module_header(text, name) => start = Some(offset),
+            Some(start) if text.starts_with("====") => return Some(start..offset + line.len()),
+            _ => {}
+        }
+        offset += line.len();
+    }
+    start.map(|start| start..source.len())
+}
+
+/// Whether `line` is `-----*\s*MODULE\s+name\s*----*`, the whole line.
+fn is_module_header(line: &str, name: &str) -> bool {
+    let Some(rest) = line.strip_prefix("----") else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start_matches('-').trim_start().strip_prefix("MODULE") else {
+        return false;
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = rest.trim_start().strip_prefix(name) else {
+        return false;
+    };
+    let dashes = rest.trim_start();
+    dashes.len() >= 3 && dashes.bytes().all(|b| b == b'-')
 }
 
 #[derive(Debug, Clone)]

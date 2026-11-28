@@ -361,3 +361,21 @@ fn applying_a_function_tlc_has_not_built_walks_its_body() {
         assert_eq!(counts(&report), expected, "{name}");
     }
 }
+
+/// TLC takes a module it finds nowhere else from the spec's file, which may hold more modules
+/// after the spec's own (`FileUtil.createNamedInputStream`, `MonolithSpecExtractor.module`).
+#[test]
+fn a_module_can_follow_the_spec_in_its_file() {
+    let file = r"---- MODULE Two ----
+EXTENDS Helper
+VARIABLE x
+Init == x = Start
+Next == x < 3 /\ x' = x + 1
+====
+---- MODULE Helper ----
+EXTENDS Naturals
+Start == 1
+====";
+    let report = run_modules(&[file], "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE");
+    assert_eq!(counts(&report), (3, 3, 3));
+}
