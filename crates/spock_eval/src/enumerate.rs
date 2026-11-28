@@ -16,7 +16,7 @@ use std::rc::Rc;
 use crate::{
     env::{Cx, Env, Slot, StateRef},
     error::{EvalError, Result},
-    eval::Interp,
+    eval::{Bound, Interp},
     ir::*,
     value::{LazySet, Value},
 };
@@ -98,10 +98,8 @@ enum Unchanged {
 impl Enumerator<'_, '_> {
     fn cx(&self) -> Cx<'_> {
         match self.mode {
-            Mode::Init => Cx { cur: StateRef::Partial(&self.building), next: StateRef::None },
-            Mode::Next => {
-                Cx { cur: StateRef::Full(self.cur), next: StateRef::Partial(&self.building) }
-            }
+            Mode::Init => Cx::building(StateRef::Partial(&self.building), StateRef::None),
+            Mode::Next => Cx::building(StateRef::Full(self.cur), StateRef::Partial(&self.building)),
         }
     }
 
@@ -127,17 +125,11 @@ impl Enumerator<'_, '_> {
                 Ok(true)
             }
             Expr::Exists(binders, body) => {
-                let mut envs = Vec::new();
-                interp.for_each_binding(binders, env, self.cx(), &mut |env| {
-                    envs.push(env.clone());
-                    Ok(true)
-                })?;
-                for env in &envs {
-                    if !self.states(body, env, acts)? {
-                        return Ok(false);
-                    }
+                let mut sets = Vec::with_capacity(binders.len());
+                for binder in binders {
+                    sets.push(interp.binder_set(binder, env, self.cx())?);
                 }
-                Ok(true)
+                self.exists(binders, &sets, body, env, acts)
             }
             Expr::Forall(binders, body) => {
                 let mut envs = Vec::new();
@@ -249,6 +241,28 @@ impl Enumerator<'_, '_> {
             Expr::Value(Value::Bool(false)) => Ok(true),
             _ => self.guard(e, env, acts),
         }
+    }
+
+    /// `\E`: walks the body for each combination of the sets' elements, in order.
+    fn exists(
+        &mut self,
+        binders: &'static [Binder],
+        sets: &[std::sync::Arc<[Value]>],
+        body: &'static Expr,
+        env: &Env,
+        acts: &Acts,
+    ) -> Result<bool> {
+        let Some((binder, rest)) = binders.split_first() else {
+            return self.states(body, env, acts);
+        };
+        let mut bound = Bound::default();
+        for x in sets[0].iter() {
+            let env = bound.bind(env, &binder.pattern, x)?.clone();
+            if !self.exists(rest, &sets[1..], body, &env, acts)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn guard(&mut self, e: &'static Expr, env: &Env, acts: &Acts) -> Result<bool> {

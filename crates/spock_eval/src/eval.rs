@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::{
     enumerate,
-    env::{Closure, Cx, Env, FnClosure, OpVal, Slot, StateRef, Thunk},
+    env::{Closure, Cx, Env, FnClosure, OpVal, Slot, StateRef, Thunk, remember_op, remembered_op},
     error::{EvalError, Result},
     ir::*,
     value::{FALSE, LazySet, Str, TRUE, Value},
@@ -78,13 +78,30 @@ impl Interp {
     pub fn force(&self, slot: &Slot, cx: Cx) -> Result<Value> {
         match slot {
             Slot::Value(v) => Ok(v.clone()),
-            Slot::Thunk(t) => self.eval(t.expr, &t.env, cx),
+            Slot::Thunk(t) => self.force_thunk(t, cx),
             Slot::Op(_) => Err(EvalError::new("an operator where a value was expected")),
             Slot::FnDef(f) => {
                 let env = f.env.push(f.self_id, slot.clone());
                 self.materialize(f.binders, f.body, &env, cx)
             }
         }
+    }
+
+    /// A thunk's value, remembered while the states stay the same, as TLC remembers a lazy
+    /// value's: a substitution such as Paxos's `votes` in `V!Next` is then computed once per
+    /// step, not once per use.
+    fn force_thunk(&self, t: &Arc<Thunk>, cx: Cx) -> Result<Value> {
+        let cheap =
+            matches!(t.expr, Expr::Value(_) | Expr::Var(_) | Expr::PrimedVar(_) | Expr::Local(_));
+        let Some(key) = cx.key().filter(|_| !cheap) else {
+            return self.eval(t.expr, &t.env, cx);
+        };
+        if let Some(v) = t.remembered(key) {
+            return Ok(v);
+        }
+        let v = self.eval(t.expr, &t.env, cx)?;
+        t.remember(key, v.clone());
+        Ok(v)
     }
 
     pub fn eval(&self, e: &'static Expr, env: &Env, cx: Cx) -> Result<Value> {
@@ -161,8 +178,9 @@ impl Interp {
             }
             Expr::Choose(binder, body) => {
                 let set = self.binder_set(binder, env, cx)?;
+                let mut bound = Bound::default();
                 for x in set.iter() {
-                    if self.eval_bool(body, &bind_pattern(env, &binder.pattern, x)?, cx)? {
+                    if self.eval_bool(body, bound.bind(env, &binder.pattern, x)?, cx)? {
                         return Ok(x.clone());
                     }
                 }
@@ -171,8 +189,9 @@ impl Interp {
             Expr::SetEnum(items) => Ok(Value::set(self.eval_all(items, env, cx)?)),
             Expr::SetFilter(binder, pred) => {
                 let mut kept = Vec::new();
+                let mut bound = Bound::default();
                 for x in self.binder_set(binder, env, cx)?.iter() {
-                    if self.eval_bool(pred, &bind_pattern(env, &binder.pattern, x)?, cx)? {
+                    if self.eval_bool(pred, bound.bind(env, &binder.pattern, x)?, cx)? {
                         kept.push(x.clone());
                     }
                 }
@@ -302,7 +321,12 @@ impl Interp {
         value.except(key, updated)
     }
 
-    fn binder_set(&self, binder: &'static Binder, env: &Env, cx: Cx) -> Result<Arc<[Value]>> {
+    pub(crate) fn binder_set(
+        &self,
+        binder: &'static Binder,
+        env: &Env,
+        cx: Cx,
+    ) -> Result<Arc<[Value]>> {
         match &binder.set {
             Some(set) => self.eval(set, env, cx)?.elements(),
             None => Err(EvalError::new("a bound variable without a set can't be enumerated")),
@@ -530,7 +554,7 @@ impl Interp {
                     memo: Default::default(),
                 }))
             } else if def.params.is_empty() {
-                Slot::Thunk(Arc::new(Thunk { expr: &def.body, env: env.clone() }))
+                Slot::thunk(&def.body, env.clone())
             } else {
                 let closure = Closure {
                     params: &def.params,
@@ -557,7 +581,7 @@ impl Interp {
                 return Err(EvalError::new("expected an operator as an argument"));
             }
             Expr::Value(v) => Slot::Value(v.clone()),
-            _ => Slot::Thunk(Arc::new(Thunk { expr: arg, env: env.clone() })),
+            _ => Slot::thunk(arg, env.clone()),
         })
     }
 
@@ -598,17 +622,30 @@ impl Interp {
         Ok(callee)
     }
 
+    /// An operator's value. Without parameters, its value depends only on the states: a
+    /// constant definition is computed once, as TLC computes it before checking, and any
+    /// other is remembered while the states stay the same.
     pub fn call(&self, op: OpId, args: &'static [Expr], env: &Env, cx: Cx) -> Result<Value> {
-        let cached = args.is_empty() && self.constant[op];
-        if cached && let Some(v) = self.cache[op].get() {
-            return Ok(v.clone());
+        if !args.is_empty() {
+            let callee = self.callee_env(op, args, env)?;
+            return self.eval_def(&self.program.ops[op], &callee, cx);
         }
-        let def = &self.program.ops[op];
-        let callee = self.callee_env(op, args, env)?;
-        let value = self.eval_def(def, &callee, cx)?;
-        if cached {
+        if self.constant[op] {
+            if let Some(v) = self.cache[op].get() {
+                return Ok(v.clone());
+            }
+            let value = self.eval_def(&self.program.ops[op], &Env::default(), cx)?;
             let _ = self.cache[op].set(value.clone());
+            return Ok(value);
         }
+        let Some(key) = cx.key() else {
+            return self.eval_def(&self.program.ops[op], &Env::default(), cx);
+        };
+        if let Some(v) = remembered_op(key, op) {
+            return Ok(v);
+        }
+        let value = self.eval_def(&self.program.ops[op], &Env::default(), cx)?;
+        remember_op(key, op, value.clone());
         Ok(value)
     }
 
@@ -713,6 +750,22 @@ impl Interp {
     }
 }
 
+/// A bound variable's binding, reused from one element to the next while nothing holds it.
+#[derive(Default)]
+pub(crate) struct Bound(Option<Env>);
+
+impl Bound {
+    /// `env` with the pattern bound to `x`.
+    pub(crate) fn bind(&mut self, env: &Env, pattern: &Pattern, x: &Value) -> Result<&Env> {
+        let reused = matches!(pattern, Pattern::Name(_))
+            && self.0.as_mut().is_some_and(|bound| bound.rebind(Slot::Value(x.clone())));
+        if !reused {
+            self.0 = Some(bind_pattern(env, pattern, x)?);
+        }
+        Ok(self.0.as_ref().expect("bound above"))
+    }
+}
+
 /// Binds each combination of the sets' elements, in order, until `f` returns `false`.
 /// Returns whether every combination was visited.
 fn bind_each(
@@ -731,10 +784,11 @@ fn bind_each(
         let Some((binder, rest)) = binders.split_first() else {
             return f(env, chosen);
         };
+        let mut bound = Bound::default();
         for x in sets[0].iter() {
-            let env = bind_pattern(env, &binder.pattern, x)?;
+            let env = bound.bind(env, &binder.pattern, x)?;
             chosen.push(x.clone());
-            let more = go(rest, &sets[1..], &env, chosen, f)?;
+            let more = go(rest, &sets[1..], env, chosen, f)?;
             chosen.pop();
             if !more {
                 return Ok(false);

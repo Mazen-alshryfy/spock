@@ -23,7 +23,7 @@ use spock_syntax::{
 use crate::{
     error::LoadError,
     ir::*,
-    value::{Str, Value},
+    value::{Str, Value, intern},
 };
 
 type Result<T> = std::result::Result<T, LoadError>;
@@ -568,7 +568,7 @@ impl Loader {
         Ok(match &expr.kind {
             ExprKind::Bool(b) => Expr::Value(Value::Bool(*b)),
             ExprKind::Number(n) => Expr::Value(Value::Int(*n)),
-            ExprKind::String(s) => Expr::Value(Value::Str(s.as_str().into())),
+            ExprKind::String(s) => Expr::Value(Value::str(s)),
             ExprKind::Name(name, args) => {
                 let resolved = self
                     .resolve(&name.text, table, locals)
@@ -753,10 +753,7 @@ impl Loader {
             ExprKind::Record(fields) | ExprKind::RecordSet(fields) => {
                 let mut lowered = Vec::with_capacity(fields.len());
                 for (name, value) in fields {
-                    lowered.push((
-                        Str::from(name.text.as_str()),
-                        self.lower(value, table, locals, file)?,
-                    ));
+                    lowered.push((intern(&name.text), self.lower(value, table, locals, file)?));
                 }
                 if matches!(expr.kind, ExprKind::Record(_)) {
                     Expr::Record(lowered)
@@ -764,10 +761,9 @@ impl Loader {
                     Expr::RecordSet(lowered)
                 }
             }
-            ExprKind::Field(record, name) => Expr::Field(
-                Box::new(self.lower(record, table, locals, file)?),
-                name.text.as_str().into(),
-            ),
+            ExprKind::Field(record, name) => {
+                Expr::Field(Box::new(self.lower(record, table, locals, file)?), intern(&name.text))
+            }
             ExprKind::Except(base, updates) => {
                 let base = self.lower(base, table, locals, file)?;
                 let at = self.fresh();
@@ -783,9 +779,7 @@ impl Loader {
                             ast::ExceptKey::Index(args) => ExceptKey::Index(Expr::Tuple(
                                 self.lower_all(args, table, locals, file)?,
                             )),
-                            ast::ExceptKey::Field(name) => {
-                                ExceptKey::Field(name.text.as_str().into())
-                            }
+                            ast::ExceptKey::Field(name) => ExceptKey::Field(intern(&name.text)),
                         });
                     }
                     let value = self.lower(&update.value, table, locals, file)?;

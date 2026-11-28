@@ -162,6 +162,15 @@ ArgSteps == [][Change(Double) = 2 \/ Double' = 0]_x
 Same == [][Double' = Double]_x
 ====";
 
+/// Values are remembered within a step (RFD0001): `Double` and `Double'`, and an argument
+/// used primed and unprimed, are each evaluated in their own state, in every step.
+#[test]
+fn a_remembered_value_is_never_used_in_other_states() {
+    let ok = run(REMEMBERED, "SPECIFICATION Spec\nPROPERTY Steps ArgSteps", 1);
+    assert!(matches!(ok.outcome, Outcome::Ok), "{:?}", ok.outcome);
+    assert_eq!(counts(&ok), (4, 5, 4));
+}
+
 /// TLC finds a new state before it checks the step's implied actions, so the state of a step
 /// that violates one counts as distinct.
 #[test]

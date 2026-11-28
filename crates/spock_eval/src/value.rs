@@ -11,11 +11,43 @@
 //! orders them by when it first saw them (RFD0001, Known divergence). This order decides which
 //! element `CHOOSE` picks.
 
-use std::{cmp::Ordering, fmt, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use crate::error::{EvalError, Result};
 
 pub type Str = Arc<str>;
+
+/// The one `Str` for this spelling. Strings from the spec and its config are interned, so
+/// comparing two of them, as a record's field with the one looked up, is mostly comparing
+/// two pointers.
+pub fn intern(text: &str) -> Str {
+    static STRINGS: OnceLock<Mutex<HashMap<Box<str>, Str>>> = OnceLock::new();
+    let mut strings = STRINGS.get_or_init(Default::default).lock().expect("the interner");
+    if let Some(s) = strings.get(text) {
+        return s.clone();
+    }
+    let s: Str = text.into();
+    strings.insert(text.into(), s.clone());
+    s
+}
+
+/// A string's order: alphabetical, and equal without looking when it is the same string.
+fn cmp_str(a: &Str, b: &Str) -> Ordering {
+    if Arc::ptr_eq(a, b) { Ordering::Equal } else { a.cmp(b) }
+}
+
+/// Where the field `name` is in a record's fields, sorted by name.
+fn field_index<T>(fields: &[(Str, T)], name: &Str) -> Option<usize> {
+    fields
+        .iter()
+        .position(|(f, _)| Arc::ptr_eq(f, name))
+        .or_else(|| fields.binary_search_by(|(f, _)| f.cmp(name)).ok())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Value {
@@ -78,7 +110,7 @@ impl Value {
     }
 
     pub fn str(text: &str) -> Value {
-        Value::Str(Str::from(text))
+        Value::Str(intern(text))
     }
 
     /// The set of `elements`, sorted and without duplicates. Each element must be canonical.
@@ -269,10 +301,9 @@ impl Value {
                 _ => Err(missing()),
             },
             Value::Record(fields) => match x {
-                Value::Str(name) => fields
-                    .binary_search_by(|(f, _)| f.cmp(name))
-                    .map(|i| fields[i].1.clone())
-                    .map_err(|_| missing()),
+                Value::Str(name) => {
+                    field_index(fields, name).map(|i| fields[i].1.clone()).ok_or_else(missing)
+                }
                 _ => Err(missing()),
             },
             Value::Fcn(pairs) => {
@@ -292,9 +323,7 @@ impl Value {
     pub fn in_domain(&self, x: &Value) -> bool {
         match (self, x) {
             (Value::Seq(elements), Value::Int(i)) => *i >= 1 && (*i as usize) <= elements.len(),
-            (Value::Record(fields), Value::Str(name)) => {
-                fields.binary_search_by(|(f, _)| f.cmp(name)).is_ok()
-            }
+            (Value::Record(fields), Value::Str(name)) => field_index(fields, name).is_some(),
             (Value::Fcn(pairs), x) => pairs.binary_search_by(|(k, _)| k.cmp(x)).is_ok(),
             _ => false,
         }
@@ -341,13 +370,13 @@ impl Value {
                 _ => Ok(self.clone()),
             },
             Value::Record(fields) => match x {
-                Value::Str(name) => match fields.binary_search_by(|(f, _)| f.cmp(name)) {
-                    Ok(i) => {
+                Value::Str(name) => match field_index(fields, name) {
+                    Some(i) => {
                         let mut fields = fields.to_vec();
                         fields[i].1 = v;
                         Ok(Value::Record(fields.into()))
                     }
-                    Err(_) => Ok(self.clone()),
+                    None => Ok(self.clone()),
                 },
                 _ => Ok(self.clone()),
             },
@@ -560,12 +589,17 @@ impl Ord for Value {
         match (self, other) {
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
             (Value::Int(a), Value::Int(b)) => a.cmp(b),
-            (Value::Str(a), Value::Str(b)) => a.cmp(b),
-            (Value::Model(a), Value::Model(b)) => a.cmp(b),
+            (Value::Str(a), Value::Str(b)) => cmp_str(a, b),
+            (Value::Model(a), Value::Model(b)) => cmp_str(a, b),
             (Value::Set(a), Value::Set(b)) => shortlex(a, b),
             (Value::Seq(a), Value::Seq(b)) => shortlex(a, b),
             (Value::Record(a), Value::Record(b)) => a.len().cmp(&b.len()).then_with(|| {
-                let names = a.iter().map(|(f, _)| f).cmp(b.iter().map(|(f, _)| f));
+                let names = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|((f, _), (g, _))| cmp_str(f, g))
+                    .find(|o| o.is_ne())
+                    .unwrap_or(Ordering::Equal);
                 names.then_with(|| a.iter().map(|(_, v)| v).cmp(b.iter().map(|(_, v)| v)))
             }),
             (Value::Fcn(a), Value::Fcn(b)) => shortlex(a, b),

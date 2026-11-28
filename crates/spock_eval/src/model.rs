@@ -14,7 +14,7 @@ use crate::{
     ir::*,
     level,
     lower::{Binding, Loader, ROOT},
-    value::Value,
+    value::{Value, intern},
 };
 
 type Result<T> = std::result::Result<T, LoadError>;
@@ -68,7 +68,7 @@ fn cfg_value(value: &CfgValue) -> Value {
         CfgValue::Number(n) => Value::Int(*n),
         CfgValue::String(s) => Value::str(s),
         CfgValue::Bool(b) => Value::Bool(*b),
-        CfgValue::ModelValue(name) => Value::Model(name.as_str().into()),
+        CfgValue::ModelValue(name) => Value::Model(intern(name)),
         CfgValue::Set(items) => Value::set(items.iter().map(cfg_value).collect()),
     }
 }

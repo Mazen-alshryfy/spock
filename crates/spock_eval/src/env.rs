@@ -3,13 +3,20 @@
 //! Operator arguments are passed by name, as TLC's lazy values are: a parameter is bound to
 //! its argument and the caller's environment, and evaluated where it is used, in the states of
 //! that use. That is what `Op(x)'` means, and it keeps an argument the operator never uses
-//! from failing. Thunks aren't memoized: while states are enumerated, the partial state they
-//! read changes between uses.
+//! from failing. A thunk's value is remembered while the states it reads stay the same
+//! ([`Cx::key`]), as TLC remembers a lazy value's: never while a state is being built, whose
+//! partial assignment changes between uses.
 
 use std::{
+    cell::{Cell, RefCell},
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+use rustc_hash::FxHashMap;
 
 use crate::{
     ir::{Binder, Builtin, Expr, LocalId, OpId, Param},
@@ -29,6 +36,18 @@ struct Node {
 impl Env {
     pub fn push(&self, id: LocalId, slot: Slot) -> Env {
         Env(Some(Arc::new(Node { id, slot, next: self.clone() })))
+    }
+
+    /// Binds the innermost name to `slot` instead, in place, when nothing else holds this
+    /// environment: a quantifier's loop then allocates one binding, not one per element.
+    pub fn rebind(&mut self, slot: Slot) -> bool {
+        match self.0.as_mut().and_then(Arc::get_mut) {
+            Some(node) => {
+                node.slot = slot;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn get(&self, id: LocalId) -> Option<&Slot> {
@@ -57,6 +76,61 @@ pub enum Slot {
 pub struct Thunk {
     pub expr: &'static Expr,
     pub env: Env,
+    /// The value in the first states it was forced in. Reading it is one load, so a thunk
+    /// every worker forces, such as one in a property's environment, isn't contended.
+    value: OnceLock<(StatesKey, Value)>,
+}
+
+impl Slot {
+    /// `expr`, to be evaluated in `env` where it is used.
+    pub fn thunk(expr: &'static Expr, env: Env) -> Slot {
+        Slot::Thunk(Arc::new(Thunk { expr, env, value: OnceLock::new() }))
+    }
+}
+
+impl Thunk {
+    /// The thunk's value in the states `key` names, if it was computed there.
+    pub fn remembered(&self, key: StatesKey) -> Option<Value> {
+        self.value.get().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())
+    }
+
+    pub fn remember(&self, key: StatesKey, v: Value) {
+        let _ = self.value.set((key, v));
+    }
+}
+
+thread_local! {
+    static OPS: RefCell<OpMemo> = RefCell::default();
+}
+
+/// The values of operators without parameters this thread computed in one pair of states.
+/// Such an operator's value depends only on the states, so Paxos's `votes`, used many times
+/// in each step of `V!Next`, is computed once per step. Each thread keeps its own.
+#[derive(Default)]
+struct OpMemo {
+    states: Option<u64>,
+    values: FxHashMap<(OpId, bool), Value>,
+}
+
+/// The value of the operator `op`, without parameters, in the states `key` names, if this
+/// thread computed it there.
+pub fn remembered_op(key: StatesKey, op: OpId) -> Option<Value> {
+    OPS.with_borrow(|memo| {
+        if memo.states != Some(key.epoch) {
+            return None;
+        }
+        memo.values.get(&(op, key.primed)).cloned()
+    })
+}
+
+pub fn remember_op(key: StatesKey, op: OpId, v: Value) {
+    OPS.with_borrow_mut(|memo| {
+        if memo.states != Some(key.epoch) {
+            memo.states = Some(key.epoch);
+            memo.values.clear();
+        }
+        memo.values.insert((op, key.primed), v);
+    });
 }
 
 /// An operator as a value: what an operator parameter is bound to.
@@ -111,9 +185,33 @@ impl Memo {
     }
 }
 
-/// Which states an evaluation reads, by identity: the address and length of each.
+/// Which states an evaluation reads, by identity, so a memo is never used in other states:
+/// a number no other pair of states gets, and whether the evaluation is inside a prime, where
+/// unprimed variables read the next state. Constant evaluation is number 0.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct StatesKey([usize; 4]);
+pub struct StatesKey {
+    epoch: u64,
+    primed: bool,
+}
+
+/// A number for a new pair of states. Each thread takes numbers from its own block, so
+/// workers don't contend for a counter.
+fn fresh_epoch() -> u64 {
+    const BLOCK: u64 = 1 << 20;
+    static BLOCKS: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static NEXT: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+    NEXT.with(|next| {
+        let (mut epoch, mut end) = next.get();
+        if epoch == end {
+            epoch = BLOCKS.fetch_add(1, Ordering::Relaxed) * BLOCK;
+            end = epoch + BLOCK;
+        }
+        next.set((epoch + 1, end));
+        epoch
+    })
+}
 
 /// A state as evaluation sees it.
 #[derive(Clone, Copy)]
@@ -130,37 +228,49 @@ pub enum StateRef<'s> {
 pub struct Cx<'s> {
     pub cur: StateRef<'s>,
     pub next: StateRef<'s>,
+    /// Names the states for memos, unless one is being built.
+    key: Option<StatesKey>,
 }
 
 impl<'s> Cx<'s> {
-    pub const CONSTANT: Cx<'static> = Cx { cur: StateRef::None, next: StateRef::None };
+    pub const CONSTANT: Cx<'static> = Cx {
+        cur: StateRef::None,
+        next: StateRef::None,
+        key: Some(StatesKey { epoch: 0, primed: false }),
+    };
 
     pub fn state(state: &'s [Value]) -> Cx<'s> {
-        Cx { cur: StateRef::Full(state), next: StateRef::None }
+        Cx::complete(StateRef::Full(state), StateRef::None)
     }
 
     pub fn step(cur: &'s [Value], next: &'s [Value]) -> Cx<'s> {
-        Cx { cur: StateRef::Full(cur), next: StateRef::Full(next) }
+        Cx::complete(StateRef::Full(cur), StateRef::Full(next))
     }
 
-    /// The identity of the states, if neither is being built: while a state is built, the
-    /// same addresses hold different values over time.
+    fn complete(cur: StateRef<'s>, next: StateRef<'s>) -> Cx<'s> {
+        Cx { cur, next, key: Some(StatesKey { epoch: fresh_epoch(), primed: false }) }
+    }
+
+    /// While a state is built: its unassigned variables change between uses, so nothing is
+    /// remembered.
+    pub(crate) fn building(cur: StateRef<'s>, next: StateRef<'s>) -> Cx<'s> {
+        Cx { cur, next, key: None }
+    }
+
+    /// The identity of the states, if neither is being built.
     pub fn key(&self) -> Option<StatesKey> {
-        let part = |state: StateRef| match state {
-            StateRef::None => Some((0, 0)),
-            StateRef::Full(s) => Some((s.as_ptr() as usize, s.len())),
-            StateRef::Partial(_) => None,
-        };
-        let (cur, cur_len) = part(self.cur)?;
-        let (next, next_len) = part(self.next)?;
-        Some(StatesKey([cur, cur_len, next, next_len]))
+        self.key
     }
 
     /// Inside `e'`: unprimed variables read the next state, and there is no state after it.
     pub fn primed(self) -> Option<Cx<'s>> {
         match self.next {
             StateRef::None => None,
-            next => Some(Cx { cur: next, next: StateRef::None }),
+            next => Some(Cx {
+                cur: next,
+                next: StateRef::None,
+                key: self.key.map(|key| StatesKey { primed: true, ..key }),
+            }),
         }
     }
 }

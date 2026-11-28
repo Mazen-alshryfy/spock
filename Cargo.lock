@@ -435,6 +435,7 @@ dependencies = [
 name = "spock_eval"
 version = "0.0.1"
 dependencies = [
+ "rustc-hash",
  "spock_syntax",
 ]
 
