@@ -1,6 +1,9 @@
-//! The syntax of a TLA+ module, as written: names are not resolved yet.
+//! The syntax of a module, as written in TLA+ or in `.spock`: names are not resolved yet.
+//!
+//! Both syntaxes parse to this tree (RFD0003). What only `.spock` can say, declared types and
+//! models, is empty in a tree parsed from TLA+.
 
-use crate::span::Span;
+use crate::{cfg::Config, span::Span};
 
 /// A name and where it was written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +24,7 @@ pub struct Module {
 #[derive(Debug, Clone)]
 pub enum Unit {
     Constants(Vec<OpDecl>),
-    Variables(Vec<Name>),
+    Variables(Vec<VarDecl>),
     /// `RECURSIVE Op(_)`: operators defined later that may call themselves.
     Recursive(Vec<OpDecl>),
     Definition(Definition),
@@ -40,14 +43,39 @@ pub enum Unit {
     },
     /// A module nested in this one. Spock doesn't use nested modules yet.
     Module(Module),
+    /// A `.spock` model: what a `.cfg` says, with a name.
+    Model(Box<ModelDecl>),
+}
+
+/// `model Name { ... }`, which replaces a TLC config.
+#[derive(Debug, Clone)]
+pub struct ModelDecl {
+    pub name: Name,
+    pub config: Config,
+    pub span: Span,
+}
+
+/// A declared variable, and its type in `.spock`: `var x: T` checks `x \in T` on every state.
+#[derive(Debug, Clone)]
+pub struct VarDecl {
+    pub name: Name,
+    pub ty: Option<Expr>,
 }
 
 /// A declared operator: a constant or a parameter. `arity` is 0 for a plain name. An operator
-/// declared by its symbol (`_ + _`, `-. _`, `_ ^+`) has the symbol as its name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// declared by its symbol (`_ + _`, `-. _`, `_ ^+`) has the symbol as its name. `.spock` may
+/// give a plain name a type, which isn't checked yet (RFD0003).
+#[derive(Debug, Clone)]
 pub struct OpDecl {
     pub name: Name,
     pub arity: usize,
+    pub ty: Option<Expr>,
+}
+
+impl OpDecl {
+    pub fn new(name: Name, arity: usize) -> Self {
+        Self { name, arity, ty: None }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -220,4 +248,145 @@ pub enum Step {
 pub enum LetItem {
     Definition(Definition),
     Recursive(Vec<OpDecl>),
+}
+
+impl Expr {
+    /// Calls `f` on this expression and every expression in it, the bodies of `LET`
+    /// definitions included.
+    pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
+        walk(self, f);
+    }
+}
+
+impl Definition {
+    /// Calls `f` on every expression of the definition.
+    pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
+        match &self.kind {
+            DefinitionKind::Operator { params, body } => {
+                for param in params {
+                    if let Some(ty) = &param.ty {
+                        walk(ty, f);
+                    }
+                }
+                walk(body, f);
+            }
+            DefinitionKind::Function { bounds, body } => {
+                for bound in bounds {
+                    if let Some(set) = &bound.set {
+                        walk(set, f);
+                    }
+                }
+                walk(body, f);
+            }
+            DefinitionKind::Instance { instance, .. } => {
+                for (_, value) in &instance.substitutions {
+                    walk(value, f);
+                }
+            }
+        }
+    }
+}
+
+fn walk(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(expr);
+    let each = |items: &[Expr], f: &mut dyn FnMut(&Expr)| {
+        for item in items {
+            walk(item, f);
+        }
+    };
+    let bounds = |bounds: &[Bound], f: &mut dyn FnMut(&Expr)| {
+        for bound in bounds {
+            if let Some(set) = &bound.set {
+                walk(set, f);
+            }
+        }
+    };
+    match &expr.kind {
+        ExprKind::Name(_, args) => each(args, f),
+        ExprKind::Qualified(steps) => {
+            for step in steps {
+                match step {
+                    Step::Name(_, args) | Step::Args(args) => each(args, f),
+                    _ => {}
+                }
+            }
+        }
+        ExprKind::Label(_, _, e)
+        | ExprKind::Prime(e)
+        | ExprKind::Unchanged(e)
+        | ExprKind::Enabled(e)
+        | ExprKind::Always(e)
+        | ExprKind::Eventually(e)
+        | ExprKind::Lambda(_, e)
+        | ExprKind::TemporalQuantifier { body: e, .. }
+        | ExprKind::Field(e, _) => walk(e, f),
+        ExprKind::Op(_, args)
+        | ExprKind::And(args)
+        | ExprKind::Or(args)
+        | ExprKind::SetEnum(args)
+        | ExprKind::Tuple(args)
+        | ExprKind::Times(args) => each(args, f),
+        ExprKind::If(a, b, c) => {
+            walk(a, f);
+            walk(b, f);
+            walk(c, f);
+        }
+        ExprKind::Case(arms, other) => {
+            for (guard, value) in arms {
+                walk(guard, f);
+                walk(value, f);
+            }
+            if let Some(other) = other {
+                walk(other, f);
+            }
+        }
+        ExprKind::Let(items, body) => {
+            for item in items {
+                if let LetItem::Definition(def) = item {
+                    def.walk(f);
+                }
+            }
+            walk(body, f);
+        }
+        ExprKind::Forall(b, body) | ExprKind::Exists(b, body) | ExprKind::FnCons(b, body) => {
+            bounds(b, f);
+            walk(body, f);
+        }
+        ExprKind::SetMap(body, b) => {
+            walk(body, f);
+            bounds(b, f);
+        }
+        ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+            bounds(std::slice::from_ref(b), f);
+            walk(body, f);
+        }
+        ExprKind::FnApply(g, args) => {
+            walk(g, f);
+            each(args, f);
+        }
+        ExprKind::FnSet(a, b)
+        | ExprKind::BoxAction(a, b)
+        | ExprKind::AngleAction(a, b)
+        | ExprKind::Fairness { vars: a, action: b, .. } => {
+            walk(a, f);
+            walk(b, f);
+        }
+        ExprKind::Record(fields) | ExprKind::RecordSet(fields) => {
+            for (_, value) in fields {
+                walk(value, f);
+            }
+        }
+        ExprKind::Except(g, updates) => {
+            walk(g, f);
+            for update in updates {
+                for key in &update.path {
+                    if let ExceptKey::Index(args) = key {
+                        each(args, f);
+                    }
+                }
+                walk(&update.value, f);
+            }
+        }
+        ExprKind::Bool(_) | ExprKind::Number(_) | ExprKind::String(_) | ExprKind::At => {}
+    }
 }

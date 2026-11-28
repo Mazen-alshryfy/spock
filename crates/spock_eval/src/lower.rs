@@ -302,8 +302,8 @@ impl Loader {
                         self.insert(table, &decl.name.text, entity);
                     }
                 }
-                Unit::Variables(names) => {
-                    for var in names {
+                Unit::Variables(decls) => {
+                    for var in decls.iter().map(|decl| &decl.name) {
                         let entity = match instance {
                             None => {
                                 self.vars.push(intern(&var.text));
@@ -350,7 +350,7 @@ impl Loader {
                 Unit::Theorem { name: Some(name), body: Some(body), .. } => {
                     self.declare_statement(name, body, table, &loaded.file)?;
                 }
-                Unit::Recursive(_) | Unit::Theorem { .. } | Unit::Module(_) => {}
+                Unit::Recursive(_) | Unit::Theorem { .. } | Unit::Module(_) | Unit::Model(_) => {}
             }
         }
         Ok(())

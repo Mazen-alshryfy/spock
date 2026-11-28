@@ -47,14 +47,14 @@ pub fn parse_expr(source: &str) -> Result<Expr> {
 
 /// How an infix operator groups with itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Assoc {
+pub(crate) enum Assoc {
     Left,
     Right,
     None,
 }
 
 /// An infix operator's precedence (the low end of its TLA+ range) and grouping.
-fn infix(op: &str) -> Option<(u8, Assoc)> {
+pub(crate) fn infix(op: &str) -> Option<(u8, Assoc)> {
     use Assoc::*;
     Some(match op {
         "=>" => (1, Right),
@@ -84,11 +84,107 @@ fn infix(op: &str) -> Option<(u8, Assoc)> {
     })
 }
 
+/// Every operator the TLA+ parser may put in an [`ExprKind::Op`] or use as a name, by its
+/// canonical spelling: what `.spock` writes in backticks.
+pub(crate) const OPERATOR_SYMBOLS: &[&str] = &[
+    "=>",
+    "<=>",
+    "~>",
+    "-+->",
+    "/\\",
+    "\\/",
+    "=",
+    "#",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "\\in",
+    "\\notin",
+    "\\subseteq",
+    "\\subset",
+    "\\supseteq",
+    "\\supset",
+    "\\prec",
+    "\\succ",
+    "\\preceq",
+    "\\succeq",
+    "\\sqsubset",
+    "\\sqsubseteq",
+    "\\sqsupset",
+    "\\sqsupseteq",
+    "\\sim",
+    "\\simeq",
+    "\\approx",
+    "\\cong",
+    "\\asymp",
+    "\\doteq",
+    "\\propto",
+    "|-",
+    "-|",
+    "|=",
+    "=|",
+    ":=",
+    "::=",
+    "\\ll",
+    "\\gg",
+    "\\cdot",
+    "@@",
+    ":>",
+    "<:",
+    "\\cup",
+    "\\cap",
+    "\\",
+    "..",
+    "...",
+    "\\sqcap",
+    "\\sqcup",
+    "\\uplus",
+    "$",
+    "$$",
+    "??",
+    "##",
+    "\\wr",
+    "!!",
+    "+",
+    "++",
+    "%%",
+    "|",
+    "||",
+    "\\oplus",
+    "\\X",
+    "%",
+    "-",
+    "--",
+    "\\ominus",
+    "*",
+    "**",
+    "\\o",
+    "&",
+    "&&",
+    "\\odot",
+    "\\otimes",
+    "\\bullet",
+    "\\star",
+    "\\bigcirc",
+    "/",
+    "//",
+    "\\div",
+    "\\oslash",
+    "^",
+    "^^",
+    "^+",
+    "^*",
+    "^#",
+    "-.",
+    "~",
+];
+
 /// Postfix operators bind tighter than any infix one.
 const POSTFIX: u8 = 15;
 
 /// The postfix operators a module may define.
-fn is_postfix(op: &str) -> bool {
+pub(crate) fn is_postfix(op: &str) -> bool {
     matches!(op, "^+" | "^*" | "^#")
 }
 
@@ -301,7 +397,10 @@ impl<'t> Parser<'t> {
             }
             Tok::Keyword("VARIABLE" | "VARIABLES") => {
                 self.bump();
-                units.push(Unit::Variables(self.comma_list(Self::ident)?));
+                let names = self.comma_list(Self::ident)?;
+                units.push(Unit::Variables(
+                    names.into_iter().map(|name| VarDecl { name, ty: None }).collect(),
+                ));
             }
             Tok::Keyword("RECURSIVE") => {
                 self.bump();
@@ -441,12 +540,12 @@ impl<'t> Parser<'t> {
             if arity == 2 {
                 self.expect_op("_")?;
             }
-            return Ok(OpDecl { name, arity });
+            return Ok(OpDecl::new(name, arity));
         }
         if matches!(self.peek(), Tok::Op("-." | "-")) && matches!(self.raw_at(1), Tok::Op("_")) {
             let span = self.bump().span;
             self.bump();
-            return Ok(OpDecl { name: Name { text: "-.".into(), span }, arity: 1 });
+            return Ok(OpDecl::new(Name { text: "-.".into(), span }, 1));
         }
         let name = self.ident()?;
         let mut arity = 0;
@@ -454,7 +553,7 @@ impl<'t> Parser<'t> {
             arity = self.comma_list(|p| p.expect_op("_"))?.len();
             self.expect_op(")")?;
         }
-        Ok(OpDecl { name, arity })
+        Ok(OpDecl::new(name, arity))
     }
 
     fn instance(&mut self, local: bool) -> Result<Instance> {
@@ -489,7 +588,7 @@ impl<'t> Parser<'t> {
             self.expect_op("==")?;
             let body = self.expr()?;
             let name = Name { text: "-.".into(), span: name_span };
-            let params = vec![OpDecl { name: param, arity: 0 }];
+            let params = vec![OpDecl::new(param, 0)];
             let kind = DefinitionKind::Operator { params, body };
             return Ok(Definition { local, name, kind, span: self.span_from(start) });
         }
@@ -505,7 +604,7 @@ impl<'t> Parser<'t> {
             self.expect_op("==")?;
             let body = self.expr()?;
             let name = Name { text: (*op).to_string(), span: name_span };
-            let params = vec![OpDecl { name: first, arity: 0 }, OpDecl { name: rhs, arity: 0 }];
+            let params = vec![OpDecl::new(first, 0), OpDecl::new(rhs, 0)];
             let kind = DefinitionKind::Operator { params, body };
             return Ok(Definition { local, name, kind, span: self.span_from(start) });
         }
@@ -518,8 +617,7 @@ impl<'t> Parser<'t> {
             self.expect_op("==")?;
             let body = self.expr()?;
             let name = Name { text: (*op).to_string(), span: name_span };
-            let kind =
-                DefinitionKind::Operator { params: vec![OpDecl { name: first, arity: 0 }], body };
+            let kind = DefinitionKind::Operator { params: vec![OpDecl::new(first, 0)], body };
             return Ok(Definition { local, name, kind, span: self.span_from(start) });
         }
         let kind = if self.eat_op("[") {
@@ -1112,7 +1210,7 @@ impl<'t> Parser<'t> {
 }
 
 /// `x \in S` or `<<x, y>> \in S` as a bound, if `expr` has that shape.
-fn as_bound(expr: &Expr) -> Option<Bound> {
+pub(crate) fn as_bound(expr: &Expr) -> Option<Bound> {
     let ExprKind::Op("\\in", args) = &expr.kind else {
         return None;
     };
