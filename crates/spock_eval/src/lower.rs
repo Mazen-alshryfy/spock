@@ -1169,16 +1169,30 @@ impl Loader {
                 if args.is_empty() {
                     self.lower_ref(resolved, name, &[], outer, &mut outer_locals, &inst_file, span)
                 } else {
-                    let lowered_args = self.lower_args(args, None, table, locals, file)?;
                     match resolved {
                         Resolved::Entity(Entity::Op { slot, .. }) => {
+                            let lowered_args = self.lower_args(args, None, table, locals, file)?;
                             self.use_slot(slot);
                             let mut lowered = self.leading(self.slots[slot].table);
                             lowered.extend(lowered_args);
                             Ok(Expr::Call(slot, lowered))
                         }
-                        Resolved::Entity(Entity::Builtin(b)) => Ok(Expr::Builtin(b, lowered_args)),
-                        Resolved::Local(id, _) => Ok(Expr::CallLocal(id, lowered_args)),
+                        Resolved::Entity(Entity::Builtin(b)) => {
+                            Ok(Expr::Builtin(b, self.lower_args(args, None, table, locals, file)?))
+                        }
+                        Resolved::Local(id, _) => Ok(Expr::CallLocal(
+                            id,
+                            self.lower_args(args, None, table, locals, file)?,
+                        )),
+                        // An operator constant of an instance inside an instance, as BlockDag's
+                        // Leader(_) is Sailfish's, which is the spec's: follow the chain, with
+                        // the arguments where they are written.
+                        Resolved::Entity(Entity::Subst { instance, name: outer_name, .. }) => {
+                            self.lower_subst(instance, outer_name, args, table, locals, file, span)
+                        }
+                        Resolved::Entity(Entity::Const { name: constant, .. }) => {
+                            self.lower_constant(constant, args, table, locals, file, span)
+                        }
                         _ => Err(LoadError::at(
                             format!("{name} is not an operator"),
                             file.to_path_buf(),

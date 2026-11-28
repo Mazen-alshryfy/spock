@@ -270,3 +270,33 @@ fn an_overridden_builtin_is_overridden_in_instances() {
     assert!(matches!(report.outcome, Outcome::Ok), "{:?}", report.outcome);
     assert_eq!(counts(&report), (3, 6, 1));
 }
+
+const CHAIN: &str = r"---- MODULE Chain ----
+EXTENDS Naturals
+VARIABLE x
+Double(n) == 2 * n
+INSTANCE Middle
+====";
+
+const MIDDLE: &str = r"---- MODULE Middle ----
+CONSTANT Double(_)
+VARIABLE x
+INSTANCE Bottom
+====";
+
+const BOTTOM: &str = r"---- MODULE Bottom ----
+EXTENDS Naturals
+CONSTANT Double(_)
+VARIABLE x
+Init == x = 1
+Next == x < 8 /\ x' = Double(x)
+====";
+
+/// An operator constant of an instance inside an instance stands for what the outer
+/// instance's constant stands for, here Chain's definition.
+#[test]
+fn an_operator_constant_is_substituted_through_nested_instances() {
+    let report =
+        run_modules(&[CHAIN, MIDDLE, BOTTOM], "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE");
+    assert_eq!(counts(&report), (4, 4, 4));
+}
