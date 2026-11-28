@@ -152,8 +152,9 @@ The keyword a definition starts with (`def`, `action`, `init`, `next`,
 `invariant`, `property`, `type`) is not in the tree. It documents the
 definition, and the printer chooses it: `init` and `next` for the definitions
 `Init` and `Next`, `invariant` and `property` for what a model checks,
-`type` for a body that reads as a type, `action` for a body that primes a
-variable, and `def` otherwise.
+`init` and `next` also for the definitions a model names as its `init` and
+`next` (`init TPInit { ... }`), `type` for a body that reads as a type,
+`action` for a body that primes a variable, and `def` otherwise.
 
 ### Lexical structure
 
@@ -179,7 +180,8 @@ A block is the body of a module, a model, a definition written `{ ... }`,
 commas or newlines, and a trailing comma is allowed. A newline ends an item
 unless the next line starts with a binary operator (`and`, `+`, `|`, `in`,
 `not in`, ...), which continues it, so long expressions break before or
-after an operator. Inside `( )`, `[ ]` and set braces newlines are
+after an operator. An operator in backticks and a `.` at the start of a line
+start a new item: `` `+`(a, b) = e `` in a `let`, `.f = e` in a `with`. Inside `( )`, `[ ]` and set braces newlines are
 whitespace. No rule depends on a column.
 
 ### Grammar
@@ -229,11 +231,14 @@ the TLA+ parser, so `a and (b and c)` keeps its parentheses.
 | 16 | `\|` `&` | left | `\cup` `\cap` |
 | 16 | `\` | none | `\` |
 | 18 | `..` | none | `..` |
-| 20 | `+` `%`, `times` | left, none, chain | `+` `%` `\X` |
-| 22 | `-` | left | `-` |
-| 26 | `*` `/` `++` | left, none, left | `*` `\div` `\o` |
+| 20 | `+` `-` `++`, `times` | left, chain | `+` `-` `\o` `\X` |
+| 26 | `*` `/` `%` | left | `*` `\div` `%` |
 | 28 | `^` | none | `^` |
 | 30 | `e'` `f[a]` `r.f` `e with ...` | postfix | |
+
+Arithmetic groups as in most languages: `a + b - c` is `(a + b) - c`. TLA+
+puts `-` above `+` and `%` with `+`, so an import writes its `a + (b - c)` with
+the parentheses; the tree is the same.
 
 Any other TLA+ operator is written in backticks with TLA+'s precedence, at
 twice its TLA+ level: `` a `\prec` b ``, `` s `\sqsubseteq` t ``, postfix
@@ -323,6 +328,7 @@ each comes from is on the right.
 | `INIT I`, `NEXT N` | `init I`, `next N` (left out when they are `Init` and `Next`) |
 | `SPECIFICATION Spec` | `spec Spec` |
 | none of `INIT`, `NEXT`, `SPECIFICATION` | `no behavior` |
+| `INIT I` without `NEXT` | `no behavior`, `init I` |
 | `INVARIANT A B` | `check A, B` |
 | `PROPERTY P` | `property P` |
 | `CONSTRAINT C`, `ACTION_CONSTRAINT A` | `constraint C`, `action_constraint A` |
@@ -331,8 +337,9 @@ each comes from is on the right.
 | `POSTCONDITION P` | `postcondition P` |
 | `_PERIODIC A` (TLC's experimental sections) | `experimental _PERIODIC A` |
 
-A model that names none of `init`, `next`, `spec` and doesn't say `no
-behavior` checks `Init` and `Next`. A model's values are a `.cfg`'s:
+A model without `spec` and without `no behavior` takes `Init` for an `init`
+it doesn't name, and `Next` for a `next`. `no behavior` turns that off, for a
+`.cfg` with no behavior or with only one of `INIT` and `NEXT`. A model's values are a `.cfg`'s:
 numbers, strings, booleans, model values and sets of them.
 
 ### Types

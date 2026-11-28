@@ -101,7 +101,7 @@ interp` uses the reference interpreter instead of the compiled engine.
    `.cfg` parser follows TLC's `ModelConfig.parse`. Together they parse all
    678 `.tla` and `.cfg` files in the corpus.
 2. **Spock syntax** (`spock_syntax`). The `.spock` parser and printer, which
-   RFD0003 will specify. Both syntaxes parse to one syntax tree.
+   RFD0003 specifies. Both syntaxes parse to one syntax tree.
    `spock import` prints a TLA+ module's tree as `.spock`, so the output keeps
    the module's definitions and names. `spock check` lowers a tree to the IR.
    During development the same lowering runs on trees parsed from TLA+, which
