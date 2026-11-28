@@ -113,7 +113,7 @@ impl Inputs {
             .map(|input| {
                 let checked = input.recheck(now);
                 if checked.is_none() {
-                    tracing::debug!(target: "speck_cache", "changed: {input:?}");
+                    tracing::debug!(target: "spock_cache", "changed: {input:?}");
                 }
                 checked
             })
@@ -227,7 +227,7 @@ impl Recorder {
 
     /// Marks the recording unusable, logging `why` with `path`.
     fn unusable(&self, why: &str, path: &Path) {
-        tracing::debug!(target: "speck_cache", "{why}: {}", path.display());
+        tracing::debug!(target: "spock_cache", "{why}: {}", path.display());
         self.unusable.store(true, Ordering::Relaxed);
     }
 

@@ -1,6 +1,6 @@
 [package]
-name = "speck_syntax"
-description = "TLA+ and TLC config syntax for speck"
+name = "spock_syntax"
+description = "TLA+ and TLC config syntax for spock"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

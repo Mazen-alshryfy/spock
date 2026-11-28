@@ -36,7 +36,7 @@ pub enum Unit {
         name: Option<Name>,
         span: Span,
     },
-    /// A module nested in this one. Speck doesn't use nested modules yet.
+    /// A module nested in this one. Spock doesn't use nested modules yet.
     Module(Module),
 }
 

@@ -405,7 +405,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "speck_cache"
+name = "spock_cache"
 version = "0.0.1"
 dependencies = [
  "blake3",
@@ -421,7 +421,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "speck_syntax"
+name = "spock_syntax"
 version = "0.0.1"
 
 [[package]]

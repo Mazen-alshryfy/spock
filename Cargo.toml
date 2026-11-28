@@ -9,10 +9,10 @@ rust-version = "1.90"
 publish = false
 
 [workspace.dependencies]
-speck_cache = { path = "crates/speck_cache" }
-speck_check = { path = "crates/speck_check" }
-speck_eval = { path = "crates/speck_eval" }
-speck_syntax = { path = "crates/speck_syntax" }
+spock_cache = { path = "crates/spock_cache" }
+spock_check = { path = "crates/spock_check" }
+spock_eval = { path = "crates/spock_eval" }
+spock_syntax = { path = "crates/spock_syntax" }
 
 blake3 = "1.8.2"
 libc = "0.2.186"

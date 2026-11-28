@@ -1,4 +1,4 @@
-//! The syntax speck reads: TLA+ modules and TLC model configurations.
+//! The syntax spock reads: TLA+ modules and TLC model configurations.
 
 pub mod ast;
 pub mod cfg;

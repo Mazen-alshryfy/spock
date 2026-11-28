@@ -1,10 +1,10 @@
 //! Parses every `.tla` and `.cfg` file under a directory and reports the ones that fail.
 //!
-//! `cargo run -p speck_syntax --example parse_corpus -- <dir>`
+//! `cargo run -p spock_syntax --example parse_corpus -- <dir>`
 
 use std::{fs, path::Path};
 
-use speck_syntax::{
+use spock_syntax::{
     LineIndex,
     ast::{Module, Unit},
     lexer::{Tok, lex},

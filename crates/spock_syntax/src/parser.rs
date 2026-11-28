@@ -12,7 +12,7 @@ use crate::{
     span::Span,
 };
 
-/// Why the source isn't a module speck can read.
+/// Why the source isn't a module spock can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     pub message: String,

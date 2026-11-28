@@ -1,4 +1,4 @@
-//! Caching for speck: remember what a run read and found, so a later run only redoes what
+//! Caching for spock: remember what a run read and found, so a later run only redoes what
 //! changed. Vendored from oxc's `oxc_cache` (see the README for where from and what changed).
 //!
 //! - [`Digest`]: BLAKE3 of file contents, and of the values keys are made of.

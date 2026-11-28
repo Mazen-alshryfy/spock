@@ -19,7 +19,7 @@ pub struct Config {
     pub postconditions: Vec<Name>,
     pub check_deadlock: Option<bool>,
     /// TLC's experimental sections (`_PERIODIC`, `_RL_REWARD`, `_POSSIBLE`) and their names.
-    /// Speck doesn't run them.
+    /// Spock doesn't run them.
     pub experimental: Vec<(Name, Vec<Name>)>,
 }
 

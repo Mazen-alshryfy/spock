@@ -1,5 +1,5 @@
 [package]
-name = "speck_cache"
+name = "spock_cache"
 description = "Remember what a run read and found, so a later run only redoes what changed (vendored oxc_cache)"
 version.workspace = true
 edition.workspace = true
