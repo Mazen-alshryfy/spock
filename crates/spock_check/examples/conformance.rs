@@ -110,8 +110,12 @@ fn main() -> ExitCode {
     let started = Instant::now();
     for case in &cases {
         let case_started = Instant::now();
-        let expected_distinct = case.distinct.unwrap_or(1_000_000);
-        options.max_distinct = Some(expected_distinct.saturating_mul(2) + 10_000);
+        // Twice TLC's count stops a run that went wrong. Without a count to go by, only
+        // --max-distinct stops one.
+        options.max_distinct = match case.distinct {
+            Some(expected) => Some(expected.saturating_mul(2) + 10_000),
+            None => (max_distinct != u64::MAX).then_some(max_distinct),
+        };
         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
             Model::load_files(&case.module, Some(&case.config)).map(|model| {
                 let report = check(&model, &options);
@@ -144,12 +148,7 @@ fn main() -> ExitCode {
                     case.name
                 )
             }
-            Ok(Ok((report, unchecked))) => match compare(case, &report).or_else(|why| match &tlc {
-                Some(tlc) if case.result == "success" && !why.starts_with("error") => {
-                    tlc.recheck(case, &report, why)
-                }
-                _ => Err(why),
-            }) {
+            Ok(Ok((report, unchecked))) => match agrees(case, &report, tlc.as_ref()) {
                 Ok(()) => {
                     tally.pass.push(case.name.clone());
                     let note = if unchecked.is_empty() {
@@ -246,6 +245,22 @@ impl Tlc {
         }
         let spock = (Some(report.distinct), Some(report.generated), Some(u64::from(report.depth)));
         if tlc == spock { Ok(()) } else { Err(format!("{why}; TLC with one worker: {tlc:?}")) }
+    }
+}
+
+/// Whether spock's verdict and counts are TLC's. One-worker TLC decides where the manifest's
+/// counts differ, since several workers make TLC's depth an estimate, and where the manifest
+/// has no counts.
+fn agrees(case: &Case, report: &Report, tlc: Option<&Tlc>) -> Result<(), String> {
+    let success = case.result == "success";
+    match (compare(case, report), tlc) {
+        (Err(why), Some(tlc)) if success && !why.starts_with("error") => {
+            tlc.recheck(case, report, why)
+        }
+        (Ok(()), Some(tlc)) if success && (case.distinct.is_none() || case.total.is_none()) => {
+            tlc.recheck(case, report, "the manifest has no counts".to_string())
+        }
+        (verdict, _) => verdict,
     }
 }
 
