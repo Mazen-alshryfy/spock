@@ -13,39 +13,41 @@
 
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::HashSet,
     fmt,
     sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::error::{EvalError, Result};
 
-pub type Str = Arc<str>;
+/// A string, or a model value's name. Strings are interned and never freed, as TLC's are
+/// (`UniqueString`), so a value holding one is copied without counting references: workers
+/// that bind the same model value don't contend for a reference count.
+pub type Str = &'static str;
 
-/// The one `Str` for this spelling. Strings from the spec and its config are interned, so
-/// comparing two of them, as a record's field with the one looked up, is mostly comparing
-/// two pointers.
+/// The one `Str` for this spelling, so comparing two of them, as a record's field with the
+/// one looked up, is mostly comparing two pointers.
 pub fn intern(text: &str) -> Str {
-    static STRINGS: OnceLock<Mutex<HashMap<Box<str>, Str>>> = OnceLock::new();
+    static STRINGS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
     let mut strings = STRINGS.get_or_init(Default::default).lock().expect("the interner");
     if let Some(s) = strings.get(text) {
-        return s.clone();
+        return s;
     }
-    let s: Str = text.into();
-    strings.insert(text.into(), s.clone());
+    let s: &'static str = Box::leak(text.into());
+    strings.insert(s);
     s
 }
 
 /// A string's order: alphabetical, and equal without looking when it is the same string.
 fn cmp_str(a: &Str, b: &Str) -> Ordering {
-    if Arc::ptr_eq(a, b) { Ordering::Equal } else { a.cmp(b) }
+    if std::ptr::eq(*a, *b) { Ordering::Equal } else { a.cmp(b) }
 }
 
 /// Where the field `name` is in a record's fields, sorted by name.
 fn field_index<T>(fields: &[(Str, T)], name: &Str) -> Option<usize> {
     fields
         .iter()
-        .position(|(f, _)| Arc::ptr_eq(f, name))
+        .position(|(f, _)| std::ptr::eq(*f, *name))
         .or_else(|| fields.binary_search_by(|(f, _)| f.cmp(name)).ok())
 }
 
@@ -338,7 +340,7 @@ impl Value {
                 .map(|(i, v)| (Value::Int(i as i64 + 1), v.clone()))
                 .collect()),
             Value::Record(fields) => {
-                Ok(fields.iter().map(|(f, v)| (Value::Str(f.clone()), v.clone())).collect())
+                Ok(fields.iter().map(|(f, v)| (Value::Str(f), v.clone())).collect())
             }
             Value::Fcn(pairs) => Ok(pairs.to_vec()),
             other => {
@@ -351,7 +353,7 @@ impl Value {
         match self {
             Value::Seq(elements) => Ok(Value::lazy(LazySet::Interval(1, elements.len() as i64))),
             Value::Record(fields) => {
-                Ok(Value::Set(fields.iter().map(|(f, _)| Value::Str(f.clone())).collect()))
+                Ok(Value::Set(fields.iter().map(|(f, _)| Value::Str(f)).collect()))
             }
             Value::Fcn(pairs) => Ok(Value::Set(pairs.iter().map(|(k, _)| k.clone()).collect())),
             other => Err(EvalError::new(format!("DOMAIN of {}: {other}", other.kind()))),
@@ -451,7 +453,7 @@ impl LazySet {
                     for r in &records {
                         for v in values.iter() {
                             let mut r = r.clone();
-                            r.push((name.clone(), v.clone()));
+                            r.push((*name, v.clone()));
                             next.push(r);
                         }
                     }
@@ -698,7 +700,7 @@ mod tests {
         let tuple = Value::function(vec![(int(2), int(20)), (int(1), int(10))]);
         assert_eq!(tuple, Value::seq(vec![int(10), int(20)]));
         let record = Value::function(vec![(Value::str("b"), int(2)), (Value::str("a"), int(1))]);
-        assert_eq!(record, Value::record(vec![("a".into(), int(1)), ("b".into(), int(2))]));
+        assert_eq!(record, Value::record(vec![("a", int(1)), ("b", int(2))]));
         assert_eq!(Value::function(vec![]), Value::seq(vec![]));
         assert!(matches!(Value::function(vec![(int(0), int(1))]), Value::Fcn(_)));
     }

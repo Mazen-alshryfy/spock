@@ -242,7 +242,7 @@ impl Loader {
             match unit {
                 Unit::Constants(decls) => {
                     for decl in decls {
-                        let name: Str = decl.name.text.as_str().into();
+                        let name: Str = intern(&decl.name.text);
                         let entity = match instance {
                             None => Entity::Const { name, arity: decl.arity },
                             Some(instance) => Entity::Subst { instance, name, arity: decl.arity },
@@ -254,11 +254,11 @@ impl Loader {
                     for var in names {
                         let entity = match instance {
                             None => {
-                                self.vars.push(var.text.as_str().into());
+                                self.vars.push(intern(&var.text));
                                 Entity::Var(self.vars.len() - 1)
                             }
                             Some(instance) => {
-                                Entity::Subst { instance, name: var.text.as_str().into(), arity: 0 }
+                                Entity::Subst { instance, name: intern(&var.text), arity: 0 }
                             }
                         };
                         self.insert(table, &var.text, entity);
@@ -368,7 +368,7 @@ impl Loader {
 
     fn new_slot(&mut self, def: &ast::Definition, table: usize, file: &Path) -> OpId {
         self.slots.push(Slot {
-            name: def.name.text.as_str().into(),
+            name: intern(&def.name.text),
             table,
             def: Rc::new(def.clone()),
             file: file.to_path_buf(),
@@ -508,7 +508,7 @@ impl Loader {
             .zip(&self.slots)
             .map(|(def, slot)| {
                 def.take().unwrap_or_else(|| OpDef {
-                    name: slot.name.clone(),
+                    name: slot.name,
                     params: Vec::new(),
                     body: Expr::Value(Value::Bool(false)),
                     kind: OpKind::Unused,
@@ -532,7 +532,7 @@ impl Loader {
         let file = self.slots[slot].file.clone();
         let mut locals = self.locals_for(table);
         let mut params: Vec<Param> = self.tables[table].params.iter().map(|(_, p)| *p).collect();
-        let name = self.slots[slot].name.clone();
+        let name = self.slots[slot].name;
         let lowered = match &def.kind {
             DefinitionKind::Operator { params: own, body } => {
                 for p in own {
@@ -664,7 +664,7 @@ impl Loader {
                             let body = self.lower(body, table, locals, file)?;
                             LetDef {
                                 id,
-                                name: def.name.text.as_str().into(),
+                                name: intern(&def.name.text),
                                 params: lowered_params,
                                 body,
                                 function: None,
@@ -675,7 +675,7 @@ impl Loader {
                             let body = self.lower(body, table, locals, file)?;
                             LetDef {
                                 id,
-                                name: def.name.text.as_str().into(),
+                                name: intern(&def.name.text),
                                 params: Vec::new(),
                                 body,
                                 function: Some(binders),
@@ -939,13 +939,13 @@ impl Loader {
                     if args.len() != arity {
                         return Err(arity_mismatch(arity));
                     }
-                    self.lower_constant(&constant, args, table, locals, file, span)
+                    self.lower_constant(constant, args, table, locals, file, span)
                 }
                 Entity::Subst { instance, name: constant, arity } => {
                     if args.len() != arity {
                         return Err(arity_mismatch(arity));
                     }
-                    self.lower_subst(instance, &constant, args, table, locals, file, span)
+                    self.lower_subst(instance, constant, args, table, locals, file, span)
                 }
                 Entity::Op { slot, arity } => {
                     if args.len() != arity {
@@ -1335,7 +1335,7 @@ fn apply_op_ref(op: Expr, args: Vec<Expr>, span: Span, file: &Path) -> Result<Ex
                 .zip(args)
                 .map(|(p, arg)| LetDef {
                     id: p.id,
-                    name: "lambda".into(),
+                    name: "lambda",
                     params: Vec::new(),
                     body: arg,
                     function: None,

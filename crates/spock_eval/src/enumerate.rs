@@ -172,7 +172,7 @@ impl Enumerator<'_, '_> {
                     return self.guard(e, env, acts);
                 }
                 let callee = interp.callee_env(*op, args, env)?;
-                self.states(&def.body, &callee, acts).map_err(|err| err.context(&def.name))
+                self.states(&def.body, &callee, acts).map_err(|err| err.context(def.name))
             }
             Expr::CallLocal(id, args) => {
                 let Some(Slot::Op(op)) = env.get(*id) else {

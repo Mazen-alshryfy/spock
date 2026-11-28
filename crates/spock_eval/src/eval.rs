@@ -224,21 +224,19 @@ impl Interp {
             Expr::Record(fields) => {
                 let mut values = Vec::with_capacity(fields.len());
                 for (name, value) in fields {
-                    values.push((name.clone(), self.eval(value, env, cx)?.normalize()?));
+                    values.push((*name, self.eval(value, env, cx)?.normalize()?));
                 }
                 Ok(Value::record(values))
             }
             Expr::RecordSet(fields) => {
                 let mut sets: Vec<(Str, Value)> = Vec::with_capacity(fields.len());
                 for (name, set) in fields {
-                    sets.push((name.clone(), self.eval(set, env, cx)?));
+                    sets.push((*name, self.eval(set, env, cx)?));
                 }
-                sets.sort_by(|a, b| a.0.cmp(&b.0));
+                sets.sort_by(|a, b| a.0.cmp(b.0));
                 Ok(Value::lazy(LazySet::Records(sets)))
             }
-            Expr::Field(record, name) => {
-                self.eval(record, env, cx)?.apply(&Value::Str(name.clone()))
-            }
+            Expr::Field(record, name) => self.eval(record, env, cx)?.apply(&Value::Str(name)),
             Expr::Except(base, updates, at) => {
                 let mut value = self.eval(base, env, cx)?.normalize()?;
                 for update in updates {
@@ -246,7 +244,7 @@ impl Interp {
                     for key in &update.path {
                         keys.push(match key {
                             ExceptKey::Index(e) => self.eval(e, env, cx)?.normalize()?,
-                            ExceptKey::Field(name) => Value::Str(name.clone()),
+                            ExceptKey::Field(name) => Value::Str(name),
                         });
                     }
                     value = self.update_path(&value, &keys, &update.value, *at, env, cx)?;
@@ -419,8 +417,8 @@ impl Interp {
             )));
         };
         let callee = self.callee_env(op, leading, env)?;
-        let callee = self.bind_fn_arg(binders, &callee, &x, cx, &def.name)?;
-        self.eval(&def.body, &callee, cx).map_err(|e| e.context(&def.name))
+        let callee = self.bind_fn_arg(binders, &callee, &x, cx, def.name)?;
+        self.eval(&def.body, &callee, cx).map_err(|e| e.context(def.name))
     }
 
     /// `f[x]` for `LET f[x \in S] == body`. Applications are remembered while the states can't
@@ -657,7 +655,7 @@ impl Interp {
                 return Err(EvalError::new(format!("internal error: {} was not loaded", def.name)));
             }
         };
-        value.map_err(|e| e.context(&def.name))
+        value.map_err(|e| e.context(def.name))
     }
 
     /// Where an operator value's body is evaluated, and the body. `None` for a built-in.
