@@ -1,5 +1,5 @@
 //! TLC's model configuration files (`.cfg`): which constants have which values, and what to
-//! check.
+//! check. The grammar follows TLC's `ModelConfig.parse`.
 
 use crate::{ast::Name, span::Span};
 
@@ -18,14 +18,28 @@ pub struct Config {
     pub alias: Option<Name>,
     pub postconditions: Vec<Name>,
     pub check_deadlock: Option<bool>,
+    /// TLC's experimental sections (`_PERIODIC`, `_RL_REWARD`, `_POSSIBLE`) and their names.
+    /// Speck doesn't run them.
+    pub experimental: Vec<(Name, Vec<Name>)>,
+}
+
+/// One line of a `CONSTANTS` section.
+#[derive(Debug, Clone)]
+pub struct ConstantBinding {
+    /// The instances the bound name is reached through: `I` in `I!N <- MCN`.
+    pub instances: Vec<Name>,
+    pub name: Name,
+    /// `[M]`: the module whose `name` this binds, when it isn't the spec's own.
+    pub module: Option<Name>,
+    pub rhs: ConstantRhs,
 }
 
 #[derive(Debug, Clone)]
-pub enum ConstantBinding {
-    /// `N = 3`, `Procs = {p1, p2}`.
-    Value { name: Name, value: CfgValue },
-    /// `N <- MCN`: the constant is the definition `MCN`.
-    Substitution { name: Name, with: Name },
+pub enum ConstantRhs {
+    /// `N = 3`, or `F(1, 2) = 3` for one point of a constant operator.
+    Value { args: Vec<CfgValue>, value: CfgValue },
+    /// `N <- MCN`: the constant, or definition, is the definition `MCN`.
+    Substitution(Name),
 }
 
 /// A value written in a config file.
@@ -72,7 +86,11 @@ const SECTIONS: &[&str] = &[
     "VIEW",
     "ALIAS",
     "POSTCONDITION",
+    "POSTCONDITIONS",
     "CHECK_DEADLOCK",
+    "_PERIODIC",
+    "_RL_REWARD",
+    "_POSSIBLE",
 ];
 
 fn tokenize(source: &str) -> Result<Vec<(Tok, Span)>, CfgError> {
@@ -118,7 +136,8 @@ fn tokenize(source: &str) -> Result<Vec<(Tok, Span)>, CfgError> {
                     i += 1;
                 }
                 if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
                         i += 1;
                     }
                     tokens.push((Tok::Word(source[start..i].to_string()), Span::new(start, i)));
@@ -147,7 +166,7 @@ fn tokenize(source: &str) -> Result<Vec<(Tok, Span)>, CfgError> {
                 tokens.push((Tok::Word(source[start..i].to_string()), Span::new(start, i)));
             }
             _ => {
-                let punct = ["<-", "=", "{", "}", ",", "[", "]"]
+                let punct = ["<-", "=", "{", "}", ",", "[", "]", "(", ")", "!"]
                     .into_iter()
                     .find(|p| source[i..].starts_with(p));
                 let Some(punct) = punct else {
@@ -185,31 +204,52 @@ pub fn parse_config(source: &str) -> Result<Config, CfgError> {
                     config.constants.push(p.binding()?);
                 }
             }
-            "INIT" => config.init = Some(p.name()?),
-            "NEXT" => config.next = Some(p.name()?),
-            "SPECIFICATION" => config.specification = Some(p.name()?),
+            "INIT" => once(&mut config.init, p.name()?, &section, span)?,
+            "NEXT" => once(&mut config.next, p.name()?, &section, span)?,
+            "SPECIFICATION" => once(&mut config.specification, p.name()?, &section, span)?,
             "INVARIANT" | "INVARIANTS" => config.invariants.extend(p.names()),
             "PROPERTY" | "PROPERTIES" => config.properties.extend(p.names()),
             "CONSTRAINT" | "CONSTRAINTS" => config.constraints.extend(p.names()),
-            "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => config.action_constraints.extend(p.names()),
-            "SYMMETRY" => config.symmetry = Some(p.name()?),
-            "VIEW" => config.view = Some(p.name()?),
-            "ALIAS" => config.alias = Some(p.name()?),
-            "POSTCONDITION" => config.postconditions.extend(p.names()),
+            "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => {
+                config.action_constraints.extend(p.names())
+            }
+            "SYMMETRY" => once(&mut config.symmetry, p.name()?, &section, span)?,
+            "VIEW" => once(&mut config.view, p.name()?, &section, span)?,
+            "ALIAS" => once(&mut config.alias, p.name()?, &section, span)?,
+            "POSTCONDITION" | "POSTCONDITIONS" => config.postconditions.extend(p.names()),
+            "_PERIODIC" | "_RL_REWARD" | "_POSSIBLE" => {
+                config.experimental.push((Name { text: section, span }, p.names()));
+            }
             "CHECK_DEADLOCK" => {
-                let (value, span) = p.word()?;
-                config.check_deadlock = Some(match value.as_str() {
+                let (value, value_span) = p.word()?;
+                let check = match value.as_str() {
                     "TRUE" => true,
                     "FALSE" => false,
-                    _ => return Err(CfgError { message: "expected TRUE or FALSE".into(), span }),
-                });
+                    _ => {
+                        let message = "expected TRUE or FALSE".into();
+                        return Err(CfgError { message, span: value_span });
+                    }
+                };
+                once(&mut config.check_deadlock, check, &section, span)?;
             }
             other => {
-                return Err(CfgError { message: format!("unknown config section `{other}`"), span });
+                return Err(CfgError {
+                    message: format!("unknown config section `{other}`"),
+                    span,
+                });
             }
         }
     }
     Ok(config)
+}
+
+/// Sets a section that may appear only once.
+fn once<T>(slot: &mut Option<T>, value: T, section: &str, span: Span) -> Result<(), CfgError> {
+    if slot.is_some() {
+        return Err(CfgError { message: format!("`{section}` appears twice"), span });
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 struct CfgParser {
@@ -272,24 +312,54 @@ impl CfgParser {
         names
     }
 
-    fn binding(&mut self) -> Result<ConstantBinding, CfgError> {
-        let name = self.name()?;
-        match self.bump() {
-            (Tok::Punct("="), _) => Ok(ConstantBinding::Value { name, value: self.value()? }),
-            (Tok::Punct("<-"), _) => {
-                // `N <- [Module] Def` names the module the definition is in; speck resolves it
-                // by name.
-                if *self.peek() == Tok::Punct("[") {
-                    self.bump();
-                    self.name()?;
-                    if self.bump().0 != Tok::Punct("]") {
-                        return self.error("expected `]`");
-                    }
-                }
-                Ok(ConstantBinding::Substitution { name, with: self.name()? })
-            }
-            (_, span) => Err(CfgError { message: "expected `=` or `<-`".into(), span }),
+    fn eat(&mut self, punct: &str) -> bool {
+        let at = matches!(self.peek(), Tok::Punct(p) if *p == punct);
+        if at {
+            self.bump();
         }
+        at
+    }
+
+    fn expect(&mut self, punct: &str) -> Result<(), CfgError> {
+        if self.eat(punct) { Ok(()) } else { self.error(&format!("expected `{punct}`")) }
+    }
+
+    /// `N = v`, `N = [M] v`, `F(a, b) = v`, `N <- Def`, `N <- [M] Def`, with `I!N` for any `N`.
+    fn binding(&mut self) -> Result<ConstantBinding, CfgError> {
+        let mut instances = Vec::new();
+        let mut name = self.name()?;
+        while self.eat("!") {
+            instances.push(std::mem::replace(&mut name, self.name()?));
+        }
+        if self.eat("<-") {
+            let module = self.module()?;
+            let rhs = ConstantRhs::Substitution(self.name()?);
+            return Ok(ConstantBinding { instances, name, module, rhs });
+        }
+        let mut args = Vec::new();
+        if self.eat("(") {
+            args.push(self.value()?);
+            while self.eat(",") {
+                args.push(self.value()?);
+            }
+            self.expect(")")?;
+        }
+        if !self.eat("=") {
+            return self.error("expected `=` or `<-`");
+        }
+        let module = self.module()?;
+        let rhs = ConstantRhs::Value { args, value: self.value()? };
+        Ok(ConstantBinding { instances, name, module, rhs })
+    }
+
+    /// `[M]`, naming the module a binding is for.
+    fn module(&mut self) -> Result<Option<Name>, CfgError> {
+        if !self.eat("[") {
+            return Ok(None);
+        }
+        let module = self.name()?;
+        self.expect("]")?;
+        Ok(Some(module))
     }
 
     fn value(&mut self) -> Result<CfgValue, CfgError> {
@@ -325,6 +395,13 @@ impl CfgParser {
 mod tests {
     use super::*;
 
+    fn value_of(binding: &ConstantBinding) -> &CfgValue {
+        match &binding.rhs {
+            ConstantRhs::Value { value, .. } => value,
+            ConstantRhs::Substitution(_) => panic!("not a value"),
+        }
+    }
+
     #[test]
     fn parses_tlc_configs() {
         let config = parse_config(
@@ -333,11 +410,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.constants.len(), 4);
-        assert!(matches!(&config.constants[0], ConstantBinding::Value { value: CfgValue::Set(v), .. } if v.len() == 2));
-        assert!(matches!(&config.constants[1], ConstantBinding::Value { value: CfgValue::Number(-3), .. }));
-        assert!(matches!(&config.constants[2], ConstantBinding::Substitution { with, .. } if with.text == "MCMax"));
+        assert!(matches!(value_of(&config.constants[0]), CfgValue::Set(v) if v.len() == 2));
+        assert_eq!(value_of(&config.constants[1]), &CfgValue::Number(-3));
+        assert!(
+            matches!(&config.constants[2].rhs, ConstantRhs::Substitution(with) if with.text == "MCMax")
+        );
+        assert_eq!(value_of(&config.constants[3]), &CfgValue::ModelValue("None".into()));
         assert_eq!(config.invariants.len(), 2);
         assert_eq!(config.specification.unwrap().text, "PCSpec");
         assert_eq!(config.check_deadlock, Some(false));
+    }
+
+    #[test]
+    fn parses_module_and_instance_bindings() {
+        let config = parse_config(
+            "CONSTANTS NoHash = [Nano]NoHashVal\n Ballot <-[Voting] MCBallot\n\
+             I!J!N = 2\n F(1, \"a\") = TRUE\nINIT Init",
+        )
+        .unwrap();
+        let [no_hash, ballot, nested, point] = &config.constants[..] else { panic!("4 bindings") };
+        assert_eq!(no_hash.module.as_ref().unwrap().text, "Nano");
+        assert_eq!(value_of(no_hash), &CfgValue::ModelValue("NoHashVal".into()));
+        assert_eq!(ballot.module.as_ref().unwrap().text, "Voting");
+        let names: Vec<_> = nested.instances.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!((names, nested.name.text.as_str()), (vec!["I", "J"], "N"));
+        assert!(
+            matches!(&point.rhs, ConstantRhs::Value { args, value: CfgValue::Bool(true) } if args.len() == 2)
+        );
+        assert_eq!(config.init.unwrap().text, "Init");
+    }
+
+    #[test]
+    fn a_section_that_takes_one_name_may_not_repeat() {
+        let err = parse_config("INIT A\nINIT B").unwrap_err();
+        assert_eq!(err.message, "`INIT` appears twice");
     }
 }

@@ -104,6 +104,11 @@ pub const KEYWORDS: &[&str] = &[
 /// Operators and punctuation spelled with symbols, longest first so the longest match wins.
 const SYMBOLS: &[(&str, &str)] = &[
     ("-+->", "-+->"),
+    ("(\\X)", "\\otimes"),
+    ("(+)", "\\oplus"),
+    ("(-)", "\\ominus"),
+    ("(.)", "\\odot"),
+    ("(/)", "\\oslash"),
     ("<=>", "<=>"),
     ("|->", "|->"),
     ("...", "..."),
@@ -135,6 +140,11 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("^+", "^+"),
     ("^*", "^*"),
     ("^#", "^#"),
+    ("^^", "^^"),
+    ("!!", "!!"),
+    ("<:", "<:"),
+    // The prefix minus, by the name a definition gives it: `-. a == 0 - a`.
+    ("-.", "-."),
     ("++", "++"),
     ("--", "--"),
     ("**", "**"),
@@ -289,10 +299,7 @@ const UNICODE: &[(char, &str)] = &[
 /// Lexes the first module in `source`, and any modules nested in it.
 pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
     let Some(start) = module_start(source) else {
-        return Err(LexError {
-            message: "no `---- MODULE` line".into(),
-            span: Span::new(0, 0),
-        });
+        return Err(LexError { message: "no `---- MODULE` line".into(), span: Span::new(0, 0) });
     };
     Lexer::new(source, start).run()
 }
@@ -444,7 +451,7 @@ impl<'a> Lexer<'a> {
             return Ok(Tok::End);
         }
         if c.is_ascii_digit() {
-            return self.number(start);
+            return self.number_or_word(start);
         }
         if c == b'_' && self.follows_subscripted() {
             self.pos += 1;
@@ -490,7 +497,18 @@ impl<'a> Lexer<'a> {
         self.bytes[self.pos..].iter().take_while(|&&b| b == byte).count()
     }
 
-    fn number(&mut self, start: usize) -> Result<Tok, LexError> {
+    /// A number, or a name that starts with digits: `1aMessage` and `2PCwithBTM` are names, as a
+    /// name is any run of letters, digits and `_` with at least one letter.
+    fn number_or_word(&mut self, start: usize) -> Result<Tok, LexError> {
+        let len = self.bytes[self.pos..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+            .count();
+        let word = &self.source[self.pos..self.pos + len];
+        if word.bytes().any(|b| b.is_ascii_alphabetic()) {
+            self.pos += len;
+            return Ok(Tok::Ident(word.to_string()));
+        }
         while self.peek(0).is_ascii_digit() {
             self.pos += 1;
         }
@@ -615,15 +633,33 @@ mod tests {
     #[test]
     fn canonicalizes_operator_spellings() {
         let toks = toks("---- MODULE M ----\na \\land b \\lor c /= d =< e \\union f\n====");
-        let ops: Vec<_> = toks.iter().filter_map(|t| if let Tok::Op(o) = t { Some(*o) } else { None }).collect();
+        let ops: Vec<_> =
+            toks.iter().filter_map(|t| if let Tok::Op(o) = t { Some(*o) } else { None }).collect();
         assert_eq!(ops, ["/\\", "\\/", "#", "<=", "\\cup"]);
     }
 
     #[test]
     fn keeps_columns_and_skips_comments() {
-        let tokens = lex("---- MODULE M ----\n(* a (* nested *) comment *)\n  /\\ x \\* trailing\n====").unwrap();
+        let tokens =
+            lex("---- MODULE M ----\n(* a (* nested *) comment *)\n  /\\ x \\* trailing\n====")
+                .unwrap();
         let and = tokens.iter().find(|t| t.tok == Tok::Op("/\\")).unwrap();
         assert_eq!((and.line, and.column), (3, 2));
+    }
+
+    #[test]
+    fn names_may_start_with_digits() {
+        let toks = toks("---- MODULE 2PC ----\n1aMessage == 12\n====");
+        assert_eq!(toks[2], Tok::Ident("2PC".into()));
+        assert_eq!(&toks[4..7], &[Tok::Ident("1aMessage".into()), Tok::Op("=="), Tok::Number(12)]);
+    }
+
+    #[test]
+    fn parenthesized_operators_are_their_backslash_names() {
+        let toks = toks("---- MODULE M ----\nB1 (+) B2 == B1 (-) B2 (\\X) C\n-. a == a ^^ b\n====");
+        let ops: Vec<_> =
+            toks.iter().filter_map(|t| if let Tok::Op(o) = t { Some(*o) } else { None }).collect();
+        assert_eq!(ops, ["\\oplus", "==", "\\ominus", "\\otimes", "-.", "==", "^^"]);
     }
 
     #[test]

@@ -67,25 +67,35 @@ fn infix(op: &str) -> Option<(u8, Assoc)> {
         | "=|" | ":=" | "::=" | "\\ll" | "\\gg" => (5, None),
         "\\cdot" => (5, Left),
         "@@" => (6, Left),
-        ":>" => (7, None),
+        ":>" | "<:" => (7, None),
         "\\cup" | "\\cap" => (8, Left),
         "\\" => (8, None),
         ".." | "..." => (9, None),
         "\\sqcap" | "\\sqcup" | "\\uplus" | "$" | "$$" | "??" | "##" => (9, Left),
-        "\\wr" => (9, None),
+        "\\wr" | "!!" => (9, None),
         "+" | "++" | "%%" | "|" | "||" | "\\oplus" | "\\X" => (10, Left),
         "%" => (10, None),
         "-" | "--" | "\\ominus" => (11, Left),
         "*" | "**" | "\\o" | "&" | "&&" | "\\odot" | "\\otimes" | "\\bullet" | "\\star"
         | "\\bigcirc" => (13, Left),
         "/" | "//" | "\\div" | "\\oslash" => (13, None),
-        "^" => (14, None),
+        "^" | "^^" => (14, None),
         _ => return Option::None,
     })
 }
 
 /// Postfix operators bind tighter than any infix one.
 const POSTFIX: u8 = 15;
+
+/// The postfix operators a module may define.
+fn is_postfix(op: &str) -> bool {
+    matches!(op, "^+" | "^*" | "^#")
+}
+
+/// Whether `op` is the symbol of an operator a module may define or pass as an argument.
+fn is_operator_symbol(op: &str) -> bool {
+    infix(op).is_some() || is_postfix(op) || op == "-."
+}
 
 /// Keywords that start a unit when they appear at column 0, used to skip proofs.
 const UNIT_KEYWORDS: &[&str] = &[
@@ -306,6 +316,8 @@ impl<'t> Parser<'t> {
             Tok::Keyword("THEOREM" | "LEMMA" | "PROPOSITION" | "COROLLARY") => {
                 let start = self.bump().span;
                 let name = self.optional_unit_name();
+                // `THEOREM T == ASSUME ... PROVE ...` often starts `ASSUME` on a line of its own.
+                self.eat_keyword("ASSUME");
                 self.skip_to_next_unit();
                 units.push(Unit::Theorem { name, span: self.span_from(start) });
             }
@@ -346,12 +358,7 @@ impl<'t> Parser<'t> {
                 Tok::Eof | Tok::End => return,
                 Tok::Dashes if token.column == 0 => return,
                 Tok::Keyword(k) if token.column == 0 && UNIT_KEYWORDS.contains(k) => return,
-                Tok::Ident(_)
-                    if token.column == 0
-                        && matches!(self.raw_at(1), Tok::Op("==" | "(" | "[")) =>
-                {
-                    return;
-                }
+                _ if token.column == 0 && self.at_definition_header() => return,
                 _ => {
                     self.bump();
                 }
@@ -359,8 +366,45 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// A declared operator: `c`, or `F(_, _)`.
+    /// Whether the next tokens start a definition: `Op ==`, `Op(`, `f[`, `a + b ==`, `-. a ==`
+    /// or `L^+ ==`.
+    fn at_definition_header(&self) -> bool {
+        match (self.raw_at(0), self.raw_at(1), self.raw_at(2), self.raw_at(3)) {
+            (Tok::Ident(_), Tok::Op("==" | "(" | "["), _, _) => true,
+            (Tok::Ident(_), Tok::Op(op), Tok::Ident(_), Tok::Op("==")) => is_operator_symbol(op),
+            (Tok::Op(op), Tok::Ident(_), Tok::Op("=="), _) => is_operator_symbol(op),
+            (Tok::Ident(_), Tok::Op(op), Tok::Op("=="), _) => is_postfix(op),
+            _ => false,
+        }
+    }
+
+    /// An operator symbol where a name is expected, as in `M!+` or `_ + _`.
+    fn op_symbol(&mut self) -> Result<Name> {
+        match self.peek() {
+            Tok::Op(op) if is_operator_symbol(op) => {
+                let span = self.bump().span;
+                Ok(Name { text: (*op).to_string(), span })
+            }
+            _ => self.error("expected an operator symbol"),
+        }
+    }
+
+    /// A declared operator: `c`, `F(_, _)`, or an operator by its symbol: `_ + _`, `-. _` or
+    /// `_ ^+`.
     fn op_decl(&mut self) -> Result<OpDecl> {
+        if self.eat_op("_") {
+            let name = self.op_symbol()?;
+            let arity = if is_postfix(&name.text) { 1 } else { 2 };
+            if arity == 2 {
+                self.expect_op("_")?;
+            }
+            return Ok(OpDecl { name, arity });
+        }
+        if matches!(self.peek(), Tok::Op("-." | "-")) && matches!(self.raw_at(1), Tok::Op("_")) {
+            let span = self.bump().span;
+            self.bump();
+            return Ok(OpDecl { name: Name { text: "-.".into(), span }, arity: 1 });
+        }
         let name = self.ident()?;
         let mut arity = 0;
         if self.eat_op("(") {
@@ -393,7 +437,7 @@ impl<'t> Parser<'t> {
     fn definition(&mut self, local: bool) -> Result<Definition> {
         let start = self.raw().span;
         // A prefix operator definition: `-. a == e` or `~ a == e`.
-        if let Tok::Op(op) = self.peek()
+        if matches!(self.peek(), Tok::Op("-." | "-"))
             && matches!(self.raw_at(1), Tok::Ident(_))
             && matches!(self.raw_at(2), Tok::Op("=="))
         {
@@ -401,7 +445,7 @@ impl<'t> Parser<'t> {
             let param = self.ident()?;
             self.expect_op("==")?;
             let body = self.expr()?;
-            let name = Name { text: if *op == "-" { "-.".into() } else { (*op).to_string() }, span: name_span };
+            let name = Name { text: "-.".into(), span: name_span };
             let params = vec![OpDecl { name: param, arity: 0 }];
             let kind = DefinitionKind::Operator { params, body };
             return Ok(Definition { local, name, kind, span: self.span_from(start) });
@@ -409,7 +453,7 @@ impl<'t> Parser<'t> {
         let first = self.ident()?;
         // An infix operator definition: `a \prec b == e`.
         if let Tok::Op(op) = self.peek()
-            && infix(op).is_some()
+            && is_operator_symbol(op)
             && matches!(self.raw_at(1), Tok::Ident(_))
             && matches!(self.raw_at(2), Tok::Op("=="))
         {
@@ -420,6 +464,19 @@ impl<'t> Parser<'t> {
             let name = Name { text: (*op).to_string(), span: name_span };
             let params = vec![OpDecl { name: first, arity: 0 }, OpDecl { name: rhs, arity: 0 }];
             let kind = DefinitionKind::Operator { params, body };
+            return Ok(Definition { local, name, kind, span: self.span_from(start) });
+        }
+        // A postfix operator definition: `L^+ == e`.
+        if let Tok::Op(op) = self.peek()
+            && is_postfix(op)
+            && matches!(self.raw_at(1), Tok::Op("=="))
+        {
+            let name_span = self.bump().span;
+            self.expect_op("==")?;
+            let body = self.expr()?;
+            let name = Name { text: (*op).to_string(), span: name_span };
+            let kind =
+                DefinitionKind::Operator { params: vec![OpDecl { name: first, arity: 0 }], body };
             return Ok(Definition { local, name, kind, span: self.span_from(start) });
         }
         let kind = if self.eat_op("[") {
@@ -473,16 +530,33 @@ impl<'t> Parser<'t> {
                     let field = self.field_name()?;
                     lhs = Expr::new(ExprKind::Field(Box::new(lhs), field), self.span_from(start));
                 }
-                Tok::Op(op) => {
-                    let Some((prec, assoc)) = infix(op) else { break };
+                &Tok::Op(op) => {
+                    let Some((prec, assoc)) = infix(op) else {
+                        break;
+                    };
                     if prec < min {
                         break;
                     }
                     self.bump();
                     let next = if assoc == Assoc::Right { prec } else { prec + 1 };
                     let rhs = self.expr_bp(next)?;
-                    let span = self.span_from(start);
-                    lhs = combine(op, lhs, rhs, span);
+                    lhs = match op {
+                        // A chain is one node, so `(A \X B) \X C`, a set of pairs, stays apart
+                        // from `A \X B \X C`, a set of triples.
+                        "/\\" | "\\/" | "\\X" => {
+                            let mut items = vec![lhs, rhs];
+                            while self.eat_op(op) {
+                                items.push(self.expr_bp(next)?);
+                            }
+                            let kind = match op {
+                                "/\\" => ExprKind::And(items),
+                                "\\/" => ExprKind::Or(items),
+                                _ => ExprKind::Times(items),
+                            };
+                            Expr::new(kind, self.span_from(start))
+                        }
+                        _ => Expr::new(ExprKind::Op(op, vec![lhs, rhs]), self.span_from(start)),
+                    };
                 }
                 _ => break,
             }
@@ -513,7 +587,12 @@ impl<'t> Parser<'t> {
                 let span = self.bump().span;
                 ExprKind::Name(Name { text: set.to_string(), span }, Vec::new())
             }
-            Tok::Ident(_) => return self.name_expr(),
+            Tok::Ident(_) => {
+                if let Some(labeled) = self.labeled()? {
+                    return Ok(labeled);
+                }
+                return self.name_expr();
+            }
             Tok::Op("(") => {
                 self.bump();
                 let inner = self.bracketed(Self::expr)?;
@@ -528,7 +607,7 @@ impl<'t> Parser<'t> {
                 self.bump();
                 ExprKind::Op("~", vec![self.expr_bp(5)?])
             }
-            Tok::Op("-") => {
+            Tok::Op("-" | "-.") => {
                 self.bump();
                 ExprKind::Op("-.", vec![self.expr_bp(13)?])
             }
@@ -545,7 +624,11 @@ impl<'t> Parser<'t> {
                 let bounds = self.bounds(true)?;
                 self.expect_op(":")?;
                 let body = Box::new(self.expr()?);
-                if q == "\\A" { ExprKind::Forall(bounds, body) } else { ExprKind::Exists(bounds, body) }
+                if q == "\\A" {
+                    ExprKind::Forall(bounds, body)
+                } else {
+                    ExprKind::Exists(bounds, body)
+                }
             }
             Tok::Op(q @ ("\\AA" | "\\EE")) => {
                 self.bump();
@@ -623,7 +706,7 @@ impl<'t> Parser<'t> {
             }
             Tok::Keyword(fairness @ ("WF_" | "SF_")) => {
                 self.bump();
-                let vars = Box::new(self.prefix()?);
+                let vars = Box::new(self.subscript()?);
                 self.expect_op("(")?;
                 let action = Box::new(self.bracketed(Self::expr)?);
                 self.expect_op(")")?;
@@ -634,38 +717,128 @@ impl<'t> Parser<'t> {
         Ok(Expr::new(kind, self.span_from(start)))
     }
 
-    /// A name, possibly applied to arguments, possibly qualified by instances: `M!Op(a)`.
+    /// A name, possibly applied to arguments, then any `!` steps: `M!Op(a)`, `Init!1`, `A!:`.
     fn name_expr(&mut self) -> Result<Expr> {
         let start = self.raw().span;
-        let mut path = vec![self.name_step()?];
-        while self.at_op("!") {
-            self.bump();
-            path.push(self.name_step()?);
+        let (name, args) = self.name_step()?;
+        if !self.at_op("!") {
+            return Ok(Expr::new(ExprKind::Name(name, args), self.span_from(start)));
         }
-        let kind = if path.len() == 1 {
-            let (name, args) = path.remove(0);
-            ExprKind::Name(name, args)
-        } else {
-            ExprKind::Qualified(path)
+        let mut path = vec![Step::Name(name, args)];
+        while self.eat_op("!") {
+            path.push(self.selector()?);
+        }
+        Ok(Expr::new(ExprKind::Qualified(path), self.span_from(start)))
+    }
+
+    /// What follows a `!`.
+    fn selector(&mut self) -> Result<Step> {
+        let step = match self.peek() {
+            Tok::Number(n) => Step::Nth(*n),
+            Tok::Op("<") => Step::Left,
+            Tok::Op(">") => Step::Right,
+            Tok::Op(":") => Step::Colon,
+            Tok::Op("@") => Step::At,
+            Tok::Op("(") => {
+                self.bump();
+                let args = self.bracketed(|p| p.comma_list(Self::arg))?;
+                self.expect_op(")")?;
+                return Ok(Step::Args(args));
+            }
+            _ => {
+                let (name, args) = self.name_step()?;
+                return Ok(Step::Name(name, args));
+            }
         };
-        Ok(Expr::new(kind, self.span_from(start)))
+        self.bump();
+        Ok(step)
     }
 
     fn name_step(&mut self) -> Result<(Name, Vec<Expr>)> {
         let name = match self.peek() {
-            Tok::Op(op) if infix(op).is_some() => {
-                let span = self.bump().span;
-                Name { text: (*op).to_string(), span }
-            }
+            Tok::Op(op) if is_operator_symbol(op) => self.op_symbol()?,
             _ => self.ident()?,
         };
         let mut args = Vec::new();
         if self.at_op("(") {
             self.bump();
-            args = self.bracketed(|p| p.comma_list(Self::expr))?;
+            args = self.bracketed(|p| p.comma_list(Self::arg))?;
             self.expect_op(")")?;
         }
         Ok((name, args))
+    }
+
+    /// An argument of an operator: an expression, or an operator's symbol, as in `F(+, 0)`.
+    fn arg(&mut self) -> Result<Expr> {
+        if let Tok::Op(op) = self.peek()
+            && is_operator_symbol(op)
+            && matches!(self.raw_at(1), Tok::Op("," | ")"))
+        {
+            let name = self.op_symbol()?;
+            let span = name.span;
+            return Ok(Expr::new(ExprKind::Name(name, Vec::new()), span));
+        }
+        self.expr()
+    }
+
+    /// `lab :: e` or `lab(x, y) :: e`, if the next tokens are a label.
+    fn labeled(&mut self) -> Result<Option<Expr>> {
+        let is_label = match self.raw_at(1) {
+            Tok::Op("::") => true,
+            Tok::Op("(") => {
+                let mut ahead = 2;
+                loop {
+                    if !matches!(self.raw_at(ahead), Tok::Ident(_)) {
+                        break false;
+                    }
+                    match self.raw_at(ahead + 1) {
+                        Tok::Op(",") => ahead += 2,
+                        Tok::Op(")") => break matches!(self.raw_at(ahead + 2), Tok::Op("::")),
+                        _ => break false,
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !is_label {
+            return Ok(None);
+        }
+        let start = self.raw().span;
+        let name = self.ident()?;
+        let mut params = Vec::new();
+        if self.eat_op("(") {
+            params = self.comma_list(Self::ident)?;
+            self.expect_op(")")?;
+        }
+        self.expect_op("::")?;
+        let body = self.expr()?;
+        let kind = ExprKind::Label(name, params, Box::new(body));
+        Ok(Some(Expr::new(kind, self.span_from(start))))
+    }
+
+    /// The subscript of `[A]_v`, `<<A>>_v`, `WF_v(A)` and `SF_v(A)`: a name, possibly
+    /// qualified, a tuple, or an expression in parentheses. A subscript name takes no
+    /// arguments: in `WF_vars(A)`, `(A)` is the action.
+    fn subscript(&mut self) -> Result<Expr> {
+        let start = self.raw().span;
+        match self.peek() {
+            Tok::Op("<<") => self.tuple_expr(),
+            Tok::Op("(") => self.prefix(),
+            Tok::Ident(_) => {
+                let name = self.ident()?;
+                if !self.at_op("!") {
+                    return Ok(Expr::new(ExprKind::Name(name, Vec::new()), self.span_from(start)));
+                }
+                let mut path = vec![Step::Name(name, Vec::new())];
+                while self.eat_op("!") {
+                    path.push(Step::Name(self.ident()?, Vec::new()));
+                }
+                Ok(Expr::new(ExprKind::Qualified(path), self.span_from(start)))
+            }
+            _ => {
+                self.error("expected a subscript: a name, a tuple, or an expression in parentheses")
+            }
+        }
     }
 
     fn case_arms(&mut self) -> Result<ExprKind> {
@@ -740,7 +913,9 @@ impl<'t> Parser<'t> {
             if !unbounded {
                 return self.error("expected `\\in` and a set");
             }
-            bounds.extend(pending.into_iter().map(|name| Bound { pattern: Pattern::Name(name), set: None }));
+            bounds.extend(
+                pending.into_iter().map(|name| Bound { pattern: Pattern::Name(name), set: None }),
+            );
         }
         Ok(bounds)
     }
@@ -807,7 +982,7 @@ impl<'t> Parser<'t> {
             (Some(kind), _) => kind,
             (None, Some(action)) => {
                 self.expect_op("_")?;
-                let vars = self.prefix()?;
+                let vars = self.subscript()?;
                 ExprKind::BoxAction(Box::new(action), Box::new(vars))
             }
             (None, None) => unreachable!("a bracket is either an expression or an action"),
@@ -876,13 +1051,12 @@ impl<'t> Parser<'t> {
 
     fn tuple_expr(&mut self) -> Result<Expr> {
         let start = self.expect_op("<<")?;
-        let items = self.bracketed(|p| {
-            if p.at_op(">>") { Ok(Vec::new()) } else { p.comma_list(Self::expr) }
-        })?;
+        let items = self
+            .bracketed(|p| if p.at_op(">>") { Ok(Vec::new()) } else { p.comma_list(Self::expr) })?;
         self.expect_op(">>")?;
         if self.at_op("_") {
             self.bump();
-            let vars = self.prefix()?;
+            let vars = self.subscript()?;
             let [action] = <[Expr; 1]>::try_from(items).map_err(|_| ParseError {
                 message: "`<<A>>_v` takes one action".into(),
                 span: start,
@@ -894,38 +1068,11 @@ impl<'t> Parser<'t> {
     }
 }
 
-/// `lhs op rhs`, flattening chains of `/\`, `\/` and `\X`.
-fn combine(op: &'static str, lhs: Expr, rhs: Expr, span: Span) -> Expr {
-    let kind = match op {
-        "/\\" => match lhs.kind {
-            ExprKind::And(mut items) => {
-                items.push(rhs);
-                ExprKind::And(items)
-            }
-            kind => ExprKind::And(vec![Expr::new(kind, lhs.span), rhs]),
-        },
-        "\\/" => match lhs.kind {
-            ExprKind::Or(mut items) => {
-                items.push(rhs);
-                ExprKind::Or(items)
-            }
-            kind => ExprKind::Or(vec![Expr::new(kind, lhs.span), rhs]),
-        },
-        "\\X" => match lhs.kind {
-            ExprKind::Times(mut items) => {
-                items.push(rhs);
-                ExprKind::Times(items)
-            }
-            kind => ExprKind::Times(vec![Expr::new(kind, lhs.span), rhs]),
-        },
-        _ => ExprKind::Op(op, vec![lhs, rhs]),
-    };
-    Expr::new(kind, span)
-}
-
 /// `x \in S` or `<<x, y>> \in S` as a bound, if `expr` has that shape.
 fn as_bound(expr: &Expr) -> Option<Bound> {
-    let ExprKind::Op("\\in", args) = &expr.kind else { return None };
+    let ExprKind::Op("\\in", args) = &expr.kind else {
+        return None;
+    };
     let pattern = match &args[0].kind {
         ExprKind::Name(name, a) if a.is_empty() => Pattern::Name(name.clone()),
         ExprKind::Tuple(items) => Pattern::Tuple(
@@ -954,9 +1101,25 @@ mod tests {
             ExprKind::String(s) => format!("{s:?}"),
             ExprKind::Name(n, args) if args.is_empty() => n.text.clone(),
             ExprKind::Name(n, args) => format!("{}({})", n.text, list(args)),
+            ExprKind::Qualified(steps) => steps
+                .iter()
+                .map(|step| match step {
+                    Step::Name(n, args) if args.is_empty() => n.text.clone(),
+                    Step::Name(n, args) => format!("{}({})", n.text, list(args)),
+                    Step::Nth(n) => n.to_string(),
+                    Step::Left => "<".into(),
+                    Step::Right => ">".into(),
+                    Step::Colon => ":".into(),
+                    Step::At => "@".into(),
+                    Step::Args(args) => format!("({})", list(args)),
+                })
+                .collect::<Vec<_>>()
+                .join("!"),
+            ExprKind::Label(name, _, body) => format!("({}:: {})", name.text, show(body)),
             ExprKind::Op(op, args) => format!("({op} {})", list(args)),
             ExprKind::And(items) => format!("(and {})", list(items)),
             ExprKind::Or(items) => format!("(or {})", list(items)),
+            ExprKind::Times(items) => format!("(X {})", list(items)),
             ExprKind::Prime(e) => format!("{}'", show(e)),
             ExprKind::FnApply(f, args) => format!("{}[{}]", show(f), list(args)),
             ExprKind::Field(e, f) => format!("{}.{}", show(e), f.text),
@@ -964,9 +1127,15 @@ mod tests {
             ExprKind::SetEnum(items) => format!("{{{}}}", list(items)),
             ExprKind::Exists(bounds, body) => format!("(E {} : {})", bounds.len(), show(body)),
             ExprKind::BoxAction(a, v) => format!("[{}]_{}", show(a), show(v)),
+            ExprKind::AngleAction(a, v) => format!("<<{}>>_{}", show(a), show(v)),
+            ExprKind::Fairness { strong, vars, action } => {
+                format!("({} {} {})", if *strong { "SF" } else { "WF" }, show(vars), show(action))
+            }
             ExprKind::Always(e) => format!("[]{}", show(e)),
+            ExprKind::Eventually(e) => format!("<>{}", show(e)),
             ExprKind::Except(f, updates) => format!("(except {} {})", show(f), updates.len()),
             ExprKind::If(c, t, e) => format!("(if {} {} {})", show(c), show(t), show(e)),
+            ExprKind::Let(items, body) => format!("(let {} {})", items.len(), show(body)),
             other => format!("{other:?}").chars().take(20).collect(),
         }
     }
@@ -1006,12 +1175,123 @@ mod tests {
         assert_eq!(parse("[][Next]_vars"), "[][Next]_vars");
         assert_eq!(parse("[f EXCEPT ![a] = 1, ![b].c = @ + 1]"), "(except f 2)");
         assert_eq!(parse("{<<1, 2>>, \"a\"}"), "{<<1 2>> \"a\"}");
-        assert!(matches!(parse_expr("[x \\in S, y \\in T |-> x]").unwrap().kind, ExprKind::FnCons(ref b, _) if b.len() == 2));
-        assert!(matches!(parse_expr("[a |-> 1, b |-> 2]").unwrap().kind, ExprKind::Record(ref f) if f.len() == 2));
-        assert!(matches!(parse_expr("[a : S, b : T]").unwrap().kind, ExprKind::RecordSet(ref f) if f.len() == 2));
+        assert!(
+            matches!(parse_expr("[x \\in S, y \\in T |-> x]").unwrap().kind, ExprKind::FnCons(ref b, _) if b.len() == 2)
+        );
+        assert!(
+            matches!(parse_expr("[a |-> 1, b |-> 2]").unwrap().kind, ExprKind::Record(ref f) if f.len() == 2)
+        );
+        assert!(
+            matches!(parse_expr("[a : S, b : T]").unwrap().kind, ExprKind::RecordSet(ref f) if f.len() == 2)
+        );
         assert!(matches!(parse_expr("[S -> T]").unwrap().kind, ExprKind::FnSet(..)));
         assert!(matches!(parse_expr("{x \\in S : x > 1}").unwrap().kind, ExprKind::SetFilter(..)));
         assert!(matches!(parse_expr("{x + 1 : x \\in S}").unwrap().kind, ExprKind::SetMap(..)));
+    }
+
+    #[test]
+    fn subscripts_take_no_arguments() {
+        assert_eq!(
+            parse("WF_vars(Next) /\\ SF_<<x, y>>(A(1))"),
+            "(and (WF vars Next) (SF <<x y>> A(1)))"
+        );
+        assert_eq!(parse("WF_M!vars(A)"), "(WF M!vars A)");
+        assert_eq!(parse("[][Next]_(x) /\\ <<A>>_v"), "(and [][Next]_x <<A>>_v)");
+    }
+
+    #[test]
+    fn operators_are_arguments() {
+        assert_eq!(parse("F(+, 0, \\intersect, -.)"), "F(+ 0 \\cap -.)");
+        assert_eq!(parse("F(-, 1) - F(x, -1)"), "(- F(- 1) F(x (-. 1)))");
+    }
+
+    #[test]
+    fn labels_name_an_expression() {
+        let source = "\\/ UP:: x' = 1\n        \\/ lab(p, q) :: y";
+        assert_eq!(parse(source), "(or (UP:: (= x' 1)) (lab:: y))");
+    }
+
+    #[test]
+    fn selectors() {
+        assert_eq!(
+            parse("Init!1 /\\ M!Op(a)!2 /\\ A!: /\\ I!(1, 2)!<"),
+            "(and Init!1 M!Op(a)!2 A!: I!(1 2)!<)"
+        );
+    }
+
+    #[test]
+    fn a_chain_of_products_is_one_product() {
+        assert_eq!(parse("A \\X B \\X C"), "(X A B C)");
+        assert_eq!(parse("(A \\X B) \\X C"), "(X (X A B) C)");
+        assert_eq!(parse("a /\\ b /\\ (c /\\ d)"), "(and a b (and c d))");
+    }
+
+    fn definitions(module: &Module) -> Vec<(String, usize)> {
+        module
+            .units
+            .iter()
+            .filter_map(|unit| match unit {
+                Unit::Definition(Definition {
+                    name,
+                    kind: DefinitionKind::Operator { params, .. },
+                    ..
+                }) => Some((name.text.clone(), params.len())),
+                Unit::Definition(d) => Some((d.name.text.clone(), 0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn operators_defined_by_their_symbols() {
+        let source = "---- MODULE 2PC ----\n\
+            L^+ == L\n\
+            -. a == 0 - a\n\
+            B1 (+) B2 == B1\n\
+            1aMessage == LET G(_+_, -. _, x) == x IN G(+, -., 1)\n\
+            ====";
+        let module = parse_module(source).unwrap();
+        assert_eq!(module.name.text, "2PC");
+        let expected = [("^+", 1), ("-.", 1), ("\\oplus", 2), ("1aMessage", 0)];
+        let expected: Vec<_> = expected.iter().map(|(n, a)| (n.to_string(), *a)).collect();
+        assert_eq!(definitions(&module), expected);
+        let Some(Unit::Definition(Definition {
+            kind: DefinitionKind::Operator { body, .. }, ..
+        })) = module.units.get(3)
+        else {
+            panic!("1aMessage is an operator")
+        };
+        let ExprKind::Let(items, _) = &body.kind else { panic!("a LET") };
+        let LetItem::Definition(Definition {
+            kind: DefinitionKind::Operator { params, .. }, ..
+        }) = &items[0]
+        else {
+            panic!("G is an operator")
+        };
+        let params: Vec<_> = params.iter().map(|p| (p.name.text.as_str(), p.arity)).collect();
+        assert_eq!(params, [("+", 2), ("-.", 1), ("x", 0)]);
+    }
+
+    #[test]
+    fn proofs_are_skipped_up_to_the_next_unit() {
+        let source = "---- MODULE M ----\n\
+            THEOREM T ==\n\
+            ASSUME NEW x \\in S\n\
+            PROVE  x = x\n\
+            <1>1. DEFINE y == x\n\
+            <1> QED BY DEF y\n\
+            USE DEF Foo\n\
+            Foo == 1\n\
+            a ++ b == a\n\
+            LEMMA L == TRUE OBVIOUS\n\
+            ====";
+        let module = parse_module(source).unwrap();
+        let names: Vec<_> = definitions(&module).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["Foo", "++"]);
+        assert!(matches!(&module.units[0], Unit::Theorem { name: Some(n), .. } if n.text == "T"));
+        assert!(
+            matches!(module.units.last(), Some(Unit::Theorem { name: Some(n), .. }) if n.text == "L")
+        );
     }
 
     #[test]
