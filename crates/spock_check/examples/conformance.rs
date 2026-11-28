@@ -3,6 +3,10 @@
 //!
 //! cargo gc run --release -p spock_check --example conformance -- <Examples checkout>
 //!     [--max-runtime SECONDS] [--max-distinct N] [--filter TEXT] [--workers N] [--verbose]
+//!     [--via-spock]
+//!
+//! `--via-spock` imports each model as `.spock` (`spock import`) into a temporary directory and
+//! checks the import, so a pass says the import kept TLC's answers (RFD0003, Invariants).
 //!
 //! `--max-runtime` skips the models TLC took longer than that to check, by the manifests.
 //!
@@ -55,6 +59,7 @@ fn main() -> ExitCode {
     let mut max_runtime = None;
     let mut filter = None;
     let mut verbose = false;
+    let mut via_spock = false;
     let mut tlc: Option<Tlc> = None;
     let mut java = PathBuf::from("java");
     let mut class_path = Vec::new();
@@ -73,6 +78,7 @@ fn main() -> ExitCode {
                 options.workers = args.next().and_then(|n| n.parse().ok()).expect("a number")
             }
             "--verbose" => verbose = true,
+            "--via-spock" => via_spock = true,
             "--tlc" => {
                 tlc = args.next().map(|jar| Tlc {
                     jar: PathBuf::from(jar),
@@ -117,7 +123,12 @@ fn main() -> ExitCode {
             None => (max_distinct != u64::MAX).then_some(max_distinct),
         };
         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            Model::load_files(&case.module, Some(&case.config)).map(|model| {
+            let loaded = if via_spock {
+                load_via_spock(case)
+            } else {
+                Model::load_files(&case.module, Some(&case.config))
+            };
+            loaded.map(|model| {
                 let report = check(&model, &options);
                 (report, model.unchecked.clone())
             })
@@ -184,6 +195,18 @@ fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// The case's model, imported as `.spock` into a temporary directory and loaded from there.
+fn load_via_spock(case: &Case) -> Result<Model, spock_eval::LoadError> {
+    let modules = spock_eval::import::import(&case.module, std::slice::from_ref(&case.config))?;
+    let dir = tempfile::tempdir().map_err(|err| spock_eval::LoadError::new(err.to_string()))?;
+    let stem = case.module.file_stem().unwrap_or_default();
+    let path = dir.path().join(stem).with_extension("spock");
+    std::fs::write(&path, spock_syntax::print_spock(&modules))
+        .map_err(|err| spock_eval::LoadError::new(err.to_string()))?;
+    // The model lives as long as the program: its directory may go.
+    Model::load_spock(&path, None)
 }
 
 /// TLC, to recheck a model with one worker.
