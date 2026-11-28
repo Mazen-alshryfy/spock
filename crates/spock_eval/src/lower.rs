@@ -23,6 +23,7 @@ use spock_syntax::{
 use crate::{
     error::LoadError,
     ir::*,
+    level,
     value::{Str, Value, intern},
 };
 
@@ -561,7 +562,8 @@ impl Loader {
             DefinitionKind::Function { bounds, body } => {
                 let binders = self.lower_bounds(bounds, table, &mut locals, &file)?;
                 let body = self.lower(body, table, &mut locals, &file)?;
-                OpDef { name, params, body, kind: OpKind::Function(binders) }
+                let recursive = level::uses_op(&body, slot);
+                OpDef { name, params, body, kind: OpKind::Function(FnSpec { binders, recursive }) }
             }
             DefinitionKind::Instance { .. } => unreachable!("instances aren't slots"),
         };
@@ -688,12 +690,13 @@ impl Loader {
                         DefinitionKind::Function { bounds, body } => {
                             let binders = self.lower_bounds(bounds, table, locals, file)?;
                             let body = self.lower(body, table, locals, file)?;
+                            let recursive = level::uses_local(&body, id);
                             LetDef {
                                 id,
                                 name: intern(&def.name.text),
                                 params: Vec::new(),
                                 body,
-                                function: Some(binders),
+                                function: Some(FnSpec { binders, recursive }),
                             }
                         }
                         DefinitionKind::Instance { .. } => {

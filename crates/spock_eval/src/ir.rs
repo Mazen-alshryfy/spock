@@ -31,7 +31,7 @@ pub enum OpKind {
     /// `Op(p) == body`.
     Operator,
     /// `f[x \in S] == body`: the operator's value is the function, and `body` may apply `f`.
-    Function(Vec<Binder>),
+    Function(FnSpec),
     /// Not loaded: nothing the model checks uses it.
     Unused,
 }
@@ -65,7 +65,16 @@ pub struct LetDef {
     pub params: Vec<Param>,
     pub body: Expr,
     /// `Some` for `f[x \in S] == body`.
-    pub function: Option<Vec<Binder>>,
+    pub function: Option<FnSpec>,
+}
+
+/// `f[x \in S] == body`: a function, given by its value at each argument.
+#[derive(Debug, Clone)]
+pub struct FnSpec {
+    pub binders: Vec<Binder>,
+    /// SANY's `RecursiveFcnSpec`: `body` applies `f`. TLC never builds such a function before
+    /// it applies it (`Tool.evalAppl`, `OPCODE_rfs`).
+    pub recursive: bool,
 }
 
 /// An operator passed as an argument.

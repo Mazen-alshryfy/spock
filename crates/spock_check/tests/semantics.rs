@@ -300,3 +300,64 @@ fn an_operator_constant_is_substituted_through_nested_instances() {
         run_modules(&[CHAIN, MIDDLE, BOTTOM], "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE");
     assert_eq!(counts(&report), (4, 4, 4));
 }
+
+/// TLC walks the body of a function it hasn't built when a predicate applies it, so each way
+/// the body holds is a state, where it tests a built function once (`Tool.getNextStates` and
+/// `getInitStates`, `OPCODE_fa`). A step keeps functions lazy; initial states and constant
+/// definitions build each one that isn't recursive and has enumerated domains.
+#[test]
+fn applying_a_function_tlc_has_not_built_walks_its_body() {
+    // (name, definitions, the conjunct in Next, the initial predicate, TLC's counts)
+    let cases = [
+        (
+            "LetRec",
+            r"Ok(n) == LET f[k \in 0..n] == IF k = 0 THEN TRUE ELSE f[k-1] \/ f[k-1] IN f[n]",
+            "Ok(x)",
+            "x = 0",
+            (3, 4, 3),
+        ),
+        (
+            "LetPlain",
+            r"Ok(n) == LET g[k \in 0..2] == k = n \/ k = n IN g[n]",
+            "Ok(x)",
+            "x = 0",
+            (3, 5, 3),
+        ),
+        ("Literal", "", r"[k \in 0..2 |-> k = k \/ k = k][x]", "x = 0", (3, 5, 3)),
+        ("ConstInterval", r"c[k \in 0..2] == k = k \/ k = k", "c[x]", "x = 0", (3, 3, 3)),
+        ("ConstNat", r"d[k \in Nat] == k = k \/ k = k", "d[x]", "x = 0", (3, 5, 3)),
+        (
+            "ConstRec",
+            r"r[k \in 0..2] == IF k = 0 THEN TRUE ELSE r[k-1] \/ r[k-1]",
+            "r[x]",
+            "x = 0",
+            (3, 4, 3),
+        ),
+        ("ConstOp", r"K == [k \in 0..2 |-> k = k \/ k = k]", "K[x]", "x = 0", (3, 3, 3)),
+        ("EvalNat", "", r"(IF [k \in Nat |-> k >= 0][x] THEN TRUE ELSE FALSE)", "x = 0", (3, 3, 3)),
+        (
+            "InitInterval",
+            "",
+            "TRUE",
+            r"x \in 1..1 /\ [k \in 0..2 |-> k = k \/ k = k][x]",
+            (2, 2, 2),
+        ),
+        ("InitNat", "", "TRUE", r"x \in 1..1 /\ [k \in Nat |-> k = k \/ k = k][x]", (2, 3, 2)),
+        (
+            "InitLet",
+            "",
+            "TRUE",
+            r"x \in 1..1 /\ (LET g[k \in 0..2] == k = k \/ k = k IN g[x])",
+            (2, 2, 2),
+        ),
+    ];
+    for (name, defs, test, init, expected) in cases {
+        let module = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES x, y\n{defs}\n\
+             Init == {init} /\\ y = 0\nNext == x < 2 /\\ {test} /\\ x' = x + 1 /\\ y' = y\n===="
+        );
+        let report = run_modules(&[&module], "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE");
+        assert!(matches!(report.outcome, Outcome::Ok), "{name}: {:?}", report.outcome);
+        assert_eq!(counts(&report), expected, "{name}");
+    }
+}

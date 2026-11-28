@@ -272,6 +272,16 @@ impl Value {
         }
     }
 
+    /// An enumerated set or an interval: TLC's `Reducible` set values, the ones it builds a
+    /// function over as soon as it evaluates the function's definition.
+    pub fn is_enumerated(&self) -> bool {
+        match self {
+            Value::Set(_) => true,
+            Value::Lazy(set) => matches!(**set, LazySet::Interval(..)),
+            _ => false,
+        }
+    }
+
     pub fn is_finite_set(&self) -> Result<bool> {
         match self {
             Value::Set(_) => Ok(true),

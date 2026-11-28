@@ -41,8 +41,8 @@ pub fn constant_ops(program: &Program) -> Vec<bool> {
 
 fn binders_read_state(kind: &OpKind, constant: &[bool]) -> bool {
     match kind {
-        OpKind::Function(binders) => {
-            binders.iter().any(|b| b.set.as_ref().is_some_and(|s| reads_state(s, constant)))
+        OpKind::Function(spec) => {
+            spec.binders.iter().any(|b| b.set.as_ref().is_some_and(|s| reads_state(s, constant)))
         }
         _ => false,
     }
@@ -76,9 +76,10 @@ pub fn action_ops(program: &Program) -> Vec<bool> {
         let mut changed = false;
         for (i, def) in program.ops.iter().enumerate() {
             let binders = match &def.kind {
-                OpKind::Function(binders) => {
-                    binders.iter().any(|b| b.set.as_ref().is_some_and(|s| reads_next(s, &action)))
-                }
+                OpKind::Function(spec) => spec
+                    .binders
+                    .iter()
+                    .any(|b| b.set.as_ref().is_some_and(|s| reads_next(s, &action))),
                 _ => false,
             };
             if !action[i] && (binders || reads_next(&def.body, &action)) {
@@ -141,6 +142,26 @@ pub fn is_temporal(e: &Expr, temporal: &[bool]) -> bool {
 }
 
 /// Whether `f` holds for any expression directly inside `e`.
+/// Whether `e` refers to the local `id`.
+pub fn uses_local(e: &Expr, id: LocalId) -> bool {
+    match e {
+        Expr::Local(l) | Expr::CallLocal(l, _) | Expr::OpArg(OpRef::Local(l)) if *l == id => true,
+        _ => any_child(e, &mut |child| uses_local(child, id)),
+    }
+}
+
+/// Whether `e` refers to the module operator `op`.
+pub fn uses_op(e: &Expr, op: OpId) -> bool {
+    match e {
+        Expr::Call(o, _) | Expr::ApplyFnDef(o, ..) | Expr::OpArg(OpRef::User { op: o, .. })
+            if *o == op =>
+        {
+            true
+        }
+        _ => any_child(e, &mut |child| uses_op(child, op)),
+    }
+}
+
 fn any_child(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
     let binders = |binders: &[Binder], f: &mut dyn FnMut(&Expr) -> bool| {
         binders.iter().any(|b| b.set.as_ref().is_some_and(&mut *f))
@@ -171,9 +192,9 @@ fn any_child(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
             arms.iter().any(|(g, b)| f(g) || f(b)) || other.as_ref().is_some_and(|o| f(o))
         }
         Expr::Let(defs, body) => {
-            defs.iter()
-                .any(|d| f(&d.body) || d.function.as_ref().is_some_and(|b| binders(b, &mut *f)))
-                || f(body)
+            defs.iter().any(|d| {
+                f(&d.body) || d.function.as_ref().is_some_and(|s| binders(&s.binders, &mut *f))
+            }) || f(body)
         }
         Expr::Forall(bs, body)
         | Expr::Exists(bs, body)

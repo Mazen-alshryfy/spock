@@ -170,6 +170,8 @@ pub struct Closure {
 /// `LET f[x \in S] == body`, with the environment it was defined in.
 pub struct FnClosure {
     pub binders: &'static [Binder],
+    /// The body applies the function.
+    pub recursive: bool,
     pub body: &'static Expr,
     pub env: Env,
     pub self_id: LocalId,

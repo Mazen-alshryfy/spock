@@ -229,6 +229,13 @@ impl Interp {
                     let x = self.eval(arg, env, cx)?.normalize()?;
                     return self.apply_let_fn(&fc, x, cx);
                 }
+                // TLC applies a function without building it (`Tool.evalAppl`, `OPCODE_fa`
+                // keeps it lazy), so `[n \in Nat |-> e][x]` evaluates `e` once.
+                if let Expr::FnCons(binders, body) = &**f {
+                    let x = self.eval(arg, env, cx)?.normalize()?;
+                    let callee = self.bind_fn_arg(binders, env, &x, cx, "a function")?;
+                    return self.eval(body, &callee, cx);
+                }
                 let f = self.eval(f, env, cx)?;
                 f.apply(&self.eval(arg, env, cx)?)
             }
@@ -385,7 +392,7 @@ impl Interp {
     }
 
     /// Binds a function definition's bound variables to an argument in its domain.
-    fn bind_fn_arg(
+    pub(crate) fn bind_fn_arg(
         &self,
         binders: &'static [Binder],
         env: &Env,
@@ -424,7 +431,7 @@ impl Interp {
             return f.apply(&x);
         }
         let def = &self.program.ops[op];
-        let OpKind::Function(binders) = &def.kind else {
+        let OpKind::Function(FnSpec { binders, .. }) = &def.kind else {
             return Err(EvalError::new(format!(
                 "internal error: {} is not a function definition",
                 def.name
@@ -573,9 +580,10 @@ impl Interp {
     pub fn bind_let(&self, defs: &'static [LetDef], env: &Env) -> Env {
         let mut env = env.clone();
         for def in defs {
-            let slot = if let Some(binders) = &def.function {
+            let slot = if let Some(spec) = &def.function {
                 Slot::FnDef(Arc::new(FnClosure {
-                    binders,
+                    binders: &spec.binders,
+                    recursive: spec.recursive,
                     body: &def.body,
                     env: env.clone(),
                     self_id: def.id,
@@ -683,7 +691,7 @@ impl Interp {
     fn eval_def(&self, def: &'static OpDef, callee: &Env, cx: Cx) -> Result<Value> {
         let value = match &def.kind {
             OpKind::Operator => self.eval(&def.body, callee, cx),
-            OpKind::Function(binders) => self.materialize(binders, &def.body, callee, cx),
+            OpKind::Function(spec) => self.materialize(&spec.binders, &def.body, callee, cx),
             OpKind::Unused => {
                 return Err(EvalError::new(format!("internal error: {} was not loaded", def.name)));
             }

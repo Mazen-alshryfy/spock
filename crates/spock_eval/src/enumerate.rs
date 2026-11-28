@@ -3,7 +3,8 @@
 //! A predicate is walked conjunct by conjunct, left to right, with the conjuncts still to do
 //! in a list (TLC's `ActionItemList`). `x = e` assigns an unassigned variable and compares an
 //! assigned one; `x \in S` and `x \subseteq S` branch over the values; `\/`, `\E`, `IF` and
-//! `CASE` branch or choose; an operator's body is walked in place. Anything else is a guard.
+//! `CASE` branch or choose; an operator's body is walked in place, and so is the body of a
+//! function TLC hasn't built when it applies it (`Lambda`). Anything else is a guard.
 //! Once every variable is assigned, the rest is evaluated as one guard, so a later `\/` no
 //! longer branches: TLC does this (`Tool.getNextStatesAllAssigned`), and it decides how many
 //! states are generated.
@@ -98,6 +99,17 @@ struct Enumerator<'a, 'o> {
     building: Vec<Option<Value>>,
     assigned: usize,
     out: Sink<'o>,
+}
+
+/// A function that TLC hasn't built when a predicate applies it: a `FcnLambdaValue` without
+/// its `fcnRcd`. TLC walks its body as part of the predicate (`Tool.getNextStates` and
+/// `getInitStates`, `OPCODE_fa`), so each way the body holds is a state, where it tests a
+/// built function's value once.
+struct Lambda {
+    binders: &'static [Binder],
+    body: &'static Expr,
+    env: Env,
+    recursive: bool,
 }
 
 enum Unchanged {
@@ -251,10 +263,128 @@ impl Enumerator<'_, '_> {
                 let acts = cons(Act::Changed(v, env.clone()), acts.clone());
                 self.states(a, env, &acts)
             }
+            Expr::FnApply(f, arg) => match self.lambda(f, env, self.mode == Mode::Next)? {
+                Some(lambda) => self.apply_lambda(&lambda, arg, env, acts),
+                None => self.guard(e, env, acts),
+            },
+            Expr::ApplyFnDef(op, leading, arg) => {
+                match self.fn_def_lambda(*op, leading, env, self.mode == Mode::Next)? {
+                    Some(lambda) => self.apply_lambda(&lambda, arg, env, acts),
+                    None => self.guard(e, env, acts),
+                }
+            }
             Expr::Value(Value::Bool(true)) => self.proceed(acts),
             Expr::Value(Value::Bool(false)) => Ok(true),
             _ => self.guard(e, env, acts),
         }
+    }
+
+    /// The function `f` is, if TLC hasn't built it when it applies it. A step keeps
+    /// functions lazy (`EvalControl.KeepLazy`); initial states and constant definitions,
+    /// which TLC computes once before checking, build the ones they can.
+    fn lambda(&self, f: &'static Expr, env: &Env, keep_lazy: bool) -> Result<Option<Lambda>> {
+        let interp = self.interp;
+        match f {
+            Expr::FnCons(binders, body) => {
+                let lambda = Lambda { binders, body, env: env.clone(), recursive: false };
+                self.unless_built(lambda, keep_lazy)
+            }
+            Expr::Call(op, args) => {
+                let def = &interp.program.ops[*op];
+                match &def.kind {
+                    OpKind::Function(_) => self.fn_def_lambda(*op, args, env, keep_lazy),
+                    OpKind::Operator if interp.is_constant(*op) => {
+                        self.lambda(&def.body, &Env::default(), false)
+                    }
+                    OpKind::Operator => {
+                        let callee = interp.callee_env(*op, args, env)?;
+                        self.lambda(&def.body, &callee, keep_lazy)
+                    }
+                    OpKind::Unused => Ok(None),
+                }
+            }
+            Expr::CallLocal(id, args) => {
+                let Some(Slot::Op(op)) = env.get(*id) else {
+                    return Ok(None);
+                };
+                match interp.op_val_action(&op.clone(), args, env)? {
+                    Some((callee, body)) => self.lambda(body, &callee, keep_lazy),
+                    None => Ok(None),
+                }
+            }
+            Expr::Let(defs, body) => self.lambda(body, &interp.bind_let(defs, env), keep_lazy),
+            Expr::Local(id) => match env.get(*id) {
+                Some(Slot::FnDef(fc)) => {
+                    let lambda = Lambda {
+                        binders: fc.binders,
+                        body: fc.body,
+                        env: fc.env.push(fc.self_id, Slot::FnDef(fc.clone())),
+                        recursive: fc.recursive,
+                    };
+                    self.unless_built(lambda, keep_lazy)
+                }
+                Some(Slot::Thunk(t)) => {
+                    let t = t.clone();
+                    self.lambda(t.expr, &t.env, keep_lazy)
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    /// `f` for `f[x \in S] == body`. TLC computes a constant one before checking.
+    fn fn_def_lambda(
+        &self,
+        op: OpId,
+        leading: &'static [Expr],
+        env: &Env,
+        keep_lazy: bool,
+    ) -> Result<Option<Lambda>> {
+        let interp = self.interp;
+        let def = &interp.program.ops[op];
+        let OpKind::Function(spec) = &def.kind else {
+            return Ok(None);
+        };
+        let lambda = Lambda {
+            binders: &spec.binders,
+            body: &def.body,
+            env: interp.callee_env(op, leading, env)?,
+            recursive: spec.recursive,
+        };
+        self.unless_built(lambda, keep_lazy && !interp.is_constant(op))
+    }
+
+    /// `lambda`, unless TLC built it where it evaluated its definition. It builds a function
+    /// unless it keeps functions lazy, the function is recursive, or a domain isn't an
+    /// enumerated set or an interval (`Tool.evalAppl`, `OPCODE_nrfs`).
+    fn unless_built(&self, lambda: Lambda, keep_lazy: bool) -> Result<Option<Lambda>> {
+        if keep_lazy || lambda.recursive {
+            return Ok(Some(lambda));
+        }
+        for binder in lambda.binders {
+            let Some(set) = &binder.set else {
+                return Ok(Some(lambda));
+            };
+            if !self.interp.eval(set, &lambda.env, self.cx())?.is_enumerated() {
+                return Ok(Some(lambda));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Walks the body of `lambda` at `arg` as part of the predicate.
+    fn apply_lambda(
+        &mut self,
+        lambda: &Lambda,
+        arg: &'static Expr,
+        env: &Env,
+        acts: &Acts,
+    ) -> Result<bool> {
+        let x = self.interp.eval(arg, env, self.cx())?.normalize()?;
+        let callee =
+            self.interp.bind_fn_arg(lambda.binders, &lambda.env, &x, self.cx(), "a function")?;
+        self.states(lambda.body, &callee, acts)
     }
 
     /// `\E`: walks the body for each combination of the sets' elements, in order.
