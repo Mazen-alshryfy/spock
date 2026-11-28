@@ -427,12 +427,27 @@ impl Loader {
         for (name, binding) in overrides {
             // Constants are bound where they are used, and TLC ignores a binding for a name
             // the spec doesn't declare.
-            if let Some(Entity::Op { .. } | Entity::Builtin(_)) = self.tables[ROOT].names.get(&name)
-            {
+            let overridden = self.tables[ROOT].names.get(&name).cloned();
+            if let Some(Entity::Op { .. } | Entity::Builtin(_)) = overridden {
                 let entity = match binding {
                     Binding::Value(v) => Entity::Value(v),
                     Binding::Substitution(with) => self.root_entity(&with)?,
                 };
+                // A built-in such as Seq is one definition wherever a module uses it, and TLC
+                // overrides the definition, so `Seq <- BoundedSeq` holds in instances too.
+                if let Some(Entity::Builtin(builtin)) = overridden {
+                    for table in 0..self.tables.len() {
+                        let uses: Vec<String> = self.tables[table]
+                            .names
+                            .iter()
+                            .filter(|(_, e)| matches!(e, Entity::Builtin(b) if *b == builtin))
+                            .map(|(n, _)| n.clone())
+                            .collect();
+                        for n in uses {
+                            self.insert(table, &n, entity.clone());
+                        }
+                    }
+                }
                 self.insert(ROOT, &name, entity);
             }
         }

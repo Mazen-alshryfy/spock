@@ -472,6 +472,24 @@ impl Interp {
             Expr::Builtin(Builtin::Cup, args) => {
                 Ok(self.member(x, &args[0], env, cx)? || self.member(x, &args[1], env, cx)?)
             }
+            // Some set in S has x, tested without enumerating those sets, as TLC tests it
+            // (`UnionValue.member`): `UNION {[D -> Int]}` can't be enumerated.
+            Expr::Builtin(Builtin::BigUnion, args) => {
+                if let Expr::SetEnum(sets) = &args[0] {
+                    for set in sets {
+                        if self.member(x, set, env, cx)? {
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+                for set in self.eval(&args[0], env, cx)?.elements()?.iter() {
+                    if set.contains(x)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
             Expr::Builtin(Builtin::Powerset, args) => {
                 if !x.is_set() {
                     return Ok(false);

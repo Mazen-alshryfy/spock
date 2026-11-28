@@ -16,6 +16,23 @@ fn run(module: &str, config: &str, workers: usize) -> Report {
     check(&model, &Options { workers, ..Options::default() })
 }
 
+/// Checks the first of `modules` with `config`, all written to a fresh directory.
+fn run_modules(modules: &[&str], config: &str) -> Report {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let mut spec = None;
+    for module in modules {
+        let name = module.split_whitespace().nth(2).expect("---- MODULE Name ----");
+        let path = dir.path().join(format!("{name}.tla"));
+        std::fs::write(&path, module).expect("the module is written");
+        spec.get_or_insert(path);
+    }
+    let spec = spec.expect("a module");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(&cfg, config).expect("the config is written");
+    let model = Model::load_files(&spec, Some(&cfg)).unwrap_or_else(|err| panic!("{err}"));
+    check(&model, &Options { workers: 1, ..Options::default() })
+}
+
 fn counts(report: &Report) -> (u64, u64, u32) {
     (report.distinct, report.generated, report.depth)
 }
@@ -225,4 +242,31 @@ fn symmetry_and_view_find_one_state_for_each_class() {
     assert_eq!(counts(&run(SYMMETRIC, model, 1)), (8, 13, 4));
     assert_eq!(counts(&run(SYMMETRIC, &format!("{model}\nSYMMETRY Perms"), 1)), (4, 7, 4));
     assert_eq!(counts(&run(SYMMETRIC, &format!("{model}\nVIEW Parity"), 1)), (2, 6, 2));
+}
+
+const OUTER: &str = r"---- MODULE Outer ----
+EXTENDS Naturals, Sequences
+VARIABLE s
+Short(S) == UNION {[1..n -> S] : n \in 0..2}
+INSTANCE Inner
+Typed == s \in UNION {[1..1 -> Nat]} \/ Len(s) # 1
+====";
+
+const INNER: &str = r"---- MODULE Inner ----
+EXTENDS Sequences
+VARIABLE s
+Init == s \in Seq({1})
+Next == UNCHANGED s
+====";
+
+/// `Seq <- Short` overrides the definition, so it holds in the instance of Inner too, and
+/// membership in `UNION {[1..1 -> Nat]}` is decided without enumerating `Nat`.
+#[test]
+fn an_overridden_builtin_is_overridden_in_instances() {
+    let report = run_modules(
+        &[OUTER, INNER],
+        "INIT Init\nNEXT Next\nCONSTANT Seq <- Short\nINVARIANT Typed",
+    );
+    assert!(matches!(report.outcome, Outcome::Ok), "{:?}", report.outcome);
+    assert_eq!(counts(&report), (3, 6, 1));
 }
