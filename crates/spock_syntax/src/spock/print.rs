@@ -883,12 +883,18 @@ impl Printer {
     /// `expr` read as a type: a singleton set of a literal is the literal, and a set of records
     /// is `{f: T}`.
     fn ty(&self, expr: &Expr, bp: u8, tail: bool, indent: usize) -> String {
+        self.ty_at(expr, bp, tail, indent, true)
+    }
+
+    /// `expr` as a type. `bare` lets a singleton set of a literal print as the literal, which
+    /// reads well as an alternative (`"a" | "b"`), a field or a range, and not under `\`.
+    fn ty_at(&self, expr: &Expr, bp: u8, tail: bool, indent: usize, bare: bool) -> String {
         let parens = match self.prec(expr) {
             Prec::Open => !tail,
             Prec::Level(level) => level < bp,
         };
         let printed = match &expr.kind {
-            ExprKind::SetEnum(items) if items.len() == 1 && is_literal(&items[0]) => {
+            ExprKind::SetEnum(items) if bare && items.len() == 1 && is_literal(&items[0]) => {
                 return self.bare(&items[0], true, indent);
             }
             ExprKind::RecordSet(fields) => {
@@ -901,8 +907,38 @@ impl Printer {
             ExprKind::Op("SUBSET", args) => {
                 return format!("Set[{}]", self.ty(&args[0], 0, true, indent));
             }
+            ExprKind::Op("\\cup", _) if bp == 0 && tail => {
+                // A long union takes a line for each alternative.
+                let mut alternatives = Vec::new();
+                let mut left = expr;
+                while let ExprKind::Op("\\cup", args) = &left.kind {
+                    alternatives.push(&args[1]);
+                    left = &args[0];
+                }
+                alternatives.push(left);
+                alternatives.reverse();
+                let printed: Vec<String> = alternatives
+                    .iter()
+                    .enumerate()
+                    .map(|(i, alt)| self.ty(alt, if i == 0 { 16 } else { 17 }, false, indent + 1))
+                    .collect();
+                let total: usize = printed.iter().map(String::len).sum();
+                if total + 3 * printed.len() <= 80 || printed.iter().any(|p| p.contains('\n')) {
+                    self.binary("\\cup", self.cup_args(expr), true, indent, true)
+                } else {
+                    printed.join(&format!("\n{}| ", pad(indent + 1)))
+                }
+            }
             ExprKind::Op(op @ ("\\cup" | "\\cap" | "\\"), args) => {
-                self.binary(op, args, tail || parens, indent, true)
+                let (spelling, level, assoc) = binary(op);
+                let (left, right) = match assoc {
+                    Assoc::Left => (level, level + 1),
+                    _ => (level + 1, level + 1),
+                };
+                let bare = *op == "\\cup";
+                let lhs = self.ty_at(&args[0], left, false, indent, bare);
+                let rhs = self.ty_at(&args[1], right, tail || parens, indent, bare);
+                format!("{lhs} {spelling} {rhs}")
             }
             ExprKind::FnSet(domain, range) => format!(
                 "{} -> {}",
@@ -913,6 +949,13 @@ impl Printer {
             _ => return self.expr(expr, bp, tail, indent),
         };
         if parens { format!("({printed})") } else { printed }
+    }
+
+    fn cup_args<'e>(&self, expr: &'e Expr) -> &'e [Expr] {
+        match &expr.kind {
+            ExprKind::Op(_, args) => args,
+            _ => std::slice::from_ref(expr),
+        }
     }
 }
 
