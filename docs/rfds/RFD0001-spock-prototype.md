@@ -98,10 +98,12 @@ interp` uses the reference interpreter instead of the compiled engine.
    rule: a token at or left of a bullet's column ends that bullet's item. The
    `.cfg` parser follows TLC's `ModelConfig.parse`. Together they parse all
    678 `.tla` and `.cfg` files in the corpus.
-2. **Spock syntax.** The `.spock` parser and printer. What the syntax looks
-   like is open (see Unresolved questions). Both syntaxes lower to one IR:
-   `spock import` is TLA+ to IR to `.spock` text, and `spock check` is
-   `.spock` to IR.
+2. **Spock syntax** (`spock_syntax`). The `.spock` parser and printer, which
+   RFD0003 will specify. Both syntaxes parse to one syntax tree.
+   `spock import` prints a TLA+ module's tree as `.spock`, so the output keeps
+   the module's definitions and names. `spock check` lowers a tree to the IR.
+   During development the same lowering runs on trees parsed from TLA+, which
+   checks the engine against TLC before the `.spock` parser exists.
 3. **Modules** (`spock_eval`). `EXTENDS` and `INSTANCE` are resolved from the
    spec's directory. Standard modules (`Naturals`, `Integers`, `Sequences`,
    `FiniteSets`, `TLC`) are built in. Names are resolved into an IR with
@@ -126,8 +128,12 @@ interp` uses the reference interpreter instead of the compiled engine.
 
 - Successors are generated as TLC generates them: `/\` left to right, `\/` and
   `\E` branch, `x' = e` assigns an unassigned `x'` and tests an assigned one,
-  `x' \in S` branches, `UNCHANGED` assigns, and anything else is a guard. A
-  successor that leaves a variable unassigned is an error.
+  `x' \in S` branches, `UNCHANGED` assigns, and anything else is a guard.
+- When an action takes a step, a variable it didn't assign keeps its value
+  (implicit `UNCHANGED`). TLA+ leaves such a variable unconstrained and TLC
+  rejects the step, so the two agree on every spec TLC checks. Only the steps
+  a model takes are framed this way: an action inside a property, as in
+  `[][A]_v` or a refinement, constrains only what it mentions, as in TLA+.
 - "States generated" counts every successor, duplicates included, as TLC's
   `Worker.addElement` does, plus the initial states.
 - The depth is the number of breadth-first levels, the initial states
@@ -150,8 +156,9 @@ the reason.
   (differential tests).
 - A supported model in the corpus reports TLC's distinct-state count and depth
   (conformance tests).
-- Importing keeps the meaning: a corpus model lowered straight from TLA+ and
-  its imported `.spock` files report the same counts and verdict (round-trip
+- Importing keeps the meaning: a corpus module's tree printed as `.spock`
+  parses back to the same tree, so a model lowered straight from TLA+ and one
+  lowered through `.spock` report the same counts and verdict (round-trip
   tests).
 
 ### Rollout and validation
@@ -183,6 +190,17 @@ the reason.
   2026-11-28). SANY resolves names and levels already, but importing a spec
   would then need Java and `tla2tools.jar`. Spock has no external
   dependencies.
+- **The `.spock` syntax is our own** (Leo, 2026-11-28, option (b) of three).
+  Types are sets, so `var rmState: RM -> RMState` is the type invariant.
+  `all` and `any` blocks replace `/\` and `\/` lists and quantifiers. There
+  are no layout rules and no backslash operators, and models are declared in
+  the file instead of a `.cfg`. The other options were Quint's syntax (a),
+  and TLA+ without the layout rule and the backslash operators (c), which
+  keeps TLA+'s other corner cases.
+- **Implicit `UNCHANGED`** (Leo, 2026-11-28), as described under Semantics.
+- **One syntax tree for both syntaxes**, not TLA+ lowered to the IR and the
+  IR printed as `.spock`. The import then keeps the spec's definitions and
+  names, and there is one lowering to keep right.
 - **The name** is spock (Leo, 2026-11-28). It was first called speck.
 - **Speed up TLC itself:** its value representation and evaluator are spread
   across hundreds of classes, and its users depend on its plugin and override
@@ -204,15 +222,6 @@ the reason.
 
 ### Before acceptance
 
-- **What `.spock` looks like.** (a) Quint's syntax. (b) A syntax of our own:
-  types are sets, so `var rmState: RM -> RMState` is the type invariant;
-  `all` and `any` blocks replace `/\` and `\/` lists and quantifiers; there
-  are no layout rules and no backslash operators; models are declared in the
-  file instead of a `.cfg`. (c) TLA+ without the layout rule and the
-  backslash operators. The recommendation is (b).
-- **Implicit `UNCHANGED`.** Variables an action doesn't assign stay the same.
-  TLC rejects a step that leaves a variable unassigned, so imported specs mean
-  the same either way, but new specs would mean something TLA+ doesn't.
 - Should spock's alphabetical order for strings be the documented semantics
   of TLA++, given TLA+ leaves `CHOOSE` unspecified?
 
