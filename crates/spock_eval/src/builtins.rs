@@ -20,6 +20,71 @@ fn floor_div(a: i64, b: i64) -> Option<i64> {
     if a % b != 0 && ((a < 0) != (b < 0)) { q.checked_sub(1) } else { Some(q) }
 }
 
+/// `s \cup t`, `s \cap t` or `s \ t` of two enumerated sets. Both are sorted, so one pass
+/// over them gives the result sorted, and adding or removing one element, as `msgs \cup {m}`
+/// does, is a binary search.
+fn merge_sets(b: Builtin, s: &[Value], t: &[Value]) -> Value {
+    use Builtin::{Cap, Cup, SetMinus};
+    match (b, s, t) {
+        (Cup, s, [x]) | (Cup, [x], s) => match s.binary_search(x) {
+            Ok(_) => return Value::Set(s.into()),
+            Err(at) => {
+                let mut out = Vec::with_capacity(s.len() + 1);
+                out.extend_from_slice(&s[..at]);
+                out.push(x.clone());
+                out.extend_from_slice(&s[at..]);
+                return Value::Set(out.into());
+            }
+        },
+        (SetMinus, s, [x]) => match s.binary_search(x) {
+            Ok(at) => {
+                let mut out = Vec::with_capacity(s.len() - 1);
+                out.extend_from_slice(&s[..at]);
+                out.extend_from_slice(&s[at + 1..]);
+                return Value::Set(out.into());
+            }
+            Err(_) => return Value::Set(s.into()),
+        },
+        _ => {}
+    }
+    let mut out = Vec::with_capacity(match b {
+        Cup => s.len() + t.len(),
+        Cap => s.len().min(t.len()),
+        _ => s.len(),
+    });
+    let (mut i, mut j) = (0, 0);
+    while i < s.len() && j < t.len() {
+        match s[i].cmp(&t[j]) {
+            Ordering::Less => {
+                if matches!(b, Cup | SetMinus) {
+                    out.push(s[i].clone());
+                }
+                i += 1;
+            }
+            Ordering::Greater => {
+                if matches!(b, Cup) {
+                    out.push(t[j].clone());
+                }
+                j += 1;
+            }
+            Ordering::Equal => {
+                if matches!(b, Cup | Cap) {
+                    out.push(s[i].clone());
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    if matches!(b, Cup | SetMinus) {
+        out.extend_from_slice(&s[i..]);
+    }
+    if matches!(b, Cup) {
+        out.extend_from_slice(&t[j..]);
+    }
+    Value::Set(out.into())
+}
+
 impl Interp {
     pub(crate) fn builtin(
         &self,
@@ -119,6 +184,9 @@ impl Interp {
             }
             ProperSupset => {
                 Value::Bool(args[1].is_subset_of(&args[0])? && !values_equal(&args[0], &args[1])?)
+            }
+            Cup | Cap | SetMinus if let (Value::Set(s), Value::Set(t)) = (&args[0], &args[1]) => {
+                merge_sets(b, s, t)
             }
             Cup | Cap | SetMinus => {
                 let (s, t) = (args[0].clone(), args[1].clone());
