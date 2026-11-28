@@ -331,12 +331,15 @@ impl Explorer<'_> {
                 event = Some((at, Problem::Invariant(name, succ)));
                 return Ok(false);
             }
+            // TLC counts a new state as found before it checks the step's implied actions
+            // (`Worker.addElement`), so a state that violates one still counts.
+            let fresh = in_model && !self.store.seen.contains_key(&succ);
+            if fresh {
+                expansion.fresh.push((at, succ.clone()));
+            }
             if let Some(name) = self.holds_on_step(&model.implied_actions, cur, &succ)? {
                 event = Some((at, Problem::ImpliedAction(name, succ)));
                 return Ok(false);
-            }
-            if in_model && !self.store.seen.contains_key(&succ) {
-                expansion.fresh.push((at, succ));
             }
             Ok(true)
         });
@@ -366,9 +369,13 @@ impl Explorer<'_> {
         let mut generated_before = Vec::with_capacity(expansions.len());
         for (pos, expansion) in expansions.into_iter().enumerate() {
             generated_before.push(self.generated);
-            let stop_at = expansion.event.as_ref().map(|e| e.at.1);
+            // The successor an event is about is found only if it violated an implied action.
+            let found_until = expansion.event.as_ref().map(|e| match e.problem {
+                Problem::ImpliedAction(..) => e.at.1 + 1,
+                _ => e.at.1,
+            });
             for (index, succ) in expansion.fresh {
-                if stop_at.is_some_and(|stop| index >= stop) {
+                if found_until.is_some_and(|until| index >= until) {
                     break;
                 }
                 if self.store.insert(succ, frontier[pos]).is_some() {
@@ -410,7 +417,11 @@ impl Explorer<'_> {
         if let Some(Event { at: (pos, index), problem }) = event {
             let parent = frontier[pos];
             let mut trace = self.store.trace(parent);
-            let new_before = new_at.iter().take_while(|&&at| at < (pos, index)).count();
+            let found = |at: (usize, u32)| match problem {
+                Problem::ImpliedAction(..) => at <= (pos, index),
+                _ => at < (pos, index),
+            };
+            let new_before = new_at.iter().take_while(|&&at| found(at)).count();
             let generated = match problem {
                 Problem::Deadlock | Problem::Error(_) => generated_before[pos] + u64::from(index),
                 _ => generated_before[pos] + u64::from(index) + 1,

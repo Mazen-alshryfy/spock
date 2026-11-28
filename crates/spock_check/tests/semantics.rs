@@ -148,3 +148,28 @@ fn a_variable_an_action_doesnt_assign_keeps_its_value() {
     assert_eq!(counts(&implicit), counts(&explicit));
     assert_eq!(counts(&implicit), (4, 4, 4));
 }
+
+const REMEMBERED: &str = r"---- MODULE Remembered ----
+EXTENDS Naturals
+VARIABLE x
+Double == 2 * x
+Change(e) == e' - e
+Init == x = 0
+Next == x' = (x + 1) % 4
+Spec == Init /\ [][Next]_x
+Steps == [][Double' - Double = 2 \/ Double' = 0]_x
+ArgSteps == [][Change(Double) = 2 \/ Double' = 0]_x
+Same == [][Double' = Double]_x
+====";
+
+/// TLC finds a new state before it checks the step's implied actions, so the state of a step
+/// that violates one counts as distinct.
+#[test]
+fn a_step_that_violates_a_property_still_finds_its_state() {
+    let same = run(REMEMBERED, "SPECIFICATION Spec\nPROPERTY Same", 1);
+    let Outcome::PropertyViolated { name, trace } = &same.outcome else {
+        panic!("expected a violation, found {:?}", same.outcome);
+    };
+    assert_eq!((name.as_str(), trace.len()), ("Same", 2));
+    assert_eq!((same.distinct, same.generated), (2, 2));
+}
