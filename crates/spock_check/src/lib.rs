@@ -17,7 +17,7 @@ use std::{
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use spock_eval::{Check, Cx, EvalError, Model, Value, enumerate};
+use spock_eval::{Check, Cx, EvalError, Model, Value, enumerate, value::Perm};
 
 /// A state: the value of each variable, in declaration order.
 pub type State = Arc<[Value]>;
@@ -95,18 +95,20 @@ const NO_PARENT: u32 = u32::MAX;
 struct Store {
     states: Vec<State>,
     parents: Vec<u32>,
+    /// The states found, by what they are found as ([`Explorer::key`]).
     seen: FxHashMap<State, u32>,
 }
 
 impl Store {
-    /// Adds `state` if it is new, and returns its number.
-    fn insert(&mut self, state: State, parent: u32) -> Option<u32> {
+    /// Adds `state`, found as `key`, if nothing was found as `key` before, and returns its
+    /// number.
+    fn insert(&mut self, state: State, key: State, parent: u32) -> Option<u32> {
         use std::collections::hash_map::Entry;
-        match self.seen.entry(state) {
+        match self.seen.entry(key) {
             Entry::Occupied(_) => None,
             Entry::Vacant(entry) => {
                 let id = self.states.len() as u32;
-                self.states.push(entry.key().clone());
+                self.states.push(state);
                 self.parents.push(parent);
                 entry.insert(id);
                 Some(id)
@@ -143,8 +145,9 @@ enum Problem {
 
 #[derive(Default)]
 struct Expansion {
-    /// Successors in the model that weren't seen before this level, with their index.
-    fresh: Vec<(u32, State)>,
+    /// Successors in the model that weren't seen before this level, with their index and
+    /// what they are found as.
+    fresh: Vec<(u32, State, State)>,
     generated: u64,
     event: Option<Event>,
 }
@@ -264,6 +267,25 @@ impl Explorer<'_> {
         (Outcome::Ok, depth)
     }
 
+    /// What a state is found as: itself; with SYMMETRY, the least state a permutation
+    /// relates it to; with VIEW, the view's value in that state. TLC fingerprints the same
+    /// (`TLCStateMut.fingerPrint`), and keeps exploring the state it found.
+    fn key(&self, state: &State) -> Result<State, EvalError> {
+        let model = self.model;
+        let least = if model.symmetry.is_empty() {
+            state.clone()
+        } else {
+            least_permutation(&model.symmetry, state)
+        };
+        match &model.view {
+            None => Ok(least),
+            Some(view) => {
+                let value = model.interp.eval(view.expr, &view.env, Cx::state(&least))?;
+                Ok(Arc::from([value]))
+            }
+        }
+    }
+
     fn progress(&mut self, depth: u32, queued: usize) {
         if self.options.progress && self.last_progress.elapsed() >= Duration::from_secs(1) {
             self.last_progress = Instant::now();
@@ -285,7 +307,12 @@ impl Explorer<'_> {
             generated += 1;
             let state: State = state.into();
             let in_model = self.holds_in(&model.constraints, &state)?.is_none();
-            let id = if in_model { store.insert(state.clone(), NO_PARENT) } else { None };
+            let id = if in_model {
+                let key = self.key(&state)?;
+                store.insert(state.clone(), key, NO_PARENT)
+            } else {
+                None
+            };
             if id.is_some() || !in_model {
                 let trace = || id.map(|id| store.trace(id)).unwrap_or_else(|| vec![state.clone()]);
                 if let Some(name) = self.holds_in(&model.invariants, &state)? {
@@ -333,9 +360,11 @@ impl Explorer<'_> {
             }
             // TLC counts a new state as found before it checks the step's implied actions
             // (`Worker.addElement`), so a state that violates one still counts.
-            let fresh = in_model && !self.store.seen.contains_key(&succ);
-            if fresh {
-                expansion.fresh.push((at, succ.clone()));
+            if in_model {
+                let key = self.key(&succ)?;
+                if !self.store.seen.contains_key(&key) {
+                    expansion.fresh.push((at, succ.clone(), key));
+                }
             }
             if let Some(name) = self.holds_on_step(&model.implied_actions, cur, &succ)? {
                 event = Some((at, Problem::ImpliedAction(name, succ)));
@@ -374,11 +403,11 @@ impl Explorer<'_> {
                 Problem::ImpliedAction(..) => e.at.1 + 1,
                 _ => e.at.1,
             });
-            for (index, succ) in expansion.fresh {
+            for (index, succ, key) in expansion.fresh {
                 if found_until.is_some_and(|until| index >= until) {
                     break;
                 }
-                if self.store.insert(succ, frontier[pos]).is_some() {
+                if self.store.insert(succ, key, frontier[pos]).is_some() {
                     new_at.push((pos, index));
                 }
             }
@@ -447,12 +476,35 @@ impl Explorer<'_> {
     /// Forgets what a one-worker search wouldn't have found before stopping, so the counts
     /// are the ones TLC reports.
     fn truncate(&mut self, distinct: usize, generated: u64) {
-        for state in self.store.states.drain(distinct..) {
-            self.store.seen.remove(&state);
-        }
+        self.store.states.truncate(distinct);
+        self.store.seen.retain(|_, id| (*id as usize) < distinct);
         self.store.parents.truncate(distinct);
         self.generated = generated;
     }
+}
+
+/// The least state, in value order, that `state` or a permutation of it is. A permutation
+/// stops being compared at the first variable where it is greater, as in TLC.
+fn least_permutation(perms: &[Perm], state: &State) -> State {
+    let mut least: Option<Vec<Value>> = None;
+    'perms: for perm in perms {
+        let mut permuted = Vec::with_capacity(state.len());
+        let mut order = std::cmp::Ordering::Equal;
+        for (i, value) in state.iter().enumerate() {
+            let image = value.permute(perm);
+            if order.is_eq() {
+                order = image.cmp(least.as_ref().map_or(&state[i], |least| &least[i]));
+                if order.is_gt() {
+                    continue 'perms;
+                }
+            }
+            permuted.push(image);
+        }
+        if order.is_lt() {
+            least = Some(permuted);
+        }
+    }
+    least.map_or_else(|| state.clone(), State::from)
 }
 
 /// `1234567` as `1,234,567`.

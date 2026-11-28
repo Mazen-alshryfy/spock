@@ -206,3 +206,23 @@ fn what_reads_the_state_being_built_is_never_remembered() {
     let op = run(BUILDING, "INIT Init\nNEXT NextOp\nCHECK_DEADLOCK FALSE", 1);
     assert_eq!(counts(&op), (9, 13, 4));
 }
+
+const SYMMETRIC: &str = r"---- MODULE Symmetric ----
+EXTENDS Naturals, FiniteSets, TLC
+CONSTANT P
+VARIABLE owner
+Init == owner = {}
+Next == \E p \in P : p \notin owner /\ owner' = owner \cup {p}
+Perms == Permutations(P)
+Parity == Cardinality(owner) % 2
+====";
+
+/// With SYMMETRY, states a permutation relates are found once; with VIEW, states with the
+/// same view. TLC still explores, and counts the successors of, the state it found.
+#[test]
+fn symmetry_and_view_find_one_state_for_each_class() {
+    let model = "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE";
+    assert_eq!(counts(&run(SYMMETRIC, model, 1)), (8, 13, 4));
+    assert_eq!(counts(&run(SYMMETRIC, &format!("{model}\nSYMMETRY Perms"), 1)), (4, 7, 4));
+    assert_eq!(counts(&run(SYMMETRIC, &format!("{model}\nVIEW Parity"), 1)), (2, 6, 2));
+}

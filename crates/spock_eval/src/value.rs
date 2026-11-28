@@ -93,6 +93,44 @@ pub enum LazySet {
     Strings,
 }
 
+/// A permutation of model values, as a SYMMETRY set gives: the values it moves, each with
+/// its image, sorted by the value moved. The identity moves none.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Perm(Vec<(Str, Str)>);
+
+impl Perm {
+    /// The permutation that sends each `from` to its `to`. `None` unless every value is a
+    /// model value and no two values have one image.
+    pub fn new(pairs: impl IntoIterator<Item = (Str, Str)>) -> Option<Perm> {
+        let mut moves: Vec<(Str, Str)> = pairs.into_iter().filter(|(a, b)| a != b).collect();
+        moves.sort_unstable();
+        moves.dedup();
+        let mut images: Vec<Str> = moves.iter().map(|(_, b)| *b).collect();
+        images.sort_unstable();
+        images.dedup();
+        let froms: Vec<Str> = moves.iter().map(|(a, _)| *a).collect();
+        let distinct_froms = froms.windows(2).all(|w| w[0] != w[1]);
+        (images.len() == moves.len() && distinct_froms).then_some(Perm(moves))
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The image of the model value `m`.
+    pub fn get(&self, m: Str) -> Str {
+        self.0.iter().find(|(a, _)| std::ptr::eq(*a, m) || *a == m).map_or(m, |(_, b)| b)
+    }
+
+    /// `self` after `other`: `m` goes to `self(other(m))`.
+    pub fn compose(&self, other: &Perm) -> Perm {
+        let mut moved: Vec<Str> = self.0.iter().chain(&other.0).map(|(a, _)| *a).collect();
+        moved.sort_unstable();
+        moved.dedup();
+        Perm::new(moved.into_iter().map(|m| (m, self.get(other.get(m))))).expect("a permutation")
+    }
+}
+
 pub const TRUE: Value = Value::Bool(true);
 pub const FALSE: Value = Value::Bool(false);
 
@@ -687,6 +725,45 @@ impl fmt::Display for Value {
     }
 }
 
+impl Value {
+    /// This value with each model value replaced by its image under `perm`.
+    pub fn permute(&self, perm: &Perm) -> Value {
+        match self {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) => self.clone(),
+            Value::Model(m) => Value::Model(perm.get(m)),
+            Value::Set(elements) => Value::set(elements.iter().map(|x| x.permute(perm)).collect()),
+            Value::Seq(elements) => Value::Seq(elements.iter().map(|x| x.permute(perm)).collect()),
+            Value::Record(fields) => {
+                Value::Record(fields.iter().map(|(f, v)| (*f, v.permute(perm))).collect())
+            }
+            Value::Fcn(pairs) => Value::function(
+                pairs.iter().map(|(k, v)| (k.permute(perm), v.permute(perm))).collect(),
+            ),
+            Value::Lazy(set) => Value::lazy(set.permute(perm)),
+        }
+    }
+}
+
+impl LazySet {
+    fn permute(&self, perm: &Perm) -> LazySet {
+        match self {
+            LazySet::Interval(..) | LazySet::Nat | LazySet::Int | LazySet::Strings => self.clone(),
+            LazySet::Subset(s) => LazySet::Subset(s.permute(perm)),
+            LazySet::Functions(s, t) => LazySet::Functions(s.permute(perm), t.permute(perm)),
+            LazySet::Records(fields) => {
+                LazySet::Records(fields.iter().map(|(f, s)| (*f, s.permute(perm))).collect())
+            }
+            LazySet::Product(sets) => {
+                LazySet::Product(sets.iter().map(|s| s.permute(perm)).collect())
+            }
+            LazySet::Seqs(s) => LazySet::Seqs(s.permute(perm)),
+            LazySet::Union(s, t) => LazySet::Union(s.permute(perm), t.permute(perm)),
+            LazySet::Intersection(s, t) => LazySet::Intersection(s.permute(perm), t.permute(perm)),
+            LazySet::Difference(s, t) => LazySet::Difference(s.permute(perm), t.permute(perm)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,5 +810,24 @@ mod tests {
         let f = Value::seq(vec![int(1), int(2)]);
         assert_eq!(f.except(&int(3), int(9)).unwrap(), f);
         assert_eq!(f.except(&int(2), int(9)).unwrap(), Value::seq(vec![int(1), int(9)]));
+    }
+
+    #[test]
+    fn a_permutation_renames_model_values_and_keeps_values_canonical() {
+        let (a, b, c) = (Value::Model("a"), Value::Model("b"), Value::Model("c"));
+        let swap = Perm::new([("a", "b"), ("b", "a")]).unwrap();
+        let rotate = Perm::new([("a", "b"), ("b", "c"), ("c", "a")]).unwrap();
+        assert!(Perm::new([("a", "b"), ("c", "b")]).is_none(), "not one-to-one");
+        assert!(Perm::new([("a", "a")]).unwrap().is_identity());
+        // A set is sorted again, and a function's domain too.
+        let set = Value::set(vec![a.clone(), c.clone()]);
+        assert_eq!(set.permute(&swap), Value::set(vec![b.clone(), c.clone()]));
+        let f = Value::function(vec![(a.clone(), int(1)), (b.clone(), int(2))]);
+        assert_eq!(f.permute(&swap), Value::function(vec![(b.clone(), int(1)), (a, int(2))]));
+        // Composition: `rotate` after `swap` sends b to a, then a to b.
+        let composed = rotate.compose(&swap);
+        assert_eq!(composed.get("b"), "b");
+        assert_eq!(composed.get("a"), "c");
+        assert_eq!(composed.get("c"), "a");
     }
 }

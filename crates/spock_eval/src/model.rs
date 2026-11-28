@@ -8,13 +8,13 @@ use std::{
 use spock_syntax::{CfgValue, Config, ConstantRhs, ast::Name, parse_config};
 
 use crate::{
-    env::{Env, Slot},
+    env::{Cx, Env, Slot},
     error::LoadError,
     eval::Interp,
     ir::*,
     level,
     lower::{Binding, Loader, ROOT},
-    value::{Value, intern},
+    value::{Perm, Value, intern},
 };
 
 type Result<T> = std::result::Result<T, LoadError>;
@@ -45,6 +45,11 @@ pub struct Model {
     pub check_deadlock: bool,
     /// The parts of properties spock doesn't check yet: liveness.
     pub unchecked: Vec<String>,
+    /// The group the SYMMETRY set generates, without the identity. States one of these
+    /// permutations relates are found once, as TLC finds them (`TLCStateMut.fingerPrint`).
+    pub symmetry: Vec<Perm>,
+    /// The VIEW: states with the same value of it are found once.
+    pub view: Option<Check>,
 }
 
 enum Behavior {
@@ -61,6 +66,8 @@ struct Roots {
     constraints: Vec<(String, Expr)>,
     action_constraints: Vec<(String, Expr)>,
     assumptions: Vec<(String, Expr)>,
+    symmetry: Option<(String, Expr)>,
+    view: Option<(String, Expr)>,
 }
 
 fn cfg_value(value: &CfgValue) -> Value {
@@ -85,12 +92,6 @@ impl Model {
     }
 
     pub fn load(spec: &Path, config: &Config) -> Result<Model> {
-        if config.symmetry.is_some() {
-            return Err(LoadError::unsupported("SYMMETRY"));
-        }
-        if config.view.is_some() {
-            return Err(LoadError::unsupported("VIEW"));
-        }
         if !config.experimental.is_empty() || !config.postconditions.is_empty() {
             return Err(LoadError::unsupported("TLC's experimental sections and POSTCONDITION"));
         }
@@ -148,6 +149,8 @@ impl Model {
         let properties = named(&mut loader, &config.properties)?;
         let constraints = named(&mut loader, &config.constraints)?;
         let action_constraints = named(&mut loader, &config.action_constraints)?;
+        let symmetry = named(&mut loader, config.symmetry.as_slice())?.pop();
+        let view = named(&mut loader, config.view.as_slice())?.pop();
         let mut assumptions = Vec::new();
         let roots: Vec<_> = loader
             .assumptions
@@ -169,6 +172,8 @@ impl Model {
             constraints,
             action_constraints,
             assumptions,
+            symmetry,
+            view,
         }));
         let interp = Interp::new(program);
         let temporal = level::temporal_ops(program);
@@ -215,12 +220,65 @@ impl Model {
             assumptions: checks(&roots.assumptions),
             check_deadlock: config.check_deadlock.unwrap_or(true),
             unchecked: properties.unchecked,
+            symmetry: match &roots.symmetry {
+                Some((name, expr)) => symmetry_group(&interp, name, expr)?,
+                None => Vec::new(),
+            },
+            view: roots.view.as_ref().map(|(name, expr)| Check {
+                name: name.clone(),
+                expr,
+                env: Env::default(),
+            }),
             interp,
         })
     }
 
     pub fn vars(&self) -> &[crate::value::Str] {
         &self.interp.program.vars
+    }
+}
+
+/// The group a SYMMETRY set generates, as TLC computes it (`MVPerms.permutationSubgroup`):
+/// the set's permutations of model values, closed under composition, without the identity.
+fn symmetry_group(interp: &Interp, name: &str, expr: &'static Expr) -> Result<Vec<Perm>> {
+    let err = |what: String| LoadError::new(format!("the symmetry set {name} {what}"));
+    let set = interp
+        .eval(expr, &Env::default(), Cx::CONSTANT)
+        .map_err(|e| err(format!("can't be computed: {e}")))?;
+    let elements = set.elements().map_err(|_| err("isn't a set".into()))?;
+    let mut generators = Vec::new();
+    for f in elements.iter() {
+        let pairs = f.pairs().map_err(|_| err(format!("has {f}, which isn't a function")))?;
+        let mut moves = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            match (k, v) {
+                (Value::Model(a), Value::Model(b)) => moves.push((a, b)),
+                _ => return Err(err(format!("has {f}, which maps more than model values"))),
+            }
+        }
+        let perm =
+            Perm::new(moves).ok_or_else(|| err(format!("has {f}, which isn't one-to-one")))?;
+        if !perm.is_identity() && !generators.contains(&perm) {
+            generators.push(perm);
+        }
+    }
+    let mut group = generators.clone();
+    let mut seen: std::collections::HashSet<Perm> = group.iter().cloned().collect();
+    let mut start = 0;
+    loop {
+        let end = group.len();
+        for g in &generators {
+            for i in start..end {
+                let p = g.compose(&group[i]);
+                if !p.is_identity() && seen.insert(p.clone()) {
+                    group.push(p);
+                }
+            }
+        }
+        if group.len() == end {
+            return Ok(group);
+        }
+        start = end;
     }
 }
 
