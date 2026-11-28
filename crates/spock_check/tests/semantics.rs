@@ -379,3 +379,23 @@ Start == 1
     let report = run_modules(&[file], "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE");
     assert_eq!(counts(&report), (3, 3, 3));
 }
+
+/// `LET I == INSTANCE M` is the instance it would be where the `LET` is: its substitutions,
+/// explicit or implicit, can't use the `LET`'s bound names, which TLA+ doesn't let shadow.
+#[test]
+fn an_instance_can_be_a_let_definition() {
+    let spec = r"---- MODULE LetInst ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == LET I == INSTANCE Step WITH limit <- 2 IN I!Advance
+====";
+    let step = r"---- MODULE Step ----
+EXTENDS Naturals
+CONSTANT limit
+VARIABLE x
+Advance == x < limit /\ x' = x + 1
+====";
+    let report = run_modules(&[spec, step], "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE");
+    assert_eq!(counts(&report), (3, 3, 3));
+}

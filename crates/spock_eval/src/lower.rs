@@ -110,16 +110,29 @@ pub struct Assumption {
 
 #[derive(Default)]
 struct Locals {
-    stack: Vec<(String, LocalId, usize)>,
+    stack: Vec<(String, Local)>,
+}
+
+/// What a name in scope inside a definition stands for.
+#[derive(Clone, Copy)]
+enum Local {
+    /// A parameter, bound variable or `LET` definition, and its arity.
+    Name(LocalId, usize),
+    /// `LET I == INSTANCE M`: the instance, made where the `LET` is.
+    Instance(usize),
 }
 
 impl Locals {
-    fn find(&self, name: &str) -> Option<(LocalId, usize)> {
-        self.stack.iter().rev().find(|(n, _, _)| n == name).map(|(_, id, arity)| (*id, *arity))
+    fn find(&self, name: &str) -> Option<Local> {
+        self.stack.iter().rev().find(|(n, _)| n == name).map(|(_, local)| *local)
     }
 
     fn push(&mut self, name: &str, id: LocalId, arity: usize) {
-        self.stack.push((name.to_string(), id, arity));
+        self.stack.push((name.to_string(), Local::Name(id, arity)));
+    }
+
+    fn push_instance(&mut self, name: &str, instance: usize) {
+        self.stack.push((name.to_string(), Local::Instance(instance)));
     }
 
     fn mark(&self) -> usize {
@@ -610,8 +623,10 @@ impl Loader {
     }
 
     fn resolve(&self, name: &str, table: usize, locals: &Locals) -> Option<Resolved> {
-        if let Some((id, arity)) = locals.find(name) {
-            return Some(Resolved::Local(id, arity));
+        match locals.find(name) {
+            Some(Local::Name(id, arity)) => return Some(Resolved::Local(id, arity)),
+            Some(Local::Instance(id)) => return Some(Resolved::Entity(Entity::Instance(id))),
+            None => {}
         }
         if let Some(entity) = self.tables[table].names.get(name) {
             return Some(Resolved::Entity(entity.clone()));
@@ -689,6 +704,14 @@ impl Loader {
                 let mut ids = Vec::new();
                 for item in items {
                     if let ast::LetItem::Definition(def) = item {
+                        // An instance's substitutions are lowered where the LET is, which
+                        // gives them their meaning unless they use the LET's bound names:
+                        // TLA+ forbids shadowing, so those are unknown there.
+                        if let DefinitionKind::Instance { params, instance } = &def.kind {
+                            let id = self.instantiate(instance, table, params, file)?;
+                            locals.push_instance(&def.name.text, id);
+                            continue;
+                        }
                         let id = self.fresh();
                         let arity = match &def.kind {
                             DefinitionKind::Operator { params, .. } => params.len(),
@@ -701,6 +724,9 @@ impl Loader {
                 let mut ids = ids.into_iter();
                 for item in items {
                     let ast::LetItem::Definition(def) = item else { continue };
+                    if matches!(def.kind, DefinitionKind::Instance { .. }) {
+                        continue;
+                    }
                     let id = ids.next().expect("one id per definition");
                     let inner = locals.mark();
                     let lowered = match &def.kind {
@@ -732,13 +758,7 @@ impl Loader {
                                 function: Some(FnSpec { binders, recursive }),
                             }
                         }
-                        DefinitionKind::Instance { .. } => {
-                            return Err(LoadError::at(
-                                "INSTANCE inside LET is not supported",
-                                file.to_path_buf(),
-                                def.span,
-                            ));
-                        }
+                        DefinitionKind::Instance { .. } => unreachable!("instantiated above"),
                     };
                     locals.reset(inner);
                     defs.push(lowered);
