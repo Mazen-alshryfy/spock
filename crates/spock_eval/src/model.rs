@@ -1,0 +1,319 @@
+//! A spec and its model, loaded: what to check, as IR the interpreter runs.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+use spock_syntax::{CfgValue, Config, ConstantRhs, ast::Name, parse_config};
+
+use crate::{
+    env::{Env, Slot},
+    error::LoadError,
+    eval::Interp,
+    ir::*,
+    level,
+    lower::{Binding, Loader, ROOT},
+    value::Value,
+};
+
+type Result<T> = std::result::Result<T, LoadError>;
+
+/// A formula the model checks, with the environment it is evaluated in.
+pub struct Check {
+    pub name: String,
+    pub expr: &'static Expr,
+    pub env: Env,
+}
+
+/// A loaded model: the spec's IR and what the config asks to check.
+pub struct Model {
+    pub interp: Interp,
+    /// The conjuncts of the initial predicate.
+    pub init: Vec<(&'static Expr, Env)>,
+    /// The next-state relation. `None` when the config names no behavior at all.
+    pub next: Option<(&'static Expr, Env)>,
+    /// Checked on every state found: the config's invariants, and properties `[]P`.
+    pub invariants: Vec<Check>,
+    /// The state predicates of properties, checked on initial states.
+    pub implied_inits: Vec<Check>,
+    /// Properties `[][A]_v`, checked on every step.
+    pub implied_actions: Vec<Check>,
+    pub constraints: Vec<Check>,
+    pub action_constraints: Vec<Check>,
+    pub assumptions: Vec<Check>,
+    pub check_deadlock: bool,
+    /// The parts of properties spock doesn't check yet: liveness.
+    pub unchecked: Vec<String>,
+}
+
+enum Behavior {
+    None,
+    Spec(Expr),
+    InitNext(Expr, Expr),
+}
+
+/// The lowered roots of a model, leaked with its program.
+struct Roots {
+    behavior: Behavior,
+    invariants: Vec<(String, Expr)>,
+    properties: Vec<(String, Expr)>,
+    constraints: Vec<(String, Expr)>,
+    action_constraints: Vec<(String, Expr)>,
+    assumptions: Vec<(String, Expr)>,
+}
+
+fn cfg_value(value: &CfgValue) -> Value {
+    match value {
+        CfgValue::Number(n) => Value::Int(*n),
+        CfgValue::String(s) => Value::str(s),
+        CfgValue::Bool(b) => Value::Bool(*b),
+        CfgValue::ModelValue(name) => Value::Model(name.as_str().into()),
+        CfgValue::Set(items) => Value::set(items.iter().map(cfg_value).collect()),
+    }
+}
+
+impl Model {
+    /// Loads `spec` with the config `cfg`, or the `.cfg` next to it.
+    pub fn load_files(spec: &Path, cfg: Option<&Path>) -> Result<Model> {
+        let cfg: PathBuf = cfg.map(Path::to_path_buf).unwrap_or_else(|| spec.with_extension("cfg"));
+        let source = std::fs::read_to_string(&cfg)
+            .map_err(|err| LoadError::new(format!("{}: {err}", cfg.display())))?;
+        let config = parse_config(&source)
+            .map_err(|err| LoadError::at(err.message, cfg.clone(), err.span))?;
+        Model::load(spec, &config)
+    }
+
+    pub fn load(spec: &Path, config: &Config) -> Result<Model> {
+        if config.symmetry.is_some() {
+            return Err(LoadError::unsupported("SYMMETRY"));
+        }
+        if config.view.is_some() {
+            return Err(LoadError::unsupported("VIEW"));
+        }
+        if !config.experimental.is_empty() || !config.postconditions.is_empty() {
+            return Err(LoadError::unsupported("TLC's experimental sections and POSTCONDITION"));
+        }
+        let mut bindings = HashMap::new();
+        let mut module_bindings = Vec::new();
+        for constant in &config.constants {
+            let name = &constant.name.text;
+            if !constant.instances.is_empty() {
+                return Err(LoadError::unsupported(format!("binding {name} inside an instance")));
+            }
+            let binding = match &constant.rhs {
+                ConstantRhs::Value { args, value } if args.is_empty() => {
+                    Binding::Value(cfg_value(value))
+                }
+                ConstantRhs::Value { .. } => {
+                    return Err(LoadError::unsupported(format!(
+                        "constant operator {name} given point by point"
+                    )));
+                }
+                ConstantRhs::Substitution(with) => Binding::Substitution(with.text.clone()),
+            };
+            match &constant.module {
+                Some(module) => module_bindings.push((module.text.clone(), name.clone(), binding)),
+                None => {
+                    bindings.insert(name.clone(), binding);
+                }
+            }
+        }
+
+        let dir = spec.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut loader = Loader::new(dir, bindings);
+        loader.load_root(spec)?;
+        loader.apply_overrides(&module_bindings)?;
+
+        let behavior = match (&config.specification, &config.init, &config.next) {
+            (Some(spec), _, _) => Behavior::Spec(loader.call_root(&spec.text)?),
+            (None, Some(init), Some(next)) => {
+                Behavior::InitNext(loader.call_root(&init.text)?, loader.call_root(&next.text)?)
+            }
+            (None, Some(_), None) => {
+                return Err(LoadError::new("the config names INIT but no NEXT"));
+            }
+            (None, None, Some(_)) => {
+                return Err(LoadError::new("the config names NEXT but no INIT"));
+            }
+            (None, None, None) => Behavior::None,
+        };
+        let named = |loader: &mut Loader, names: &[Name]| -> Result<Vec<(String, Expr)>> {
+            names
+                .iter()
+                .map(|name| Ok((name.text.clone(), loader.call_root(&name.text)?)))
+                .collect()
+        };
+        let invariants = named(&mut loader, &config.invariants)?;
+        let properties = named(&mut loader, &config.properties)?;
+        let constraints = named(&mut loader, &config.constraints)?;
+        let action_constraints = named(&mut loader, &config.action_constraints)?;
+        let mut assumptions = Vec::new();
+        let roots: Vec<_> = loader
+            .assumptions
+            .iter()
+            .filter(|a| a.table == ROOT)
+            .map(|a| (a.name.clone(), a.body.clone(), a.file.clone()))
+            .collect();
+        for (i, (name, body, file)) in roots.into_iter().enumerate() {
+            let name = name.unwrap_or_else(|| format!("ASSUME #{}", i + 1));
+            assumptions.push((name, loader.lower_in(&body, ROOT, &file)?));
+        }
+        loader.finish()?;
+
+        let program: &'static Program = Box::leak(Box::new(loader.program()));
+        let roots: &'static Roots = Box::leak(Box::new(Roots {
+            behavior,
+            invariants,
+            properties,
+            constraints,
+            action_constraints,
+            assumptions,
+        }));
+        let interp = Interp::new(program, level::constant_ops(program));
+        let temporal = level::temporal_ops(program);
+        let checks = |list: &'static [(String, Expr)]| -> Vec<Check> {
+            list.iter()
+                .map(|(name, expr)| Check { name: name.clone(), expr, env: Env::default() })
+                .collect()
+        };
+
+        let mut split =
+            Split { interp: &interp, temporal: &temporal, init: Vec::new(), next: None };
+        match &roots.behavior {
+            Behavior::None => {}
+            Behavior::Spec(spec) => {
+                split.conjunct(spec, &Env::default())?;
+                if split.next.is_none() {
+                    return Err(LoadError::new(
+                        "the specification has no next-state relation [][Next]_vars",
+                    ));
+                }
+            }
+            Behavior::InitNext(init, next) => {
+                split.init.push((init, Env::default()));
+                split.next = Some((next, Env::default()));
+            }
+        }
+        let (init, next) = (split.init, split.next);
+
+        let mut properties =
+            Properties { interp: Some(&interp), temporal: &temporal, ..Properties::default() };
+        for (name, expr) in &roots.properties {
+            properties.property(name, expr, &Env::default())?;
+        }
+        let mut invariants = checks(&roots.invariants);
+        invariants.extend(properties.invariants);
+        Ok(Model {
+            init,
+            next,
+            invariants,
+            implied_inits: properties.inits,
+            implied_actions: properties.actions,
+            constraints: checks(&roots.constraints),
+            action_constraints: checks(&roots.action_constraints),
+            assumptions: checks(&roots.assumptions),
+            check_deadlock: config.check_deadlock.unwrap_or(true),
+            unchecked: properties.unchecked,
+            interp,
+        })
+    }
+
+    pub fn vars(&self) -> &[crate::value::Str] {
+        &self.interp.program.vars
+    }
+}
+
+/// Follows `e` through definitions and parameters: what it stands for, and where.
+fn unfold(interp: &Interp, e: &'static Expr, env: &Env) -> Result<(&'static Expr, Env)> {
+    match e {
+        Expr::Call(op, args) if matches!(interp.program.ops[*op].kind, OpKind::Operator) => {
+            let callee = interp.callee_env(*op, args, env)?;
+            unfold(interp, &interp.program.ops[*op].body, &callee)
+        }
+        Expr::Local(id) => match env.get(*id) {
+            Some(Slot::Thunk(t)) => unfold(interp, t.expr, &t.env.clone()),
+            _ => Ok((e, env.clone())),
+        },
+        Expr::Let(defs, body) => unfold(interp, body, &interp.bind_let(defs, env)),
+        _ => Ok((e, env.clone())),
+    }
+}
+
+/// A `SPECIFICATION`, split as TLC splits it: state predicates are the initial predicate,
+/// `[][A]_v` is the next-state relation, and fairness only matters for liveness.
+struct Split<'a> {
+    interp: &'a Interp,
+    temporal: &'a [bool],
+    init: Vec<(&'static Expr, Env)>,
+    next: Option<(&'static Expr, Env)>,
+}
+
+impl Split<'_> {
+    fn conjunct(&mut self, e: &'static Expr, env: &Env) -> Result<()> {
+        if !level::is_temporal(e, self.temporal) {
+            self.init.push((e, env.clone()));
+            return Ok(());
+        }
+        let (e, env) = unfold(self.interp, e, env)?;
+        match e {
+            Expr::And(items) => items.iter().try_for_each(|item| self.conjunct(item, &env)),
+            Expr::Temporal(TemporalKind::Always, args) => {
+                match unfold(self.interp, &args[0], &env)? {
+                    (Expr::BoxAction(action, _), env) if self.next.is_none() => {
+                        self.next = Some((action, env));
+                        Ok(())
+                    }
+                    (Expr::BoxAction(..), _) => {
+                        Err(LoadError::unsupported("a specification with two next-state relations"))
+                    }
+                    _ => Err(LoadError::unsupported("a conjunct []P in the specification")),
+                }
+            }
+            // Fairness: spock doesn't check liveness yet, and safety doesn't depend on it.
+            Expr::Temporal(..) | Expr::Forall(..) => Ok(()),
+            _ => Err(LoadError::unsupported(
+                "a temporal formula in the specification spock can't split",
+            )),
+        }
+    }
+}
+
+/// Properties, sorted as TLC sorts them (`SpecProcessor.processConfigProps`).
+#[derive(Default)]
+struct Properties<'a> {
+    interp: Option<&'a Interp>,
+    temporal: &'a [bool],
+    inits: Vec<Check>,
+    invariants: Vec<Check>,
+    actions: Vec<Check>,
+    unchecked: Vec<String>,
+}
+
+impl Properties<'_> {
+    fn property(&mut self, name: &str, e: &'static Expr, env: &Env) -> Result<()> {
+        let check = |expr, env: &Env| Check { name: name.to_string(), expr, env: env.clone() };
+        if !level::is_temporal(e, self.temporal) {
+            self.inits.push(check(e, env));
+            return Ok(());
+        }
+        let interp = self.interp.expect("set by Model::load");
+        let (e, env) = unfold(interp, e, env)?;
+        match e {
+            Expr::And(items) => items.iter().try_for_each(|item| self.property(name, item, &env)),
+            Expr::Temporal(TemporalKind::Always, args)
+                if !level::is_temporal(&args[0], self.temporal) =>
+            {
+                match unfold(interp, &args[0], &env)? {
+                    (Expr::BoxAction(..), _) => self.actions.push(check(&args[0], &env)),
+                    _ => self.invariants.push(check(&args[0], &env)),
+                }
+                Ok(())
+            }
+            _ => {
+                self.unchecked.push(name.to_string());
+                Ok(())
+            }
+        }
+    }
+}
