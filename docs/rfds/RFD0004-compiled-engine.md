@@ -312,14 +312,11 @@ second for each level.
 4. **Slice 4.** Machine code. Target: within 3x of hand-compiled code, and 100x
    TLC with all cores on the large models.
 
-Each slice is measured against the named baseline,
-`results-87ce795.json`, on the ten benchmark models with 1 and 12 workers.
-The raw data is committed:
-
-| Benchmark models | | | | | |
-|---|---|---|---|---|---|
-| MCBakery | MCLamportMutex | MultiPaxos_MC_small | VoteProof | GameOfLife | Paxos/MCPaxos |
-| TLCSailfish1 | cf1s_folklore | SlushMedium | MCBoulanger | | |
+Each slice is measured against the named baseline, the interpreter and TLC at
+`87ce795`, with 1 and 12 workers, and the raw data is committed. The benchmark
+models are MCBakery, MCLamportMutex, MultiPaxos_MC_small, VoteProof,
+GameOfLife, Paxos/MCPaxos, TLCSailfish1, cf1s_folklore, SlushMedium and
+MCBoulanger.
 
 A slice merges when the conformance suite passes with both engines.
 
