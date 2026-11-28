@@ -116,7 +116,13 @@ interp` uses the reference interpreter instead of the compiled engine.
 5. **Engine.** Two engines implement one interface (initial states, successors
    of a state, invariants of a state, a state's canonical bytes):
    - `interp`: the reference interpreter over canonical values. It is the
-     oracle for everything else and runs every spec spock parses.
+     oracle for everything else and runs every spec spock parses. Arguments
+     are passed by name, as TLC passes `LazyValue`s. A value is remembered
+     only while the states it read stay the same: each pair of states gets a
+     fresh number, and nothing that read a state still being built is
+     remembered (`LazyValue.getCachedValue`). Strings and model values are
+     interned and never freed, as TLC's `UniqueString`s are, so copying one
+     costs nothing and workers don't contend on reference counts.
    - `compiled` (second slice): representations derived from the spec's type
      invariant, and code generated for them.
 6. **Explorer** (`spock_check`). A parallel breadth-first search over levels.
@@ -136,6 +142,15 @@ interp` uses the reference interpreter instead of the compiled engine.
   the first element, then the last back to the second. A constant definition
   is a value, not walked, because TLC evaluates constant definitions before
   checking. Initial states are found the same way (`Tool.getInitStates`).
+- `f[e]` in an action walks the body of `f` at `e`, as part of the action,
+  when TLC hasn't built `f` yet. TLC walks into a function that is still a
+  `FcnLambdaValue` without its `fcnRcd` (`Tool.getNextStates`, `OPCODE_fa`).
+  A step keeps every function it defines lazy (`EvalControl.KeepLazy`).
+  Initial states and constant definitions build a function unless it is
+  recursive or a domain isn't an enumerated set or an interval
+  (`OPCODE_nrfs`, `Reducible`). So `LET SA[b \in Ballot] == … IN SA[b]` in
+  VoteProof counts one state for each way `SA[b]` holds, while a function
+  stored in a variable is one test.
 - Once every variable is assigned, the rest of the action is evaluated as one
   guard, so a later `\/` or `\E` no longer branches
   (`Tool.getNextStatesAllAssigned`). This changes no state, but it changes the
@@ -145,8 +160,11 @@ interp` uses the reference interpreter instead of the compiled engine.
   rejects the step, so the two agree on every spec TLC checks. Only the steps
   a model takes are framed this way: an action inside a property, as in
   `[][A]_v` or a refinement, constrains only what it mentions, as in TLA+.
-- "States generated" counts every successor, duplicates included, as TLC's
-  `Worker.addElement` does, plus the initial states.
+- "States generated" counts every successor and every initial state,
+  duplicates included, as TLC's `Worker.addElement` and `DoInitFunctor` do.
+  A step that violates a property's `[][A]_v` still counts its state: TLC
+  adds the state before it checks implied actions, and checks invariants
+  first.
 - A state that fails a state or action constraint isn't explored or counted
   as distinct, but its invariants are still checked. A property's `[][A]_v`
   is checked on every step, to a new state or not.
@@ -157,8 +175,21 @@ interp` uses the reference interpreter instead of the compiled engine.
   where a manifest's depth differs from spock's, the conformance suite checks
   the model with one-worker TLC.
 - Membership in a set that can't be enumerated is still decided, as TLC
-  decides it lazily: `N \in Nat \ {0}`, `x \in {n \in Nat : n > 0}`, and
-  `f \in [S -> {n \in Nat : n > 0}]`.
+  decides it lazily: `N \in Nat \ {0}`, `x \in {n \in Nat : n > 0}`,
+  `f \in [S -> {n \in Nat : n > 0}]`, and `r \in UNION {[D -> Int]}`
+  (`UnionValue.member`).
+- With `SYMMETRY`, a state is looked up by its least permutation under the
+  group of the model-value permutations the set names, closed under
+  composition (`MVPerms.permutationSubgroup`). States are compared variable
+  by variable, as `TLCStateMut.fingerPrint` compares them. With `VIEW`, a
+  state is looked up by the view's value. Spock stores the first state it
+  finds in each class, so traces show real states.
+- A `.cfg` substitution `Op <- Def` replaces `Op` wherever the spec uses it.
+  For a built-in such as `Seq`, that includes every module, instances
+  included, because TLC replaces the definition itself.
+- A named `THEOREM` or `ASSUME` is a definition of its statement, as in SANY.
+  The statement is kept when it is an expression, and a sequent is not.
+- A `.cfg` binding for a name the spec doesn't declare is ignored.
 
 ### Known divergence: `CHOOSE` over strings and model values
 
@@ -169,6 +200,19 @@ witnesses, spock and TLC may pick different ones. Every spec in the corpus that
 depends on this is listed in the conformance suite's expected failures, with
 the reason.
 
+### Known divergence: TLC ignores `EXCEPT` when it walks into a function
+
+When TLC walks into a function it hasn't built, it binds the argument and
+walks the body, without the function's `EXCEPT`s (`Tool.getFcnContext`). So
+TLC takes this step, though its conjunct is `FALSE`:
+
+```tla
+Next == x < 2 /\ [[k \in 0..2 |-> k = k] EXCEPT ![x] = FALSE][x] /\ x' = x + 1
+```
+
+TLC reports 3 distinct states where the spec allows 1. Spock tests the value,
+as TLA+ defines it. This is a TLC bug, and no corpus model depends on it.
+
 ### Invariants
 
 - Every counterexample spock prints is a behavior of the spec: the reference
@@ -177,7 +221,12 @@ the reason.
   (differential tests).
 - A supported model in the corpus reports TLC's verdict, distinct and
   generated counts, and depth (conformance tests:
-  `cargo gc run --release -p spock_check --example conformance`).
+  `cargo gc run --release -p spock_check --example conformance`). TLC runs
+  the way the corpus's CI runs it: the rolling `tla2tools.jar`, then
+  `CommunityModules-deps.jar`, then tlapm's `library/` on the class path
+  (`--tlc`, `--community-modules`, `--tlapm-library`). A model that TLC finds
+  a liveness violation in is unsupported, because spock doesn't check
+  liveness yet.
 - Importing keeps the meaning: a corpus module's tree printed as `.spock`
   parses back to the same tree, so a model lowered straight from TLA+ and one
   lowered through `.spock` report the same counts and verdict (round-trip
