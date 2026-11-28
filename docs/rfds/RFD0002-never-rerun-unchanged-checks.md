@@ -4,17 +4,17 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-26
-- Updated: 2026-11-26
+- Updated: 2026-11-28
 
 ## Summary
 
-Speck keys every result by everything it depends on: the speck build, the spec
-(every module it loads and its `.cfg`), the code linked to it, and the run
+Spock keys every result by everything it depends on: the spock build, the spec
+(every module it loads, models included), the code linked to it, and the run
 parameters that can change the answer. It keeps results and explored state
 spaces in a content-addressed cache built from the mechanisms of `oxc_cache`
 (from the `oxfmt --cache` work): BLAKE3 digests, a checksummed and atomically
 written cache directory, a store bounded by generations, and the build's binary
-digest. If none of the inputs changed, speck prints the earlier answer without
+digest. If none of the inputs changed, spock prints the earlier answer without
 exploring. If only the invariants changed, it checks the stored states instead
 of exploring again.
 
@@ -51,23 +51,23 @@ the inputs are the same as before, so it can't be trusted to skip work.
 ## Guide-level explanation
 
 The cache is on by default. `--no-cache` skips it for one run, and
-`--cache-location` (or `SPECK_CACHE_DIR`) moves it. Its default location is
-the user's cache directory (`~/Library/Caches/speck` on macOS,
-`$XDG_CACHE_HOME/speck` or `~/.cache/speck` elsewhere), so all worktrees of a
+`--cache-location` (or `SPOCK_CACHE_DIR`) moves it. Its default location is
+the user's cache directory (`~/Library/Caches/spock` on macOS,
+`$XDG_CACHE_HOME/spock` or `~/.cache/spock` elsewhere), so all worktrees of a
 repository share it.
 
 ```console
-$ speck check PaxosCommit.tla        # explores, then saves the result and the states
+$ spock check PaxosCommit.spock      # explores, then saves the result and the states
 Checked 1,321,761 distinct states (16,959,159 generated), depth 28, in 9.8 s.
 
-$ speck check PaxosCommit.tla        # nothing changed
+$ spock check PaxosCommit.spock      # nothing changed
 Checked 1,321,761 distinct states (16,959,159 generated), depth 28, in 9.8 s.
-speck: answered from the cache (checked 2026-11-26 10:31:07)
+spock: answered from the cache (checked 2026-11-26 10:31:07)
 
-$ $EDITOR PaxosCommit.tla            # edit only PCTypeOK
-$ speck check PaxosCommit.tla
+$ $EDITOR PaxosCommit.spock          # edit only PCTypeOK
+$ spock check PaxosCommit.spock
 Checked 1,321,761 distinct states (16,959,159 generated), depth 28, in 0.4 s.
-speck: re-checked the invariants on 1,321,761 cached states
+spock: re-checked the invariants on 1,321,761 cached states
 ```
 
 (The times above illustrate the flow. They are not measurements.)
@@ -89,21 +89,21 @@ unchanged.
 
 | Input | Decides the result | Decides the state space |
 |---|---|---|
-| The speck build: version and binary digest (`BuildId`) | yes | yes |
-| What the run read: every module file, the `.cfg`, every path it looked for a module at and didn't find, and the linked code | yes, by content | no |
+| The spock build: version and binary digest (`BuildId`) | yes | yes |
+| What the run read: every module file, every path it looked for a module at and didn't find, and the linked code | yes, by content | no |
 | The state graph: variables, constants' values, `Init`, `Next`, constraints, symmetry and view, and the definitions they use | (covered by what was read) | yes, semantically |
 | Parameters that change the answer: engine, deadlock check | yes | engine only |
 | Workers, output format, cache location | no | no |
 
 A run records what it reads with oxc_cache's `Recorder`: each file as it reads
 it, and each path where it looked for a module and found nothing. That second
-kind matters: a `Naturals.tla` added next to the spec would replace the
+kind matters: a `Naturals.spock` added next to the spec would replace the
 built-in module, so the earlier answer no longer holds. The recording is the
 run's `Inputs`.
 
 The **result key** is the digest of the build, `Inputs::fingerprint` (what
 was read, not when) and the parameters. A run is identified by its **shape**:
-the build, the current directory, the path arguments, `--config`, `--link` and
+the build, the current directory, the path arguments, the model chosen, `--link` and
 the parameters. Each shape keeps its last run's `Inputs` and result key in
 `runs/`. The next run of that shape first calls `Inputs::recheck`, which takes
 a `stat` of each input, reads only the files whose `stat` changed, and returns
@@ -155,7 +155,7 @@ cached answer wouldn't repeat. Such a run says so on stderr.
 - **Inputs** are rechecked by `stat`, so an unchanged file isn't read. As in
   oxc_cache, a `stat` is trusted only outside the 2-second racy window, and
   a file is hashed from the same bytes the run parsed (`Recorder::read`,
-  which speck adds to the vendored crate).
+  which spock adds to the vendored crate).
 
 ### Answering a run
 
@@ -194,7 +194,7 @@ writing at once each merge into the store as it is on disk when they save.
 
 ### Validation
 
-- The vendored `speck_cache` keeps oxc_cache's property tests (digests,
+- The vendored `spock_cache` keeps oxc_cache's property tests (digests,
   corruption, retention, stat races).
 - End-to-end tests: run, edit (comment, invariant, `Next`, constant, linked
   file), run again. Each run's stdout and exit code must equal a `--no-cache`
@@ -206,8 +206,8 @@ writing at once each merge into the store as it is on disk when they save.
 
 - State spaces take disk space: about as many bytes as the states take in
   memory. Retention bounds it, but a user checking a billion-state model needs
-  to know where the bytes go (`speck cache` reports it, later).
-- The semantic digest is speck's own definition of "the same state graph".
+  to know where the bytes go (`spock cache` reports it, later).
+- The semantic digest is spock's own definition of "the same state graph".
   A bug in it would reuse the wrong states. The result key doesn't depend on
   it, and the tests above compare the reuse path with fresh runs.
 
@@ -218,14 +218,14 @@ writing at once each merge into the store as it is on disk when they save.
   run most often.
 - **Per-definition incremental exploration:** reuse part of the graph after
   `Next` changes. Out of scope (see non-goals).
-- **A project-local cache (`.speck/`):** easier to see, but worktrees would
+- **A project-local cache (`.spock/`):** easier to see, but worktrees would
   not share it. `--cache-location` covers CI caching of a known directory.
 
 ## Prior art
 
 - **oxc_cache** (`oxc-project/oxc`, from the `oxfmt --cache` PR and the
   `oxlint --cache` branch that added `Recorder` and `Inputs`): the
-  mechanisms speck vendors as `speck_cache`, and its rules: key results by everything
+  mechanisms spock vendors as `spock_cache`, and its rules: key results by everything
   they depend on, never let the cache change an answer, trust a `stat` only
   outside the racy window.
 - **Git's racy index:** the reason a `stat` taken in the same tick as a write
@@ -241,7 +241,7 @@ writing at once each merge into the store as it is on disk when they save.
 
 - Should the cache be on by default? This RFD says yes, because a hit can't
   change an answer. `oxfmt` makes it opt-in.
-- Is `--link` the right name and grain, or should a `speck.toml` declare each
+- Is `--link` the right name and grain, or should a `spock.toml` declare each
   model's linked code once?
 
 ### During implementation

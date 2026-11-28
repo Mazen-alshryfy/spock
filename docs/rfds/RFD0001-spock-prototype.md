@@ -1,20 +1,22 @@
-# RFD0001 - Speck: a TLA+ model checker 100x faster than TLC
+# RFD0001 - Spock: a model checker 100x faster than TLC
 
-- Feature Name: `speck-prototype`
+- Feature Name: `spock-prototype`
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-26
-- Updated: 2026-11-26
+- Updated: 2026-11-28
 
 ## Summary
 
-Speck is a model checker that reads the same `.tla` and `.cfg` files as TLC
-and answers the same questions (does every reachable state satisfy the
-invariants, is there a deadlock, what is the shortest behavior that breaks a
-property) 100x faster. The prototype covers safety checking of the TLA+ subset
-that the `tlaplus/Examples` corpus uses. It is measured against TLC on that
-corpus: the same distinct-state counts, the same verdicts, and the same
-counterexample lengths, in a hundredth of the time.
+Spock is a model checker with TLA+'s semantics and a syntax of its own.
+`spock import` translates a TLA+ spec and its TLC config into `.spock` files
+that mean the same thing. `spock check` answers the questions TLC answers
+(does every reachable state satisfy the invariants, is there a deadlock, what
+is the shortest behavior that breaks a property) 100x faster. The prototype
+covers safety checking of the TLA+ subset that the `tlaplus/Examples` corpus
+uses. It is measured against TLC on that corpus, imported: the same
+distinct-state counts, the same verdicts, and the same counterexample lengths,
+in a hundredth of the time.
 
 ## Motivation
 
@@ -35,8 +37,12 @@ re-running a check whose inputs didn't change.
 
 ## Goals
 
-- **Same inputs.** Read unmodified `.tla` and `.cfg` files, so any spec that
-  TLC checks can be checked by speck, and benchmarks compare the same files.
+- **Every corpus spec imports.** `spock import` reads unmodified `.tla` and
+  `.cfg` files and writes `.spock` files with the same meaning, so any spec
+  that TLC checks can be checked by spock, and benchmarks compare the same
+  specs.
+- **No external tools.** Spock parses TLA+ itself. Importing and checking
+  need no Java, SANY or TLC.
 - **Same answers.** For every supported model, match TLC's distinct-state
   count, search depth, verdict and counterexample length. The
   `tlaplus/Examples` manifests record TLC's numbers for 128 models; they are
@@ -52,15 +58,17 @@ re-running a check whose inputs didn't change.
   them as unsupported, it does not ignore them silently.
 - Proofs (TLAPS), PlusCal translation (the `.tla` already contains TLC's
   translation), symbolic engines (Apalache's job), distributed checking.
-- A new surface syntax. TLA++ language changes come after the engine proves
-  the speedups on the existing language.
+- Checking `.tla` files directly. A TLA+ spec is imported once, and the
+  `.spock` files are what spock checks.
 - Reproducing TLC's error message texts.
 
 ## Guide-level explanation
 
 ```console
-$ speck check specifications/transaction_commit/PaxosCommit.tla
-Model PaxosCommit.cfg: 3 constants, 3 variables, 1 invariant
+$ spock import specifications/transaction_commit/PaxosCommit.tla
+Wrote PaxosCommit.spock, from PaxosCommit.tla and PaxosCommit.cfg.
+$ spock check PaxosCommit.spock
+Model PaxosCommit: 3 constants, 3 variables, 1 invariant
 Checked 1,321,761 distinct states (16,959,159 generated), depth 28, in <elapsed>.
 No invariant violated, no deadlock.
 ```
@@ -68,8 +76,11 @@ No invariant violated, no deadlock.
 (The counts are TLC's, from the corpus manifest. The time is the thing to
 measure.)
 
-`speck check Spec.tla` reads `Spec.cfg` unless `--config` says otherwise. It
-exits with TLC's codes: 0 for success, 10 for a failed assumption, 11 for a
+`spock import Spec.tla` reads `Spec.cfg` unless `--config` says otherwise.
+It translates every module the spec extends or instantiates, except the
+standard modules, which spock builds in.
+
+`spock check` exits with TLC's codes: 0 for success, 10 for a failed assumption, 11 for a
 deadlock, 12 for a safety violation, and 150 or more for errors in the spec or
 config. A violation prints the shortest behavior that reaches it, state by
 state, with the action that took each step.
@@ -81,26 +92,32 @@ interp` uses the reference interpreter instead of the compiled engine.
 
 ### Pipeline
 
-1. **Syntax** (`speck_syntax`). A lexer that keeps each token's line and
-   column, and a Pratt parser with TLA+'s precedence ranges. Aligned `/\` and
-   `\/` lists are parsed with the offside rule: a token at or left of a
-   bullet's column ends that bullet's item. The `.cfg` parser lives here too.
-2. **Modules** (`speck_eval`). `EXTENDS` and `INSTANCE` are resolved from the
+1. **TLA+ syntax** (`spock_syntax`), for `spock import` only. A lexer that
+   keeps each token's line and column, and a Pratt parser with TLA+'s
+   precedence ranges. Aligned `/\` and `\/` lists are parsed with the offside
+   rule: a token at or left of a bullet's column ends that bullet's item. The
+   `.cfg` parser follows TLC's `ModelConfig.parse`. Together they parse all
+   678 `.tla` and `.cfg` files in the corpus.
+2. **Spock syntax.** The `.spock` parser and printer. What the syntax looks
+   like is open (see Unresolved questions). Both syntaxes lower to one IR:
+   `spock import` is TLA+ to IR to `.spock` text, and `spock check` is
+   `.spock` to IR.
+3. **Modules** (`spock_eval`). `EXTENDS` and `INSTANCE` are resolved from the
    spec's directory. Standard modules (`Naturals`, `Integers`, `Sequences`,
    `FiniteSets`, `TLC`) are built in. Names are resolved into an IR with
    variables, constants, bound variables and operators already told apart.
-3. **Model** (`speck_eval`). The `.cfg` binds constants (values, model values,
+4. **Model** (`spock_eval`). The `.cfg` binds constants (values, model values,
    `<-` substitutions) and names `Init`, `Next` (or `SPECIFICATION`),
    invariants, constraints and the deadlock check.
-4. **Engine.** Two engines implement one interface (initial states, successors
+5. **Engine.** Two engines implement one interface (initial states, successors
    of a state, invariants of a state, a state's canonical bytes):
    - `interp`: the reference interpreter over canonical values. It is the
-     oracle for everything else and runs every spec speck parses.
+     oracle for everything else and runs every spec spock parses.
    - `compiled` (second slice): representations derived from the spec's type
      invariant, and code generated for them.
-5. **Explorer** (`speck_check`). A parallel breadth-first search over levels.
+6. **Explorer** (`spock_check`). A parallel breadth-first search over levels.
    States are stored, not just fingerprinted: deduplication compares the
-   states themselves, so speck has no fingerprint collisions. Parent links give
+   states themselves, so spock has no fingerprint collisions. Parent links give
    the shortest counterexample. Invariants are checked on new states, a state
    with no successors is a deadlock (when checked), and state constraints prune
    successors the way TLC does (`tlc2/tool/Worker.java`, `addElement`).
@@ -120,19 +137,22 @@ interp` uses the reference interpreter instead of the compiled engine.
 
 TLC orders strings and model values by when it first interned their spelling
 (`UniqueString.compareTo` returns `this.tok - uniqueString.tok`), not
-alphabetically. Speck orders them alphabetically. Where a `CHOOSE` has several
-witnesses, speck and TLC may pick different ones. Every spec in the corpus that
+alphabetically. Spock orders them alphabetically. Where a `CHOOSE` has several
+witnesses, spock and TLC may pick different ones. Every spec in the corpus that
 depends on this is listed in the conformance suite's expected failures, with
 the reason.
 
 ### Invariants
 
-- Every counterexample speck prints is a behavior of the spec: the reference
+- Every counterexample spock prints is a behavior of the spec: the reference
   interpreter replays it in the tests.
 - For a model both engines support, both report the same counts and verdict
   (differential tests).
 - A supported model in the corpus reports TLC's distinct-state count and depth
   (conformance tests).
+- Importing keeps the meaning: a corpus model lowered straight from TLA+ and
+  its imported `.spock` files report the same counts and verdict (round-trip
+  tests).
 
 ### Rollout and validation
 
@@ -153,9 +173,17 @@ the reason.
 
 ## Rationale and alternatives
 
-- **New syntax first (Quint-like):** rejected for the prototype. It would lose
-  the corpus and the apples-to-apples benchmark, which are the two things that
-  make the speed claim checkable.
+- **Our own syntax, with TLA+ imported** (decided by Leo, 2026-11-28). This
+  RFD first kept TLA+ as spock's input so the corpus and the apples-to-apples
+  benchmark stayed usable. Translating keeps both, as an import preserves
+  meaning and the conformance suite checks that it does. TLA+'s layout-
+  sensitive `/\` lists, backslash operators and corner cases (`Init!1`,
+  labels, `B1 (+) B2 ==`) then stay out of the language people write.
+- **Our own TLA+ parser, not SANY's XML export** (decided by Leo,
+  2026-11-28). SANY resolves names and levels already, but importing a spec
+  would then need Java and `tla2tools.jar`. Spock has no external
+  dependencies.
+- **The name** is spock (Leo, 2026-11-28). It was first called speck.
 - **Speed up TLC itself:** its value representation and evaluator are spread
   across hundreds of classes, and its users depend on its plugin and override
   interfaces. A new engine can choose representations freely.
@@ -176,7 +204,16 @@ the reason.
 
 ### Before acceptance
 
-- Should speck's alphabetical order for strings be the documented semantics
+- **What `.spock` looks like.** (a) Quint's syntax. (b) A syntax of our own:
+  types are sets, so `var rmState: RM -> RMState` is the type invariant;
+  `all` and `any` blocks replace `/\` and `\/` lists and quantifiers; there
+  are no layout rules and no backslash operators; models are declared in the
+  file instead of a `.cfg`. (c) TLA+ without the layout rule and the
+  backslash operators. The recommendation is (b).
+- **Implicit `UNCHANGED`.** Variables an action doesn't assign stay the same.
+  TLC rejects a step that leaves a variable unassigned, so imported specs mean
+  the same either way, but new specs would mean something TLA+ doesn't.
+- Should spock's alphabetical order for strings be the documented semantics
   of TLA++, given TLA+ leaves `CHOOSE` unspecified?
 
 ### During implementation
