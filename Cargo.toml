@@ -29,3 +29,8 @@ tracing = "0.1.44"
 debug = "line-tables-only"
 codegen-units = 1
 lto = "thin"
+
+# The cache's property tests commit to its store thousands of times. Unoptimized they take 25 s,
+# at opt-level 1 under 2 s.
+[profile.dev.package.spock_cache]
+opt-level = 1
