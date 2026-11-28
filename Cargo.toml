@@ -30,7 +30,11 @@ debug = "line-tables-only"
 codegen-units = 1
 lto = "thin"
 
-# The cache's property tests commit to its store thousands of times. Unoptimized they take 25 s,
-# at opt-level 1 under 2 s.
+# The cache's property tests hash thousands of keys with BLAKE3. Its whole test binary takes 26-33 s
+# unoptimized, 17-25 s with only the cache crate optimized, 5-12 s with only the dependencies
+# optimized, and 3-5 s with both (three warm runs each, on an M4 Pro).
 [profile.dev.package.spock_cache]
 opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
