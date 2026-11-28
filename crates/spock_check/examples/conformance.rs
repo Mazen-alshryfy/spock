@@ -12,8 +12,10 @@
 //! The manifests were recorded with several workers, and TLC's depth is then an estimate
 //! (`TLCTrace.getLevel`). With `--tlc tla2tools.jar`, a model whose counts differ from its
 //! manifest is checked again by TLC with one worker, whose counts are exact, and spock is
-//! compared with those. `--java` names the java to run it with, and `--tla-library` a
-//! directory of modules TLC doesn't ship, such as tlapm's `library/` with `TLAPS.tla`.
+//! compared with those. `--java` names the java to run it with. TLC finds the modules it
+//! doesn't ship on its class path, as in the corpus's CI (`.github/scripts/tla_utils.py`):
+//! `--community-modules` names CommunityModules-deps.jar, and `--tlapm-library` tlapm's
+//! `library/`, which has `TLAPS.tla`. The corpus's CI runs TLC's rolling release.
 
 use std::{
     panic::AssertUnwindSafe,
@@ -55,7 +57,7 @@ fn main() -> ExitCode {
     let mut verbose = false;
     let mut tlc: Option<Tlc> = None;
     let mut java = PathBuf::from("java");
-    let mut library = None;
+    let mut class_path = Vec::new();
     let mut options = Options::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -75,11 +77,13 @@ fn main() -> ExitCode {
                 tlc = args.next().map(|jar| Tlc {
                     jar: PathBuf::from(jar),
                     java: PathBuf::new(),
-                    library: None,
+                    class_path: Vec::new(),
                 })
             }
             "--java" => java = args.next().map(PathBuf::from).expect("a path"),
-            "--tla-library" => library = args.next().map(PathBuf::from),
+            "--community-modules" | "--tlapm-library" => {
+                class_path.push(args.next().map(PathBuf::from).expect("a path"))
+            }
             _ => root = Some(PathBuf::from(arg)),
         }
     }
@@ -92,7 +96,7 @@ fn main() -> ExitCode {
 
     if let Some(tlc) = &mut tlc {
         tlc.java = java;
-        tlc.library = library;
+        tlc.class_path = class_path;
     }
     let mut cases = read_cases(&root);
     cases.retain(|c| c.distinct.unwrap_or(0) <= max_distinct);
@@ -187,21 +191,24 @@ fn main() -> ExitCode {
 struct Tlc {
     jar: PathBuf,
     java: PathBuf,
-    library: Option<PathBuf>,
+    /// Where TLC finds the modules it doesn't ship, after its own jar, so its standard
+    /// modules win over tlapm's copies.
+    class_path: Vec<PathBuf>,
 }
 
 impl Tlc {
     /// Whether spock's counts are the ones TLC reports with one worker.
     fn recheck(&self, case: &Case, report: &Report, why: String) -> Result<(), String> {
-        let meta = std::env::temp_dir().join(format!("spock-tlc-{}", std::process::id()));
-        let mut command = std::process::Command::new(&self.java);
-        if let Some(library) = &self.library {
-            command.arg(format!("-DTLA-Library={}", library.display()));
-        }
-        let output = command
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // TLC refuses a metadir an earlier run left behind.
+        let meta = std::env::temp_dir().join(format!("spock-tlc-{}-{run}", std::process::id()));
+        let class_path = std::env::join_paths(std::iter::once(&self.jar).chain(&self.class_path))
+            .map_err(|err| format!("{why}; TLC's class path: {err}"))?;
+        let output = std::process::Command::new(&self.java)
             .arg("-XX:+UseParallelGC")
             .arg("-cp")
-            .arg(&self.jar)
+            .arg(class_path)
             .arg("tlc2.TLC")
             .args(["-workers", "1", "-lncheck", "final", "-cleanup", "-metadir"])
             .arg(&meta)
@@ -209,7 +216,9 @@ impl Tlc {
             .arg(&case.config)
             .arg(&case.module)
             .output()
-            .map_err(|err| format!("{why}; running TLC failed: {err}"))?;
+            .map_err(|err| format!("{why}; running TLC failed: {err}"));
+        let _ = std::fs::remove_dir_all(&meta);
+        let output = output?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let number = |line: &str, before: &str| -> Option<u64> {
             let end = line.find(before)?;
@@ -226,6 +235,14 @@ impl Tlc {
             {
                 tlc.2 = depth.trim_end_matches('.').parse().ok();
             }
+        }
+        if tlc == (None, None, None) {
+            let tail: Vec<&str> = stdout.lines().rev().take(6).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            return Err(format!(
+                "{why}; TLC with one worker reported no counts:\n  {}",
+                tail.join("\n  ")
+            ));
         }
         let spock = (Some(report.distinct), Some(report.generated), Some(u64::from(report.depth)));
         if tlc == spock { Ok(()) } else { Err(format!("{why}; TLC with one worker: {tlc:?}")) }
