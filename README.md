@@ -13,5 +13,6 @@ $ spock import specifications/transaction_commit/TwoPhase.tla
 $ spock check TwoPhase.spock
 ```
 
-Status: prototype. See [RFD0001](docs/rfds/RFD0001-spock-prototype.md) for the design and
+Status: prototype. See [RFD0001](docs/rfds/RFD0001-spock-prototype.md) for the design,
+[RFD0004](docs/rfds/RFD0004-compiled-engine.md) for the compiled engine, and
 [RFD0002](docs/rfds/RFD0002-never-rerun-unchanged-checks.md) for the cache.

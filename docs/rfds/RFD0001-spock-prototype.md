@@ -126,8 +126,8 @@ interp` uses the reference interpreter instead of the compiled engine.
      remembered (`LazyValue.getCachedValue`). Strings and model values are
      interned and never freed, as TLC's `UniqueString`s are, so copying one
      costs nothing and workers don't contend on reference counts.
-   - `compiled` (second slice): representations derived from the spec's type
-     invariant, and code generated for them.
+   - `compiled`: values as machine words, states laid out from the spec's
+     types, and actions compiled to code. RFD0004 specifies it.
 6. **Explorer** (`spock_check`). A parallel breadth-first search over levels.
    States are stored, not just fingerprinted: deduplication compares the
    states themselves, so spock has no fingerprint collisions. Parent links give
@@ -247,9 +247,9 @@ as TLA+ defines it. This is a TLC bug, and no corpus model depends on it.
 
 1. Slice 1: syntax, the interpreter engine, the parallel explorer, and the
    conformance suite on the corpus models it supports.
-2. Slice 2: the cache (RFD0002).
-3. Slice 3: the compiled engine, differential tests against `interp`, and the
-   benchmark against TLC.
+2. Slice 2: the compiled engine (RFD0004), differential tests against
+   `interp`, and the benchmark against TLC.
+3. Slice 3: the cache (RFD0002).
 
 ## Drawbacks
 
@@ -280,6 +280,9 @@ as TLA+ defines it. This is a TLC bug, and no corpus model depends on it.
   and TLA+ without the layout rule and the backslash operators (c), which
   keeps TLA+'s other corner cases.
 - **Implicit `UNCHANGED`** (Leo, 2026-11-28), as described under Semantics.
+- **The compiled engine before the cache** (Leo, 2026-11-28: "we want spock
+  to be stupid fast -- like i'm talking multicore integer-core engine JIT
+  fast"). RFD0004 is that engine.
 - **One syntax tree for both syntaxes**, not TLA+ lowered to the IR and the
   IR printed as `.spock`. The import then keeps the spec's definitions and
   names, and there is one lowering to keep right.
