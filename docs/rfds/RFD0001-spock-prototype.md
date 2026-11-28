@@ -81,8 +81,10 @@ It translates every module the spec extends or instantiates, except the
 standard modules, which spock builds in.
 
 `spock check` exits with TLC's codes: 0 for success, 10 for a failed assumption, 11 for a
-deadlock, 12 for a safety violation, and 150 or more for errors in the spec or
-config. A violation prints the shortest behavior that reaches it, state by
+deadlock, 12 for a violated invariant, 13 for a violated property, and 150 or
+more for errors in the spec or config. TLC gives a violated property the code
+it gives liveness violations, even when the property is `[][A]_v` or a state
+predicate (`EC.errorConstantToExitStatus`), and spock does the same. A violation prints the shortest behavior that reaches it, state by
 state, with the action that took each step.
 
 `--workers N` sets the number of threads (all cores by default). `--engine
@@ -126,9 +128,18 @@ interp` uses the reference interpreter instead of the compiled engine.
 
 ### Semantics that must match TLC
 
-- Successors are generated as TLC generates them: `/\` left to right, `\/` and
-  `\E` branch, `x' = e` assigns an unassigned `x'` and tests an assigned one,
-  `x' \in S` branches, `UNCHANGED` assigns, and anything else is a guard.
+- Successors are generated as TLC generates them (`Tool.getNextStates`): `/\`
+  left to right, `\/` and `\E` branch, `x' = e` assigns an unassigned `x'` and
+  tests an assigned one, `x' \in S` and `x' \subseteq S` branch, `UNCHANGED`
+  assigns, an operator's body is walked in place, and anything else is a guard.
+  `\A x \in S : A` is the conjunction of `A` over `S`, walked in TLC's order:
+  the first element, then the last back to the second. A constant definition
+  is a value, not walked, because TLC evaluates constant definitions before
+  checking. Initial states are found the same way (`Tool.getInitStates`).
+- Once every variable is assigned, the rest of the action is evaluated as one
+  guard, so a later `\/` or `\E` no longer branches
+  (`Tool.getNextStatesAllAssigned`). This changes no state, but it changes the
+  generated count, so spock does it too.
 - When an action takes a step, a variable it didn't assign keeps its value
   (implicit `UNCHANGED`). TLA+ leaves such a variable unconstrained and TLC
   rejects the step, so the two agree on every spec TLC checks. Only the steps
@@ -136,8 +147,18 @@ interp` uses the reference interpreter instead of the compiled engine.
   `[][A]_v` or a refinement, constrains only what it mentions, as in TLA+.
 - "States generated" counts every successor, duplicates included, as TLC's
   `Worker.addElement` does, plus the initial states.
+- A state that fails a state or action constraint isn't explored or counted
+  as distinct, but its invariants are still checked. A property's `[][A]_v`
+  is checked on every step, to a new state or not.
 - The depth is the number of breadth-first levels, the initial states
-  included.
+  included. This is the depth TLC reports with one worker. With several
+  workers, TLC's depth is an estimate taken from whichever trace record came
+  last (`TLCTrace.getLevel`), and the corpus manifests were recorded that way:
+  where a manifest's depth differs from spock's, the conformance suite checks
+  the model with one-worker TLC.
+- Membership in a set that can't be enumerated is still decided, as TLC
+  decides it lazily: `N \in Nat \ {0}`, `x \in {n \in Nat : n > 0}`, and
+  `f \in [S -> {n \in Nat : n > 0}]`.
 
 ### Known divergence: `CHOOSE` over strings and model values
 
@@ -154,8 +175,9 @@ the reason.
   interpreter replays it in the tests.
 - For a model both engines support, both report the same counts and verdict
   (differential tests).
-- A supported model in the corpus reports TLC's distinct-state count and depth
-  (conformance tests).
+- A supported model in the corpus reports TLC's verdict, distinct and
+  generated counts, and depth (conformance tests:
+  `cargo gc run --release -p spock_check --example conformance`).
 - Importing keeps the meaning: a corpus module's tree printed as `.spock`
   parses back to the same tree, so a model lowered straight from TLA+ and one
   lowered through `.spock` report the same counts and verdict (round-trip
