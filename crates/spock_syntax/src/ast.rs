@@ -31,9 +31,11 @@ pub enum Unit {
         name: Option<Name>,
         body: Expr,
     },
-    /// A theorem's statement. Its proof is skipped.
+    /// A theorem. Its proof is skipped. A named theorem's statement is kept when it is an
+    /// expression: `THEOREM T == e` lets `T` stand for `e`, as in `ASSUME T`.
     Theorem {
         name: Option<Name>,
+        body: Option<Expr>,
         span: Span,
     },
     /// A module nested in this one. Spock doesn't use nested modules yet.

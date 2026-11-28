@@ -291,22 +291,34 @@ impl Loader {
                         file: loaded.file.clone(),
                     });
                     if let Some(name) = name {
-                        let def = ast::Definition {
-                            local: false,
-                            name: name.clone(),
-                            kind: DefinitionKind::Operator {
-                                params: Vec::new(),
-                                body: body.clone(),
-                            },
-                            span: body.span,
-                        };
-                        self.declare_definition(&def, table, &loaded.file)?;
+                        self.declare_statement(name, body, table, &loaded.file)?;
                     }
+                }
+                // A named theorem's statement is a definition, as a named assumption's is.
+                Unit::Theorem { name: Some(name), body: Some(body), .. } => {
+                    self.declare_statement(name, body, table, &loaded.file)?;
                 }
                 Unit::Recursive(_) | Unit::Theorem { .. } | Unit::Module(_) => {}
             }
         }
         Ok(())
+    }
+
+    /// `name` for the statement of a named assumption or theorem.
+    fn declare_statement(
+        &mut self,
+        name: &ast::Name,
+        body: &ast::Expr,
+        table: usize,
+        file: &Path,
+    ) -> Result<()> {
+        let def = ast::Definition {
+            local: false,
+            name: name.clone(),
+            kind: DefinitionKind::Operator { params: Vec::new(), body: body.clone() },
+            span: body.span,
+        };
+        self.declare_definition(&def, table, file)
     }
 
     fn extend(&mut self, name: &str, table: usize, instance: Option<usize>) -> Result<()> {

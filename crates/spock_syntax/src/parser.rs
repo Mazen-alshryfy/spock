@@ -316,10 +316,11 @@ impl<'t> Parser<'t> {
             Tok::Keyword("THEOREM" | "LEMMA" | "PROPOSITION" | "COROLLARY") => {
                 let start = self.bump().span;
                 let name = self.optional_unit_name();
+                let body = if name.is_some() { self.theorem_statement() } else { None };
                 // `THEOREM T == ASSUME ... PROVE ...` often starts `ASSUME` on a line of its own.
                 self.eat_keyword("ASSUME");
                 self.skip_to_next_unit();
-                units.push(Unit::Theorem { name, span: self.span_from(start) });
+                units.push(Unit::Theorem { name, body, span: self.span_from(start) });
             }
             Tok::Keyword("USE" | "HIDE") => {
                 self.bump();
@@ -351,6 +352,48 @@ impl<'t> Parser<'t> {
     }
 
     /// Skips a proof or directive: up to the next token at column 0 that starts a unit.
+    /// A theorem's statement, if it is an expression this parser can tell from the proof
+    /// after it. The statement ends where the proof starts (`BY`, `OBVIOUS`, `OMITTED`,
+    /// `PROOF`, or a step such as `<1>1` that starts a line), or where the next unit does. A
+    /// sequent (`ASSUME ... PROVE ...`) isn't an expression.
+    fn theorem_statement(&mut self) -> Option<Expr> {
+        if self.at_keyword("ASSUME") {
+            return None;
+        }
+        let start = self.pos;
+        let mut depth = 0i32;
+        while self.pos < self.tokens.len() - 1 {
+            let token = self.raw();
+            let starts_line = self.pos > start && self.tokens[self.pos - 1].line != token.line;
+            let ends = match &token.tok {
+                Tok::Eof | Tok::End => true,
+                Tok::Dashes => token.column == 0,
+                Tok::Keyword(k) if token.column == 0 && UNIT_KEYWORDS.contains(k) => true,
+                Tok::Keyword("BY" | "OBVIOUS" | "OMITTED" | "PROOF") => depth == 0,
+                Tok::Op("<") => depth == 0 && starts_line,
+                Tok::Op("(" | "[" | "{" | "<<") => {
+                    depth += 1;
+                    false
+                }
+                Tok::Op(")" | "]" | "}" | ">>") => {
+                    depth -= 1;
+                    false
+                }
+                _ => token.column == 0 && self.pos > start && self.at_definition_header(),
+            };
+            if ends {
+                break;
+            }
+            self.bump();
+        }
+        let end = self.pos;
+        let mut statement = self.tokens[start..end].to_vec();
+        statement.push(self.tokens[self.tokens.len() - 1].clone());
+        let mut parser = Parser { tokens: &statement, pos: 0, floors: Vec::new() };
+        let body = parser.expr().ok()?;
+        matches!(parser.peek(), Tok::Eof).then_some(body)
+    }
+
     fn skip_to_next_unit(&mut self) {
         loop {
             let token = self.raw();
@@ -1292,6 +1335,34 @@ mod tests {
         assert!(
             matches!(module.units.last(), Some(Unit::Theorem { name: Some(n), .. }) if n.text == "L")
         );
+    }
+
+    #[test]
+    fn a_named_theorem_keeps_a_statement_that_is_an_expression() {
+        let source = "---- MODULE M ----\n\
+            THEOREM T1 == \\A x \\in Nat: Even(x+x)\n\
+            <1>a TAKE x \\in Nat\n\
+            <1>1 \\A z \\in Nat : Even(z) \\/ Odd(z) BY DEF Even, Odd\n\
+            <1> QED BY <1>1\n\
+            THEOREM Seq == ASSUME NEW x PROVE x = x\n\
+            LEMMA L == TRUE OBVIOUS\n\
+            THEOREM Long == /\\ 1 < 2\n\
+            \x20             /\\ 2 > 1\n\
+            BY SMT\n\
+            THEOREM 1 = 1\n\
+            ====";
+        let module = parse_module(source).unwrap();
+        let kept: Vec<(&str, bool)> = module
+            .units
+            .iter()
+            .filter_map(|unit| match unit {
+                Unit::Theorem { name, body, .. } => {
+                    Some((name.as_ref().map_or("-", |n| n.text.as_str()), body.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept, [("T1", true), ("Seq", false), ("L", true), ("Long", true), ("-", false)]);
     }
 
     #[test]
