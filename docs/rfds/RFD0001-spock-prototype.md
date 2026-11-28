@@ -203,6 +203,14 @@ witnesses, spock and TLC may pick different ones. Every spec in the corpus that
 depends on this is listed in the conformance suite's expected failures, with
 the reason.
 
+### Known divergence: integers
+
+TLC's integers are 32-bit: `IntValue.val` is an `int` (`IntValue.java:48`),
+and `Naturals.Plus` and the other operators raise `TLC_MODULE_OVERFLOW` when a
+result doesn't fit (`Naturals.java:54–61`). Spock's are 64-bit, with the same
+error past 64 bits. So spock checks a spec whose values pass 2^31, where TLC
+reports an overflow. No corpus model does this. Spock should follow TLC.
+
 ### Known divergence: TLC ignores `EXCEPT` when it walks into a function
 
 When TLC walks into a function it hasn't built, it binds the argument and
