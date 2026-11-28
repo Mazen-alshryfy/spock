@@ -1,0 +1,15 @@
+[package]
+name = "spock"
+description = "The spock command: checks specs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "spock"
+path = "src/main.rs"
+
+[dependencies]
+spock_check = { workspace = true }
+spock_eval = { workspace = true }
