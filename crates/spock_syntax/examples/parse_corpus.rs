@@ -1,6 +1,6 @@
 //! Parses every `.tla` and `.cfg` file under a directory and reports the ones that fail.
 //!
-//! `cargo run -p spock_syntax --example parse_corpus -- <dir>`
+//! `cargo gc run -p spock_syntax --example parse_corpus -- <dir>`
 
 use std::{fs, path::Path};
 
