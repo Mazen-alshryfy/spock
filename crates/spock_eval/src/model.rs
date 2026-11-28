@@ -170,7 +170,7 @@ impl Model {
             action_constraints,
             assumptions,
         }));
-        let interp = Interp::new(program, level::constant_ops(program));
+        let interp = Interp::new(program);
         let temporal = level::temporal_ops(program);
         let checks = |list: &'static [(String, Expr)]| -> Vec<Check> {
             list.iter()

@@ -14,7 +14,7 @@
 use std::rc::Rc;
 
 use crate::{
-    env::{Cx, Env, Slot, StateRef},
+    env::{Cx, Env, Slot, StateRef, StatesKey},
     error::{EvalError, Result},
     eval::{Bound, Interp},
     ir::*,
@@ -55,6 +55,7 @@ pub fn initial_states(interp: &Interp, init: &[(&'static Expr, Env)], out: Sink)
         interp,
         mode: Mode::Init,
         cur: &[],
+        cur_key: None,
         building: vec![None; vars],
         assigned: 0,
         out,
@@ -76,8 +77,15 @@ pub fn successors(
     out: Sink,
 ) -> Result<bool> {
     let vars = interp.program.vars.len();
-    let mut e =
-        Enumerator { interp, mode: Mode::Next, cur, building: vec![None; vars], assigned: 0, out };
+    let mut e = Enumerator {
+        interp,
+        mode: Mode::Next,
+        cur,
+        cur_key: Some(StatesKey::fresh()),
+        building: vec![None; vars],
+        assigned: 0,
+        out,
+    };
     e.states(next, env, &None)
 }
 
@@ -85,6 +93,8 @@ struct Enumerator<'a, 'o> {
     interp: &'a Interp,
     mode: Mode,
     cur: &'a [Value],
+    /// Names `cur` for memos while its successors are found.
+    cur_key: Option<StatesKey>,
     building: Vec<Option<Value>>,
     assigned: usize,
     out: Sink<'o>,
@@ -98,8 +108,12 @@ enum Unchanged {
 impl Enumerator<'_, '_> {
     fn cx(&self) -> Cx<'_> {
         match self.mode {
-            Mode::Init => Cx::building(StateRef::Partial(&self.building), StateRef::None),
-            Mode::Next => Cx::building(StateRef::Full(self.cur), StateRef::Partial(&self.building)),
+            Mode::Init => Cx::building(StateRef::Partial(&self.building), StateRef::None, None),
+            Mode::Next => Cx::building(
+                StateRef::Full(self.cur),
+                StateRef::Partial(&self.building),
+                self.cur_key,
+            ),
         }
     }
 

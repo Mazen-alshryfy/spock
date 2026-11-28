@@ -4,9 +4,13 @@ use std::sync::{Arc, OnceLock};
 
 use crate::{
     enumerate,
-    env::{Closure, Cx, Env, FnClosure, OpVal, Slot, StateRef, Thunk, remember_op, remembered_op},
+    env::{
+        Closure, Cx, Env, FnClosure, OpVal, Slot, StateRef, Thunk, next_reads, note_next_read,
+        remember_op, remembered_op,
+    },
     error::{EvalError, Result},
     ir::*,
+    level,
     value::{FALSE, LazySet, Str, TRUE, Value},
 };
 
@@ -14,6 +18,8 @@ pub struct Interp {
     pub program: &'static Program,
     /// Whether each operator is a constant without parameters, computed once.
     constant: Vec<bool>,
+    /// Whether each operator reads the next state.
+    action: Vec<bool>,
     cache: Vec<OnceLock<Value>>,
 }
 
@@ -44,9 +50,10 @@ pub fn bind_pattern(env: &Env, pattern: &Pattern, x: &Value) -> Result<Env> {
 }
 
 impl Interp {
-    pub fn new(program: &'static Program, constant: Vec<bool>) -> Self {
+    pub fn new(program: &'static Program) -> Self {
         let cache = program.ops.iter().map(|_| OnceLock::new()).collect();
-        Self { program, constant, cache }
+        let (constant, action) = (level::constant_ops(program), level::action_ops(program));
+        Self { program, constant, action, cache }
     }
 
     /// Whether `op` is a constant without parameters, computed once.
@@ -59,9 +66,12 @@ impl Interp {
         let tick = if primed { "'" } else { "" };
         match state {
             StateRef::Full(state) => Ok(state[i].clone()),
-            StateRef::Partial(state) => state[i].clone().ok_or_else(|| {
-                EvalError::new(format!("{name}{tick} is read before it is assigned"))
-            }),
+            StateRef::Partial(state) => {
+                note_next_read();
+                state[i].clone().ok_or_else(|| {
+                    EvalError::new(format!("{name}{tick} is read before it is assigned"))
+                })
+            }
             StateRef::None if primed => {
                 Err(EvalError::new(format!("{name}' where there is no next state")))
             }
@@ -87,20 +97,24 @@ impl Interp {
         }
     }
 
-    /// A thunk's value, remembered while the states stay the same, as TLC remembers a lazy
-    /// value's: a substitution such as Paxos's `votes` in `V!Next` is then computed once per
-    /// step, not once per use.
+    /// A thunk's value, remembered while the states it read stay the same, as TLC remembers
+    /// a lazy value's. While successors are found, a thunk that read only the current state
+    /// is remembered for it: `Sum(f, S \ {x})` in a recursive `Sum` is then computed once,
+    /// not once per use at each level below.
     fn force_thunk(&self, t: &Arc<Thunk>, cx: Cx) -> Result<Value> {
         let cheap =
             matches!(t.expr, Expr::Value(_) | Expr::Var(_) | Expr::PrimedVar(_) | Expr::Local(_));
-        let Some(key) = cx.key().filter(|_| !cheap) else {
+        if cheap || (cx.key().is_none() && cx.cur_key().is_none()) {
             return self.eval(t.expr, &t.env, cx);
-        };
-        if let Some(v) = t.remembered(key) {
+        }
+        if let Some(v) = t.remembered(cx) {
             return Ok(v);
         }
+        let before = next_reads();
         let v = self.eval(t.expr, &t.env, cx)?;
-        t.remember(key, v.clone());
+        if let Some(key) = cx.remember_under(next_reads() != before) {
+            t.remember(key, v.clone());
+        }
         Ok(v)
     }
 
@@ -421,20 +435,18 @@ impl Interp {
         self.eval(&def.body, &callee, cx).map_err(|e| e.context(def.name))
     }
 
-    /// `f[x]` for `LET f[x \in S] == body`. Applications are remembered while the states can't
-    /// change, so a recursive definition such as `trcl[n-1][x, y]` in a transitive closure
-    /// computes each `trcl[k]` once, where TLC computes only the entries it applies.
+    /// `f[x]` for `LET f[x \in S] == body`. Applications are remembered while the states they
+    /// read can't change, so a recursive definition such as `trcl[n-1][x, y]` in a transitive
+    /// closure computes each `trcl[k]` once, where TLC computes only the entries it applies.
     fn apply_let_fn(&self, fc: &Arc<FnClosure>, x: Value, cx: Cx) -> Result<Value> {
-        let key = cx.key();
-        if let Some(key) = key
-            && let Some(v) = fc.memo.lock().expect("a memo").get(key, &x)
-        {
+        if let Some(v) = fc.memo.lock().expect("a memo").get(cx, &x) {
             return Ok(v);
         }
+        let before = next_reads();
         let callee = fc.env.push(fc.self_id, Slot::FnDef(fc.clone()));
         let callee = self.bind_fn_arg(fc.binders, &callee, &x, cx, "a LET function")?;
         let v = self.eval(fc.body, &callee, cx)?;
-        if let Some(key) = key {
+        if let Some(key) = cx.remember_under(next_reads() != before) {
             fc.memo.lock().expect("a memo").insert(key, x, v.clone());
         }
         Ok(v)
@@ -622,7 +634,9 @@ impl Interp {
 
     /// An operator's value. Without parameters, its value depends only on the states: a
     /// constant definition is computed once, as TLC computes it before checking, and any
-    /// other is remembered while the states stay the same.
+    /// other is remembered while the states it reads stay the same. One that doesn't read the
+    /// next state is remembered while successors of its state are found, so GameOfLife's
+    /// `sc`, passed to `Sum` and applied to eight points, is built once per state.
     pub fn call(&self, op: OpId, args: &'static [Expr], env: &Env, cx: Cx) -> Result<Value> {
         if !args.is_empty() {
             let callee = self.callee_env(op, args, env)?;
@@ -636,7 +650,8 @@ impl Interp {
             let _ = self.cache[op].set(value.clone());
             return Ok(value);
         }
-        let Some(key) = cx.key() else {
+        let key = if self.action[op] { cx.key() } else { cx.cur_key() };
+        let Some(key) = key else {
             return self.eval_def(&self.program.ops[op], &Env::default(), cx);
         };
         if let Some(v) = remembered_op(key, op) {

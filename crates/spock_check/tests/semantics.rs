@@ -182,3 +182,27 @@ fn a_step_that_violates_a_property_still_finds_its_state() {
     assert_eq!((name.as_str(), trace.len()), ("Same", 2));
     assert_eq!((same.distinct, same.generated), (2, 2));
 }
+
+const BUILDING: &str = r"---- MODULE Building ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Twice == 2 * x
+Moved == x' - x
+Step(e) == \/ x' = x + 1 /\ y' = e
+           \/ x' = x + 2 /\ y' = e
+NextArg == x < 4 /\ Step(x' - x + Twice - Twice)
+NextOp == x < 4 /\ \/ x' = x + 1 /\ y' = Moved + Twice - Twice
+                   \/ x' = x + 2 /\ y' = Moved + Twice - Twice
+====";
+
+/// While successors are found, what reads only the current state, as `Twice`, is
+/// remembered for it, and what reads the next state, as `Moved` or the argument `x' - x`,
+/// is computed in each branch, where `x'` differs.
+#[test]
+fn what_reads_the_state_being_built_is_never_remembered() {
+    let arg = run(BUILDING, "INIT Init\nNEXT NextArg\nCHECK_DEADLOCK FALSE", 1);
+    assert_eq!(counts(&arg), (9, 13, 4));
+    let op = run(BUILDING, "INIT Init\nNEXT NextOp\nCHECK_DEADLOCK FALSE", 1);
+    assert_eq!(counts(&op), (9, 13, 4));
+}

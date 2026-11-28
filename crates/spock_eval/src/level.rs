@@ -1,10 +1,12 @@
-//! Levels: which definitions are constants, and which formulas are temporal.
+//! Levels: which definitions are constants, which read the next state, and which formulas
+//! are temporal.
 //!
-//! SANY gives every expression a level: constant, state, action or temporal. Spock needs two
+//! SANY gives every expression a level: constant, state, action or temporal. Spock needs three
 //! questions of it. A constant definition without parameters is computed once, as TLC does
-//! (`SpecProcessor.processConstantDefns`), which also decides how the enumerator treats it. And
-//! splitting a `SPECIFICATION` into its initial predicate and next-state relation needs to know
-//! which conjuncts are temporal.
+//! (`SpecProcessor.processConstantDefns`), which also decides how the enumerator treats it. A
+//! definition that doesn't read the next state can be remembered while the next state is
+//! being built. And splitting a `SPECIFICATION` into its initial predicate and next-state
+//! relation needs to know which conjuncts are temporal.
 
 use crate::ir::*;
 
@@ -63,6 +65,48 @@ fn reads_state(e: &Expr, constant: &[bool]) -> bool {
             true
         }
         _ => any_child(e, &mut |child| reads_state(child, constant)),
+    }
+}
+
+/// Whether each operator reads the next state: it has a prime, `UNCHANGED`, or an action or
+/// temporal formula, or uses a definition that does. `ENABLED A` reads only the current state.
+pub fn action_ops(program: &Program) -> Vec<bool> {
+    let mut action = vec![false; program.ops.len()];
+    loop {
+        let mut changed = false;
+        for (i, def) in program.ops.iter().enumerate() {
+            let binders = match &def.kind {
+                OpKind::Function(binders) => {
+                    binders.iter().any(|b| b.set.as_ref().is_some_and(|s| reads_next(s, &action)))
+                }
+                _ => false,
+            };
+            if !action[i] && (binders || reads_next(&def.body, &action)) {
+                action[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return action;
+        }
+    }
+}
+
+fn reads_next(e: &Expr, action: &[bool]) -> bool {
+    match e {
+        Expr::PrimedVar(_)
+        | Expr::Prime(_)
+        | Expr::Unchanged(_)
+        | Expr::BoxAction(..)
+        | Expr::AngleAction(..)
+        | Expr::Temporal(..) => true,
+        Expr::Enabled(_) => false,
+        Expr::Call(op, _) | Expr::ApplyFnDef(op, ..) | Expr::OpArg(OpRef::User { op, .. })
+            if action[*op] =>
+        {
+            true
+        }
+        _ => any_child(e, &mut |child| reads_next(child, action)),
     }
 }
 

@@ -89,9 +89,11 @@ impl Slot {
 }
 
 impl Thunk {
-    /// The thunk's value in the states `key` names, if it was computed there.
-    pub fn remembered(&self, key: StatesKey) -> Option<Value> {
-        self.value.get().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())
+    /// The thunk's value where `cx` evaluates it, if it was computed there: in the same
+    /// states, or in the same current state when it read only that.
+    pub fn remembered(&self, cx: Cx) -> Option<Value> {
+        let (key, _) = self.value.get()?;
+        cx.names(*key).then(|| self.value.get().map(|(_, v)| v.clone())).flatten()
     }
 
     pub fn remember(&self, key: StatesKey, v: Value) {
@@ -101,6 +103,17 @@ impl Thunk {
 
 thread_local! {
     static OPS: RefCell<OpMemo> = RefCell::default();
+    static NEXT_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many times this thread has read a state being built. If an evaluation doesn't change
+/// it, the evaluation read only complete states, and its value can be remembered for them.
+pub fn next_reads() -> u64 {
+    NEXT_READS.get()
+}
+
+pub fn note_next_read() {
+    NEXT_READS.set(NEXT_READS.get() + 1);
 }
 
 /// The values of operators without parameters this thread computed in one pair of states.
@@ -172,8 +185,13 @@ pub struct Memo {
 }
 
 impl Memo {
-    pub fn get(&self, states: StatesKey, x: &Value) -> Option<Value> {
-        if self.states == Some(states) { self.values.get(x).cloned() } else { None }
+    /// `x`'s value where `cx` evaluates it, if it was computed there.
+    pub fn get(&self, cx: Cx, x: &Value) -> Option<Value> {
+        if self.states.is_some_and(|key| cx.names(key)) {
+            self.values.get(x).cloned()
+        } else {
+            None
+        }
     }
 
     pub fn insert(&mut self, states: StatesKey, x: Value, v: Value) {
@@ -230,6 +248,15 @@ pub struct Cx<'s> {
     pub next: StateRef<'s>,
     /// Names the states for memos, unless one is being built.
     key: Option<StatesKey>,
+    /// Names the current state for memos of what reads only it, unless it is being built.
+    cur_key: Option<StatesKey>,
+}
+
+impl StatesKey {
+    /// A key for states no other key names.
+    pub(crate) fn fresh() -> StatesKey {
+        StatesKey { epoch: fresh_epoch(), primed: false }
+    }
 }
 
 impl<'s> Cx<'s> {
@@ -237,6 +264,7 @@ impl<'s> Cx<'s> {
         cur: StateRef::None,
         next: StateRef::None,
         key: Some(StatesKey { epoch: 0, primed: false }),
+        cur_key: Some(StatesKey { epoch: 0, primed: false }),
     };
 
     pub fn state(state: &'s [Value]) -> Cx<'s> {
@@ -248,13 +276,18 @@ impl<'s> Cx<'s> {
     }
 
     fn complete(cur: StateRef<'s>, next: StateRef<'s>) -> Cx<'s> {
-        Cx { cur, next, key: Some(StatesKey { epoch: fresh_epoch(), primed: false }) }
+        let key = Some(StatesKey::fresh());
+        Cx { cur, next, key, cur_key: key }
     }
 
-    /// While a state is built: its unassigned variables change between uses, so nothing is
-    /// remembered.
-    pub(crate) fn building(cur: StateRef<'s>, next: StateRef<'s>) -> Cx<'s> {
-        Cx { cur, next, key: None }
+    /// While a state is built: its unassigned variables change between uses, so only what
+    /// reads the current state alone is remembered, under `cur_key`.
+    pub(crate) fn building(
+        cur: StateRef<'s>,
+        next: StateRef<'s>,
+        cur_key: Option<StatesKey>,
+    ) -> Cx<'s> {
+        Cx { cur, next, key: None, cur_key }
     }
 
     /// The identity of the states, if neither is being built.
@@ -262,15 +295,31 @@ impl<'s> Cx<'s> {
         self.key
     }
 
+    /// The identity of the current state, if it isn't being built.
+    pub fn cur_key(&self) -> Option<StatesKey> {
+        self.cur_key
+    }
+
+    /// Whether a value remembered under `key` holds here. A key names complete states, or a
+    /// current state whose successors are being found, and no two pairs of states share one.
+    pub fn names(&self, key: StatesKey) -> bool {
+        self.key == Some(key) || self.cur_key == Some(key)
+    }
+
+    /// Where to remember a value computed here, given whether computing it read the state
+    /// being built: under the states, or under the current state if it read only that.
+    pub fn remember_under(&self, read_next: bool) -> Option<StatesKey> {
+        self.key.or(if read_next { None } else { self.cur_key })
+    }
+
     /// Inside `e'`: unprimed variables read the next state, and there is no state after it.
     pub fn primed(self) -> Option<Cx<'s>> {
         match self.next {
             StateRef::None => None,
-            next => Some(Cx {
-                cur: next,
-                next: StateRef::None,
-                key: self.key.map(|key| StatesKey { primed: true, ..key }),
-            }),
+            next => {
+                let key = self.key.map(|key| StatesKey { primed: true, ..key });
+                Some(Cx { cur: next, next: StateRef::None, key, cur_key: key })
+            }
         }
     }
 }
