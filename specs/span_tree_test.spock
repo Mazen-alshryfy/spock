@@ -1,0 +1,87 @@
+// span_tree.spock's spanning tree, for every graph at once: the edges are part of the state,
+// any set of edges to start with, and fixed after. A port of tlaplus/Examples
+// specifications/SpanningTree/SpanTreeTest.tla with SpanTreeTest4Nodes.cfg. TypeOK is the
+// declared types and `type_ok`; Safety, an always of a state predicate, is the invariant
+// `safety`.
+
+type Node;
+
+const ROOT: Node;
+
+// At least the number of nodes; it stands for infinity.
+const MAX_CARDINALITY: Int;
+
+struct State {
+    mom: Map<Node, Node>,
+    dist: Map<Node, Int>,
+    // Each edge is the set of the two nodes it joins.
+    edges: Set<Set<Node>>,
+}
+
+impl State {
+    fn nbrs(self, n: Node) -> Set<Node> {
+        { m for m: Node if {m, n} in self.edges }
+    }
+
+    action init() -> State {
+        let pairs = { e for e in { n for n: Node }.subsets() if e.len() == 2 };
+        any edges in pairs.subsets() {
+            State {
+                mom: { n -> n for n: Node },
+                dist: { n -> if n == ROOT { 0 } else { MAX_CARDINALITY } for n: Node },
+                edges,
+            }
+        }
+    }
+
+    // Node n takes a distance between its neighbour m's plus one and its own, and m as its
+    // mom.
+    action next(self) -> State {
+        any n: Node {
+            any m in self.nbrs(n) {
+                require self.dist[m] < 1 + self.dist[n];
+                any d in self.dist[m] + 1..=self.dist[n] - 1 {
+                    self with { dist[n] = d, mom[n] = m }
+                }
+            }
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all n: Node { self.dist[n] >= 0 } && all e in self.edges { e.len() == 2 }
+    }
+
+    fn post_condition(self) -> Bool {
+        all n: Node {
+            (n == ROOT && self.dist[n] == 0 && self.mom[n] == n)
+                || (self.dist[n] == MAX_CARDINALITY
+                    && self.mom[n] == n
+                    && all m in self.nbrs(n) { self.dist[m] == MAX_CARDINALITY })
+                || (1 <= self.dist[n]
+                    && self.dist[n] <= MAX_CARDINALITY - 1
+                    && self.mom[n] in self.nbrs(n)
+                    && self.dist[n] == self.dist[self.mom[n]] + 1)
+        }
+    }
+
+    // Once nothing can change, the tree is a spanning tree.
+    fn safety(self) -> Bool {
+        !enabled(self.next()) ==> self.post_condition()
+    }
+
+    fn liveness() -> Temporal {
+        eventually(State::post_condition)
+    }
+}
+
+model four_nodes {
+    type Node = {n1, n2, n3, n4};
+    const ROOT = n1;
+    const MAX_CARDINALITY = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety];
+    properties = [State::liveness];
+    fairness = [weakly_fair(State::next)];
+    deadlock = false;
+}
