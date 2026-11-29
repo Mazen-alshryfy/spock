@@ -16,67 +16,68 @@ mod show;
 
 use std::{path::PathBuf, process::ExitCode};
 
+use clap::Parser as _;
 use spock_check::Cache;
 use spock_engine::{Options, Outcome, Report};
 use spock_ir::Program;
 use spock_syntax::{Diagnostic, Span, line_col};
 
-const USAGE: &str = "usage:
-  spock check X.spock [--model NAME] [--workers N] [--max-distinct N] [--json] [--ir]
-              [--no-cache] [--cache-dir DIR]";
-
 /// The exit code for an error in the spec, as TLC's.
 const SPEC_ERROR: u8 = 150;
 
-fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("check") => check(args),
-        Some("help" | "--help" | "-h") => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        _ => usage(),
-    }
+/// Spock checks models of `.spock` files: TLA's logic of actions, in a small Rust.
+#[derive(clap::Parser)]
+#[command(name = "spock", version)]
+enum Command {
+    /// Check a model of a `.spock` file.
+    ///
+    /// The exit code is TLC's: 0 when nothing is violated, 11 a deadlock, 12 an invariant, 13
+    /// a property, 150 an error in the spec. A check is answered from the cache when the same
+    /// build checked the same model with the same options before (RFD0002).
+    Check(CheckArgs),
 }
 
-struct Args {
+#[derive(clap::Args)]
+struct CheckArgs {
+    /// The `.spock` file.
     spec: String,
+    /// The model to check, which a file with one model needn't name.
+    #[arg(long, value_name = "NAME")]
     model: Option<String>,
-    ir: bool,
+    /// Search with N threads [default: one per core].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    workers: Option<u64>,
+    /// Stop with an error once N distinct states are found.
+    #[arg(long, value_name = "N")]
+    max_distinct: Option<u64>,
+    /// Print the report as JSON (RFD0003).
+    #[arg(long)]
     json: bool,
-    options: Options,
-    /// Where the cache is, or `None` to check without one.
-    cache: Option<PathBuf>,
+    /// Print the model's IR instead of checking it.
+    #[arg(long)]
+    ir: bool,
+    /// Check without the cache.
+    #[arg(long)]
+    no_cache: bool,
+    /// Keep the cache in DIR [default: $SPOCK_CACHE_DIR, else the user's cache directory].
+    #[arg(long, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Option<Args> {
-    let mut spec = None;
-    let mut model = None;
-    let mut ir = false;
-    let mut json = false;
-    let mut options = Options { progress: true, ..Options::default() };
-    let mut cache = Cache::default_path();
-    let mut no_cache = false;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--model" => model = Some(args.next()?),
-            "--workers" => options.workers = args.next()?.parse().ok().filter(|&n| n > 0)?,
-            "--max-distinct" => options.max_distinct = Some(args.next()?.parse().ok()?),
-            "--ir" => ir = true,
-            "--json" => json = true,
-            "--no-cache" => no_cache = true,
-            "--cache-dir" => cache = Some(args.next()?.into()),
-            _ if spec.is_none() && !arg.starts_with("--") => spec = Some(arg),
-            _ => return None,
-        }
+fn main() -> ExitCode {
+    match Command::parse() {
+        Command::Check(args) => check(args),
     }
-    let cache = if no_cache { None } else { cache };
-    Some(Args { spec: spec?, model, ir, json, options, cache })
 }
 
-fn check(args: impl Iterator<Item = String>) -> ExitCode {
-    let Some(args) = parse_args(args) else { return usage() };
+fn check(args: CheckArgs) -> ExitCode {
+    let defaults = Options::default();
+    let options = Options {
+        workers: args.workers.map_or(defaults.workers, |n| n as usize),
+        progress: true,
+        max_distinct: args.max_distinct,
+    };
+    let cache = if args.no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
     let spec = args.spec.as_str();
     let source = match std::fs::read_to_string(spec) {
         Ok(source) => source,
@@ -129,8 +130,8 @@ fn check(args: impl Iterator<Item = String>) -> ExitCode {
         println!("{program:#?}");
         return ExitCode::SUCCESS;
     }
-    let cache = args.cache.as_deref().and_then(Cache::open);
-    let checked = spock_check::check(&program, &args.options, cache.as_ref());
+    let cache = cache.as_deref().and_then(Cache::open);
+    let checked = spock_check::check(&program, &options, cache.as_ref());
     if let Some(note) = checked.source.note() {
         eprintln!("spock: {note}");
     }
@@ -260,9 +261,4 @@ fn text(files: &Files, report: &Report) -> String {
         );
     }
     out
-}
-
-fn usage() -> ExitCode {
-    eprintln!("{USAGE}");
-    ExitCode::from(2)
 }
