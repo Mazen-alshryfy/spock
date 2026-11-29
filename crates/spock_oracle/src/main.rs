@@ -310,19 +310,22 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
          wget -P ~/.cache/spock/tlc-deps/tools {TLC_ROLLING}"
     ))?;
     let class_path = if class_path.is_empty() { default_class_path()? } else { class_path };
+    // TLC and everystate run in a scratch directory, so the paths they're given are absolute.
+    let examples = absolute(examples)?;
+    let jar = absolute(jar)?;
+    let class_path = class_path.into_iter().map(absolute).collect::<Result<_, _>>()?;
     let tlc = tlc::Tlc { jar, java: java.unwrap_or_else(find_java), class_path };
     let everystate = if no_everystate {
         None
     } else {
-        let binary = everystate.unwrap_or_else(|| PathBuf::from(EVERYSTATE));
-        // Absolute, since everystate runs in a scratch directory.
-        let Ok(binary) = std::fs::canonicalize(&binary) else {
+        let binary = absolute(everystate.unwrap_or_else(|| PathBuf::from(EVERYSTATE)))?;
+        if !binary.exists() {
             return Err(format!(
                 "--everystate names everystate's binary, and {} is missing: \
                  cargo gc build --release -p everystate",
                 binary.display()
             ));
-        };
+        }
         Some(Everystate { binary })
     };
     let against = Against::Tla { examples, tlc, everystate, cache, only: tlc_only };
@@ -364,6 +367,11 @@ fn default_class_path() -> Result<Vec<PathBuf>, String> {
             ))
         })
         .collect()
+}
+
+/// The path from the current directory.
+fn absolute(path: PathBuf) -> Result<PathBuf, String> {
+    std::path::absolute(&path).map_err(|err| format!("{}: {err}", path.display()))
 }
 
 fn home(relative: &str) -> Option<PathBuf> {
