@@ -366,5 +366,7 @@
     "tla": "specifications/bcastFolklore/bcastFolklore.tla", "cfg": "specifications/bcastFolklore/bcastFolklore.cfg",
     "tlc": false },
   { "spock": "specs/lock_hs.spock", "model": "two_procs",
-    "tla": "specifications/locks_auxiliary_vars/LockHS.tla", "cfg": "specifications/locks_auxiliary_vars/LockHS.cfg" }
+    "tla": "specifications/locks_auxiliary_vars/LockHS.tla", "cfg": "specifications/locks_auxiliary_vars/LockHS.cfg" },
+  { "spock": "specs/sums_even.spock", "model": "mc",
+    "tla": "specifications/sums_even/MC_sums_even.tla", "cfg": "specifications/sums_even/MC_sums_even.cfg" }
 ]

@@ -1,0 +1,25 @@
+// A number plus itself is even. A port of tlaplus/Examples specifications/sums_even, whose
+// sums_even.tla proves THEOREM T1 with TLAPS, and whose MC_sums_even.cfg checks it as an
+// ASSUME for every natural number up to MaxNat, with `Nat <- 0..MaxNat`. The model has no
+// behavior: it checks only its assumptions.
+
+const MAX_NAT: Int;
+
+fn even(x: Int) -> Bool {
+    x % 2 == 0
+}
+
+// ASSUME MaxNat \in Nat.
+fn max_nat_is_natural() -> Bool {
+    MAX_NAT >= 0
+}
+
+// THEOREM T1 == \A x \in Nat : Even(x + x), with Nat the numbers up to MAX_NAT.
+fn t1() -> Bool {
+    all x in 0..=MAX_NAT { even(x + x) }
+}
+
+model mc {
+    const MAX_NAT = 1_000_000;
+    assumptions = [max_nat_is_natural, t1];
+}
