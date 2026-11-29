@@ -1,9 +1,8 @@
 //! The compound values a check makes, each stored once (hash-consing, RFD0004).
 //!
-//! An entry is a kind and an array of words: a set's elements sorted in TLC's order
-//! ([`crate::order`]), a sequence's elements, a record's fields as name and value words
-//! sorted by name, a function's arguments and values sorted by argument, or a lazy set's
-//! parameters. Interning an array returns the word of the one entry equal to it, so two
+//! An entry is a kind and an array of words: a struct's fields, a set's elements sorted in
+//! spock's order ([`crate::order`]), a map's keys and values sorted by key, and so on
+//! ([`Kind`]). Interning an array returns the word of the one entry equal to it, so two
 //! values are equal exactly when their words are.
 //!
 //! The index is an open-addressing table like the seen set's: a slot holds 16 bits of the
@@ -26,58 +25,31 @@ use crate::word::{Tag, Word};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[repr(u8)]
 pub enum Kind {
-    Set = 0,
-    Seq = 1,
-    Record = 2,
-    Fcn = 3,
-    /// `a..b`: `[a, b]`.
-    Interval = 4,
-    /// `SUBSET s`: `[s]`.
-    Subset = 5,
-    /// `[s -> t]`: `[s, t]`.
-    Functions = 6,
-    /// `[a : s, b : t]`: names and sets, sorted by name.
-    Records = 7,
-    /// `s \X t`: the sets.
-    Product = 8,
-    /// `Seq(s)`: `[s]`.
-    Seqs = 9,
-    /// `s \cup t`, `s \cap t` and `s \ t` when they can't be enumerated: `[s, t]`.
-    Union = 10,
-    Intersection = 11,
-    Difference = 12,
-    Nat = 13,
-    Int = 14,
-    Strings = 15,
+    /// An integer too large for a word's payload: `[n]`, its bits.
+    Big = 0,
+    /// A constructor with a payload: its `Ctor` word, then its fields.
+    Data = 1,
+    /// A struct or a tuple: its fields in order.
+    Tuple = 2,
+    /// A set: its elements, sorted in spock's order.
+    Set = 3,
+    /// A sequence: its elements in order.
+    Seq = 4,
+    /// A map: its keys and values, alternating, sorted by key.
+    Map = 5,
 }
 
 impl Kind {
-    const ALL: [Kind; 16] = [
-        Kind::Set,
-        Kind::Seq,
-        Kind::Record,
-        Kind::Fcn,
-        Kind::Interval,
-        Kind::Subset,
-        Kind::Functions,
-        Kind::Records,
-        Kind::Product,
-        Kind::Seqs,
-        Kind::Union,
-        Kind::Intersection,
-        Kind::Difference,
-        Kind::Nat,
-        Kind::Int,
-        Kind::Strings,
-    ];
+    const ALL: [Kind; 6] = [Kind::Big, Kind::Data, Kind::Tuple, Kind::Set, Kind::Seq, Kind::Map];
 
     pub fn tag(self) -> Tag {
         match self {
+            Kind::Big => Tag::Big,
+            Kind::Data => Tag::Data,
+            Kind::Tuple => Tag::Tuple,
             Kind::Set => Tag::Set,
             Kind::Seq => Tag::Seq,
-            Kind::Record => Tag::Record,
-            Kind::Fcn => Tag::Fcn,
-            _ => Tag::Lazy,
+            Kind::Map => Tag::Map,
         }
     }
 }

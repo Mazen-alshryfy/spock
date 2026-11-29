@@ -1,7 +1,11 @@
-//! TLC's order on words: kinds by tag; booleans, integers,
-//! and strings and model values alphabetically; sets, sequences and functions shorter first,
-//! then element by element; records by length, then field names, then values. Equal words
-//! are equal values, so only words that differ are looked into.
+//! Spock's order on values (RFD0001), on words: `false < true`; integers by number; atoms
+//! and constructors by index, then a constructor's fields in order; structs and tuples field
+//! by field; sets, maps and sequences shorter first, then element by element, a map as its
+//! sorted `(key, value)` pairs.
+//!
+//! Equal words are equal values, so only words that differ are looked into. A word's bits
+//! never decide the order of two compound values: the store's ids depend on which worker
+//! interned a value first, and the order must not.
 
 use std::cmp::Ordering;
 
@@ -10,47 +14,44 @@ use crate::{
     word::{Tag, Word},
 };
 
+/// The integer `w` is: in its payload, or in the store.
+pub(crate) fn int_of(store: &Store, w: Word) -> i64 {
+    match w.as_small() {
+        Some(n) => n,
+        None => store.words(w)[0].raw() as i64,
+    }
+}
+
+/// A constructor value's `Ctor` word and its fields.
+pub(crate) fn data_of(store: &Store, w: Word) -> (Word, &[Word]) {
+    if w.tag() == Tag::Ctor {
+        (w, &[])
+    } else {
+        let words = store.words(w);
+        (words[0], &words[1..])
+    }
+}
+
 pub(crate) fn cmp(store: &Store, a: Word, b: Word) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
-    let (ta, tb) = (a.tag(), b.tag());
-    if ta != tb {
-        return ta.cmp(&tb);
-    }
-    match ta {
-        Tag::Bool => a.raw().cmp(&b.raw()),
-        Tag::Int => a.as_int().cmp(&b.as_int()),
-        Tag::Str | Tag::Model => a.as_text().cmp(&b.as_text()),
-        Tag::Set | Tag::Seq | Tag::Fcn => {
+    match (a.tag(), b.tag()) {
+        (Tag::Bool, Tag::Bool) | (Tag::Atom, Tag::Atom) | (Tag::Ctor, Tag::Ctor) => {
+            a.raw().cmp(&b.raw())
+        }
+        (Tag::Int | Tag::Big, Tag::Int | Tag::Big) => int_of(store, a).cmp(&int_of(store, b)),
+        (Tag::Ctor | Tag::Data, Tag::Ctor | Tag::Data) => {
+            let ((ca, fa), (cb, fb)) = (data_of(store, a), data_of(store, b));
+            ca.raw().cmp(&cb.raw()).then_with(|| cmp_all(store, fa, fb))
+        }
+        (Tag::Tuple, Tag::Tuple) => cmp_all(store, store.words(a), store.words(b)),
+        (Tag::Set, Tag::Set) | (Tag::Seq, Tag::Seq) | (Tag::Map, Tag::Map) => {
             let (x, y) = (store.words(a), store.words(b));
             x.len().cmp(&y.len()).then_with(|| cmp_all(store, x, y))
         }
-        Tag::Record => {
-            let (x, y) = (store.words(a), store.words(b));
-            x.len().cmp(&y.len()).then_with(|| {
-                let names = x.iter().step_by(2).zip(y.iter().step_by(2));
-                for (m, n) in names {
-                    let o = cmp(store, *m, *n);
-                    if o.is_ne() {
-                        return o;
-                    }
-                }
-                let values = x.iter().skip(1).step_by(2).zip(y.iter().skip(1).step_by(2));
-                for (v, w) in values {
-                    let o = cmp(store, *v, *w);
-                    if o.is_ne() {
-                        return o;
-                    }
-                }
-                Ordering::Equal
-            })
-        }
-        // Lazy sets are never canonical; they compare by kind, then parameters.
-        Tag::Lazy => {
-            let ((ka, x), (kb, y)) = (store.get(a), store.get(b));
-            (ka as u8).cmp(&(kb as u8)).then_with(|| cmp_all(store, x, y))
-        }
+        // Values of different types are never compared; this keeps the order total.
+        (ta, tb) => ta.cmp(&tb),
     }
 }
 

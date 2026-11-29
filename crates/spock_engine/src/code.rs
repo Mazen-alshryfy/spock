@@ -1,16 +1,15 @@
 //! The compiled program: register bytecode over words (RFD0004).
 //!
-//! A walk of `Init` or `Next` is code with explicit loops and branches. Each way an action
-//! can still hold continues by `Call`ing the code for the rest of it, a subroutine compiled
-//! once for each set of variables assigned when it is reached, and `Emit` hands a finished
-//! state to the search. Registers, iterators and builders are never shared by two places in
-//! the code, and compiled code never recurses, so a continuation reads the bindings of the
-//! loops around the code that called it.
+//! An action's step tree is code with explicit loops and branches. `Emit` hands a finished
+//! state to the search. A yield inside an action that another action called non-tail
+//! `Call`s the rest of the caller, a subroutine compiled once. Registers, iterators and
+//! builders are never shared by two places in the code, so a subroutine reads the bindings
+//! of the loops around the code that called it. A recursive function is a subroutine too,
+//! with a frame for each call ([`FnCode`]).
 
-use crate::{
-    rt::{Arith, SetOp},
-    word::Word,
-};
+use spock_ir::Span;
+
+use crate::word::Word;
 
 pub(crate) type Reg = u32;
 
@@ -19,102 +18,81 @@ pub(crate) type Reg = u32;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Label(pub u32);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Op1 {
     Not,
     Neg,
-    Normalize,
-    /// The set as one that can be enumerated: an enumerated set or an interval as it is,
-    /// another lazy set enumerated.
-    Elems,
-    Domain,
-    Cardinality,
-    IsFiniteSet,
-    /// An enumerated set or an interval: TLC's `Reducible`.
-    IsEnumerated,
-    IsSet,
-    IsFunction,
-    /// A tuple's length, or -1 for anything else.
-    TupleLen,
-    /// A record's number of fields, or -1 for anything else.
-    RecordLen,
-    BigUnion,
-    Powerset,
-    Seqs,
+    /// The elements of a set or a sequence, or the keys of a map.
     Len,
+    Keys,
     Head,
     Tail,
-    Permutations,
-    ToString,
-    PrintT,
-    RandomElement,
-    /// Fails unless the word is a function, as `EXCEPT` does.
-    RequireFunction,
-    JavaTime,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Op2 {
-    Eq,
-    Neq,
-    Equiv,
-    Arith(Arith),
-    Lt,
-    Gt,
-    Le,
-    Ge,
-    /// Whether `a` is in the set `b`.
-    In,
-    /// The `b`th element of the enumerated set or interval `a`, from 0.
-    ElemAt,
-    /// Whether every element of `a` is in `b`.
-    Subseteq,
-    Set(SetOp),
-    Apply,
-    InDomain,
-    Range,
-    Append,
-    Concat,
-    SingletonFn,
-    MergeFn,
-    /// `[a -> b]`.
-    Functions,
-    /// `Print(a, b)`: prints `a`, is `b`.
-    Print,
-    /// `Assert(a, b)`.
-    Assert,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Op3 {
-    /// `[a EXCEPT ![b] = c]`.
-    Except,
-    SubSeq,
+    Elements,
+    UnionAll,
+    Subsets,
+    Min,
+    Max,
+    /// A constructor value's `Ctor` word.
+    CtorOf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Order {
-    Forward,
-    /// The first element, then the last back to the second: how TLC walks `\A` in an
-    /// action (`Tool.getNextStates`).
-    Walk,
-    /// A function's values, in argument order.
-    Values,
+pub(crate) enum Op2 {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Union,
+    Intersect,
+    Diff,
+    /// `a in b`.
+    In,
+    /// `a <= b` on sets.
+    Subset,
+    Concat,
+    /// `a[b]` of a map.
+    Get,
+    HasKey,
+    Remove,
+    /// `a[b]` of a sequence.
+    Index,
+    Push,
+    /// The set `a..=b`.
+    Range,
+    /// Every map with keys `a` and values in `b`.
+    Maps,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Op3 {
+    /// A map with `b` mapped to `c`.
+    Put,
+    /// A sequence with `a[b]` replaced by `c`.
+    SetIndex,
+    /// The elements `b..c` of a sequence.
+    Slice,
+}
+
+/// What a builder makes of the words pushed into it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Build {
     /// Sorted, without duplicates.
     Set,
-    /// Already sorted and without duplicates: a filter of a set.
-    SortedSet,
     Seq,
-    /// Alternating arguments and values, made canonical.
-    Function,
-    /// `s \X t`: the sets.
-    Product,
-    /// `[a : s]`: alternating names and sets, sorted by name.
-    Records,
+    /// Keys and values alternating; a key twice is an error.
+    Map,
+    /// Keys and values alternating, keys sorted and distinct.
+    SortedMap,
+    Tuple,
+    /// A constructor: its `Ctor` word, then its fields.
+    Data,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,7 +109,6 @@ pub(crate) enum Inst {
         dst: Reg,
         var: u32,
     },
-    /// The state being built: the next state, or an initial state.
     LoadNext {
         dst: Reg,
         var: u32,
@@ -143,7 +120,7 @@ pub(crate) enum Inst {
     Jump {
         to: Label,
     },
-    /// Jumps if `cond` is `when`. Fails unless `cond` is a boolean.
+    /// Jumps if `cond` is `when`.
     Test {
         cond: Reg,
         when: bool,
@@ -153,23 +130,25 @@ pub(crate) enum Inst {
         to: Label,
     },
     Ret,
-    /// A state found: the state being built, with the variables `masks[mask]` lists taken
-    /// from the current state.
+    /// Hands the state being built to the search, copying the variables in `masks[mask]`
+    /// from the current state. `action` is the action of `next` that made it.
     Emit {
         mask: u32,
+        action: u32,
     },
     Fail {
         message: u32,
     },
-    /// Fails with `messages[template]`, its `{}` replaced by the value.
-    FailWith {
-        template: u32,
-        value: Reg,
-    },
+    /// Iterates over the elements of a set or a sequence, in order.
     IterStart {
         it: u32,
-        set: Reg,
-        order: Order,
+        src: Reg,
+    },
+    /// Iterates over `lo..=hi`.
+    IterRange {
+        it: u32,
+        lo: Reg,
+        hi: Reg,
     },
     IterNext {
         it: u32,
@@ -206,26 +185,40 @@ pub(crate) enum Inst {
         b: Reg,
         c: Reg,
     },
-    /// `src`, a tuple of `n` elements, into `dst..dst + n`. Fails otherwise, with
-    /// `messages[template]`.
-    Destructure {
-        src: Reg,
+    /// A struct's or a tuple's field.
+    Field {
         dst: Reg,
-        n: u32,
-        template: u32,
+        src: Reg,
+        index: u32,
     },
-    /// Jumps to `hit` with the remembered value in `dst`, if there is one.
-    CacheGet {
-        slot: u32,
+    SetField {
         dst: Reg,
-        hit: Label,
+        src: Reg,
+        index: u32,
+        value: Reg,
     },
-    CacheSet {
-        slot: u32,
+    /// A field of a constructor's payload.
+    Payload {
+        dst: Reg,
+        src: Reg,
+        index: u32,
+    },
+    /// Calls `functions[func]` with the registers `args[args..]`, one per parameter.
+    CallFn {
+        func: u32,
+        args: u32,
+        dst: Reg,
+    },
+    RetFn {
         src: Reg,
     },
-    CacheClear {
-        slot: u32,
+    /// Remembers how deep the subroutine stack is.
+    StackMark {
+        dst: Reg,
+    },
+    /// Returns the subroutine stack to a depth `StackMark` remembered.
+    StackReset {
+        src: Reg,
     },
 }
 
@@ -234,31 +227,42 @@ impl Inst {
         match self {
             Inst::Jump { to } | Inst::Test { to, .. } | Inst::Call { to } => Some(to),
             Inst::IterNext { done, .. } => Some(done),
-            Inst::CacheGet { hit, .. } => Some(hit),
             _ => None,
         }
     }
 }
 
-/// A compiled check, or walk: where it starts, the register its value is left in, and the
-/// cache slots it uses, cleared when it starts.
+/// A compiled check, or walk: where it starts, and the register its value is left in.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Entry {
     pub at: Label,
     pub result: Reg,
-    pub slots: (u32, u32),
+}
+
+/// A recursive function: where it starts, its parameters, and what a call saves.
+#[derive(Clone, Debug)]
+pub(crate) struct FnCode {
+    pub at: Label,
+    pub params: Vec<Reg>,
+    /// The registers, iterators and builders its body uses, which a call saves and restores.
+    pub regs: (Reg, Reg),
+    pub iters: (u32, u32),
+    pub builders: (u32, u32),
 }
 
 #[derive(Default)]
 pub(crate) struct Code {
     pub insts: Vec<Inst>,
+    /// Where an error at each instruction is reported.
+    pub spans: Vec<Span>,
     pub labels: Vec<u32>,
     pub masks: Vec<Vec<u32>>,
     pub messages: Vec<String>,
+    pub args: Vec<Reg>,
+    pub functions: Vec<FnCode>,
     pub regs: u32,
     pub iters: u32,
     pub builders: u32,
-    pub slots: u32,
 }
 
 impl Code {
@@ -281,15 +285,15 @@ impl Code {
 /// A compiled model: its code, and the entries the search runs.
 pub(crate) struct Compiled {
     pub code: Code,
-    /// The words in a state, one per state variable.
+    /// The words in a state, one per field of the state struct.
     pub vars: usize,
     pub init: Entry,
     pub next: Entry,
     /// Checked in every state found, in this order.
     pub invariants: Vec<(String, Entry)>,
-    /// Checked on every step taken.
+    /// Checked on every step that changes the state.
     pub step_properties: Vec<(String, Entry)>,
-    /// A state that fails one is checked, but not explored.
+    /// A successor that fails one isn't reached.
     pub constraints: Vec<(String, Entry)>,
     /// A step that fails one isn't taken.
     pub step_constraints: Vec<(String, Entry)>,

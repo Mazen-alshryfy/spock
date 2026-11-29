@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+spock_ir = { workspace = true }
 
 # Ceilings: how fast the seen set and hand-compiled code are (RFD0004). The data is next to them.
 [[example]]

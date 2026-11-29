@@ -17,11 +17,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use spock_ir::Program;
+
 use crate::{
     code::{Compiled, Entry},
+    compile::compile,
     hash,
-    report::{Options, Outcome, Report, State},
-    rt::{Error, Heap, show},
+    report::{Options, Outcome, Report, State, decode_state},
+    rt::{Error, Heap},
     seen::{Inserted, SeenSet, StateId},
     store::Store,
     vm::Vm,
@@ -54,7 +57,7 @@ enum Problem {
     Invariant(String, Vec<Word>),
     StepProperty(String, Vec<Word>),
     Deadlock,
-    Error(String),
+    Error(Error),
 }
 
 struct Level {
@@ -87,6 +90,7 @@ struct Grow {
 
 struct Shared<'a> {
     workers: usize,
+    program: &'a Program,
     compiled: &'a Compiled,
     seen: &'a SeenSet,
     store: &'a Store,
@@ -171,26 +175,19 @@ fn failing<'s>(
     Ok(None)
 }
 
-/// Compiles a model into the search's store with `compile`, then checks it on
-/// `options.workers` cores.
-pub(crate) fn check<C>(options: &Options, compile: C) -> Report
-where
-    C: for<'s> FnOnce(&mut Heap<'s>) -> Result<Compiled, Error> + Send,
-{
+/// Compiles `program` and checks it on `options.workers` cores.
+pub(crate) fn check(program: &Program, options: &Options) -> Report {
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(256 << 20)
-            .spawn_scoped(s, || run(options, compile))
+            .spawn_scoped(s, || run(program, options))
             .expect("a thread")
             .join()
             .expect("the search")
     })
 }
 
-fn run<C>(options: &Options, compile: C) -> Report
-where
-    C: for<'s> FnOnce(&mut Heap<'s>) -> Result<Compiled, Error>,
-{
+fn run(program: &Program, options: &Options) -> Report {
     let started = Instant::now();
     let workers = options.workers.clamp(1, 255);
     let store = Store::new(20, workers + 1);
@@ -202,15 +199,17 @@ where
         outcome,
         elapsed: started.elapsed(),
     };
-    let compiled = match compile(&mut heap) {
+    let compiled = match compile(program, &mut heap) {
         Ok(compiled) => compiled,
         Err(err) => {
-            return report(0, 0, 0, Outcome::Error { message: err.message, trace: Vec::new() });
+            let outcome =
+                Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
+            return report(0, 0, 0, outcome);
         }
     };
     let vars = compiled.vars;
     let seen = SeenSet::new(2 * vars.max(1), 20, workers + 1);
-    let values = |words: &[Word]| -> State { words.iter().map(|w| show(&store, *w)).collect() };
+    let values = |words: &[Word]| -> State { decode_state(program, &store, words, None) };
 
     // Initial states, in the order TLC finds them.
     let mut walk = Vm::new(&compiled.code, vars);
@@ -219,7 +218,7 @@ where
     let mut initial = Vec::new();
     let mut generated = 0u64;
     let mut outcome = None;
-    let result = walk.run(&mut heap, &compiled.init, &[], &mut |heap, state| {
+    let result = walk.run(&mut heap, &compiled.init, &[], &mut |heap, state, _action| {
         generated += 1;
         let in_model = failing(&mut checks, heap, &compiled.constraints, state, None)?.is_none();
         let mut new = false;
@@ -254,8 +253,9 @@ where
     drop(walk);
     drop(checks);
     if let Err(err) = result {
-        let message = format!("computing the initial states: {err}");
-        return report(initial.len(), generated, 1, Outcome::Error { message, trace: Vec::new() });
+        let message = format!("computing the initial states: {}", err.message);
+        let outcome = Outcome::Error { message, span: err.span, trace: Vec::new() };
+        return report(initial.len(), generated, 1, outcome);
     }
     if let Some(outcome) = outcome {
         return report(initial.len(), generated, 1, outcome);
@@ -263,6 +263,7 @@ where
 
     let shared = Shared {
         workers,
+        program,
         compiled: &compiled,
         seen: &seen,
         store: &store,
@@ -359,7 +360,7 @@ impl Search<'_, '_> {
                 && self.distinct as u64 > max
             {
                 let message = format!("stopped after {max} distinct states");
-                return (Outcome::Error { message, trace: Vec::new() }, depth);
+                return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
             }
             self.progress(depth);
         }
@@ -382,7 +383,7 @@ impl Search<'_, '_> {
         let shared = self.shared;
         // SAFETY: every id here came from this set.
         let words = &as_words(unsafe { shared.seen.get(id) })[..shared.compiled.vars];
-        words.iter().map(|w| show(shared.store, *w)).collect()
+        decode_state(shared.program, shared.store, words, None)
     }
 
     /// The states from an initial state to `id`, a state of level `level`.
@@ -433,9 +434,7 @@ impl Search<'_, '_> {
             trace.push(self.values(id));
             return Some(match result {
                 Ok(name) => Outcome::InvariantViolated { name: name.clone(), trace },
-                Err(err) => {
-                    Outcome::Error { message: format!("evaluating an invariant: {err}"), trace }
-                }
+                Err(err) => Outcome::Error { message: err.message.clone(), span: err.span, trace },
             });
         }
         let (pos, problem) = event.expect("an event");
@@ -453,7 +452,8 @@ impl Search<'_, '_> {
             };
         let mut trace = self.trace(depth, parent_of(*pos));
         let store = self.shared.store;
-        let values = |words: &[Word]| -> State { words.iter().map(|w| show(store, *w)).collect() };
+        let program = self.shared.program;
+        let values = |words: &[Word]| -> State { decode_state(program, store, words, None) };
         Some(match problem {
             Problem::Invariant(name, state) => {
                 trace.push(values(state));
@@ -464,7 +464,9 @@ impl Search<'_, '_> {
                 Outcome::PropertyViolated { name: name.clone(), trace }
             }
             Problem::Deadlock => Outcome::Deadlock { trace },
-            Problem::Error(message) => Outcome::Error { message: message.clone(), trace },
+            Problem::Error(err) => {
+                Outcome::Error { message: err.message.clone(), span: err.span, trace }
+            }
         })
     }
 }
@@ -517,7 +519,7 @@ fn expand_level<'s>(
             let cur = &as_words(unsafe { seen.get(level.frontier[p]) })[..vars];
             let mut k = 0u32;
             let mut event = None;
-            let result = walk.run(heap, &compiled.next, cur, &mut |heap, succ| {
+            let result = walk.run(heap, &compiled.next, cur, &mut |heap, succ, _action| {
                 let at = k;
                 k += 1;
                 assert!(at < 1 << SUCC_BITS, "a state with more than 2^24 successors");
@@ -553,10 +555,11 @@ fn expand_level<'s>(
                         }
                     }
                 }
-                // TLC counts a new state as found before it checks the step's implied actions
-                // (`Worker.addElement`), so a state that violates one still counts.
-                if let Some(name) =
-                    failing(checks, heap, &compiled.step_properties, cur, Some(succ))?
+                // A state that violates a step property still counts as found, and a step that
+                // doesn't change the state satisfies every step property (RFD0001).
+                if succ != cur
+                    && let Some(name) =
+                        failing(checks, heap, &compiled.step_properties, cur, Some(succ))?
                 {
                     event = Some((at, Problem::StepProperty(name, succ.to_vec())));
                     return Ok(false);
@@ -566,10 +569,8 @@ fn expand_level<'s>(
             level.counts[p].store(k, Ordering::Relaxed);
             match result {
                 Err(err) => {
-                    event = Some((
-                        k,
-                        Problem::Error(format!("computing the successors of a state: {err}")),
-                    ));
+                    let message = format!("computing the successors of a state: {}", err.message);
+                    event = Some((k, Problem::Error(Error { message, span: err.span })));
                 }
                 Ok(_) if k == 0 && compiled.deadlock => event = Some((0, Problem::Deadlock)),
                 Ok(_) => {}

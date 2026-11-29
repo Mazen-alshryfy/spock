@@ -1,18 +1,10 @@
 //! Values as machine words (RFD0004).
 //!
-//! A word is a tag and a payload. Booleans, integers, strings and model values are the
-//! payload itself. Sets, functions and lazy sets are ids into the [`crate::store::Store`],
-//! which keeps one copy of each distinct value, so two values are equal exactly when their
-//! words are.
-//!
-//! Tags are ordered as values of different kinds are, so comparing
-//! two words of different kinds is comparing their tags.
-
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-};
+//! A word is an 8-bit tag and a 56-bit payload. Booleans, integers of magnitude under 2^55,
+//! atoms and constructors without a payload are the payload itself. Every other value is an
+//! id into the [`crate::store::Store`], which keeps one copy of each distinct value, so two
+//! values are equal exactly when their words are. Types are static, so a word says how to
+//! read it, not what type it has.
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -22,22 +14,32 @@ pub struct Word(u64);
 #[repr(u8)]
 pub enum Tag {
     Bool = 0,
+    /// An integer of magnitude under 2^55, in the payload.
     Int = 1,
-    Str = 2,
-    Model = 3,
-    Set = 4,
-    /// A function with domain `1..n`: a tuple or a sequence. `<<>>` is every empty function.
-    Seq = 5,
-    /// A function whose domain is a nonempty set of strings.
-    Record = 6,
-    /// Any other function.
-    Fcn = 7,
-    /// A set kept symbolic until it must be enumerated. Never stored in a state.
-    Lazy = 8,
+    /// An atom: its type's id and its index.
+    Atom = 2,
+    /// A constructor without a payload: its type's id and its index.
+    Ctor = 3,
+    /// An integer too large for the payload, in the store.
+    Big = 4,
+    /// A constructor with a payload, in the store: its `Ctor` word, then its fields.
+    Data = 5,
+    /// A struct or a tuple: its fields in order.
+    Tuple = 6,
+    /// A set: its elements, sorted.
+    Set = 7,
+    /// A sequence: its elements in order.
+    Seq = 8,
+    /// A map: its keys and values, alternating, sorted by key.
+    Map = 9,
 }
 
 const TAG_SHIFT: u32 = 56;
 const PAYLOAD: u64 = (1 << TAG_SHIFT) - 1;
+/// The least integer a payload holds.
+pub const SMALL_MIN: i64 = -(1 << 55);
+/// The greatest integer a payload holds.
+pub const SMALL_MAX: i64 = (1 << 55) - 1;
 
 impl Word {
     pub const FALSE: Word = Word(0);
@@ -47,35 +49,52 @@ impl Word {
         Word(b as u64)
     }
 
-    /// TLC's integers are 32-bit (`IntValue.val`), and so are spock's compiled ones.
+    /// An integer of 32 bits, which always fits in the payload.
     pub const fn int(n: i32) -> Word {
-        Word(((Tag::Int as u64) << TAG_SHIFT) | (n as u32 as u64))
+        Word(((Tag::Int as u64) << TAG_SHIFT) | (n as i64 as u64 & PAYLOAD))
     }
 
-    /// A word for a compound value: `tag` is `Set`, `Seq`, `Record`, `Fcn` or `Lazy`.
+    /// An integer, if it fits in the payload. Every integer that fits must be written this
+    /// way, so each integer has one word.
+    pub const fn small(n: i64) -> Option<Word> {
+        if n < SMALL_MIN || n > SMALL_MAX {
+            return None;
+        }
+        Some(Word(((Tag::Int as u64) << TAG_SHIFT) | (n as u64 & PAYLOAD)))
+    }
+
+    /// The atom `index` of the atom type `ty`.
+    pub const fn atom(ty: u32, index: u32) -> Word {
+        Word(((Tag::Atom as u64) << TAG_SHIFT) | ((ty as u64) << 32) | index as u64)
+    }
+
+    /// The constructor `index` of the variant `ty`, without its payload.
+    pub const fn ctor(ty: u32, index: u32) -> Word {
+        Word(((Tag::Ctor as u64) << TAG_SHIFT) | ((ty as u64) << 32) | index as u64)
+    }
+
+    /// A word of raw bits: a large integer's, inside its store entry. Never a value.
+    pub(crate) const fn from_bits(bits: u64) -> Word {
+        Word(bits)
+    }
+
+    /// A word for a value in the store.
     pub(crate) const fn compound(tag: Tag, id: u64) -> Word {
         Word(((tag as u64) << TAG_SHIFT) | id)
-    }
-
-    pub fn str(text: &str) -> Word {
-        Word(((Tag::Str as u64) << TAG_SHIFT) | cell(text) as *const &str as u64)
-    }
-
-    pub fn model(name: &str) -> Word {
-        Word(((Tag::Model as u64) << TAG_SHIFT) | cell(name) as *const &str as u64)
     }
 
     pub fn tag(self) -> Tag {
         match self.0 >> TAG_SHIFT {
             0 => Tag::Bool,
             1 => Tag::Int,
-            2 => Tag::Str,
-            3 => Tag::Model,
-            4 => Tag::Set,
-            5 => Tag::Seq,
-            6 => Tag::Record,
-            7 => Tag::Fcn,
-            8 => Tag::Lazy,
+            2 => Tag::Atom,
+            3 => Tag::Ctor,
+            4 => Tag::Big,
+            5 => Tag::Data,
+            6 => Tag::Tuple,
+            7 => Tag::Set,
+            8 => Tag::Seq,
+            9 => Tag::Map,
             tag => unreachable!("a word with tag {tag}"),
         }
     }
@@ -88,18 +107,19 @@ impl Word {
         }
     }
 
-    pub fn as_int(self) -> Option<i32> {
-        (self.tag() == Tag::Int).then_some(self.0 as u32 as i32)
+    /// The integer in the payload, if the word is a small integer.
+    pub fn as_small(self) -> Option<i64> {
+        (self.tag() == Tag::Int).then_some(((self.0 << 8) as i64) >> 8)
     }
 
-    /// The text of a string or the name of a model value.
-    pub fn as_text(self) -> Option<&'static str> {
-        match self.tag() {
-            // SAFETY: a string or model value's payload is the address of a cell `cell`
-            // leaked, so it is valid for the whole program.
-            Tag::Str | Tag::Model => Some(unsafe { *((self.0 & PAYLOAD) as *const &'static str) }),
-            _ => None,
-        }
+    /// The index of an atom or of a constructor.
+    pub fn index(self) -> u32 {
+        self.0 as u32
+    }
+
+    /// The type id of an atom or of a constructor.
+    pub fn type_id(self) -> u32 {
+        ((self.0 & PAYLOAD) >> 32) as u32
     }
 
     /// The store id of a compound value.
@@ -108,7 +128,7 @@ impl Word {
     }
 
     pub fn is_compound(self) -> bool {
-        self.tag() >= Tag::Set
+        self.tag() >= Tag::Big
     }
 
     pub fn raw(self) -> u64 {
@@ -120,42 +140,12 @@ impl std::fmt::Debug for Word {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.tag() {
             Tag::Bool => write!(f, "{}", self.0 == 1),
-            Tag::Int => write!(f, "{}", self.as_int().unwrap()),
-            Tag::Str => write!(f, "{:?}", self.as_text().unwrap()),
-            Tag::Model => write!(f, "{}", self.as_text().unwrap()),
+            Tag::Int => write!(f, "{}", self.as_small().unwrap()),
+            Tag::Atom => write!(f, "atom{}#{}", self.type_id(), self.index()),
+            Tag::Ctor => write!(f, "ctor{}#{}", self.type_id(), self.index()),
             tag => write!(f, "{tag:?}#{}", self.id()),
         }
     }
-}
-
-/// The one cell holding this text, leaked, so a string's word is a thin pointer to it and
-/// the same text always gives the same word.
-///
-/// Each thread remembers the cells it has used, so workers turning strings into words don't
-/// contend for the lock on every one.
-fn cell(text: &str) -> &'static &'static str {
-    type Cells = HashMap<&'static str, &'static &'static str>;
-    thread_local! {
-        static NEAR: RefCell<Cells> = RefCell::default();
-    }
-    if let Some(cell) = NEAR.with_borrow(|near| near.get(text).copied()) {
-        return cell;
-    }
-    static CELLS: OnceLock<Mutex<Cells>> = OnceLock::new();
-    let cell = {
-        let mut cells = CELLS.get_or_init(Default::default).lock().expect("the string cells");
-        match cells.get(text) {
-            Some(cell) => *cell,
-            None => {
-                let text: &'static str = Box::leak(Box::<str>::from(text));
-                let cell: &'static &'static str = Box::leak(Box::new(text));
-                cells.insert(text, cell);
-                cell
-            }
-        }
-    };
-    NEAR.with_borrow_mut(|near| near.insert(*cell, cell));
-    cell
 }
 
 #[cfg(test)]
@@ -163,28 +153,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn immediates_round_trip() {
-        for n in [0, 1, -1, i32::MAX, i32::MIN] {
-            assert_eq!(Word::int(n).as_int(), Some(n));
-            assert_eq!(Word::int(n).tag(), Tag::Int);
+    fn small_integers_round_trip() {
+        for n in [0, 1, -1, i64::from(i32::MAX), i64::from(i32::MIN), SMALL_MIN, SMALL_MAX] {
+            let w = Word::small(n).expect("it fits");
+            assert_eq!(w.as_small(), Some(n));
+            assert_eq!(w.tag(), Tag::Int);
         }
+        assert_eq!(Word::int(-7), Word::small(-7).unwrap());
+    }
+
+    #[test]
+    fn large_integers_dont_fit() {
+        for n in [SMALL_MIN - 1, SMALL_MAX + 1, i64::MIN, i64::MAX] {
+            assert_eq!(Word::small(n), None);
+        }
+    }
+
+    #[test]
+    fn atoms_and_constructors_keep_their_type_and_index() {
+        let a = Word::atom(3, 7);
+        assert_eq!((a.tag(), a.type_id(), a.index()), (Tag::Atom, 3, 7));
+        let c = Word::ctor(4, 1);
+        assert_eq!((c.tag(), c.type_id(), c.index()), (Tag::Ctor, 4, 1));
+        assert_ne!(Word::atom(3, 7), Word::ctor(3, 7));
+        assert!(!a.is_compound() && !c.is_compound());
         assert_eq!(Word::TRUE.as_bool(), Some(true));
         assert_eq!(Word::bool(false), Word::FALSE);
-        assert_eq!(Word::str("ack").as_text(), Some("ack"));
-        assert_eq!(Word::model("p1").tag(), Tag::Model);
-    }
-
-    #[test]
-    fn the_same_text_is_the_same_word() {
-        let owned = String::from("req");
-        assert_eq!(Word::str(&owned), Word::str("req"));
-        assert_ne!(Word::str("req"), Word::model("req"));
-    }
-
-    #[test]
-    fn kinds_are_ordered_by_tag() {
-        assert!(Word::TRUE.tag() < Word::int(0).tag());
-        assert!(Word::int(5).tag() < Word::str("a").tag());
-        assert!(Word::str("a").tag() < Word::model("a").tag());
     }
 }

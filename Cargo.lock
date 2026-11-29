@@ -430,6 +430,9 @@ dependencies = [
 [[package]]
 name = "spock_engine"
 version = "0.0.1"
+dependencies = [
+ "spock_ir",
+]
 
 [[package]]
 name = "spock_ir"

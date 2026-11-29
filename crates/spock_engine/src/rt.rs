@@ -1,29 +1,41 @@
-//! The runtime: what operators do to hash-consed values. It still has TLA+'s semantics (32-bit
-//! integers, TLC's order); the compiler from spock_ir brings spock's (RFD0004).
+//! The runtime: what spock's operations do to words (RFD0001, RFD0004).
+//!
+//! Values are hash-consed in the store, so an operation that makes a compound value interns
+//! it, and equality is word equality. The code is typed, so an operation is only ever given
+//! values of the types it takes; what can still fail is what RFD0001 says fails, such as an
+//! overflow or a missing map key.
 
-use std::{cmp::Ordering, collections::HashMap, hash::BuildHasherDefault, ops::Deref};
+use std::cmp::Ordering;
+
+use spock_ir::Span;
 
 use crate::{
-    hash::WordHasher,
-    order::cmp,
+    order::{cmp, data_of, int_of},
     store::{Kind, Store, StoreWriter},
     word::{Tag, Word},
 };
 
-/// Why evaluating compiled code failed, as a message for the user.
+/// Why evaluating compiled code failed, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     pub message: String,
+    pub span: Option<Span>,
 }
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Error {
-        Error { message: message.into() }
+        Error { message: message.into(), span: None }
+    }
+
+    /// The error, located at `span` unless it already has a location.
+    pub fn at(mut self, span: Span) -> Error {
+        self.span.get_or_insert(span);
+        self
     }
 
     /// The error, said to have happened while evaluating `what`.
     pub fn context(self, what: &str) -> Error {
-        Error { message: format!("evaluating {what}: {}", self.message) }
+        Error { message: format!("evaluating {what}: {}", self.message), span: self.span }
     }
 }
 
@@ -39,971 +51,496 @@ fn err<T>(message: impl Into<String>) -> Result<T> {
     Err(Error::new(message))
 }
 
-/// A set's elements: the store's own words, or ones a lazy set was enumerated into.
-pub(crate) enum Elements<'s> {
-    Stored(&'s [Word]),
-    Made(Vec<Word>),
+/// The most elements a set, map or sequence the runtime builds at once may have.
+pub(crate) const MAX_ELEMENTS: usize = 1 << 24;
+/// The most elements of a set whose subsets the runtime builds.
+const MAX_SUBSETS_OF: usize = 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SetOp {
+    Union,
+    Intersect,
+    Diff,
 }
 
-impl Deref for Elements<'_> {
-    type Target = [Word];
-    fn deref(&self) -> &[Word] {
-        match self {
-            Elements::Stored(words) => words,
-            Elements::Made(words) => words,
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Arith {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
 }
 
-/// One thread's access to the store: it reads every value and appends to one arena.
+/// A worker's view of the store: it reads every value, and interns into its own arena.
 pub(crate) struct Heap<'s> {
     pub store: &'s Store,
     writer: StoreWriter<'s>,
-    /// The sets lazy sets were enumerated into. A lazy set's word always names the same set,
-    /// so `ack[p] = Proc`, with `Proc == 1..N`, enumerates `Proc` once per worker.
-    normalized: HashMap<Word, Word, BuildHasherDefault<WordHasher>>,
+    scratch: Vec<Word>,
 }
-
-/// How many enumerated lazy sets a heap remembers before it forgets them all.
-const NORMALIZED_LIMIT: usize = 1 << 12;
-
-/// The most elements `elements` interns a lazy set's enumeration with, so it is remembered.
-/// A larger one, such as a `SUBSET` iterated once, is made, used and dropped.
-const REMEMBERED_ELEMENTS: usize = 64;
 
 impl<'s> Heap<'s> {
     pub fn new(writer: StoreWriter<'s>) -> Heap<'s> {
-        Heap { store: writer.store(), writer, normalized: HashMap::default() }
+        Heap { store: writer.store(), writer, scratch: Vec::new() }
     }
 
     pub fn cmp(&self, a: Word, b: Word) -> Ordering {
         cmp(self.store, a, b)
     }
 
-    pub fn intern(&mut self, kind: Kind, words: &[Word]) -> Word {
-        self.writer.intern(kind, words)
+    /// Interns the scratch buffer's words, keeping the buffer for the next use.
+    fn intern_scratch(&mut self, kind: Kind, words: Vec<Word>) -> Word {
+        let w = self.writer.intern(kind, &words);
+        self.scratch = words;
+        w
     }
 
-    // Kinds.
+    fn take_scratch(&mut self) -> Vec<Word> {
+        let mut words = std::mem::take(&mut self.scratch);
+        words.clear();
+        words
+    }
 
-    pub fn kind_name(&self, w: Word) -> &'static str {
-        match w.tag() {
-            Tag::Bool => "a boolean",
-            Tag::Int => "an integer",
-            Tag::Str => "a string",
-            Tag::Model => "a model value",
-            Tag::Set | Tag::Lazy => "a set",
-            Tag::Seq => "a tuple",
-            Tag::Record => "a record",
-            Tag::Fcn => "a function",
+    // Booleans and integers.
+
+    pub fn as_bool(&self, w: Word) -> bool {
+        debug_assert!(w.tag() == Tag::Bool, "a boolean, not {w:?}");
+        w == Word::TRUE
+    }
+
+    pub fn int(&mut self, n: i64) -> Word {
+        match Word::small(n) {
+            Some(w) => w,
+            None => self.writer.intern(Kind::Big, &[Word::from_bits(n as u64)]),
         }
     }
 
-    pub fn show(&self, w: Word) -> String {
-        show(self.store, w)
+    pub fn as_int(&self, w: Word) -> i64 {
+        int_of(self.store, w)
     }
 
-    pub fn as_bool(&self, w: Word) -> Result<bool> {
-        match w.as_bool() {
-            Some(b) => Ok(b),
-            None => {
-                err(format!("expected a boolean, found {}: {}", self.kind_name(w), self.show(w)))
-            }
+    /// `a op b`: overflow and division by zero are errors, and `/` and `%` round toward
+    /// zero, as in Rust.
+    pub fn arith(&mut self, op: Arith, a: Word, b: Word) -> Result<Word> {
+        let (x, y) = (self.as_int(a), self.as_int(b));
+        if matches!(op, Arith::Div | Arith::Rem) && y == 0 {
+            return err("division by zero");
+        }
+        let n = match op {
+            Arith::Add => x.checked_add(y),
+            Arith::Sub => x.checked_sub(y),
+            Arith::Mul => x.checked_mul(y),
+            Arith::Div => x.checked_div(y),
+            Arith::Rem => x.checked_rem(y),
+        };
+        match n {
+            Some(n) => Ok(self.int(n)),
+            None => err("integer overflow"),
         }
     }
 
-    pub fn as_int(&self, w: Word) -> Result<i32> {
-        match w.as_int() {
-            Some(n) => Ok(n),
-            None => {
-                err(format!("expected an integer, found {}: {}", self.kind_name(w), self.show(w)))
-            }
+    pub fn neg(&mut self, a: Word) -> Result<Word> {
+        match self.as_int(a).checked_neg() {
+            Some(n) => Ok(self.int(n)),
+            None => err("integer overflow"),
         }
-    }
-
-    pub fn is_set(&self, w: Word) -> bool {
-        matches!(w.tag(), Tag::Set | Tag::Lazy)
-    }
-
-    pub fn is_function(&self, w: Word) -> bool {
-        matches!(w.tag(), Tag::Seq | Tag::Record | Tag::Fcn)
-    }
-
-    fn lazy_kind(&self, w: Word) -> Option<Kind> {
-        (w.tag() == Tag::Lazy).then(|| self.store.get(w).0)
-    }
-
-    // Making values.
-
-    /// The set of `elements`, sorted in TLC's order and without duplicates.
-    pub fn set(&mut self, mut elements: Vec<Word>) -> Word {
-        let store = self.store;
-        elements.sort_unstable_by(|a, b| cmp(store, *a, *b));
-        elements.dedup();
-        self.intern(Kind::Set, &elements)
-    }
-
-    /// The set of `elements`, sorted and deduplicated where they are.
-    pub fn set_in_place(&mut self, elements: &mut Vec<Word>) -> Word {
-        let store = self.store;
-        elements.sort_unstable_by(|a, b| cmp(store, *a, *b));
-        elements.dedup();
-        self.intern(Kind::Set, elements)
-    }
-
-    /// The set of `elements`, already sorted and without duplicates.
-    pub fn set_sorted(&mut self, elements: &[Word]) -> Word {
-        debug_assert!(elements.windows(2).all(|w| self.cmp(w[0], w[1]).is_lt()));
-        self.intern(Kind::Set, elements)
-    }
-
-    pub fn seq(&mut self, elements: &[Word]) -> Word {
-        self.intern(Kind::Seq, elements)
-    }
-
-    /// The function mapping each pair's first word to its second, in its one representation:
-    /// a sequence over `1..n`, a record over strings, or a function sorted by argument.
-    /// Arguments must be distinct.
-    pub fn function(&mut self, mut pairs: Vec<(Word, Word)>) -> Word {
-        if pairs.is_empty() {
-            return self.seq(&[]);
-        }
-        let store = self.store;
-        pairs.sort_unstable_by(|a, b| cmp(store, a.0, b.0));
-        let one_to_n = pairs.iter().enumerate().all(|(i, (k, _))| k.as_int() == Some(i as i32 + 1));
-        if one_to_n {
-            let values: Vec<Word> = pairs.iter().map(|(_, v)| *v).collect();
-            return self.seq(&values);
-        }
-        let flat: Vec<Word> = pairs.iter().flat_map(|(k, v)| [*k, *v]).collect();
-        if pairs.iter().all(|(k, _)| k.tag() == Tag::Str) {
-            return self.intern(Kind::Record, &flat);
-        }
-        self.intern(Kind::Fcn, &flat)
-    }
-
-    pub fn lazy(&mut self, kind: Kind, params: &[Word]) -> Word {
-        self.intern(kind, params)
-    }
-
-    pub fn interval(&mut self, a: i32, b: i32) -> Word {
-        self.lazy(Kind::Interval, &[Word::int(a), Word::int(b)])
-    }
-
-    pub fn boolean(&mut self) -> Word {
-        self.set_sorted(&[Word::FALSE, Word::TRUE])
     }
 
     // Sets.
 
-    /// This value in its one representation: a lazy set enumerated.
-    pub fn normalize(&mut self, w: Word) -> Result<Word> {
-        if w.tag() != Tag::Lazy {
-            return Ok(w);
-        }
-        if let Some(set) = self.normalized.get(&w) {
-            return Ok(*set);
-        }
-        let elements = self.enumerate(w)?;
-        Ok(self.remember_normalized(w, &elements))
-    }
-
-    fn remember_normalized(&mut self, lazy: Word, elements: &[Word]) -> Word {
-        let set = self.intern(Kind::Set, elements);
-        if self.normalized.len() >= NORMALIZED_LIMIT {
-            self.normalized.clear();
-        }
-        self.normalized.insert(lazy, set);
-        set
-    }
-
-    /// The elements of a set, in order.
-    pub fn elements(&mut self, w: Word) -> Result<Elements<'s>> {
-        match w.tag() {
-            Tag::Set => Ok(Elements::Stored(self.store.words(w))),
-            Tag::Lazy => {
-                if let Some(set) = self.normalized.get(&w) {
-                    return Ok(Elements::Stored(self.store.words(*set)));
-                }
-                let elements = self.enumerate(w)?;
-                if elements.len() > REMEMBERED_ELEMENTS {
-                    return Ok(Elements::Made(elements));
-                }
-                let set = self.remember_normalized(w, &elements);
-                Ok(Elements::Stored(self.store.words(set)))
-            }
-            _ => err(format!("expected a set, found {}: {}", self.kind_name(w), self.show(w))),
-        }
-    }
-
-    pub fn cardinality(&mut self, w: Word) -> Result<usize> {
-        match (w.tag(), self.lazy_kind(w)) {
-            (Tag::Set, _) => Ok(self.store.words(w).len()),
-            (_, Some(Kind::Interval)) => {
-                let p = self.store.words(w);
-                let (a, b) = (p[0].as_int().unwrap(), p[1].as_int().unwrap());
-                Ok(if b < a { 0 } else { (i64::from(b) - i64::from(a) + 1) as usize })
-            }
-            (Tag::Lazy, _) => Ok(self.enumerate(w)?.len()),
-            _ => err(format!("expected a set, found {}: {}", self.kind_name(w), self.show(w))),
-        }
-    }
-
-    /// An enumerated set or an interval: TLC's `Reducible` values.
-    pub fn is_enumerated(&self, w: Word) -> bool {
-        w.tag() == Tag::Set || self.lazy_kind(w) == Some(Kind::Interval)
-    }
-
-    pub fn is_finite(&mut self, w: Word) -> Result<bool> {
-        if w.tag() == Tag::Set {
-            return Ok(true);
-        }
-        let Some(kind) = self.lazy_kind(w) else {
-            return err(format!("expected a set, found {}: {}", self.kind_name(w), self.show(w)));
-        };
-        let p: Vec<Word> = self.store.words(w).to_vec();
-        Ok(match kind {
-            Kind::Nat | Kind::Int | Kind::Strings | Kind::Seqs => false,
-            Kind::Union => self.is_finite(p[0])? && self.is_finite(p[1])?,
-            Kind::Intersection => self.is_finite(p[0])? || self.is_finite(p[1])?,
-            Kind::Difference => self.is_finite(p[0])?,
-            Kind::Interval => true,
-            Kind::Subset => self.is_finite(p[0])?,
-            Kind::Functions => self.is_finite(p[0])? && self.is_finite(p[1])?,
-            Kind::Records => {
-                let mut finite = true;
-                for s in p.iter().skip(1).step_by(2) {
-                    finite &= self.is_finite(*s)?;
-                }
-                finite
-            }
-            Kind::Product => {
-                let mut finite = true;
-                for s in &p {
-                    finite &= self.is_finite(*s)?;
-                }
-                finite
-            }
-            Kind::Set | Kind::Seq | Kind::Record | Kind::Fcn => unreachable!("not lazy"),
-        })
-    }
-
-    /// The elements of a lazy set, sorted and without duplicates (`LazySet::enumerate`).
-    fn enumerate(&mut self, w: Word) -> Result<Vec<Word>> {
-        let (kind, params) = self.store.get(w);
-        let p: Vec<Word> = params.to_vec();
-        let mut out: Vec<Word> = match kind {
-            Kind::Interval => {
-                let (a, b) = (p[0].as_int().unwrap(), p[1].as_int().unwrap());
-                return Ok((a..=b).map(Word::int).collect());
-            }
-            Kind::Subset => {
-                let elements = self.elements(p[0])?.to_vec();
-                if elements.len() > 24 {
-                    return err(format!(
-                        "SUBSET of a set with {} elements is too large to enumerate",
-                        elements.len()
-                    ));
-                }
-                let mut subsets = Vec::with_capacity(1 << elements.len());
-                let mut chosen = Vec::with_capacity(elements.len());
-                for mask in 0u32..(1 << elements.len()) {
-                    chosen.clear();
-                    for (i, e) in elements.iter().enumerate() {
-                        if mask & (1 << i) != 0 {
-                            chosen.push(*e);
-                        }
-                    }
-                    subsets.push(self.intern(Kind::Set, &chosen));
-                }
-                subsets
-            }
-            Kind::Functions => {
-                let domain = self.elements(p[0])?.to_vec();
-                let range = self.elements(p[1])?.to_vec();
-                let mut functions: Vec<Vec<(Word, Word)>> = vec![Vec::with_capacity(domain.len())];
-                for x in &domain {
-                    let mut next = Vec::with_capacity(functions.len() * range.len());
-                    for f in &functions {
-                        for y in &range {
-                            let mut g = f.clone();
-                            g.push((*x, *y));
-                            next.push(g);
-                        }
-                    }
-                    functions = next;
-                }
-                functions.into_iter().map(|pairs| self.function(pairs)).collect()
-            }
-            Kind::Records => {
-                let mut records: Vec<Vec<(Word, Word)>> = vec![Vec::new()];
-                for field in p.as_chunks::<2>().0 {
-                    let values = self.elements(field[1])?.to_vec();
-                    let mut next = Vec::with_capacity(records.len() * values.len());
-                    for r in &records {
-                        for v in &values {
-                            let mut r = r.clone();
-                            r.push((field[0], *v));
-                            next.push(r);
-                        }
-                    }
-                    records = next;
-                }
-                records.into_iter().map(|pairs| self.function(pairs)).collect()
-            }
-            Kind::Product => {
-                let mut tuples: Vec<Vec<Word>> = vec![Vec::new()];
-                for s in &p {
-                    let values = self.elements(*s)?.to_vec();
-                    let mut next = Vec::with_capacity(tuples.len() * values.len());
-                    for t in &tuples {
-                        for v in &values {
-                            let mut t = t.clone();
-                            t.push(*v);
-                            next.push(t);
-                        }
-                    }
-                    tuples = next;
-                }
-                tuples.into_iter().map(|t| self.seq(&t)).collect()
-            }
-            Kind::Union => {
-                let mut elements = self.elements(p[0])?.to_vec();
-                elements.extend(self.elements(p[1])?.iter().copied());
-                elements
-            }
-            Kind::Intersection => {
-                let (enumerated, other) =
-                    if self.is_finite(p[0])? { (p[0], p[1]) } else { (p[1], p[0]) };
-                let mut kept = Vec::new();
-                for x in self.elements(enumerated)?.to_vec() {
-                    if self.contains(other, x)? {
-                        kept.push(x);
-                    }
-                }
-                kept
-            }
-            Kind::Difference => {
-                let mut kept = Vec::new();
-                for x in self.elements(p[0])?.to_vec() {
-                    if !self.contains(p[1], x)? {
-                        kept.push(x);
-                    }
-                }
-                kept
-            }
-            Kind::Seqs => return err("Seq(S) is infinite, so it can't be enumerated"),
-            Kind::Nat => return err("Nat is infinite, so it can't be enumerated"),
-            Kind::Int => return err("Int is infinite, so it can't be enumerated"),
-            Kind::Strings => return err("STRING is infinite, so it can't be enumerated"),
-            Kind::Set | Kind::Seq | Kind::Record | Kind::Fcn => unreachable!("not lazy"),
-        };
+    /// The set of `elements`, which this sorts and dedups.
+    pub fn set(&mut self, elements: &mut Vec<Word>) -> Word {
         let store = self.store;
-        out.sort_unstable_by(|a, b| cmp(store, *a, *b));
-        out.dedup();
-        Ok(out)
+        elements.sort_unstable_by(|a, b| cmp(store, *a, *b));
+        elements.dedup();
+        self.writer.intern(Kind::Set, elements)
     }
 
-    /// Whether `x` is an element of the set `s`.
-    pub fn contains(&mut self, s: Word, x: Word) -> Result<bool> {
-        let x = self.normalize(x)?;
-        match s.tag() {
-            Tag::Set => {
-                let store = self.store;
-                let elements = store.words(s);
-                if elements.len() <= 8 {
-                    return Ok(elements.contains(&x));
-                }
-                Ok(elements.binary_search_by(|e| cmp(store, *e, x)).is_ok())
-            }
-            Tag::Lazy => self.lazy_contains(s, x),
-            _ => err(format!(
-                "expected a set on the right of \\in, found {}: {}",
-                self.kind_name(s),
-                self.show(s)
-            )),
-        }
+    /// The set of `elements`, already sorted and without duplicates.
+    pub fn set_sorted(&mut self, elements: &[Word]) -> Word {
+        debug_assert!(elements.is_sorted_by(|a, b| self.cmp(*a, *b).is_lt()));
+        self.writer.intern(Kind::Set, elements)
     }
 
-    fn lazy_contains(&mut self, s: Word, x: Word) -> Result<bool> {
+    pub fn contains(&self, s: Word, x: Word) -> bool {
         let store = self.store;
-        let (kind, p) = store.get(s);
-        Ok(match kind {
-            Kind::Interval => {
-                matches!(x.as_int(), Some(n) if p[0].as_int().unwrap() <= n && n <= p[1].as_int().unwrap())
-            }
-            Kind::Nat => matches!(x.as_int(), Some(n) if n >= 0),
-            Kind::Int => x.tag() == Tag::Int,
-            Kind::Strings => x.tag() == Tag::Str,
-            Kind::Union => self.contains(p[0], x)? || self.contains(p[1], x)?,
-            Kind::Intersection => self.contains(p[0], x)? && self.contains(p[1], x)?,
-            Kind::Difference => self.contains(p[0], x)? && !self.contains(p[1], x)?,
-            Kind::Subset => self.is_set(x) && self.subseteq(x, p[0])?,
-            Kind::Seqs => match x.tag() {
-                Tag::Seq => {
-                    for e in self.store.words(x) {
-                        if !self.contains(p[0], *e)? {
-                            return Ok(false);
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            },
-            Kind::Functions => {
-                if !self.is_function(x) || !self.has_domain(x, p[0])? {
-                    return Ok(false);
-                }
-                // A sequence holds only its values; other functions hold keys and values.
-                let (first, step) = if x.tag() == Tag::Seq { (0, 1) } else { (1, 2) };
-                for v in store.words(x).iter().skip(first).step_by(step) {
-                    if !self.contains(p[1], *v)? {
-                        return Ok(false);
-                    }
-                }
-                true
-            }
-            Kind::Records => match x.tag() {
-                Tag::Record if self.store.words(x).len() == p.len() => {
-                    let fields = self.store.words(x);
-                    for (set, value) in p.as_chunks::<2>().0.iter().zip(fields.as_chunks::<2>().0) {
-                        if set[0] != value[0] || !self.contains(set[1], value[1])? {
-                            return Ok(false);
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            },
-            Kind::Product => match x.tag() {
-                Tag::Seq if self.store.words(x).len() == p.len() => {
-                    for (s, e) in p.iter().zip(self.store.words(x)) {
-                        if !self.contains(*s, *e)? {
-                            return Ok(false);
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            },
-            Kind::Set | Kind::Seq | Kind::Record | Kind::Fcn => unreachable!("not lazy"),
-        })
-    }
-
-    /// Whether the function `f`'s domain is the set `d`, without building the domain.
-    fn has_domain(&mut self, f: Word, d: Word) -> Result<bool> {
-        let store = self.store;
-        let words = store.words(f);
-        if f.tag() == Tag::Seq
-            && let Some(Kind::Interval) = self.lazy_kind(d)
-        {
-            let (_, bounds) = store.get(d);
-            let (lo, hi) = (bounds[0].as_int().unwrap(), bounds[1].as_int().unwrap());
-            return Ok(if words.is_empty() {
-                lo > hi
-            } else {
-                lo == 1 && usize::try_from(hi).is_ok_and(|hi| hi == words.len())
-            });
-        }
-        let d = self.normalize(d)?;
-        if d.tag() != Tag::Set {
-            return Ok(false);
-        }
-        let keys = store.words(d);
-        Ok(if f.tag() == Tag::Seq {
-            keys.len() == words.len()
-                && keys.iter().enumerate().all(|(i, k)| *k == Word::int(i as i32 + 1))
-        } else {
-            keys.len() * 2 == words.len()
-                && keys.iter().zip(words.iter().step_by(2)).all(|(k, w)| k == w)
-        })
+        store.words(s).binary_search_by(|e| cmp(store, *e, x)).is_ok()
     }
 
     /// Whether every element of `a` is in `b`.
-    pub fn subseteq(&mut self, a: Word, b: Word) -> Result<bool> {
-        let elements = self.elements(a)?;
-        for &x in elements.iter() {
-            if !self.contains(b, x)? {
-                return Ok(false);
-            }
+    pub fn subset(&self, a: Word, b: Word) -> bool {
+        if a == b {
+            return true;
         }
-        Ok(true)
-    }
-
-    /// TLA+ equality: lazy sets are compared by their elements (`values_equal`).
-    pub fn equal(&mut self, a: Word, b: Word) -> Result<bool> {
-        if a.tag() == Tag::Lazy || b.tag() == Tag::Lazy {
-            return Ok(self.normalize(a)? == self.normalize(b)?);
-        }
-        Ok(a == b)
-    }
-
-    /// `s \cup t`, `s \cap t` or `s \ t` (`merge_sets`, and lazy when it can't be enumerated).
-    pub fn set_op(&mut self, op: SetOp, s: Word, t: Word) -> Result<Word> {
-        if s.tag() == Tag::Set && t.tag() == Tag::Set {
-            return Ok(self.merge(op, s, t));
-        }
-        let kind = match op {
-            SetOp::Cup => Kind::Union,
-            SetOp::Cap => Kind::Intersection,
-            SetOp::Minus => Kind::Difference,
-        };
-        let lazy = self.lazy(kind, &[s, t]);
-        if self.is_finite(lazy)? { self.normalize(lazy) } else { Ok(lazy) }
-    }
-
-    fn merge(&mut self, op: SetOp, s: Word, t: Word) -> Word {
         let store = self.store;
-        let (s, t) = (store.words(s), store.words(t));
-        match (op, s, t) {
-            (SetOp::Cup, s, [x]) | (SetOp::Cup, [x], s) => {
-                return match s.binary_search_by(|e| cmp(store, *e, *x)) {
-                    Ok(_) => self.intern(Kind::Set, s),
-                    Err(at) => {
-                        let mut out = Vec::with_capacity(s.len() + 1);
-                        out.extend_from_slice(&s[..at]);
-                        out.push(*x);
-                        out.extend_from_slice(&s[at..]);
-                        self.intern(Kind::Set, &out)
-                    }
-                };
-            }
-            (SetOp::Minus, s, [x]) => {
-                return match s.binary_search_by(|e| cmp(store, *e, *x)) {
-                    Ok(at) => {
-                        let mut out = Vec::with_capacity(s.len() - 1);
-                        out.extend_from_slice(&s[..at]);
-                        out.extend_from_slice(&s[at + 1..]);
-                        self.intern(Kind::Set, &out)
-                    }
-                    Err(_) => self.intern(Kind::Set, s),
-                };
-            }
-            _ => {}
+        let (x, y) = (store.words(a), store.words(b));
+        if x.len() > y.len() {
+            return false;
         }
-        let mut out = Vec::with_capacity(s.len() + t.len());
+        let mut j = 0;
+        for e in x {
+            loop {
+                if j == y.len() {
+                    return false;
+                }
+                match cmp(store, y[j], *e) {
+                    Ordering::Less => j += 1,
+                    Ordering::Equal => {
+                        j += 1;
+                        break;
+                    }
+                    Ordering::Greater => return false,
+                }
+            }
+        }
+        true
+    }
+
+    pub fn set_op(&mut self, op: SetOp, a: Word, b: Word) -> Word {
+        if a == b {
+            return match op {
+                SetOp::Union | SetOp::Intersect => a,
+                SetOp::Diff => self.set_sorted(&[]),
+            };
+        }
+        let store = self.store;
+        let (x, y) = (store.words(a), store.words(b));
+        let mut out = self.take_scratch();
         let (mut i, mut j) = (0, 0);
-        while i < s.len() && j < t.len() {
-            match cmp(store, s[i], t[j]) {
+        while i < x.len() && j < y.len() {
+            match cmp(store, x[i], y[j]) {
                 Ordering::Less => {
-                    if matches!(op, SetOp::Cup | SetOp::Minus) {
-                        out.push(s[i]);
+                    if op != SetOp::Intersect {
+                        out.push(x[i]);
                     }
                     i += 1;
                 }
                 Ordering::Greater => {
-                    if op == SetOp::Cup {
-                        out.push(t[j]);
+                    if op == SetOp::Union {
+                        out.push(y[j]);
                     }
                     j += 1;
                 }
                 Ordering::Equal => {
-                    if matches!(op, SetOp::Cup | SetOp::Cap) {
-                        out.push(s[i]);
+                    if op != SetOp::Diff {
+                        out.push(x[i]);
                     }
                     i += 1;
                     j += 1;
                 }
             }
         }
-        if matches!(op, SetOp::Cup | SetOp::Minus) {
-            out.extend_from_slice(&s[i..]);
+        if op != SetOp::Intersect {
+            out.extend_from_slice(&x[i..]);
         }
-        if op == SetOp::Cup {
-            out.extend_from_slice(&t[j..]);
+        if op == SetOp::Union {
+            out.extend_from_slice(&y[j..]);
         }
-        self.intern(Kind::Set, &out)
+        self.intern_scratch(Kind::Set, out)
     }
 
-    pub fn big_union(&mut self, s: Word) -> Result<Word> {
-        let mut elements = Vec::new();
-        for set in self.elements(s)?.to_vec() {
-            elements.extend(self.elements(set)?.iter().copied());
-        }
-        Ok(self.set(elements))
-    }
-
-    // Functions.
-
-    /// `f[x]`.
-    pub fn apply(&mut self, f: Word, x: Word) -> Result<Word> {
+    /// The union of a set of sets.
+    pub fn union_all(&mut self, s: Word) -> Word {
         let store = self.store;
-        match f.tag() {
-            Tag::Seq => {
-                let elements = store.words(f);
-                match x.as_int() {
-                    Some(i) if i >= 1 && (i as usize) <= elements.len() => {
-                        Ok(elements[i as usize - 1])
-                    }
-                    _ => self.missing(f, x),
-                }
-            }
-            Tag::Record => match self.field_index(f, x) {
-                Some(i) => Ok(store.words(f)[2 * i + 1]),
-                None => self.missing(f, x),
-            },
-            Tag::Fcn => {
-                let x = self.normalize(x)?;
-                match self.key_index(f, x) {
-                    Some(i) => Ok(store.words(f)[2 * i + 1]),
-                    None => self.missing(f, x),
-                }
-            }
-            _ => err(format!(
-                "{} is not a function, so it can't be applied to {}",
-                self.show(f),
-                self.show(x)
-            )),
-        }
+        let mut out: Vec<Word> =
+            store.words(s).iter().flat_map(|t| store.words(*t).iter().copied()).collect();
+        self.set(&mut out)
     }
 
-    fn missing<T>(&self, f: Word, x: Word) -> Result<T> {
-        err(format!("{} is not in the domain of {}", self.show(x), self.show(f)))
-    }
-
-    /// Where the field `name` is in a record.
-    fn field_index(&self, r: Word, name: Word) -> Option<usize> {
-        if name.tag() != Tag::Str {
-            return None;
-        }
-        self.store.words(r).iter().step_by(2).position(|n| *n == name)
-    }
-
-    /// Where the argument `x` is in a function's sorted arguments.
-    fn key_index(&self, f: Word, x: Word) -> Option<usize> {
+    /// Every subset of `s`.
+    pub fn subsets(&mut self, s: Word) -> Result<Word> {
         let store = self.store;
-        let pairs = store.words(f);
-        let n = pairs.len() / 2;
-        let (mut lo, mut hi) = (0, n);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            match cmp(store, pairs[2 * mid], x) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(mid),
-            }
+        let elements = store.words(s);
+        if elements.len() > MAX_SUBSETS_OF {
+            return err(format!(
+                "the subsets of a set of {} elements are more than spock builds (2^{MAX_SUBSETS_OF})",
+                elements.len()
+            ));
         }
-        None
+        let mut subsets = Vec::with_capacity(1 << elements.len());
+        let mut subset = Vec::with_capacity(elements.len());
+        for bits in 0u32..(1 << elements.len()) {
+            subset.clear();
+            subset
+                .extend((0..elements.len()).filter(|i| bits & (1 << i) != 0).map(|i| elements[i]));
+            subsets.push(self.set_sorted(&subset));
+        }
+        Ok(self.set(&mut subsets))
     }
 
-    /// Whether `x` is in the domain of the function `f`.
-    pub fn in_domain(&self, f: Word, x: Word) -> bool {
-        match f.tag() {
-            Tag::Seq => {
-                matches!(x.as_int(), Some(i) if i >= 1 && (i as usize) <= self.store.words(f).len())
-            }
-            Tag::Record => self.field_index(f, x).is_some(),
-            Tag::Fcn => self.key_index(f, x).is_some(),
-            _ => false,
+    /// The set `lo..=hi`.
+    pub fn range(&mut self, lo: Word, hi: Word) -> Result<Word> {
+        let (lo, hi) = (self.as_int(lo), self.as_int(hi));
+        if hi < lo {
+            return Ok(self.set_sorted(&[]));
         }
+        let n = (i128::from(hi) - i128::from(lo) + 1) as u128;
+        if n > MAX_ELEMENTS as u128 {
+            return err(format!("the set {lo}..={hi} has more elements than spock builds"));
+        }
+        let mut out = self.take_scratch();
+        for k in lo..=hi {
+            let w = self.int(k);
+            out.push(w);
+        }
+        Ok(self.intern_scratch(Kind::Set, out))
     }
 
-    /// A function's arguments and values, in argument order.
-    pub fn pairs(&self, f: Word) -> Result<Vec<(Word, Word)>> {
-        let words = self.store.words(f);
-        match f.tag() {
-            Tag::Seq => {
-                Ok(words.iter().enumerate().map(|(i, v)| (Word::int(i as i32 + 1), *v)).collect())
-            }
-            Tag::Record | Tag::Fcn => {
-                Ok(words.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect())
-            }
-            _ => err(format!("expected a function, found {}: {}", self.kind_name(f), self.show(f))),
-        }
-    }
-
-    pub fn domain(&mut self, f: Word) -> Result<Word> {
-        let words = self.store.words(f);
-        match f.tag() {
-            Tag::Seq => Ok(self.interval(1, words.len() as i32)),
-            Tag::Record | Tag::Fcn => {
-                let keys: Vec<Word> = words.iter().step_by(2).copied().collect();
-                Ok(self.intern(Kind::Set, &keys))
-            }
-            _ => err(format!("DOMAIN of {}: {}", self.kind_name(f), self.show(f))),
+    pub fn min(&self, s: Word) -> Result<Word> {
+        match self.store.words(s).first() {
+            Some(w) => Ok(*w),
+            None => err("min of an empty set"),
         }
     }
 
-    /// `[f EXCEPT ![x] = v]`. An `x` outside the domain leaves `f` as it is.
-    pub fn except(&mut self, f: Word, x: Word, v: Word) -> Result<Word> {
+    pub fn max(&self, s: Word) -> Result<Word> {
+        match self.store.words(s).last() {
+            Some(w) => Ok(*w),
+            None => err("max of an empty set"),
+        }
+    }
+
+    /// The number of elements of a set or a sequence, or of keys of a map.
+    pub fn len(&mut self, w: Word) -> Word {
+        let n = self.store.words(w).len();
+        let n = if w.tag() == Tag::Map { n / 2 } else { n };
+        self.int(n as i64)
+    }
+
+    /// Every map whose keys are exactly `keys` and whose values are in `values`.
+    pub fn maps(&mut self, keys: Word, values: Word) -> Result<Word> {
         let store = self.store;
-        let (index, kind) = match f.tag() {
-            Tag::Seq => match x.as_int() {
-                Some(i) if i >= 1 && (i as usize) <= store.words(f).len() => {
-                    (i as usize - 1, Kind::Seq)
+        let (ks, vs) = (store.words(keys), store.words(values));
+        let count = (vs.len() as f64).powi(ks.len() as i32);
+        if count > MAX_ELEMENTS as f64 {
+            return err("there are more such maps than spock builds");
+        }
+        if !ks.is_empty() && vs.is_empty() {
+            return Ok(self.set_sorted(&[]));
+        }
+        // An odometer whose last key turns fastest gives the maps in order: they have the same
+        // keys, so they compare by their values, key by key.
+        let mut digits = vec![0usize; ks.len()];
+        let mut maps = Vec::with_capacity(count as usize);
+        let mut pairs = Vec::with_capacity(2 * ks.len());
+        loop {
+            pairs.clear();
+            for (k, d) in ks.iter().zip(&digits) {
+                pairs.extend([*k, vs[*d]]);
+            }
+            maps.push(self.writer.intern(Kind::Map, &pairs));
+            let mut i = ks.len();
+            loop {
+                if i == 0 {
+                    return Ok(self.set_sorted(&maps));
                 }
-                _ => return Ok(f),
-            },
-            Tag::Record => match self.field_index(f, x) {
-                Some(i) => (2 * i + 1, Kind::Record),
-                None => return Ok(f),
-            },
-            Tag::Fcn => match self.key_index(f, x) {
-                Some(i) => (2 * i + 1, Kind::Fcn),
-                None => return Ok(f),
-            },
-            _ => return err(format!("EXCEPT on {}: {}", self.kind_name(f), self.show(f))),
+                i -= 1;
+                digits[i] += 1;
+                if digits[i] < vs.len() {
+                    break;
+                }
+                digits[i] = 0;
+            }
+        }
+    }
+
+    // Maps.
+
+    /// The map of `pairs`, which this sorts by key. A key given twice is an error.
+    pub fn map(&mut self, pairs: &mut [(Word, Word)]) -> Result<Word> {
+        let store = self.store;
+        pairs.sort_unstable_by(|a, b| cmp(store, a.0, b.0));
+        if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+            return err("a map literal with a key twice");
+        }
+        let mut out = self.take_scratch();
+        out.extend(pairs.iter().flat_map(|(k, v)| [*k, *v]));
+        Ok(self.intern_scratch(Kind::Map, out))
+    }
+
+    fn find(&self, m: Word, k: Word) -> std::result::Result<usize, usize> {
+        let store = self.store;
+        store.words(m).as_chunks::<2>().0.binary_search_by(|p| cmp(store, p[0], k))
+    }
+
+    pub fn get(&self, m: Word, k: Word) -> Result<Word> {
+        match self.find(m, k) {
+            Ok(i) => Ok(self.store.words(m)[2 * i + 1]),
+            Err(_) => err("the key isn't in the map"),
+        }
+    }
+
+    pub fn has_key(&self, m: Word, k: Word) -> bool {
+        self.find(m, k).is_ok()
+    }
+
+    pub fn keys(&mut self, m: Word) -> Word {
+        let store = self.store;
+        let mut out = self.take_scratch();
+        out.extend(store.words(m).iter().step_by(2));
+        self.intern_scratch(Kind::Set, out)
+    }
+
+    /// `m` with `k` mapped to `v`, added if it isn't a key.
+    pub fn put(&mut self, m: Word, k: Word, v: Word) -> Word {
+        let store = self.store;
+        let words = store.words(m);
+        let mut out = self.take_scratch();
+        match self.find(m, k) {
+            Ok(i) if words[2 * i + 1] == v => return m,
+            Ok(i) => {
+                out.extend_from_slice(words);
+                out[2 * i + 1] = v;
+            }
+            Err(i) => {
+                out.extend_from_slice(&words[..2 * i]);
+                out.extend([k, v]);
+                out.extend_from_slice(&words[2 * i..]);
+            }
+        }
+        self.intern_scratch(Kind::Map, out)
+    }
+
+    /// `m` without the key `k`; `m` itself if `k` isn't a key.
+    pub fn remove(&mut self, m: Word, k: Word) -> Word {
+        let Ok(i) = self.find(m, k) else {
+            return m;
         };
-        let words = store.words(f);
-        if words[index] == v {
-            return Ok(f);
-        }
-        let mut words = words.to_vec();
-        words[index] = v;
-        Ok(self.intern(kind, &words))
+        let store = self.store;
+        let words = store.words(m);
+        let mut out = self.take_scratch();
+        out.extend_from_slice(&words[..2 * i]);
+        out.extend_from_slice(&words[2 * i + 2..]);
+        self.intern_scratch(Kind::Map, out)
     }
 
-    // Integers: 32-bit, and an overflow is an error, as in TLC (`Naturals.java`).
-
-    pub fn arith(&self, op: Arith, a: Word, b: Word) -> Result<Word> {
-        let (x, y) = (self.as_int(a)?, self.as_int(b)?);
-        let overflow = |what: &str| Error::new(format!("integer overflow in {what}"));
-        let n = match op {
-            Arith::Plus => x.checked_add(y).ok_or_else(|| overflow("+"))?,
-            Arith::Minus => x.checked_sub(y).ok_or_else(|| overflow("-"))?,
-            Arith::Times => x.checked_mul(y).ok_or_else(|| overflow("*"))?,
-            Arith::Exp => {
-                let Ok(e) = u32::try_from(y) else {
-                    return err(format!("the exponent of ^ must be a natural number, not {y}"));
-                };
-                x.checked_pow(e).ok_or_else(|| overflow("^"))?
-            }
-            Arith::Div => {
-                if y == 0 {
-                    return err("division by zero in \\div");
-                }
-                let q = x.checked_div(y).ok_or_else(|| overflow("\\div"))?;
-                if x % y != 0 && ((x < 0) != (y < 0)) { q - 1 } else { q }
-            }
-            Arith::Mod => {
-                if y <= 0 {
-                    return err(format!("the second argument of % must be positive, not {y}"));
-                }
-                x.rem_euclid(y)
-            }
-        };
-        Ok(Word::int(n))
+    /// The map of `words`, keys and values alternating, sorted by key without duplicates.
+    pub fn map_sorted(&mut self, words: &[Word]) -> Word {
+        self.writer.intern(Kind::Map, words)
     }
 
     // Sequences.
 
-    pub fn as_seq(&self, s: Word) -> Result<&'s [Word]> {
-        match s.tag() {
-            Tag::Seq => Ok(self.store.words(s)),
-            _ => err(format!("expected a sequence, found {}: {}", self.kind_name(s), self.show(s))),
+    pub fn seq(&mut self, elements: &[Word]) -> Word {
+        self.writer.intern(Kind::Seq, elements)
+    }
+
+    fn position(&self, s: Word, i: Word) -> Result<usize> {
+        let (i, n) = (self.as_int(i), self.store.words(s).len());
+        if i < 0 || i as u64 >= n as u64 {
+            return err(format!("index {i} is out of range for a sequence of length {n}"));
         }
+        Ok(i as usize)
     }
 
-    pub fn append(&mut self, s: Word, x: Word) -> Result<Word> {
-        let x = self.normalize(x)?;
-        let mut elements = self.as_seq(s)?.to_vec();
-        elements.push(x);
-        Ok(self.seq(&elements))
+    /// `s[i]`, from 0.
+    pub fn index(&self, s: Word, i: Word) -> Result<Word> {
+        let at = self.position(s, i)?;
+        Ok(self.store.words(s)[at])
     }
 
-    pub fn concat(&mut self, s: Word, t: Word) -> Result<Word> {
-        let mut elements = self.as_seq(s)?.to_vec();
-        elements.extend_from_slice(self.as_seq(t)?);
-        Ok(self.seq(&elements))
+    /// `s` with `s[i]` replaced by `v`.
+    pub fn set_index(&mut self, s: Word, i: Word, v: Word) -> Result<Word> {
+        let at = self.position(s, i)?;
+        let words = self.store.words(s);
+        if words[at] == v {
+            return Ok(s);
+        }
+        let mut out = self.take_scratch();
+        out.extend_from_slice(words);
+        out[at] = v;
+        Ok(self.intern_scratch(Kind::Seq, out))
+    }
+
+    pub fn push(&mut self, s: Word, x: Word) -> Word {
+        let mut out = self.take_scratch();
+        out.extend_from_slice(self.store.words(s));
+        out.push(x);
+        self.intern_scratch(Kind::Seq, out)
     }
 
     pub fn head(&self, s: Word) -> Result<Word> {
-        match self.as_seq(s)?.first() {
-            Some(first) => Ok(*first),
-            None => err("Head of the empty sequence"),
+        match self.store.words(s).first() {
+            Some(w) => Ok(*w),
+            None => err("head of an empty sequence"),
         }
     }
 
     pub fn tail(&mut self, s: Word) -> Result<Word> {
-        match self.as_seq(s)?.split_first() {
-            Some((_, rest)) => Ok(self.seq(rest)),
-            None => err("Tail of the empty sequence"),
+        let store = self.store;
+        match store.words(s) {
+            [] => err("tail of an empty sequence"),
+            [_, rest @ ..] => Ok(self.seq(rest)),
         }
     }
 
-    pub fn subseq(&mut self, s: Word, m: Word, n: Word) -> Result<Word> {
-        let elements = self.as_seq(s)?;
-        let (m, n) = (self.as_int(m)?, self.as_int(n)?);
-        if m > n {
-            Ok(self.seq(&[]))
-        } else if m < 1 || n as usize > elements.len() {
-            err(format!("SubSeq({}, {m}, {n}) is out of range", self.show(s)))
-        } else {
-            Ok(self.seq(&elements[(m - 1) as usize..n as usize]))
+    /// The elements `from..to` of `s`.
+    pub fn slice(&mut self, s: Word, from: Word, to: Word) -> Result<Word> {
+        let store = self.store;
+        let words = store.words(s);
+        let (from, to) = (self.as_int(from), self.as_int(to));
+        if from < 0 || to < from || to as u64 > words.len() as u64 {
+            return err(format!(
+                "the slice {from}..{to} is out of range for a sequence of length {}",
+                words.len()
+            ));
         }
+        Ok(self.seq(&words[from as usize..to as usize]))
     }
 
-    // TLC.
-
-    pub fn merge_fn(&mut self, f: Word, g: Word) -> Result<Word> {
-        let mut pairs = self.pairs(f)?;
-        for (k, v) in self.pairs(g)? {
-            if !self.in_domain(f, k) {
-                pairs.push((k, v));
-            }
-        }
-        Ok(self.function(pairs))
+    pub fn concat(&mut self, a: Word, b: Word) -> Word {
+        let store = self.store;
+        let mut out = self.take_scratch();
+        out.extend_from_slice(store.words(a));
+        out.extend_from_slice(store.words(b));
+        self.intern_scratch(Kind::Seq, out)
     }
 
-    pub fn permutations(&mut self, s: Word) -> Result<Word> {
-        let elements = self.elements(s)?.to_vec();
-        let mut order: Vec<usize> = (0..elements.len()).collect();
-        let mut all = Vec::new();
-        permute(&mut order, 0, &mut |order| {
-            all.push(
-                elements
-                    .iter()
-                    .copied()
-                    .zip(order.iter().map(|&i| elements[i]))
-                    .collect::<Vec<_>>(),
-            );
-        });
-        let functions: Vec<Word> = all.into_iter().map(|pairs| self.function(pairs)).collect();
-        Ok(self.set(functions))
+    /// The set of a sequence's elements.
+    pub fn elements(&mut self, s: Word) -> Word {
+        let mut out = self.take_scratch();
+        out.extend_from_slice(self.store.words(s));
+        let w = self.set(&mut out);
+        self.scratch = out;
+        w
     }
-}
 
-/// Calls `f` with every ordering of `order[k..]`, keeping `order[..k]`.
-fn permute(order: &mut Vec<usize>, k: usize, f: &mut dyn FnMut(&[usize])) {
-    if k == order.len() {
-        f(order);
-        return;
+    // Structs, tuples and constructors.
+
+    pub fn tuple(&mut self, fields: &[Word]) -> Word {
+        self.writer.intern(Kind::Tuple, fields)
     }
-    for i in k..order.len() {
-        order.swap(k, i);
-        permute(order, k + 1, f);
-        order.swap(k, i);
+
+    pub fn field(&self, t: Word, i: u32) -> Word {
+        self.store.words(t)[i as usize]
     }
-}
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum SetOp {
-    Cup,
-    Cap,
-    Minus,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Arith {
-    Plus,
-    Minus,
-    Times,
-    Exp,
-    Div,
-    Mod,
-}
-
-/// How `w` is printed in traces and messages.
-pub(crate) fn show(store: &Store, w: Word) -> String {
-    let mut out = String::new();
-    write_word(store, w, &mut out);
-    out
-}
-
-fn write_all(store: &Store, words: &[Word], separator: &str, out: &mut String) {
-    for (i, w) in words.iter().enumerate() {
-        if i > 0 {
-            out.push_str(separator);
+    pub fn set_field(&mut self, t: Word, i: u32, v: Word) -> Word {
+        let words = self.store.words(t);
+        if words[i as usize] == v {
+            return t;
         }
-        write_word(store, *w, out);
+        let mut out = self.take_scratch();
+        out.extend_from_slice(words);
+        out[i as usize] = v;
+        self.intern_scratch(Kind::Tuple, out)
     }
-}
 
-fn write_word(store: &Store, w: Word, out: &mut String) {
-    use std::fmt::Write;
-    match w.tag() {
-        Tag::Bool => out.push_str(if w == Word::TRUE { "TRUE" } else { "FALSE" }),
-        Tag::Int => {
-            let _ = write!(out, "{}", w.as_int().expect("an integer"));
-        }
-        Tag::Str => {
-            let _ = write!(out, "{:?}", w.as_text().expect("a string"));
-        }
-        Tag::Model => out.push_str(w.as_text().expect("a model value")),
-        Tag::Set => {
-            out.push('{');
-            write_all(store, store.words(w), ", ", out);
-            out.push('}');
-        }
-        Tag::Seq => {
-            out.push_str("<<");
-            write_all(store, store.words(w), ", ", out);
-            out.push_str(">>");
-        }
-        Tag::Record => {
-            out.push('[');
-            for (i, field) in store.words(w).as_chunks::<2>().0.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(field[0].as_text().expect("a field name"));
-                out.push_str(" |-> ");
-                write_word(store, field[1], out);
-            }
-            out.push(']');
-        }
-        Tag::Fcn => {
-            out.push('(');
-            for (i, pair) in store.words(w).as_chunks::<2>().0.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(" @@ ");
-                }
-                write_word(store, pair[0], out);
-                out.push_str(" :> ");
-                write_word(store, pair[1], out);
-            }
-            out.push(')');
-        }
-        Tag::Lazy => {
-            let (kind, p) = store.get(w);
-            match kind {
-                Kind::Interval => {
-                    let _ = write!(out, "{}..{}", p[0].as_int().unwrap(), p[1].as_int().unwrap());
-                }
-                Kind::Nat => out.push_str("Nat"),
-                Kind::Int => out.push_str("Int"),
-                Kind::Strings => out.push_str("STRING"),
-                Kind::Subset => {
-                    out.push_str("SUBSET ");
-                    write_word(store, p[0], out);
-                }
-                Kind::Seqs => {
-                    out.push_str("Seq(");
-                    write_word(store, p[0], out);
-                    out.push(')');
-                }
-                Kind::Functions => {
-                    out.push('[');
-                    write_word(store, p[0], out);
-                    out.push_str(" -> ");
-                    write_word(store, p[1], out);
-                    out.push(']');
-                }
-                Kind::Records => {
-                    out.push('[');
-                    for (i, field) in p.as_chunks::<2>().0.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        out.push_str(field[0].as_text().expect("a field name"));
-                        out.push_str(" : ");
-                        write_word(store, field[1], out);
-                    }
-                    out.push(']');
-                }
-                Kind::Product => write_all(store, p, " \\X ", out),
-                Kind::Union | Kind::Intersection | Kind::Difference => {
-                    let op = match kind {
-                        Kind::Union => " \\cup ",
-                        Kind::Intersection => " \\cap ",
-                        _ => " \\ ",
-                    };
-                    write_word(store, p[0], out);
-                    out.push_str(op);
-                    write_word(store, p[1], out);
-                }
-                Kind::Set | Kind::Seq | Kind::Record | Kind::Fcn => unreachable!("not lazy"),
-            }
-        }
+    /// The constructor `ctor` (a `Ctor` word) with a payload.
+    pub fn data(&mut self, ctor: Word, fields: &[Word]) -> Word {
+        let mut out = self.take_scratch();
+        out.push(ctor);
+        out.extend_from_slice(fields);
+        self.intern_scratch(Kind::Data, out)
+    }
+
+    /// A constructor value's `Ctor` word.
+    pub fn ctor_of(&self, w: Word) -> Word {
+        data_of(self.store, w).0
+    }
+
+    /// Field `i` of a constructor's payload.
+    pub fn payload(&self, w: Word, i: u32) -> Word {
+        data_of(self.store, w).1[i as usize]
     }
 }

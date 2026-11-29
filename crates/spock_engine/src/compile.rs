@@ -1,0 +1,1321 @@
+//! The compiler from spock_ir to bytecode (RFD0004).
+//!
+//! Each action's step tree becomes code with explicit loops and branches. A yield emits the
+//! state to the search, binds it for the rest of an action that called this one, or, under
+//! `enabled`, says that the action has a successor. A function that doesn't recurse is
+//! inlined; a recursive one is a subroutine with a frame for each call. Constants are compiled
+//! and run first, so the rest of the code uses their values as literals. The state is never
+//! built as a value unless the code uses it as one: `self.f` reads the field.
+
+use std::collections::{HashMap, HashSet};
+
+use spock_ir::{
+    ActionId, BinOp, Builtin, Domain, Expr, ExprKind, FnId, LocalId, PathStep, Pattern, Program,
+    Span, Step, Ty, Type, TypeDefKind, UnOp,
+};
+
+use crate::{
+    code::*,
+    rt::{Error, Heap, MAX_ELEMENTS},
+    vm::Vm,
+    word::Word,
+};
+
+type R<T> = std::result::Result<T, Error>;
+
+/// The most instructions a model compiles to.
+const MAX_INSTS: usize = 1 << 23;
+/// The most calls inlined inside one another: deeper means a cycle through `enabled`.
+const MAX_INLINED: usize = 256;
+/// The most elements of a finite type whose sets `Domain::Type` enumerates.
+const MAX_SET_ELEMENTS: usize = 20;
+/// No action: an emit outside any action `next` calls.
+const NO_ACTION: u32 = u32::MAX;
+
+/// Which state a state-typed local reads its fields from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Src {
+    Cur,
+    Next,
+}
+
+/// What a local is bound to.
+#[derive(Clone, Copy, Debug)]
+enum Bind {
+    Reg(Reg),
+    /// A state that isn't built: its fields are read from the current state or the next one.
+    State(Src),
+}
+
+/// The locals of the body being compiled, by id.
+struct Scope {
+    locals: Vec<Option<Bind>>,
+}
+
+impl Scope {
+    fn new(n: usize) -> Scope {
+        Scope { locals: vec![None; n] }
+    }
+
+    fn set(&mut self, id: LocalId, bind: Bind) {
+        self.locals[id.index()] = Some(bind);
+    }
+}
+
+/// Where a step's yields go.
+#[derive(Clone, Copy)]
+enum Yield {
+    /// To the search, as the action `action` made it.
+    Emit { action: u32 },
+    /// Into `reg`, then into the rest of the calling action, the subroutine at `at`.
+    Cont { reg: Reg, at: Label },
+    /// For `enabled`: set `reg` to true, unwind to `mark` and jump to `done`.
+    Flag { reg: Reg, mark: Reg, done: Label },
+}
+
+/// Compiles `program` for the search. Its constants are run, and interned in `heap`.
+pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
+    let model = &program.model;
+    let unsupported = |what: &str| -> R<Compiled> {
+        Err(Error::new(format!("the engine doesn't check {what} yet")).at(model.span))
+    };
+    if !model.properties.is_empty() {
+        return unsupported("temporal properties");
+    }
+    if !model.fairness.is_empty() {
+        return unsupported("fairness");
+    }
+    if !model.symmetry.is_empty() {
+        return unsupported("symmetry");
+    }
+    if model.view.is_some() {
+        return unsupported("views");
+    }
+    let mut c = Compiler::new(program, heap);
+    c.constants()?;
+    let init = c.action_entry(model.init, false)?;
+    let next = c.action_entry(model.next, true)?;
+    let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<(String, Entry)>> {
+        fns.iter()
+            .map(|f| Ok((program.fns[f.index()].name.clone(), c.predicate(*f, srcs)?)))
+            .collect()
+    };
+    let invariants = checks(&model.invariants, &[Src::Cur])?;
+    let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
+    let constraints = checks(&model.constraints, &[Src::Cur])?;
+    let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next])?;
+    c.functions()?;
+    c.code.resolve();
+    Ok(Compiled {
+        code: c.code,
+        vars: program.state_fields().len(),
+        init,
+        next,
+        invariants,
+        step_properties,
+        constraints,
+        step_constraints,
+        deadlock: model.deadlock,
+    })
+}
+
+/// The functions that can call themselves, directly or through others.
+fn recursive_functions(p: &Program) -> Vec<bool> {
+    let calls: Vec<Vec<FnId>> = p
+        .fns
+        .iter()
+        .map(|f| {
+            let mut out = Vec::new();
+            f.body.visit(&mut |e| {
+                if let ExprKind::Call(g, _) = e.kind {
+                    out.push(g);
+                }
+            });
+            out
+        })
+        .collect();
+    (0..p.fns.len())
+        .map(|f| {
+            let mut seen = HashSet::new();
+            let mut todo: Vec<FnId> = calls[f].clone();
+            while let Some(g) = todo.pop() {
+                if g.index() == f {
+                    return true;
+                }
+                if seen.insert(g) {
+                    todo.extend(&calls[g.index()]);
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+struct Compiler<'p, 'h, 's> {
+    p: &'p Program,
+    heap: &'h mut Heap<'s>,
+    code: Code,
+    consts: Vec<Word>,
+    recursive: Vec<bool>,
+    /// Recursive functions with code, or code to come: their index in `code.functions`.
+    fns: HashMap<FnId, u32>,
+    pending: Vec<FnId>,
+    type_values: HashMap<Ty, Word>,
+    masks: HashMap<Vec<u32>, u32>,
+    /// Where an error in the code emitted now is reported.
+    span: Span,
+    /// The actions being compiled, inside one another, to catch an action calling itself.
+    actions: Vec<ActionId>,
+    /// The action whose entry is being compiled: what an emit outside any call is tagged.
+    entry: u32,
+    inlined: usize,
+}
+
+impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
+    fn new(p: &'p Program, heap: &'h mut Heap<'s>) -> Self {
+        Compiler {
+            p,
+            heap,
+            code: Code::default(),
+            consts: Vec::new(),
+            recursive: recursive_functions(p),
+            fns: HashMap::new(),
+            pending: Vec::new(),
+            type_values: HashMap::new(),
+            masks: HashMap::new(),
+            span: p.model.span,
+            actions: Vec::new(),
+            entry: NO_ACTION,
+            inlined: 0,
+        }
+    }
+
+    fn error(&self, message: impl Into<String>) -> Error {
+        Error::new(message).at(self.span)
+    }
+
+    fn emit(&mut self, inst: Inst) {
+        self.code.insts.push(inst);
+        self.code.spans.push(self.span);
+    }
+
+    fn reg(&mut self) -> Reg {
+        self.code.regs += 1;
+        self.code.regs - 1
+    }
+
+    fn label(&mut self) -> Label {
+        self.code.labels.push(u32::MAX);
+        Label(self.code.labels.len() as u32 - 1)
+    }
+
+    fn place(&mut self, label: Label) {
+        self.code.labels[label.0 as usize] = self.code.insts.len() as u32;
+    }
+
+    fn konst(&mut self, w: Word) -> Reg {
+        let dst = self.reg();
+        self.emit(Inst::Const { dst, w });
+        dst
+    }
+
+    fn op1(&mut self, op: Op1, a: Reg) -> Reg {
+        let dst = self.reg();
+        self.emit(Inst::Op1 { op, dst, a });
+        dst
+    }
+
+    fn op2(&mut self, op: Op2, a: Reg, b: Reg) -> Reg {
+        let dst = self.reg();
+        self.emit(Inst::Op2 { op, dst, a, b });
+        dst
+    }
+
+    fn fail(&mut self, message: &str) {
+        self.code.messages.push(message.to_string());
+        let message = self.code.messages.len() as u32 - 1;
+        self.emit(Inst::Fail { message });
+    }
+
+    fn mask(&mut self, vars: Vec<u32>) -> u32 {
+        if let Some(m) = self.masks.get(&vars) {
+            return *m;
+        }
+        self.code.masks.push(vars.clone());
+        let m = self.code.masks.len() as u32 - 1;
+        self.masks.insert(vars, m);
+        m
+    }
+
+    fn check_size(&self) -> R<()> {
+        if self.code.insts.len() > MAX_INSTS {
+            return Err(
+                self.error(format!("the model compiles to more than {MAX_INSTS} instructions"))
+            );
+        }
+        Ok(())
+    }
+
+    fn bound(&self, scope: &Scope, id: LocalId) -> R<Bind> {
+        scope.locals[id.index()].ok_or_else(|| self.error(format!("local {} isn't bound", id.0)))
+    }
+
+    // Entries.
+
+    /// Runs each constant, in order, and keeps its value.
+    fn constants(&mut self) -> R<()> {
+        let p = self.p;
+        for k in &p.consts {
+            let main = std::mem::take(&mut self.code);
+            let fns = std::mem::take(&mut self.fns);
+            self.span = k.span;
+            let at = self.label();
+            self.place(at);
+            let mut scope = Scope::new(k.locals.len());
+            let result = self.expr(&k.value, &mut scope)?;
+            self.emit(Inst::Ret);
+            self.functions()?;
+            self.code.resolve();
+            let code = std::mem::replace(&mut self.code, main);
+            self.fns = fns;
+            let mut vm = Vm::new(&code, 0);
+            vm.run(self.heap, &Entry { at, result }, &[], &mut |_, _, _| Ok(true))
+                .map_err(|e| e.context(&format!("the constant {}", k.name)))?;
+            self.consts.push(vm.regs[result as usize]);
+        }
+        Ok(())
+    }
+
+    fn action_entry(&mut self, id: ActionId, has_self: bool) -> R<Entry> {
+        let p = self.p;
+        let a = &p.actions[id.index()];
+        self.span = a.span;
+        self.entry = id.0;
+        let at = self.label();
+        self.place(at);
+        let mut scope = Scope::new(a.locals.len());
+        if has_self {
+            scope.set(LocalId(0), Bind::State(Src::Cur));
+        }
+        self.actions.push(id);
+        self.step(&a.body, &mut scope, Yield::Emit { action: NO_ACTION })?;
+        self.actions.pop();
+        self.emit(Inst::Ret);
+        self.check_size()?;
+        Ok(Entry { at, result: 0 })
+    }
+
+    /// A check on the state, or on a step: `self`, and `next`, read the fields of `srcs`.
+    fn predicate(&mut self, f: FnId, srcs: &[Src]) -> R<Entry> {
+        let p = self.p;
+        let func = &p.fns[f.index()];
+        self.span = func.span;
+        let at = self.label();
+        self.place(at);
+        let mut scope = Scope::new(func.locals.len());
+        for (i, src) in srcs.iter().enumerate() {
+            scope.set(LocalId(i as u32), Bind::State(*src));
+        }
+        let result = self.expr(&func.body, &mut scope)?;
+        self.emit(Inst::Ret);
+        self.check_size()?;
+        Ok(Entry { at, result })
+    }
+
+    /// Compiles the recursive functions called so far, each into registers of its own.
+    fn functions(&mut self) -> R<()> {
+        let p = self.p;
+        while let Some(f) = self.pending.pop() {
+            let func = &p.fns[f.index()];
+            let index = self.fns[&f] as usize;
+            let (regs, iters, builders) = (self.code.regs, self.code.iters, self.code.builders);
+            let mut scope = Scope::new(func.locals.len());
+            let params: Vec<Reg> = (0..func.params)
+                .map(|i| {
+                    let r = self.reg();
+                    scope.set(LocalId(i), Bind::Reg(r));
+                    r
+                })
+                .collect();
+            self.span = func.span;
+            let at = self.code.functions[index].at;
+            self.place(at);
+            let result = self.expr(&func.body, &mut scope)?;
+            self.emit(Inst::RetFn { src: result });
+            self.check_size()?;
+            let code = &mut self.code;
+            code.functions[index] = FnCode {
+                at,
+                params,
+                regs: (regs, code.regs),
+                iters: (iters, code.iters),
+                builders: (builders, code.builders),
+            };
+        }
+        Ok(())
+    }
+
+    // Steps.
+
+    fn step(&mut self, s: &Step, scope: &mut Scope, y: Yield) -> R<()> {
+        match s {
+            Step::Yield(e) => self.yield_state(e, scope, y),
+            Step::Stop => Ok(()),
+            Step::Let { local, value, then } => {
+                let bind = self.bind_value(value, scope)?;
+                scope.set(*local, bind);
+                self.step(then, scope, y)
+            }
+            Step::OneOf { local, domain, then } => self.each(domain, scope, |c, scope, elem| {
+                scope.set(*local, Bind::Reg(elem));
+                c.step(then, scope, y)
+            }),
+            Step::Any(branches) => {
+                for b in branches {
+                    self.step(b, scope, y)?;
+                }
+                Ok(())
+            }
+            Step::If { cond, then, otherwise } => {
+                let c = self.expr(cond, scope)?;
+                let (other, end) = (self.label(), self.label());
+                self.emit(Inst::Test { cond: c, when: false, to: other });
+                self.step(then, scope, y)?;
+                if !matches!(**otherwise, Step::Stop) {
+                    self.emit(Inst::Jump { to: end });
+                    self.place(other);
+                    self.step(otherwise, scope, y)?;
+                } else {
+                    self.place(other);
+                }
+                self.place(end);
+                Ok(())
+            }
+            Step::Match { scrutinee, arms } => {
+                let v = self.expr(scrutinee, scope)?;
+                let end = self.label();
+                for (pattern, arm) in arms {
+                    let next = self.label();
+                    self.pattern(pattern, v, scrutinee.ty, scope, next)?;
+                    self.step(arm, scope, y)?;
+                    self.emit(Inst::Jump { to: end });
+                    self.place(next);
+                }
+                let saved = std::mem::replace(&mut self.span, scrutinee.span);
+                self.fail("no arm of the match matched");
+                self.span = saved;
+                self.place(end);
+                Ok(())
+            }
+            Step::Bind { local, action, args, then } => {
+                self.bind_action(*local, *action, args, then, scope, y)
+            }
+        }
+    }
+
+    /// `then` with `local` bound to each successor of `action(args)`.
+    fn bind_action(
+        &mut self,
+        local: LocalId,
+        action: ActionId,
+        args: &[Expr],
+        then: &Step,
+        scope: &mut Scope,
+        y: Yield,
+    ) -> R<()> {
+        let p = self.p;
+        let a = &p.actions[action.index()];
+        if self.actions.contains(&action) {
+            return Err(Error::new(format!("the action {} calls itself", a.name)).at(a.span));
+        }
+        let mut inner = Scope::new(a.locals.len());
+        for (i, arg) in args.iter().enumerate() {
+            let bind = self.bind_value(arg, scope)?;
+            inner.set(LocalId(i as u32), bind);
+        }
+        // The first action called on the way to an emit is the one a trace names.
+        let y = match y {
+            Yield::Emit { action: NO_ACTION } => Yield::Emit { action: action.0 },
+            y => y,
+        };
+        let tail =
+            matches!(then, Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == local);
+        if tail {
+            self.actions.push(action);
+            self.step(&a.body, &mut inner, y)?;
+            self.actions.pop();
+            return Ok(());
+        }
+        let reg = self.reg();
+        let (rest, over) = (self.label(), self.label());
+        self.emit(Inst::Jump { to: over });
+        self.place(rest);
+        scope.set(local, Bind::Reg(reg));
+        self.step(then, scope, y)?;
+        self.emit(Inst::Ret);
+        self.place(over);
+        self.actions.push(action);
+        self.step(&a.body, &mut inner, Yield::Cont { reg, at: rest })?;
+        self.actions.pop();
+        Ok(())
+    }
+
+    fn yield_state(&mut self, e: &Expr, scope: &mut Scope, y: Yield) -> R<()> {
+        let saved = std::mem::replace(&mut self.span, e.span);
+        match y {
+            Yield::Emit { action } => {
+                let fields = self.next_fields(e, scope)?;
+                let mut copied = Vec::new();
+                for (var, field) in fields.iter().enumerate() {
+                    match field {
+                        Some(src) => self.emit(Inst::StoreNext { var: var as u32, src: *src }),
+                        None => copied.push(var as u32),
+                    }
+                }
+                let mask = self.mask(copied);
+                let action = if action == NO_ACTION { self.entry } else { action };
+                self.emit(Inst::Emit { mask, action });
+            }
+            Yield::Cont { reg, at } => {
+                let v = self.expr(e, scope)?;
+                self.emit(Inst::Move { dst: reg, src: v });
+                self.emit(Inst::Call { to: at });
+            }
+            Yield::Flag { reg, mark, done } => {
+                // The successor must exist, so it is computed: an error in it is an error.
+                self.next_fields(e, scope)?;
+                self.emit(Inst::Const { dst: reg, w: Word::TRUE });
+                self.emit(Inst::StackReset { src: mark });
+                self.emit(Inst::Jump { to: done });
+            }
+        }
+        self.span = saved;
+        Ok(())
+    }
+
+    /// The registers holding a yielded state's fields, or `None` for a field it copies from
+    /// the current state.
+    fn next_fields(&mut self, e: &Expr, scope: &mut Scope) -> R<Vec<Option<Reg>>> {
+        let p = self.p;
+        let n = p.state_fields().len();
+        if self.state_of(e, scope) == Some(Src::Cur) {
+            return Ok(vec![None; n]);
+        }
+        match &e.kind {
+            ExprKind::Struct(_, fields) => {
+                fields.iter().map(|f| self.expr(f, scope).map(Some)).collect()
+            }
+            ExprKind::Update { base, updates } if self.state_of(base, scope) == Some(Src::Cur) => {
+                let mut fields = vec![None; n];
+                for (path, value) in updates {
+                    let Some((PathStep::Field(i), rest)) = path.split_first() else {
+                        return Err(self.error("an update of the state that doesn't name a field"));
+                    };
+                    let i = *i as usize;
+                    if rest.is_empty() {
+                        fields[i] = Some(self.expr(value, scope)?);
+                        continue;
+                    }
+                    let current = match fields[i] {
+                        Some(r) => r,
+                        None => {
+                            let r = self.reg();
+                            self.emit(Inst::LoadCur { dst: r, var: i as u32 });
+                            r
+                        }
+                    };
+                    let ty = p.state_fields()[i].ty;
+                    fields[i] = Some(self.update_path(current, ty, rest, value, scope)?);
+                }
+                Ok(fields)
+            }
+            _ => {
+                let v = self.expr(e, scope)?;
+                Ok((0..n)
+                    .map(|i| {
+                        let dst = self.reg();
+                        self.emit(Inst::Field { dst, src: v, index: i as u32 });
+                        Some(dst)
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    // Expressions.
+
+    /// What a `let` or an argument binds: a state stays unbuilt if it is one.
+    fn bind_value(&mut self, e: &Expr, scope: &mut Scope) -> R<Bind> {
+        match self.state_of(e, scope) {
+            Some(src) => Ok(Bind::State(src)),
+            None => Ok(Bind::Reg(self.expr(e, scope)?)),
+        }
+    }
+
+    /// The state `e` reads its fields from, if it is a local bound to an unbuilt state.
+    fn state_of(&self, e: &Expr, scope: &Scope) -> Option<Src> {
+        match e.kind {
+            ExprKind::Local(l) => match scope.locals[l.index()] {
+                Some(Bind::State(src)) => Some(src),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Builds an unbuilt state, because the code uses it as a value.
+    fn build_state(&mut self, src: Src) -> Reg {
+        let n = self.p.state_fields().len();
+        let b = self.builder();
+        self.emit(Inst::BuildStart { b });
+        for var in 0..n as u32 {
+            let r = self.reg();
+            self.emit(match src {
+                Src::Cur => Inst::LoadCur { dst: r, var },
+                Src::Next => Inst::LoadNext { dst: r, var },
+            });
+            self.emit(Inst::BuildPush { b, src: r });
+        }
+        let dst = self.reg();
+        self.emit(Inst::BuildFinish { b, dst, kind: Build::Tuple });
+        dst
+    }
+
+    fn builder(&mut self) -> u32 {
+        self.code.builders += 1;
+        self.code.builders - 1
+    }
+
+    fn expr(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
+        let saved = std::mem::replace(&mut self.span, e.span);
+        let r = self.expr_kind(e, scope);
+        self.span = saved;
+        r
+    }
+
+    fn expr_kind(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
+        let p = self.p;
+        Ok(match &e.kind {
+            ExprKind::Bool(b) => self.konst(Word::bool(*b)),
+            ExprKind::Int(n) => {
+                let w = self.heap.int(*n);
+                self.konst(w)
+            }
+            ExprKind::Atom(ty, i) => self.konst(Word::atom(ty.0, *i)),
+            ExprKind::Const(id) => self.konst(self.consts[id.index()]),
+            ExprKind::Local(l) => match self.bound(scope, *l)? {
+                Bind::Reg(r) => r,
+                Bind::State(src) => self.build_state(src),
+            },
+            ExprKind::Field(base, i) => {
+                let dst = self.reg();
+                match self.state_of(base, scope) {
+                    Some(Src::Cur) => self.emit(Inst::LoadCur { dst, var: *i }),
+                    Some(Src::Next) => self.emit(Inst::LoadNext { dst, var: *i }),
+                    None => {
+                        let src = self.expr(base, scope)?;
+                        self.emit(Inst::Field { dst, src, index: *i });
+                    }
+                }
+                dst
+            }
+            ExprKind::Component(base, i) => {
+                let src = self.expr(base, scope)?;
+                let dst = self.reg();
+                self.emit(Inst::Field { dst, src, index: *i });
+                dst
+            }
+            ExprKind::Index(base, key) => {
+                let op = match p.ty(base.ty) {
+                    Type::Map(..) => Op2::Get,
+                    Type::Seq(_) => Op2::Index,
+                    _ => return Err(self.error("indexing a value that isn't a map or a sequence")),
+                };
+                let (b, k) = (self.expr(base, scope)?, self.expr(key, scope)?);
+                self.op2(op, b, k)
+            }
+            ExprKind::Unary(op, a) => {
+                let a = self.expr(a, scope)?;
+                self.op1(
+                    match op {
+                        UnOp::Not => Op1::Not,
+                        UnOp::Neg => Op1::Neg,
+                    },
+                    a,
+                )
+            }
+            ExprKind::Binary(op, a, b) => self.binary(*op, a, b, scope)?,
+            ExprKind::Builtin(b, args) => self.builtin(*b, args, scope)?,
+            ExprKind::Call(f, args) => self.call(*f, args, scope)?,
+            ExprKind::If { cond, then, otherwise } => {
+                let c = self.expr(cond, scope)?;
+                let dst = self.reg();
+                let (other, end) = (self.label(), self.label());
+                self.emit(Inst::Test { cond: c, when: false, to: other });
+                let t = self.expr(then, scope)?;
+                self.emit(Inst::Move { dst, src: t });
+                self.emit(Inst::Jump { to: end });
+                self.place(other);
+                let o = self.expr(otherwise, scope)?;
+                self.emit(Inst::Move { dst, src: o });
+                self.place(end);
+                dst
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let v = self.expr(scrutinee, scope)?;
+                let dst = self.reg();
+                let end = self.label();
+                for (pattern, arm) in arms {
+                    let next = self.label();
+                    self.pattern(pattern, v, scrutinee.ty, scope, next)?;
+                    let r = self.expr(arm, scope)?;
+                    self.emit(Inst::Move { dst, src: r });
+                    self.emit(Inst::Jump { to: end });
+                    self.place(next);
+                }
+                self.fail("no arm of the match matched");
+                self.place(end);
+                dst
+            }
+            ExprKind::Let { local, value, body } => {
+                let bind = self.bind_value(value, scope)?;
+                scope.set(*local, bind);
+                self.expr(body, scope)?
+            }
+            ExprKind::Struct(_, fields) | ExprKind::Tuple(fields) => {
+                self.build(Build::Tuple, None, fields, scope)?
+            }
+            ExprKind::Ctor(ty, i, fields) if fields.is_empty() => self.konst(Word::ctor(ty.0, *i)),
+            ExprKind::Ctor(ty, i, fields) => {
+                self.build(Build::Data, Some(Word::ctor(ty.0, *i)), fields, scope)?
+            }
+            ExprKind::Set(items) => self.build(Build::Set, None, items, scope)?,
+            ExprKind::Seq(items) => self.build(Build::Seq, None, items, scope)?,
+            ExprKind::Map(pairs) => {
+                let b = self.builder();
+                self.emit(Inst::BuildStart { b });
+                for (k, v) in pairs {
+                    let k = self.expr(k, scope)?;
+                    self.emit(Inst::BuildPush { b, src: k });
+                    let v = self.expr(v, scope)?;
+                    self.emit(Inst::BuildPush { b, src: v });
+                }
+                let dst = self.reg();
+                self.emit(Inst::BuildFinish { b, dst, kind: Build::Map });
+                dst
+            }
+            ExprKind::Update { base, updates } => {
+                let mut v = self.expr(base, scope)?;
+                for (path, value) in updates {
+                    v = self.update_path(v, base.ty, path, value, scope)?;
+                }
+                v
+            }
+            ExprKind::Quant { exists, binders, body } => {
+                let dst = self.konst(Word::bool(!exists));
+                let out = self.label();
+                let exists = *exists;
+                self.nest(binders, scope, &mut |c, scope| {
+                    let b = c.expr(body, scope)?;
+                    let skip = c.label();
+                    // `all` goes on while its body holds, `any` while it doesn't.
+                    c.emit(Inst::Test { cond: b, when: !exists, to: skip });
+                    c.emit(Inst::Const { dst, w: Word::bool(exists) });
+                    c.emit(Inst::Jump { to: out });
+                    c.place(skip);
+                    Ok(())
+                })?;
+                self.place(out);
+                dst
+            }
+            ExprKind::Choose { local, domain, body } => {
+                let dst = self.reg();
+                let found = self.label();
+                self.each(domain, scope, |c, scope, elem| {
+                    scope.set(*local, Bind::Reg(elem));
+                    let b = c.expr(body, scope)?;
+                    let skip = c.label();
+                    c.emit(Inst::Test { cond: b, when: false, to: skip });
+                    c.emit(Inst::Move { dst, src: elem });
+                    c.emit(Inst::Jump { to: found });
+                    c.place(skip);
+                    Ok(())
+                })?;
+                self.fail("choose found no element for which its condition holds");
+                self.place(found);
+                dst
+            }
+            ExprKind::SetOf { binders, filter, value } => {
+                let b = self.builder();
+                self.emit(Inst::BuildStart { b });
+                self.nest(binders, scope, &mut |c, scope| {
+                    let skip = c.label();
+                    if let Some(filter) = filter {
+                        let t = c.expr(filter, scope)?;
+                        c.emit(Inst::Test { cond: t, when: false, to: skip });
+                    }
+                    let v = c.expr(value, scope)?;
+                    c.emit(Inst::BuildPush { b, src: v });
+                    c.place(skip);
+                    Ok(())
+                })?;
+                let dst = self.reg();
+                self.emit(Inst::BuildFinish { b, dst, kind: Build::Set });
+                dst
+            }
+            ExprKind::MapOf { local, domain, value } => {
+                let b = self.builder();
+                self.emit(Inst::BuildStart { b });
+                self.each(domain, scope, |c, scope, elem| {
+                    scope.set(*local, Bind::Reg(elem));
+                    let v = c.expr(value, scope)?;
+                    c.emit(Inst::BuildPush { b, src: elem });
+                    c.emit(Inst::BuildPush { b, src: v });
+                    Ok(())
+                })?;
+                let dst = self.reg();
+                // A domain is a set, iterated in order, so the keys come sorted and distinct.
+                self.emit(Inst::BuildFinish { b, dst, kind: Build::SortedMap });
+                dst
+            }
+            ExprKind::Enabled(action, args) => self.enabled(*action, args, scope)?,
+        })
+    }
+
+    fn build(
+        &mut self,
+        kind: Build,
+        first: Option<Word>,
+        items: &[Expr],
+        scope: &mut Scope,
+    ) -> R<Reg> {
+        let b = self.builder();
+        self.emit(Inst::BuildStart { b });
+        if let Some(w) = first {
+            let r = self.konst(w);
+            self.emit(Inst::BuildPush { b, src: r });
+        }
+        for item in items {
+            let r = self.expr(item, scope)?;
+            self.emit(Inst::BuildPush { b, src: r });
+        }
+        let dst = self.reg();
+        self.emit(Inst::BuildFinish { b, dst, kind });
+        Ok(dst)
+    }
+
+    fn binary(&mut self, op: BinOp, a: &Expr, b: &Expr, scope: &mut Scope) -> R<Reg> {
+        let short = match op {
+            BinOp::And => Some((false, false)),
+            BinOp::Or => Some((true, true)),
+            BinOp::Implies => Some((false, true)),
+            _ => None,
+        };
+        if let Some((when, value)) = short {
+            // `a` decides it when `a == when`, and then the result is `value`.
+            let x = self.expr(a, scope)?;
+            let dst = self.konst(Word::bool(value));
+            let end = self.label();
+            self.emit(Inst::Test { cond: x, when, to: end });
+            let y = self.expr(b, scope)?;
+            self.emit(Inst::Move { dst, src: y });
+            self.place(end);
+            return Ok(dst);
+        }
+        if op == BinOp::In {
+            return self.membership(a, b, scope);
+        }
+        let (x, y) = (self.expr(a, scope)?, self.expr(b, scope)?);
+        let op = match op {
+            BinOp::Eq => Op2::Eq,
+            BinOp::Ne => Op2::Ne,
+            BinOp::Lt => Op2::Lt,
+            BinOp::Le => Op2::Le,
+            BinOp::Gt => Op2::Gt,
+            BinOp::Ge => Op2::Ge,
+            BinOp::Add => Op2::Add,
+            BinOp::Sub => Op2::Sub,
+            BinOp::Mul => Op2::Mul,
+            BinOp::Div => Op2::Div,
+            BinOp::Rem => Op2::Rem,
+            BinOp::Union => Op2::Union,
+            BinOp::Intersect => Op2::Intersect,
+            BinOp::Diff => Op2::Diff,
+            BinOp::Subset => Op2::Subset,
+            BinOp::Concat => Op2::Concat,
+            BinOp::And | BinOp::Or | BinOp::Implies | BinOp::In => unreachable!("handled above"),
+        };
+        Ok(self.op2(op, x, y))
+    }
+
+    /// `x in s`, without building `s` when it is a range or the subsets of a set.
+    fn membership(&mut self, x: &Expr, s: &Expr, scope: &mut Scope) -> R<Reg> {
+        match &s.kind {
+            ExprKind::Builtin(Builtin::RangeSet, args) => {
+                let x = self.expr(x, scope)?;
+                let (lo, hi) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
+                let dst = self.op2(Op2::Le, lo, x);
+                let end = self.label();
+                self.emit(Inst::Test { cond: dst, when: false, to: end });
+                self.emit(Inst::Op2 { op: Op2::Le, dst, a: x, b: hi });
+                self.place(end);
+                Ok(dst)
+            }
+            ExprKind::Builtin(Builtin::Subsets, args) => {
+                let (x, t) = (self.expr(x, scope)?, self.expr(&args[0], scope)?);
+                Ok(self.op2(Op2::Subset, x, t))
+            }
+            _ => {
+                let (x, s) = (self.expr(x, scope)?, self.expr(s, scope)?);
+                Ok(self.op2(Op2::In, x, s))
+            }
+        }
+    }
+
+    fn builtin(&mut self, b: Builtin, args: &[Expr], scope: &mut Scope) -> R<Reg> {
+        let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
+        let arg = |i: usize| regs[i];
+        Ok(match b {
+            Builtin::Len => self.op1(Op1::Len, arg(0)),
+            Builtin::Keys => self.op1(Op1::Keys, arg(0)),
+            Builtin::HasKey => self.op2(Op2::HasKey, arg(0), arg(1)),
+            Builtin::Remove => self.op2(Op2::Remove, arg(0), arg(1)),
+            Builtin::RangeSet => self.op2(Op2::Range, arg(0), arg(1)),
+            Builtin::UnionAll => self.op1(Op1::UnionAll, arg(0)),
+            Builtin::Subsets => self.op1(Op1::Subsets, arg(0)),
+            Builtin::Maps => self.op2(Op2::Maps, arg(0), arg(1)),
+            Builtin::Push => self.op2(Op2::Push, arg(0), arg(1)),
+            Builtin::Head => self.op1(Op1::Head, arg(0)),
+            Builtin::Tail => self.op1(Op1::Tail, arg(0)),
+            Builtin::Slice => {
+                let dst = self.reg();
+                self.emit(Inst::Op3 { op: Op3::Slice, dst, a: arg(0), b: arg(1), c: arg(2) });
+                dst
+            }
+            Builtin::Elements => self.op1(Op1::Elements, arg(0)),
+            Builtin::Min => self.op1(Op1::Min, arg(0)),
+            Builtin::Max => self.op1(Op1::Max, arg(0)),
+        })
+    }
+
+    fn call(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
+        let p = self.p;
+        let func = &p.fns[f.index()];
+        if self.recursive[f.index()] {
+            let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
+            let func = self.function_index(f);
+            let start = self.code.args.len() as u32;
+            self.code.args.extend(regs);
+            let dst = self.reg();
+            self.emit(Inst::CallFn { func, args: start, dst });
+            return Ok(dst);
+        }
+        if self.inlined >= MAX_INLINED {
+            return Err(self.error(format!(
+                "calls inlined more than {MAX_INLINED} deep: {} calls itself through enabled",
+                func.name
+            )));
+        }
+        let mut inner = Scope::new(func.locals.len());
+        for (i, arg) in args.iter().enumerate() {
+            let bind = self.bind_value(arg, scope)?;
+            inner.set(LocalId(i as u32), bind);
+        }
+        self.inlined += 1;
+        let r = self.expr(&func.body, &mut inner);
+        self.inlined -= 1;
+        r
+    }
+
+    /// The index of a recursive function's code, which is compiled after the entries.
+    fn function_index(&mut self, f: FnId) -> u32 {
+        if let Some(i) = self.fns.get(&f) {
+            return *i;
+        }
+        let at = self.label();
+        self.code.functions.push(FnCode {
+            at,
+            params: Vec::new(),
+            regs: (0, 0),
+            iters: (0, 0),
+            builders: (0, 0),
+        });
+        let i = self.code.functions.len() as u32 - 1;
+        self.fns.insert(f, i);
+        self.pending.push(f);
+        i
+    }
+
+    /// Whether `action(args)` has a successor: the action's code, stopping at its first yield.
+    fn enabled(&mut self, action: ActionId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
+        let p = self.p;
+        let a = &p.actions[action.index()];
+        if self.actions.contains(&action) {
+            return Err(Error::new(format!("the action {} calls itself", a.name)).at(a.span));
+        }
+        let mut inner = Scope::new(a.locals.len());
+        for (i, arg) in args.iter().enumerate() {
+            let bind = self.bind_value(arg, scope)?;
+            inner.set(LocalId(i as u32), bind);
+        }
+        let reg = self.konst(Word::FALSE);
+        let mark = self.reg();
+        let done = self.label();
+        self.emit(Inst::StackMark { dst: mark });
+        self.actions.push(action);
+        self.step(&a.body, &mut inner, Yield::Flag { reg, mark, done })?;
+        self.actions.pop();
+        self.place(done);
+        Ok(reg)
+    }
+
+    /// `base` with the value at `path` replaced by `value`.
+    fn update_path(
+        &mut self,
+        base: Reg,
+        ty: Ty,
+        path: &[PathStep],
+        value: &Expr,
+        scope: &mut Scope,
+    ) -> R<Reg> {
+        let p = self.p;
+        let Some((step, rest)) = path.split_first() else {
+            return self.expr(value, scope);
+        };
+        let dst = self.reg();
+        match step {
+            PathStep::Field(i) | PathStep::Component(i) => {
+                let new = if rest.is_empty() {
+                    self.expr(value, scope)?
+                } else {
+                    let inner = self.reg();
+                    self.emit(Inst::Field { dst: inner, src: base, index: *i });
+                    let inner_ty = self.component_ty(ty, *i)?;
+                    self.update_path(inner, inner_ty, rest, value, scope)?
+                };
+                self.emit(Inst::SetField { dst, src: base, index: *i, value: new });
+            }
+            PathStep::Index(key) => {
+                let k = self.expr(key, scope)?;
+                let (get, put, inner_ty) = match p.ty(ty) {
+                    Type::Map(_, v) => (Op2::Get, Op3::Put, *v),
+                    Type::Seq(t) => (Op2::Index, Op3::SetIndex, *t),
+                    _ => {
+                        return Err(self.error(
+                            "an update that indexes a value that isn't a map or a sequence",
+                        ));
+                    }
+                };
+                let new = if rest.is_empty() {
+                    self.expr(value, scope)?
+                } else {
+                    let inner = self.op2(get, base, k);
+                    self.update_path(inner, inner_ty, rest, value, scope)?
+                };
+                self.emit(Inst::Op3 { op: put, dst, a: base, b: k, c: new });
+            }
+        }
+        Ok(dst)
+    }
+
+    /// The type of field or component `i` of a struct or tuple type.
+    fn component_ty(&self, ty: Ty, i: u32) -> R<Ty> {
+        let p = self.p;
+        match p.ty(ty) {
+            Type::Def(id) => match &p.def(*id).kind {
+                TypeDefKind::Struct(fields) => Ok(fields[i as usize].ty),
+                _ => Err(self.error("a field of a type that isn't a struct")),
+            },
+            Type::Tuple(tys) => Ok(tys[i as usize]),
+            _ => Err(self.error("a field of a value that isn't a struct or a tuple")),
+        }
+    }
+
+    // Domains and patterns.
+
+    /// A loop over a domain's elements, in order, with `body` compiled once inside it.
+    fn each(
+        &mut self,
+        domain: &Domain,
+        scope: &mut Scope,
+        body: impl FnOnce(&mut Self, &mut Scope, Reg) -> R<()>,
+    ) -> R<()> {
+        let it = self.code.iters;
+        self.code.iters += 1;
+        match domain {
+            Domain::Set(set) => match &set.kind {
+                ExprKind::Builtin(Builtin::RangeSet, args) => {
+                    let (lo, hi) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
+                    self.emit(Inst::IterRange { it, lo, hi });
+                }
+                _ => {
+                    let src = self.expr(set, scope)?;
+                    self.emit(Inst::IterStart { it, src });
+                }
+            },
+            Domain::Type(ty) => {
+                let w = self.type_values(*ty)?;
+                let src = self.konst(w);
+                self.emit(Inst::IterStart { it, src });
+            }
+        }
+        let (top, done) = (self.label(), self.label());
+        let elem = self.reg();
+        self.place(top);
+        self.emit(Inst::IterNext { it, dst: elem, done });
+        body(self, scope, elem)?;
+        self.emit(Inst::Jump { to: top });
+        self.place(done);
+        Ok(())
+    }
+
+    /// Loops over every combination of the binders' domains, a later domain seeing the
+    /// earlier binders, with `inner` compiled once inside them.
+    fn nest(
+        &mut self,
+        binders: &[(LocalId, Domain)],
+        scope: &mut Scope,
+        inner: &mut dyn FnMut(&mut Self, &mut Scope) -> R<()>,
+    ) -> R<()> {
+        match binders.split_first() {
+            None => inner(self, scope),
+            Some(((local, domain), rest)) => self.each(domain, scope, |c, scope, elem| {
+                scope.set(*local, Bind::Reg(elem));
+                c.nest(rest, scope, inner)
+            }),
+        }
+    }
+
+    /// Code that jumps to `fail` unless `v`, of type `ty`, matches `pattern`, and binds the
+    /// pattern's locals if it does.
+    fn pattern(
+        &mut self,
+        pattern: &Pattern,
+        v: Reg,
+        ty: Ty,
+        scope: &mut Scope,
+        fail: Label,
+    ) -> R<()> {
+        let p = self.p;
+        match pattern {
+            Pattern::Wild => {}
+            Pattern::Bind(local) => {
+                // Alternatives of an `or` bind a local in the same register.
+                let r = match scope.locals[local.index()] {
+                    Some(Bind::Reg(r)) => r,
+                    _ => {
+                        let r = self.reg();
+                        scope.set(*local, Bind::Reg(r));
+                        r
+                    }
+                };
+                self.emit(Inst::Move { dst: r, src: v });
+            }
+            Pattern::Bool(b) => self.test_eq(v, Word::bool(*b), fail),
+            Pattern::Int(n) => {
+                let w = self.heap.int(*n);
+                self.test_eq(v, w, fail);
+            }
+            Pattern::Atom(t, i) => self.test_eq(v, Word::atom(t.0, *i), fail),
+            Pattern::Ctor(t, i, fields) => {
+                let ctor = self.op1(Op1::CtorOf, v);
+                self.test_eq(ctor, Word::ctor(t.0, *i), fail);
+                let TypeDefKind::Variant(ctors) = &p.def(*t).kind else {
+                    return Err(self.error("a constructor pattern on a type that isn't a variant"));
+                };
+                let decl = &ctors[*i as usize];
+                for (j, sub) in fields.iter().enumerate() {
+                    if matches!(sub, Pattern::Wild) {
+                        continue;
+                    }
+                    let r = self.reg();
+                    self.emit(Inst::Payload { dst: r, src: v, index: j as u32 });
+                    self.pattern(sub, r, decl.fields[j].ty, scope, fail)?;
+                }
+            }
+            Pattern::Tuple(items) => {
+                let Type::Tuple(tys) = p.ty(ty) else {
+                    return Err(self.error("a tuple pattern on a value that isn't a tuple"));
+                };
+                for (j, sub) in items.iter().enumerate() {
+                    if matches!(sub, Pattern::Wild) {
+                        continue;
+                    }
+                    let r = self.reg();
+                    self.emit(Inst::Field { dst: r, src: v, index: j as u32 });
+                    self.pattern(sub, r, tys[j], scope, fail)?;
+                }
+            }
+            Pattern::Or(alternatives) => {
+                let matched = self.label();
+                for (k, alt) in alternatives.iter().enumerate() {
+                    if k + 1 == alternatives.len() {
+                        self.pattern(alt, v, ty, scope, fail)?;
+                    } else {
+                        let next = self.label();
+                        self.pattern(alt, v, ty, scope, next)?;
+                        self.emit(Inst::Jump { to: matched });
+                        self.place(next);
+                    }
+                }
+                self.place(matched);
+            }
+        }
+        Ok(())
+    }
+
+    fn test_eq(&mut self, v: Reg, w: Word, fail: Label) {
+        let k = self.konst(w);
+        let t = self.op2(Op2::Eq, v, k);
+        self.emit(Inst::Test { cond: t, when: false, to: fail });
+    }
+
+    // Finite types.
+
+    /// The set of every value of a finite type, built once.
+    fn type_values(&mut self, ty: Ty) -> R<Word> {
+        if let Some(w) = self.type_values.get(&ty) {
+            return Ok(*w);
+        }
+        let mut values = self.values_of(ty)?;
+        let w = self.heap.set(&mut values);
+        self.type_values.insert(ty, w);
+        Ok(w)
+    }
+
+    /// Every value of a finite type, sorted.
+    fn values_of(&mut self, ty: Ty) -> R<Vec<Word>> {
+        let p = self.p;
+        let mut values = match p.ty(ty) {
+            Type::Bool => vec![Word::FALSE, Word::TRUE],
+            Type::Int | Type::Seq(_) => {
+                return Err(self.error(format!(
+                    "{} has infinitely many values, so it can't be enumerated",
+                    p.show(ty)
+                )));
+            }
+            Type::Range { lo, hi } => {
+                let (lo, hi) = (self.consts[lo.index()], self.consts[hi.index()]);
+                let set = self.heap.range(lo, hi).map_err(|e| e.at(self.span))?;
+                self.heap.store.words(set).to_vec()
+            }
+            Type::Def(id) => match &p.def(*id).kind {
+                TypeDefKind::Atoms(atoms) => {
+                    (0..atoms.len()).map(|i| Word::atom(id.0, i as u32)).collect()
+                }
+                TypeDefKind::Variant(ctors) => {
+                    let mut out = Vec::new();
+                    for (i, ctor) in ctors.iter().enumerate() {
+                        let c = Word::ctor(id.0, i as u32);
+                        if ctor.fields.is_empty() {
+                            out.push(c);
+                            continue;
+                        }
+                        let lists: Vec<Vec<Word>> =
+                            ctor.fields.iter().map(|f| self.values_of(f.ty)).collect::<R<_>>()?;
+                        for combination in self.product(&lists, ty)? {
+                            out.push(self.heap.data(c, &combination));
+                        }
+                    }
+                    out
+                }
+                TypeDefKind::Struct(fields) => {
+                    let lists: Vec<Vec<Word>> =
+                        fields.iter().map(|f| self.values_of(f.ty)).collect::<R<_>>()?;
+                    let combinations = self.product(&lists, ty)?;
+                    combinations.iter().map(|c| self.heap.tuple(c)).collect()
+                }
+            },
+            Type::Tuple(tys) => {
+                let lists: Vec<Vec<Word>> =
+                    tys.iter().map(|t| self.values_of(*t)).collect::<R<_>>()?;
+                let combinations = self.product(&lists, ty)?;
+                combinations.iter().map(|c| self.heap.tuple(c)).collect()
+            }
+            Type::Set(t) => {
+                let elements = self.values_of(*t)?;
+                if elements.len() > MAX_SET_ELEMENTS {
+                    return Err(self.error(format!(
+                        "{} has 2^{} values, more than spock enumerates",
+                        p.show(ty),
+                        elements.len()
+                    )));
+                }
+                let set = self.heap.set_sorted(&elements);
+                let subsets = self.heap.subsets(set).map_err(|e| e.at(self.span))?;
+                self.heap.store.words(subsets).to_vec()
+            }
+            Type::Map(k, v) => {
+                let (keys, values) = (self.values_of(*k)?, self.values_of(*v)?);
+                let count = ((values.len() + 1) as f64).powi(keys.len() as i32);
+                if count > MAX_ELEMENTS as f64 {
+                    return Err(
+                        self.error(format!("{} has more values than spock enumerates", p.show(ty)))
+                    );
+                }
+                // Each key is absent, or mapped to one of the values.
+                let choices: Vec<Vec<Option<Word>>> = keys
+                    .iter()
+                    .map(|_| {
+                        std::iter::once(None).chain(values.iter().copied().map(Some)).collect()
+                    })
+                    .collect();
+                let mut out = Vec::new();
+                let mut digits = vec![0usize; keys.len()];
+                let mut words = Vec::new();
+                loop {
+                    words.clear();
+                    for ((key, choice), d) in keys.iter().zip(&choices).zip(&digits) {
+                        if let Some(v) = choice[*d] {
+                            words.extend([*key, v]);
+                        }
+                    }
+                    out.push(self.heap.map_sorted(&words));
+                    let mut i = keys.len();
+                    loop {
+                        if i == 0 {
+                            break;
+                        }
+                        i -= 1;
+                        digits[i] += 1;
+                        if digits[i] < choices[i].len() {
+                            break;
+                        }
+                        digits[i] = 0;
+                    }
+                    if digits.iter().all(|d| *d == 0) {
+                        break;
+                    }
+                }
+                out
+            }
+        };
+        let heap = &*self.heap;
+        values.sort_unstable_by(|a, b| heap.cmp(*a, *b));
+        Ok(values)
+    }
+
+    /// Every combination of one element from each list, in lexicographic order.
+    fn product(&self, lists: &[Vec<Word>], ty: Ty) -> R<Vec<Vec<Word>>> {
+        let count = lists.iter().map(|l| l.len() as f64).product::<f64>();
+        if count > MAX_ELEMENTS as f64 {
+            return Err(
+                self.error(format!("{} has more values than spock enumerates", self.p.show(ty)))
+            );
+        }
+        let mut out = vec![Vec::new()];
+        for list in lists {
+            out = out
+                .into_iter()
+                .flat_map(|prefix| {
+                    list.iter().map(move |w| {
+                        let mut c = prefix.clone();
+                        c.push(*w);
+                        c
+                    })
+                })
+                .collect();
+        }
+        Ok(out)
+    }
+}
