@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-28
-- Updated: 2026-11-29 (slice 4: a slot per key; checks of what a step changed; loops)
+- Updated: 2026-11-29 (slice 4: a slot per key; checks of what a step changed; loops; the safety parts of temporal properties)
 
 ## Summary
 
@@ -141,7 +141,7 @@ MultiPaxos_MC_small is checked without its symmetry, by both spock and TLC, so i
 
 - Storing states on disk. A model must fit in memory: at about 80 bytes a state, 48 GB
   holds about 600 million states.
-- Symmetry, views, temporal properties and refinement, until the slices that add them.
+- Symmetry, views, and liveness under fairness, until the slices that add them.
 
 ## Guide-level explanation
 
@@ -231,7 +231,7 @@ pub struct Report {
     pub depth: u32,
     pub elapsed: Duration,
     pub outcome: Outcome,
-    /// The model's temporal properties, which the engine doesn't check yet.
+    /// The model's temporal properties with a part the engine doesn't check yet: liveness.
     pub unchecked: Vec<String>,
 }
 
@@ -239,6 +239,8 @@ pub enum Outcome {
     Ok,
     InvariantViolated { name: String, trace: Vec<State> },
     PropertyViolated { name: String, trace: Vec<State> },
+    /// For now, an initial state that fails a part of the property about the first state.
+    TemporalViolated { name: String, trace: Vec<State> },
     Deadlock { trace: Vec<State> },
     Error { message: String, span: Option<Span>, trace: Vec<State> },
 }
@@ -257,13 +259,15 @@ pub enum Value {
 
 `Value` mirrors the IR's literals, so the command prints a trace the way the source writes
 values. `Outcome::exit_code` gives TLC's exit codes: 0, 11 for a deadlock, 12 for an
-invariant, 13 for a property and 150 for an error. The command owns printing and `--json`
+invariant, 13 for a step or temporal property and 150 for an error. The command owns
+printing and `--json`
 (RFD0003). A range violation is an invariant violation named after the field and its type,
 `State.pc: 0..=2`.
 
 Modules: `word`, `store` and `order` (values); `rt` (operations on them); `types` (range
-checks); `code` and `compile` (the bytecode and the compiler); `vm`; `seen`, `search` and
-`split` (the search, and `init` split among workers); `layout` (a state's slots); `report`.
+checks); `properties` (the safety parts of temporal properties); `code` and `compile` (the
+bytecode and the compiler); `vm`; `seen`, `search` and `split` (the search, and `init`
+split among workers); `layout` (a state's slots); `report`.
 Still to come: `native` (slice 5).
 
 ### Values are words
@@ -422,6 +426,30 @@ Reports are deterministic, and in TLC's order:
   engine runs `next` on the parent again, stops at the successor's place, and reads the
   emit site's action and arguments.
 
+### Temporal properties
+
+The engine checks the safety parts of a temporal property, as TLC checks a `PROPERTY`
+(`SpecProcessor.processConfigProps`). It splits the property into parts at `&&`, and at
+`all`, whose domains are constants. Then:
+
+- **A part about the first state alone**, with no `always`, `eventually` or `leads_to` and
+  no step, is checked on every initial state, after the invariants, as TLC checks its
+  implied inits. An initial state the constraints exclude is checked too. A violation is
+  `TemporalViolated`, with the initial state as its trace. A refinement's initial states
+  (RFD0005) are such a part.
+- **`always(p)` of a state formula** is an invariant, and its violation an invariant's.
+- **`always(p)` of a step formula** is a step property, checked on every step that changes
+  the state: TLA+'s `[][p]_state`.
+- **Any other part is liveness.** The engine doesn't check it yet, and the report lists
+  the property as unchecked. Its other parts are still checked. `p ==> always(q)` is
+  liveness too, since TLC checks it as a formula of the whole behavior, with its liveness
+  checker.
+
+Each part checked becomes a function of the program, `fn(self: State) -> Bool` or
+`fn(self: State, next: State) -> Bool`, named after its property, so the compiler and the
+search treat it as they treat the model's own predicates. The property's binders become
+the function's locals after the states.
+
 ### Errors
 
 An error stops the check. The report has the message, the span of the expression that
@@ -466,16 +494,18 @@ compile time, the layout of each field, and states per second for each level.
    properties, constraints, step constraints, range types and deadlock. Spock's values and
    order, errors with spans, traces naming each step's action and arguments, reports in
    TLC's order, and initial states on every core. A model's temporal properties are listed
-   as unchecked, and the rest of it is checked. The engine's tests check small `.spock`
-   specs and hand-built programs against brute-force enumerations and TLC's answers, with 1
-   and 4 workers, and mutation checks show they catch the faults they are for. The oracle
+   as unchecked, and the rest of it is checked. From 2026-11-29 the safety parts of
+   temporal properties are checked too (Temporal properties). The engine's tests check
+   small `.spock` specs and hand-built programs against brute-force enumerations and
+   TLC's answers, with 1 and 4 workers, and mutation checks show they catch the faults
+   they are for. The oracle
    compares the engine's answers with TLC's on every pair in `specs/pairs.json` (RFD0003).
 4. **Slice 4, in progress.** Layouts from declared types. Done: a slot per key for maps
    with few, finite keys. Next: bit fields, nested maps, bit sets. Target: within 5x of
    hand-compiled code on one core.
 5. **Slice 5.** Machine code. Target: within 3x of hand-compiled code, and 100x TLC with
    all cores on the large models.
-6. **Then** symmetry and views, temporal properties under fairness, and refinement.
+6. **Then** symmetry and views, liveness under fairness, and refinement's fairness.
 
 Each slice is measured on the ports of the benchmark models against TLC on the originals,
 with 1 and 12 workers, and the raw data is committed. The benchmark models are MCBakery,
