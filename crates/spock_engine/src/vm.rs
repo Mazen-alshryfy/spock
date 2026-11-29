@@ -128,9 +128,13 @@ pub(crate) struct Vm<'c, 's> {
 impl<'c, 's> Vm<'c, 's> {
     /// A machine for `code`, over states of `vars` words.
     pub fn new(code: &'c Code, vars: usize) -> Self {
+        let mut regs = vec![Word::FALSE; code.regs as usize];
+        for (reg, w) in &code.consts {
+            regs[*reg as usize] = *w;
+        }
         Vm {
             code,
-            regs: vec![Word::FALSE; code.regs as usize],
+            regs,
             iters: (0..code.iters).map(|_| Iter::empty()).collect(),
             builders: vec![Vec::new(); code.builders as usize],
             stack: Vec::with_capacity(64),

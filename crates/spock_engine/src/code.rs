@@ -281,6 +281,49 @@ pub(crate) enum Inst {
 }
 
 impl Inst {
+    /// The register the instruction writes, if any. A `CallFn` also sets its function's
+    /// parameters, and a `RetFn` puts back the registers its call saved.
+    fn writes(&self) -> Option<Reg> {
+        match *self {
+            Inst::Const { dst, .. }
+            | Inst::Move { dst, .. }
+            | Inst::LoadCur { dst, .. }
+            | Inst::LoadNext { dst, .. }
+            | Inst::GetSlot { dst, .. }
+            | Inst::HasSlot { dst, .. }
+            | Inst::LoadField { dst, .. }
+            | Inst::IterNext { dst, .. }
+            | Inst::BuildFinish { dst, .. }
+            | Inst::Op1 { dst, .. }
+            | Inst::Op2 { dst, .. }
+            | Inst::Op3 { dst, .. }
+            | Inst::Field { dst, .. }
+            | Inst::SetField { dst, .. }
+            | Inst::Payload { dst, .. }
+            | Inst::CallFn { dst, .. }
+            | Inst::StackMark { dst } => Some(dst),
+            Inst::StoreNext { .. }
+            | Inst::Fresh
+            | Inst::PutSlot { .. }
+            | Inst::StoreField { .. }
+            | Inst::CopyField { .. }
+            | Inst::Jump { .. }
+            | Inst::Test { .. }
+            | Inst::Call { .. }
+            | Inst::Ret
+            | Inst::Emit { .. }
+            | Inst::Split { .. }
+            | Inst::Unsplit
+            | Inst::Fail { .. }
+            | Inst::IterStart { .. }
+            | Inst::IterRange { .. }
+            | Inst::BuildStart { .. }
+            | Inst::BuildPush { .. }
+            | Inst::RetFn { .. }
+            | Inst::StackReset { .. } => None,
+        }
+    }
+
     fn labels(&mut self) -> Option<&mut Label> {
         match self {
             Inst::Jump { to } | Inst::Test { to, .. } | Inst::Call { to } => Some(to),
@@ -341,6 +384,9 @@ pub(crate) struct Code {
     pub functions: Vec<FnCode>,
     /// Where each field of the state lives.
     pub layout: Layout,
+    /// Registers that hold a constant word: each is set once, when a VM is made, and no
+    /// instruction writes it.
+    pub consts: Vec<(Reg, Word)>,
     pub regs: u32,
     pub iters: u32,
     pub builders: u32,
@@ -356,6 +402,9 @@ impl Code {
             }
         }
         self.labels = labels;
+        let consts: std::collections::HashSet<Reg> = self.consts.iter().map(|(r, _)| *r).collect();
+        let written = self.insts.iter().filter_map(Inst::writes).find(|r| consts.contains(r));
+        assert!(written.is_none(), "an instruction writes the constant register {written:?}");
     }
 
     pub fn pos(&self, label: Label) -> usize {

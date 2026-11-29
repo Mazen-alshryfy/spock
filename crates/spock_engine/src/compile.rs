@@ -143,6 +143,8 @@ struct Compiler<'p, 'h, 's> {
     pending: Vec<FnId>,
     type_values: HashMap<Ty, Word>,
     masks: HashMap<Vec<u32>, u32>,
+    /// The register that holds each constant word, in `code.consts`.
+    pool: HashMap<Word, Reg>,
     /// While compiling a predicate of one state: the fields of it the code reads.
     reads: Option<Fields>,
     /// Where an error in the code emitted now is reported.
@@ -166,6 +168,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             pending: Vec::new(),
             type_values: HashMap::new(),
             masks: HashMap::new(),
+            pool: HashMap::new(),
             reads: None,
             span: p.model.span,
             actions: Vec::new(),
@@ -197,7 +200,20 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.code.labels[label.0 as usize] = self.code.insts.len() as u32;
     }
 
+    /// A register that holds `w`, which no instruction may write.
     fn konst(&mut self, w: Word) -> Reg {
+        if let Some(reg) = self.pool.get(&w) {
+            return *reg;
+        }
+        let reg = self.reg();
+        self.code.consts.push((reg, w));
+        self.pool.insert(w, reg);
+        reg
+    }
+
+    /// A register of its own set to `w` each time the code gets here, for code that writes
+    /// it after.
+    fn fresh(&mut self, w: Word) -> Reg {
         let dst = self.reg();
         self.emit(Inst::Const { dst, w });
         dst
@@ -252,6 +268,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         for k in &p.consts {
             let main = std::mem::take(&mut self.code);
             let fns = std::mem::take(&mut self.fns);
+            let pool = std::mem::take(&mut self.pool);
             self.span = k.span;
             let at = self.label();
             self.place(at);
@@ -262,6 +279,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             self.code.resolve();
             let code = std::mem::replace(&mut self.code, main);
             self.fns = fns;
+            self.pool = pool;
             let mut vm = Vm::new(&code, 0);
             vm.run(self.heap, &Entry { at, result }, &[], &mut |_, _, _| Ok(true))
                 .map_err(|e| e.context(&format!("the constant {}", k.name)))?;
@@ -803,7 +821,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 v
             }
             ExprKind::Quant { exists, binders, body } => {
-                let dst = self.konst(Word::bool(!exists));
+                let dst = self.fresh(Word::bool(!exists));
                 let out = self.label();
                 let exists = *exists;
                 self.nest(binders, scope, &mut |c, scope| {
@@ -905,7 +923,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if let Some((when, value)) = short {
             // `a` decides it when `a == when`, and then the result is `value`.
             let x = self.expr(a, scope)?;
-            let dst = self.konst(Word::bool(value));
+            let dst = self.fresh(Word::bool(value));
             let end = self.label();
             self.emit(Inst::Test { cond: x, when, to: end });
             let y = self.expr(b, scope)?;
@@ -1058,7 +1076,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let bind = self.bind_value(arg, scope)?;
             inner.set(LocalId(i as u32), bind);
         }
-        let reg = self.konst(Word::FALSE);
+        let reg = self.fresh(Word::FALSE);
         let mark = self.reg();
         let done = self.label();
         self.emit(Inst::StackMark { dst: mark });
