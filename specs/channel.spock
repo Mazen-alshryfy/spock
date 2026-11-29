@@ -1,0 +1,45 @@
+// The asynchronous interface as one channel, from Lamport's Specifying Systems: the value and
+// the handshake bits are one record. A port of tlaplus/Examples
+// specifications/SpecifyingSystems/AsynchronousInterface/Channel.tla with Channel.cfg.
+// TypeInvariant is the declared types.
+
+type Data;
+
+struct Chan {
+    val: Data,
+    rdy: 0..=1,
+    ack: 0..=1,
+}
+
+struct State {
+    chan: Chan,
+}
+
+impl State {
+    action init() -> State {
+        any val: Data, rdy in 0..=1 { State { chan: Chan { val, rdy, ack: rdy } } }
+    }
+
+    action send(self, d: Data) -> State {
+        require self.chan.rdy == self.chan.ack;
+        self with { chan.val = d, chan.rdy = 1 - self.chan.rdy }
+    }
+
+    action rcv(self) -> State {
+        require self.chan.rdy != self.chan.ack;
+        self with { chan.ack = 1 - self.chan.ack }
+    }
+
+    action next(self) -> State {
+        any {
+            any d: Data { self.send(d) },
+            self.rcv(),
+        }
+    }
+}
+
+model three_data {
+    type Data = {d1, d2, d3};
+    init = State::init;
+    next = State::next;
+}
