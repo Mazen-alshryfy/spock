@@ -1,0 +1,38 @@
+// An asynchronous interface, from Lamport's Specifying Systems: a sender puts a value on a wire
+// and flips rdy, and the receiver takes it and flips ack, a two-phase handshake. A port of
+// tlaplus/Examples specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.tla
+// with AsynchInterface.cfg. TypeInvariant is the declared types.
+
+type Data;
+
+struct State {
+    val: Data,
+    rdy: 0..=1,
+    ack: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        any val: Data, rdy in 0..=1 { State { val, rdy, ack: rdy } }
+    }
+
+    action send(self) -> State {
+        require self.rdy == self.ack;
+        any val: Data { self with { val = val, rdy = 1 - self.rdy } }
+    }
+
+    action rcv(self) -> State {
+        require self.rdy != self.ack;
+        self with { ack = 1 - self.ack }
+    }
+
+    action next(self) -> State {
+        any { self.send(), self.rcv() }
+    }
+}
+
+model three_data {
+    type Data = {d1, d2, d3};
+    init = State::init;
+    next = State::next;
+}

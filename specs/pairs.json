@@ -62,5 +62,7 @@
   { "spock": "specs/hour_clock.spock", "model": "hc2",
     "tla": "specifications/SpecifyingSystems/HourClock/HourClock2.tla", "cfg": "specifications/SpecifyingSystems/HourClock/HourClock2.cfg" },
   { "spock": "specs/hour_clock.spock", "model": "live",
-    "tla": "specifications/SpecifyingSystems/Liveness/LiveHourClock.tla", "cfg": "specifications/SpecifyingSystems/Liveness/LiveHourClock.cfg", "unported": ["AlwaysTick"] }
+    "tla": "specifications/SpecifyingSystems/Liveness/LiveHourClock.tla", "cfg": "specifications/SpecifyingSystems/Liveness/LiveHourClock.cfg", "unported": ["AlwaysTick"] },
+  { "spock": "specs/asynch_interface.spock", "model": "three_data",
+    "tla": "specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.tla", "cfg": "specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg" }
 ]
