@@ -127,14 +127,31 @@ model two_procs {
 ```
 
 ```console
-$ spock check lost_update.spock
-Invariant no_lost_update is violated, after 5 states:
-1: State { x: 0, pc: {a -> Read, b -> Read}, reg: {a -> 0, b -> 0} }
-2: read(a)   x: 0, pc[a]: Write
-3: read(b)   pc[b]: Write
-4: write(a)  x: 1, pc[a]: Done
-5: write(b)  pc[b]: Done
+$ spock check lost_update.spock --model two_procs
+error: invariant State::no_lost_update is violated
+  --> lost_update.spock:39:8
+   |
+39 |     fn no_lost_update(self) -> Bool {
+   |        ^^^^^^^^^^^^^^
+a shortest behavior to a state that violates it, 5 states:
+  1  State::init
+       x = 0
+       pc = {a -> Read, b -> Read}
+       reg = {a -> 0, b -> 0}
+  2  State::read
+       pc[a] = Write
+  3  State::read
+       pc[b] = Write
+  4  State::write
+       x = 1
+       pc[a] = Done
+  5  State::write
+       pc[b] = Done
+two_procs: 12 distinct states, depth 5 (13 generated in 0.04 s)
 ```
+
+Each state is under the action that reached it. The first is printed whole, and each later
+one as the updates that reached it, in `with`'s syntax. Values print as spock writes them.
 
 What to notice:
 
@@ -175,7 +192,11 @@ bound to, which is not inference: that type is already known.
 
 A range is an `Int` with bounds. Arithmetic on ranges gives `Int`, and a range is checked
 where types are checked at run time: on every reached state, the way TLC checks `TypeOK`.
-A state whose `pc: 0..3` holds `4` is a type violation, reported like an invariant.
+Each field of the state whose type has a range anywhere in it (`pc: 0..3`,
+`counts: Map<Proc, 0..N>`, a constructor's field) is an invariant named after the field
+and its type, such as `State.pc in 0..=2`. These come before the model's invariants, in
+field order, so a state whose `pc` holds `4` violates `State.pc in 0..=2`. Elsewhere, in
+parameters, results and `let`, a range is an `Int`.
 
 ### Constants
 
@@ -306,7 +327,10 @@ model name {
 ```
 
 `spock check spec.spock --model name` checks one model; a file with one model needs no
-`--model`. `--json` prints the report as JSON (RFD0003).
+`--model`. `--workers N` sets how many cores the engine uses (all of them by default), and
+`--max-distinct N` stops it with an error after `N` distinct states. `--json` prints the
+report as JSON (RFD0003). The exit codes are TLC's: 0 when nothing is violated, 11 a
+deadlock, 12 an invariant, 13 a property, and 150 an error in the spec or while checking it.
 
 ## Reference-level explanation
 
@@ -538,7 +562,6 @@ crate; the engine may change it after telling the front end.
 
 ### During implementation
 
-- The exact form of reports and traces, and of `--json` (RFD0003).
 - How deep a recursion may go before it is an error.
 
 ### Out of scope

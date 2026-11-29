@@ -9,4 +9,10 @@ the TLA+ spec and config it was ported from, relative to a checkout of tlaplus/E
 `unported` names the properties of the config the port doesn't check yet, such as
 refinements.
 
-Every spec here parses and every model lowers on each `cargo gc test`.
+Every spec here parses and every model lowers on each `cargo gc test`, and the engine's tests
+check each pair's answer. The oracle compares them with TLC itself:
+
+```console
+$ cargo gc build --release -p spock -p spock_oracle
+$ target/release/spock_oracle --examples <tlaplus/Examples> --class-path <tlapm>/library
+```

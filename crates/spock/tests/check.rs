@@ -1,0 +1,135 @@
+//! `spock check` as people and the oracle run it: its text, its JSON report (RFD0003) and its
+//! exit codes (TLC's).
+
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn spock(args: &[&str]) -> Run {
+    let output = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .args(args)
+        .args(["--workers", "2"])
+        .output()
+        .expect("spock runs");
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+fn json(args: &[&str]) -> (i32, Value) {
+    let run = spock(&[args, &["--json"]].concat());
+    let report =
+        serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", run.stdout));
+    (run.code, report)
+}
+
+#[test]
+fn a_complete_run_says_how_much_it_explored() {
+    let run = spock(&["check", "specs/two_phase.spock"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(
+        run.stdout.starts_with("three_rms: ok, 288 distinct states, depth 11 ("),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_violation_shows_a_shortest_behavior_as_updates() {
+    let run = spock(&["check", "specs/lost_update.spock", "--model", "two_procs"]);
+    assert_eq!(run.code, 12);
+    let expected = "\
+error: invariant State::no_lost_update is violated
+  --> specs/lost_update.spock:39:8
+   |
+39 |     fn no_lost_update(self) -> Bool {
+   |        ^^^^^^^^^^^^^^
+a shortest behavior to a state that violates it, 5 states:
+  1  State::init
+       x = 0
+       pc = {a -> Read, b -> Read}
+       reg = {a -> 0, b -> 0}
+";
+    assert!(run.stdout.starts_with(expected), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("\n  4  State::write\n       x = 1\n       pc[a] = Done\n"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn values_print_as_spock_writes_them() {
+    let run = spock(&["check", "crates/spock/tests/fixtures/values.spock"]);
+    assert_eq!(run.code, 12);
+    let first = "\
+  1  State::init
+       o = None
+       t = (1, true)
+       s = []
+       m = {Ping}
+       inner = Inner { a: 0, b: false }
+       k = {a -> 0, b -> 0}
+  2  State::next
+       o = Some(3)
+       s = [7]
+       m = {Ping, Data { from: a, n: 2 }, Pair(1, false)}
+       inner.a = 1
+       k[a] = 5
+";
+    assert!(run.stdout.contains(first), "{}", run.stdout);
+}
+
+#[test]
+fn the_json_report_writes_values_as_serde_does() {
+    let (code, report) = json(&["check", "crates/spock/tests/fixtures/values.spock"]);
+    assert_eq!(code, 12);
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["model"], "m");
+    assert_eq!(report["outcome"], json!({ "kind": "invariant", "name": "State::small" }));
+    let state = &report["trace"][1]["state"];
+    assert_eq!(report["trace"][0]["action"], Value::Null);
+    assert_eq!(state["o"], json!({ "Some": 3 }));
+    assert_eq!(state["t"], json!([1, true]));
+    assert_eq!(
+        state["m"],
+        json!(["Ping", { "Data": { "from": "a", "n": 2 } }, { "Pair": [1, false] }])
+    );
+    assert_eq!(state["inner"], json!({ "a": 1, "b": false }));
+    assert_eq!(state["k"], json!([["a", 5], ["b", 0]]));
+    // Fields keep the order the state struct declares.
+    let run = spock(&["check", "crates/spock/tests/fixtures/values.spock", "--json"]);
+    assert!(run.stdout.contains(r#""state":{"o":"#), "{}", run.stdout);
+}
+
+#[test]
+fn the_json_report_has_the_counts_of_a_complete_run() {
+    let (code, report) = json(&["check", "specs/ewd840.spock"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        (report["outcome"]["kind"].as_str(), &report["distinct"], &report["depth"]),
+        (Some("ok"), &json!(302), &json!(9))
+    );
+    assert_eq!(report["trace"], json!([]));
+}
+
+#[test]
+fn a_spec_with_an_error_still_gets_a_report() {
+    // The file has two models, so it needs --model.
+    let (code, report) = json(&["check", "specs/lost_update.spock"]);
+    assert_eq!(code, 150);
+    assert_eq!(report["outcome"]["kind"], "error");
+    assert_eq!(report["outcome"]["location"]["file"], "specs/lost_update.spock");
+    let run = spock(&["check", "specs/no_such.spock"]);
+    assert_eq!(run.code, 150);
+    assert!(run.stderr.starts_with("specs/no_such.spock: "), "{}", run.stderr);
+}

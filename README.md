@@ -17,7 +17,27 @@ impl State {
 ```
 
 ```console
-$ spock check lost_update.spock --model two_procs
+$ spock check specs/lost_update.spock --model two_procs
+error: invariant State::no_lost_update is violated
+  --> specs/lost_update.spock:39:8
+   |
+39 |     fn no_lost_update(self) -> Bool {
+   |        ^^^^^^^^^^^^^^
+a shortest behavior to a state that violates it, 5 states:
+  1  State::init
+       x = 0
+       pc = {a -> Read, b -> Read}
+       reg = {a -> 0, b -> 0}
+  2  State::read
+       pc[a] = Write
+  3  State::read
+       pc[b] = Write
+  4  State::write
+       x = 1
+       pc[a] = Done
+  5  State::write
+       pc[b] = Done
+two_procs: 12 distinct states, depth 5 (13 generated in 0.04 s)
 ```
 
 A spec is ordinary data and functions: the state is a struct, an action returns the next state,
@@ -25,6 +45,7 @@ and an invariant is a function to `Bool`. Spock checks the same properties TLA+ 
 deadlock, temporal properties under fairness, refinement) and gives the same answers as TLC. An
 external oracle checks that on ports of the TLA+ examples.
 
-Status: being rebuilt around the language. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
+Status: spock checks invariants, step properties and deadlock; temporal properties, symmetry,
+views and refinement are next. The six ports in [`specs/`](specs/) give TLC's answers. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
 [RFD0004](docs/rfds/RFD0004-compiled-engine.md) for the engine, [RFD0003](docs/rfds/RFD0003-the-oracle.md) for the oracle and
 [RFD0002](docs/rfds/RFD0002-never-rerun-unchanged-checks.md) for the cache.

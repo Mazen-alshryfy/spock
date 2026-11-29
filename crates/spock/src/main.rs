@@ -1,13 +1,22 @@
 //! The `spock` command.
 //!
-//! `spock check X.spock [--model NAME] [--workers N] [--json]` checks a model of a `.spock` file
-//! with the compiled engine (RFD0001, RFD0004). `--ir` prints the model's IR instead, for
-//! working on the engine.
+//! `spock check X.spock [--model NAME] [--workers N] [--max-distinct N] [--json]` checks a model
+//! of a `.spock` file with the compiled engine (RFD0001, RFD0004), and prints what it found:
+//! for people, or as RFD0003's JSON report. `--ir` prints the model's IR instead, for working on
+//! the engine. The exit codes are TLC's: 0 when nothing is violated, 11 a deadlock, 12 an
+//! invariant, 13 a property, 150 an error in the spec.
+
+mod json;
+mod show;
 
 use std::process::ExitCode;
 
+use spock_engine::{Options, Outcome, Report};
+use spock_ir::Program;
+use spock_syntax::{Diagnostic, Span, line_col};
+
 const USAGE: &str = "usage:
-  spock check X.spock [--model NAME] [--workers N] [--json] [--ir]";
+  spock check X.spock [--model NAME] [--workers N] [--max-distinct N] [--json] [--ir]";
 
 /// The exit code for an error in the spec, as TLC's.
 const SPEC_ERROR: u8 = 150;
@@ -24,53 +33,183 @@ fn main() -> ExitCode {
     }
 }
 
-fn check(mut args: impl Iterator<Item = String>) -> ExitCode {
+struct Args {
+    spec: String,
+    model: Option<String>,
+    ir: bool,
+    json: bool,
+    options: Options,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Option<Args> {
     let mut spec = None;
     let mut model = None;
     let mut ir = false;
     let mut json = false;
-    let mut workers = None::<usize>;
+    let mut options = Options { progress: true, ..Options::default() };
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--model" => match args.next() {
-                Some(name) => model = Some(name),
-                None => return usage(),
-            },
-            "--workers" => match args.next().and_then(|n| n.parse().ok()) {
-                Some(n) => workers = Some(n),
-                None => return usage(),
-            },
+            "--model" => model = Some(args.next()?),
+            "--workers" => options.workers = args.next()?.parse().ok().filter(|&n| n > 0)?,
+            "--max-distinct" => options.max_distinct = Some(args.next()?.parse().ok()?),
             "--ir" => ir = true,
             "--json" => json = true,
             _ if spec.is_none() && !arg.starts_with("--") => spec = Some(arg),
-            _ => return usage(),
+            _ => return None,
         }
     }
-    let Some(spec) = spec else { return usage() };
-    let source = match std::fs::read_to_string(&spec) {
+    Some(Args { spec: spec?, model, ir, json, options })
+}
+
+fn check(args: impl Iterator<Item = String>) -> ExitCode {
+    let Some(args) = parse_args(args) else { return usage() };
+    let spec = args.spec.as_str();
+    let source = match std::fs::read_to_string(spec) {
         Ok(source) => source,
         Err(err) => {
-            eprintln!("{spec}: {err}");
+            let message = err.to_string();
+            if args.json {
+                println!("{}", json::spec_error(spec, args.model.as_deref(), &message, None));
+            }
+            eprintln!("{spec}: {message}");
             return ExitCode::from(SPEC_ERROR);
         }
     };
-    let program = match spock_types::load(&spec, &source, model.as_deref()) {
+    let program = match spock_types::load(spec, &source, args.model.as_deref()) {
         Ok(program) => program,
         Err(diagnostic) => {
-            eprint!("{}", diagnostic.render(&spec, &source));
+            if args.json {
+                let location = location(spec, &source, diagnostic.span);
+                let json = json::spec_error(
+                    spec,
+                    args.model.as_deref(),
+                    &diagnostic.message,
+                    Some(location),
+                );
+                println!("{json}");
+            }
+            eprint!("{}", diagnostic.render(spec, &source));
             return ExitCode::from(SPEC_ERROR);
         }
     };
-    if ir {
+    if args.ir {
         println!("{program:#?}");
         return ExitCode::SUCCESS;
     }
-    let _ = (json, workers);
-    eprintln!(
-        "{spec}: model {} is well typed, but the engine can't check spock_ir yet (RFD0004)",
-        program.model.name
-    );
-    ExitCode::from(2)
+    let report = spock_engine::check(&program, &args.options);
+    let files = Files { spec, source: &source, program: &program };
+    if args.json {
+        let location = match &report.outcome {
+            Outcome::Error { span: Some(span), .. } => files.location(*span),
+            _ => None,
+        };
+        println!("{}", json::report(spec, &program, &report, location));
+    } else {
+        print!("{}", text(&files, &report));
+    }
+    ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// The source of each file a program's spans point into.
+struct Files<'a> {
+    spec: &'a str,
+    source: &'a str,
+    program: &'a Program,
+}
+
+impl Files<'_> {
+    fn source(&self, span: spock_ir::Span) -> Option<(String, String)> {
+        let path = self.program.files.get(span.file as usize)?;
+        if path == self.spec {
+            return Some((path.clone(), self.source.to_owned()));
+        }
+        Some((path.clone(), std::fs::read_to_string(path).ok()?))
+    }
+
+    fn location(&self, span: spock_ir::Span) -> Option<json::Location> {
+        let (path, source) = self.source(span)?;
+        Some(location(&path, &source, Span { lo: span.lo, hi: span.hi }))
+    }
+
+    /// `error: {message}`, and where, if `span` says.
+    fn error(&self, message: String, span: Option<spock_ir::Span>) -> String {
+        match span.and_then(|span| Some((span, self.source(span)?))) {
+            Some((span, (path, source))) => {
+                Diagnostic::new(Span { lo: span.lo, hi: span.hi }, message).render(&path, &source)
+            }
+            None => format!("error: {message}\n"),
+        }
+    }
+
+    /// Where the invariant or property `name` is declared: a function's name in its
+    /// declaration, or for a field's range check, `State.x in 0..=N - 1`, the field.
+    fn function(&self, name: &str) -> Option<spock_ir::Span> {
+        let Some(function) = self.program.fns.iter().find(|f| f.name == name) else {
+            let (field, _) = name.split_once(" in ")?;
+            let (state, field) = field.split_once('.')?;
+            if state != self.program.def(self.program.state).name {
+                return None;
+            }
+            return Some(self.program.state_fields().iter().find(|f| f.name == field)?.span);
+        };
+        let span = function.span;
+        let short = name.rsplit("::").next()?;
+        let (_, source) = self.source(span)?;
+        let declaration = source.get(span.lo as usize..span.hi as usize)?;
+        match declaration.find(&format!("fn {short}")) {
+            Some(at) => {
+                let lo = span.lo + at as u32 + 3;
+                Some(spock_ir::Span { lo, hi: lo + short.len() as u32, ..span })
+            }
+            None => Some(span),
+        }
+    }
+}
+
+fn location(path: &str, source: &str, span: Span) -> json::Location {
+    let (line, column) = line_col(source, span.lo);
+    json::Location { file: path.to_owned(), line, column }
+}
+
+/// The report for people.
+fn text(files: &Files, report: &Report) -> String {
+    let program = files.program;
+    let model = &program.model.name;
+    let behavior = |what: &str, trace: &[spock_engine::State]| {
+        let states =
+            if trace.len() == 1 { "1 state".to_owned() } else { format!("{} states", trace.len()) };
+        format!("{what}, {states}:\n{}", show::trace(program, trace))
+    };
+    let mut out = match &report.outcome {
+        Outcome::Ok => String::new(),
+        Outcome::InvariantViolated { name, trace } => {
+            files.error(format!("invariant {name} is violated"), files.function(name))
+                + &behavior("a shortest behavior to a state that violates it", trace)
+        }
+        Outcome::PropertyViolated { name, trace } => {
+            files.error(format!("step property {name} is violated"), files.function(name))
+                + &behavior("a shortest behavior whose last step violates it", trace)
+        }
+        Outcome::Deadlock { trace } => {
+            files.error("deadlock".to_owned(), None)
+                + &behavior("a shortest behavior to a state with no successor", trace)
+        }
+        Outcome::Error { message, span, trace } => {
+            let mut out = files.error(message.clone(), *span);
+            if !trace.is_empty() {
+                out += &behavior("while exploring the last state of", trace);
+            }
+            out
+        }
+    };
+    out += &format!("{model}: {}\n", show::summary(report));
+    if !report.unchecked.is_empty() {
+        out += &format!(
+            "warning: the engine doesn't check temporal properties yet, so it didn't check {}\n",
+            report.unchecked.join(", ")
+        );
+    }
+    out
 }
 
 fn usage() -> ExitCode {
