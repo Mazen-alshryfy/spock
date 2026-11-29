@@ -1,7 +1,9 @@
 //! The ports in `specs/`, lowered by the front end and checked with 1 and 4 workers. The
-//! expected answers are TLC's on the TLA+ specs they were ported from, from tlaplus/Examples's
-//! manifests: the verdict, and the distinct states and depth of a complete run or the length
-//! of the counterexample (RFD0003's parity rule).
+//! expected answers are TLC's (2026.11.28) on the TLA+ specs they were ported from: the
+//! verdict, and the distinct states and depth of a complete run or the length of the
+//! counterexample (RFD0003's parity rule). Ports that take more than a second in a debug build
+//! (game_of_life, lamport_mutex, bakery, paxos_commit) are left to the oracle and the
+//! benchmarks.
 
 use spock_engine::{Options, Outcome, Report, check};
 
@@ -72,4 +74,34 @@ fn peterson() {
 #[test]
 fn simple_allocator() {
     assert_tlc("simple_allocator.spock", "three_clients", Tlc::Ok(400, 6));
+}
+
+#[test]
+fn hanoi() {
+    assert_tlc("hanoi.spock", "five_disks", Tlc::Invariant("not_solved", 32));
+}
+
+#[test]
+fn queens() {
+    assert_tlc("queens.spock", "four", Tlc::Invariant("no_solutions", 5));
+}
+
+#[test]
+fn missionaries_and_cannibals() {
+    assert_tlc("missionaries_and_cannibals.spock", "three_each", Tlc::Invariant("solution", 12));
+}
+
+#[test]
+fn dining_philosophers() {
+    assert_tlc("dining_philosophers.spock", "five", Tlc::Ok(58, 6));
+}
+
+#[test]
+fn chang_roberts() {
+    assert_tlc("chang_roberts.spock", "three", Tlc::Ok(137, 10));
+}
+
+#[test]
+fn paxos() {
+    assert_tlc("paxos.spock", "one_acceptor", Tlc::Ok(25, 9));
 }
