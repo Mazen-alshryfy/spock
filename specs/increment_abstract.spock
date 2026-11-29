@@ -1,6 +1,6 @@
 // Two threads each increment a counter once, atomically. A port of tlaplus/Examples
-// specifications/SpecificationRefinement/abstract.tla with abstract.cfg; increment_locked.spock
-// refines it.
+// specifications/SpecificationRefinement/abstract.tla with abstract.cfg. increment_locked.spock
+// refines it, and increment_racy.spock doesn't.
 
 type Thread = 1..=2;
 
@@ -24,8 +24,12 @@ impl State {
     }
 }
 
-model two_threads {
+spec main {
     init = State::init;
     next = State::next;
+}
+
+model two_threads {
+    spec = main;
     deadlock = false;
 }

@@ -1,7 +1,11 @@
 // Two threads each increment a counter once, reading it and writing it back in two steps
 // under a lock. A port of tlaplus/Examples specifications/SpecificationRefinement/good.tla
-// with good.cfg. Its refinements of abstract.tla and bad.tla (Refinement, RefinesBad) wait
-// for refinement in spock.
+// with good.cfg, which checks that it refines abstract.tla (Refinement) and bad.tla
+// (RefinesBad).
+
+use increment_abstract;
+
+use increment_racy;
 
 type Thread = 1..=2;
 
@@ -43,10 +47,46 @@ impl State {
             any { self.get_counter(t), self.inc_counter(t) }
         }
     }
+
+    // good.tla's Mapping: a thread that read the counter hasn't incremented it yet.
+    fn as_abstract(self) -> increment_abstract::State {
+        increment_abstract::State {
+            pc: { t -> as_abstract_pc(self.pc[t]) for t: Thread },
+            counter: self.counter,
+        }
+    }
+
+    // good.tla's BadMapping: bad.tla's state is good.tla's, without the lock.
+    fn as_racy(self) -> increment_racy::State {
+        increment_racy::State {
+            pc: { t -> as_racy_pc(self.pc[t]) for t: Thread },
+            counter: self.counter,
+            tmp: self.tmp,
+        }
+    }
+}
+
+fn as_abstract_pc(pc: Pc) -> increment_abstract::Pc {
+    match pc {
+        Start | Inc => increment_abstract::Pc::Start,
+        Done => increment_abstract::Pc::Done,
+    }
+}
+
+fn as_racy_pc(pc: Pc) -> increment_racy::Pc {
+    match pc {
+        Start => increment_racy::Pc::Start,
+        Inc => increment_racy::Pc::Inc,
+        Done => increment_racy::Pc::Done,
+    }
 }
 
 model two_threads {
     init = State::init;
     next = State::next;
+    refines = [
+        increment_abstract::main via State::as_abstract,
+        increment_racy::main via State::as_racy,
+    ];
     deadlock = false;
 }

@@ -1,7 +1,10 @@
 // Two threads each increment a counter once, reading it and writing it back in two steps,
 // without a lock, so one increment can be lost. A port of tlaplus/Examples
 // specifications/SpecificationRefinement/bad.tla with bad.cfg, which checks that it refines
-// abstract.tla (Refinement) and finds that it doesn't: that waits for refinement in spock.
+// abstract.tla (Refinement) and finds that it doesn't: the step that writes back a lost
+// increment isn't one of abstract's.
+
+use increment_abstract;
 
 type Thread = 1..=2;
 
@@ -36,10 +39,30 @@ impl State {
             any { self.get_counter(t), self.inc_counter(t) }
         }
     }
+
+    // bad.tla's Mapping: a thread that read the counter hasn't incremented it yet.
+    fn as_abstract(self) -> increment_abstract::State {
+        increment_abstract::State {
+            pc: { t -> as_abstract_pc(self.pc[t]) for t: Thread },
+            counter: self.counter,
+        }
+    }
+}
+
+fn as_abstract_pc(pc: Pc) -> increment_abstract::Pc {
+    match pc {
+        Start | Inc => increment_abstract::Pc::Start,
+        Done => increment_abstract::Pc::Done,
+    }
+}
+
+spec main {
+    init = State::init;
+    next = State::next;
 }
 
 model two_threads {
-    init = State::init;
-    next = State::next;
+    spec = main;
+    refines = [increment_abstract::main via State::as_abstract];
     deadlock = false;
 }
