@@ -211,8 +211,9 @@ impl<'a> Lowerer<'a> {
         self.declare_types()?;
         self.declare_consts()?;
         self.define_types()?;
-        self.define_consts()?;
+        // A constant's value may call functions, so their signatures come first.
         self.declare_callables()?;
+        self.define_consts()?;
         self.define_callables()?;
         self.lower_model()?;
         self.mark_recursion()

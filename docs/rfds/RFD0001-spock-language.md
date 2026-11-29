@@ -204,7 +204,11 @@ parameters, results and `let`, a range is an `Int`.
 const N: Int;                  // the model gives it
 const LAST: Int = N - 1;       // derived
 type Node = 0..N;              // a range type, 0 to N - 1
+const QUORUMS: Set<Set<Node>> = majorities();   // derived by a function
 ```
+
+A constant may use any other constant, and call functions, as long as no constant needs
+itself.
 
 ### Functions and expressions
 
@@ -513,7 +517,7 @@ The front end lowers a module and one model to `spock_ir::Program`
 - the state type's fields, a struct's fields and a variant's constructors are in
   declared order;
 - abstract types are atom types with the model's atoms, and every constant is bound to an
-  expression of earlier constants;
+  expression of earlier constants, which may call functions that use only earlier constants;
 - `require`, `any`, `one_of` and action calls become one small step tree (`Yield`,
   `Stop`, `Let`, `OneOf`, `Any`, `If`, `Match`, `Bind`);
 - closures are lifted into functions, with what they capture as extra parameters;

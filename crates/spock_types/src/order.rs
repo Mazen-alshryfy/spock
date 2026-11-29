@@ -3,25 +3,36 @@
 //! The front end makes constants as it goes: the declared ones first, in the order their values
 //! name each other, then the bounds of each range type as it lowers the type. A declared
 //! constant whose value lists the values of a range type, such as `{ n for n: Node }` with
-//! `type Node = 0..N;`, needs that range's bounds before it. This pass sorts the constants so
-//! each comes after the constants it names and the bounds of the types it uses, as
-//! [`Program::validate`] checks, and renumbers every use.
+//! `type Node = 0..N;`, needs that range's bounds before it, and one that calls a function
+//! needs the constants the function uses. This pass sorts the constants so each comes after
+//! the constants it names, the bounds of the types it uses and the constants of the functions
+//! it calls, and renumbers every use. [`Program::validate`] checks the first two.
 
-use spock_ir::{self as ir, ConstId, Domain, Expr, ExprKind, PathStep, Program, Step, Temporal};
+use std::collections::BTreeSet;
+
+use spock_ir::{
+    self as ir, ConstId, Domain, Expr, ExprKind, FnId, PathStep, Program, Step, Temporal,
+};
 use spock_syntax::{Diagnostic, Span};
 
 /// Sorts the constants so each uses only earlier ones, keeping their order where it can, and
-/// renumbers every use. A constant that needs itself through a range's bounds is an error.
+/// renumbers every use. A constant that needs itself, through a range's bounds or a function,
+/// is an error.
 pub(crate) fn order_consts(p: &mut Program) -> Result<(), Diagnostic> {
-    let uses: Vec<Vec<usize>> = p.consts.iter().map(|c| uses(p, c)).collect();
+    let fn_uses = fn_uses(p);
+    let uses: Vec<Vec<Use>> = p.consts.iter().map(|c| uses(p, c, &fn_uses)).collect();
     let mut marks = vec![Mark::New; uses.len()];
     let mut order = Vec::with_capacity(uses.len());
     for i in 0..uses.len() {
         if let Err(cycle) = visit(i, &uses, &mut marks, &mut order) {
-            let c = &p.consts[cycle];
+            let c = &p.consts[cycle.konst];
+            let through = match cycle.via {
+                Some(f) => format!("the function {}", p.fns[f.index()].name),
+                None => "the bounds of a range".into(),
+            };
             return Err(Diagnostic::new(
                 Span { lo: c.span.lo, hi: c.span.hi },
-                format!("constant {} needs itself, through the bounds of a range", c.name),
+                format!("constant {} needs itself, through {through}", c.name),
             ));
         }
     }
@@ -61,18 +72,72 @@ pub(crate) fn order_consts(p: &mut Program) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-/// The constants `c` uses: those it names, and the bounds of every type in it.
-fn uses(p: &Program, c: &ir::Const) -> Vec<usize> {
+/// A constant another uses, and the function it calls that uses it, if that's how.
+struct Use {
+    konst: usize,
+    via: Option<FnId>,
+}
+
+/// The constants `c` uses: those it names, the bounds of every type in it, and those of the
+/// functions it calls.
+fn uses(p: &Program, c: &ir::Const, fn_uses: &[BTreeSet<usize>]) -> Vec<Use> {
     let mut out = Vec::new();
-    let mut add = |id: ConstId| out.push(id.index());
-    p.ty_consts(c.ty, &mut add);
-    c.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut add));
+    let mut named = |id: ConstId| out.push(Use { konst: id.index(), via: None });
+    p.ty_consts(c.ty, &mut named);
+    c.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut named));
+    let mut calls = Vec::new();
     c.value.visit(&mut |e| {
         if let ExprKind::Const(id) = e.kind {
-            add(id);
+            named(id);
         }
-        p.ty_consts(e.ty, &mut add);
+        if let ExprKind::Call(f, _) = e.kind {
+            calls.push(f);
+        }
+        p.ty_consts(e.ty, &mut named);
     });
+    for f in calls {
+        out.extend(fn_uses[f.index()].iter().map(|&konst| Use { konst, via: Some(f) }));
+    }
+    out
+}
+
+/// The constants each function uses: those it names and the bounds of its types, and those of
+/// the functions it calls, through any number of calls.
+fn fn_uses(p: &Program) -> Vec<BTreeSet<usize>> {
+    let mut calls = Vec::with_capacity(p.fns.len());
+    let mut out: Vec<BTreeSet<usize>> = Vec::with_capacity(p.fns.len());
+    for f in &p.fns {
+        let mut consts = BTreeSet::new();
+        let mut callees = Vec::new();
+        let mut named = |id: ConstId| {
+            consts.insert(id.index());
+        };
+        p.ty_consts(f.ret, &mut named);
+        f.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut named));
+        f.body.visit(&mut |e| {
+            if let ExprKind::Const(id) = e.kind {
+                named(id);
+            }
+            if let ExprKind::Call(g, _) = e.kind {
+                callees.push(g.index());
+            }
+            p.ty_consts(e.ty, &mut named);
+        });
+        out.push(consts);
+        calls.push(callees);
+    }
+    // Functions may be recursive, so this repeats until no function gains a constant.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f in 0..out.len() {
+            for &g in &calls[f] {
+                let gained: Vec<usize> = out[g].difference(&out[f]).copied().collect();
+                changed |= !gained.is_empty();
+                out[f].extend(gained);
+            }
+        }
+    }
     out
 }
 
@@ -83,21 +148,35 @@ enum Mark {
     Done,
 }
 
+/// A constant that needs itself, and a function on the way, if there is one.
+struct Cycle {
+    konst: usize,
+    via: Option<FnId>,
+    /// Whether the search has unwound past `konst`, out of the cycle.
+    closed: bool,
+}
+
 /// Puts `i` in `order` after everything it uses; `Err` names a constant that needs itself.
 fn visit(
     i: usize,
-    uses: &[Vec<usize>],
+    uses: &[Vec<Use>],
     marks: &mut [Mark],
     order: &mut Vec<usize>,
-) -> Result<(), usize> {
+) -> Result<(), Cycle> {
     match marks[i] {
         Mark::Done => return Ok(()),
-        Mark::Open => return Err(i),
+        Mark::Open => return Err(Cycle { konst: i, via: None, closed: false }),
         Mark::New => {}
     }
     marks[i] = Mark::Open;
-    for &used in &uses[i] {
-        visit(used, uses, marks, order)?;
+    for used in &uses[i] {
+        if let Err(mut cycle) = visit(used.konst, uses, marks, order) {
+            if !cycle.closed {
+                cycle.via = cycle.via.or(used.via);
+                cycle.closed = i == cycle.konst;
+            }
+            return Err(cycle);
+        }
     }
     marks[i] = Mark::Done;
     order.push(i);

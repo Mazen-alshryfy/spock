@@ -262,6 +262,41 @@ model m { init = State::init; next = State::next; }";
 }
 
 #[test]
+fn constants_may_call_functions() {
+    // QUORUMS calls a function that lists NODES, which comes later; MAX calls a recursive one.
+    let source = "const N: Int;
+type Node = 0..N;
+const QUORUMS: Set<Set<Node>> = majorities();
+const NODES: Set<Node> = { n for n: Node };
+const MAX: Int = fact(N);
+fn majorities() -> Set<Set<Node>> { { q for q in NODES.subsets() if 2 * q.len() > N } }
+fn fact(n: Int) -> Int { if n == 0 { 1 } else { n * fact(n - 1) } }
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: QUORUMS.len() + MAX } }
+    action next(self) -> State { self }
+}
+model m { const N = 3; init = State::init; next = State::next; }";
+    let program =
+        load("t.spock", source, None).unwrap_or_else(|e| panic!("{}", e.render("t.spock", source)));
+    let names: Vec<&str> = program.consts.iter().map(|c| c.name.as_str()).collect();
+    let at = |name: &str| names.iter().position(|n| *n == name).unwrap();
+    assert!(at("N") < at("NODES") && at("NODES") < at("QUORUMS"), "{names:?}");
+    assert!(at("N") < at("MAX"), "{names:?}");
+    // A constant can't call a function that needs the constant.
+    let cycle = "const C: Int = next_c();
+fn next_c() -> Int { C + 1 }
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: C } }
+    action next(self) -> State { self }
+}
+model m { init = State::init; next = State::next; }";
+    let message = load("t.spock", cycle, None).unwrap_err().message;
+    assert_eq!(message, "constant C needs itself, through the function next_c");
+}
+
+#[test]
 fn require_let_is_a_match_that_stops_otherwise() {
     let source = format!(
         "{BASE}\nimpl State {{\n action work(self, p: Proc) -> State {{\n require let Busy {{ job }} = self.pc[p];\n self with {{ n = job }}\n }}\n}}\nmodel m {{\n type Proc = {{a, b}};\n init = State::init;\n next = State::next;\n}}"
