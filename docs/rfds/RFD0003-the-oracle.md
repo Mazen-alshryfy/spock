@@ -70,6 +70,9 @@ The oracle exits with 1 if a pair fails.
 
    `tla` and `cfg` are relative to the Examples checkout. `unported` names the config's
    properties the port doesn't check, such as refinements spock can't express yet.
+   `"symmetry": false` says the port leaves out the config's `SYMMETRY`, which the
+   engine doesn't apply yet. TLC then runs on a copy of the config without it, so both
+   check the whole state graph, and the report says `without SYMMETRY`.
 3. Run the oracle with `--filter` on it.
 
 ## Reference-level explanation

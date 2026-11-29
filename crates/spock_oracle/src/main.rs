@@ -32,6 +32,14 @@ struct Pair {
     /// Properties of the config that the port doesn't check.
     #[serde(default)]
     unported: Vec<String>,
+    /// False when the port leaves out the config's symmetry, which the engine doesn't apply
+    /// yet. TLC then runs without it, and both check the whole state graph.
+    #[serde(default = "keep")]
+    symmetry: bool,
+}
+
+fn keep() -> bool {
+    true
 }
 
 struct Options {
@@ -80,14 +88,18 @@ fn main() -> ExitCode {
         .collect();
     for pair in &selected {
         let label = format!("{} {}", pair.spock, pair.model);
-        let tla = options.examples.join(&pair.tla);
-        let cfg = options.examples.join(&pair.cfg);
-        let tlc = cache.answer(&options.tlc, &tla, &cfg, options.workers);
+        let model = tlc::Model {
+            tla: options.examples.join(&pair.tla),
+            cfg: options.examples.join(&pair.cfg),
+            symmetry: pair.symmetry,
+        };
+        let tlc = cache.answer(&options.tlc, &model);
+        let how = if pair.symmetry { "" } else { ", without SYMMETRY" };
         if let Some(path) = &options.cache {
             cache.save(path);
         }
         if options.tlc_only {
-            println!("TLC  {label}: {}", tlc.describe());
+            println!("TLC  {label}: {}{how}", tlc.describe());
             continue;
         }
         let spock = run_spock(&options, pair);
@@ -101,7 +113,7 @@ fn main() -> ExitCode {
         tally[index] += 1;
         println!("{word} {label}: {}", verdict.why());
         println!("       spock: {}", spock.describe());
-        println!("       TLC:   {}", tlc.describe());
+        println!("       TLC:   {}{how}", tlc.describe());
     }
     if !options.tlc_only {
         println!(

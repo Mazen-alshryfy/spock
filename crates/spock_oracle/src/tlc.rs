@@ -8,6 +8,15 @@ use std::{
 
 use crate::answer::{Answer, Kind};
 
+/// What TLC checks: a spec with a config.
+pub struct Model {
+    pub tla: PathBuf,
+    pub cfg: PathBuf,
+    /// False to drop the config's SYMMETRY, so that TLC checks the whole state graph, as
+    /// spock does for a port whose symmetry the engine doesn't apply yet.
+    pub symmetry: bool,
+}
+
 pub struct Tlc {
     pub jar: PathBuf,
     pub java: PathBuf,
@@ -16,14 +25,25 @@ pub struct Tlc {
 }
 
 impl Tlc {
-    /// TLC's answer for `tla` with `cfg`. TLC runs with one worker, since with several its
-    /// depth is an estimate and its counterexample may not be a shortest one.
-    pub fn run(&self, tla: &Path, cfg: &Path) -> Answer {
+    /// TLC's answer for the model. TLC runs with one worker, since with several its depth is
+    /// an estimate and its counterexample may not be a shortest one.
+    pub fn run(&self, model: &Model) -> Answer {
         let scratch = std::env::temp_dir().join(format!("spock-oracle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         if let Err(err) = std::fs::create_dir_all(&scratch) {
             return Answer::not_run(format!("{}: {err}", scratch.display()));
         }
+        let cfg = if model.symmetry {
+            model.cfg.clone()
+        } else {
+            let cfg = scratch.join("without-symmetry.cfg");
+            let written = std::fs::read_to_string(&model.cfg)
+                .and_then(|text| std::fs::write(&cfg, without_symmetry(&text)));
+            if let Err(err) = written {
+                return Answer::not_run(format!("{}: {err}", model.cfg.display()));
+            }
+            cfg
+        };
         let class_path =
             match std::env::join_paths(std::iter::once(&self.jar).chain(&self.class_path)) {
                 Ok(path) => path,
@@ -47,7 +67,7 @@ impl Tlc {
             .arg(scratch.join("meta"))
             .arg("-config")
             .arg(cfg)
-            .arg(tla)
+            .arg(&model.tla)
             .output();
         let _ = std::fs::remove_dir_all(&scratch);
         match output {
@@ -147,12 +167,12 @@ impl Cache {
         }
     }
 
-    pub fn answer(&mut self, tlc: &Tlc, tla: &Path, cfg: &Path, _workers: usize) -> Answer {
-        let key = key(tlc, tla, cfg);
+    pub fn answer(&mut self, tlc: &Tlc, model: &Model) -> Answer {
+        let key = key(tlc, model);
         if let Some(answer) = key.as_ref().and_then(|k| self.answers.get(k)) {
             return answer.clone();
         }
-        let answer = tlc.run(tla, cfg);
+        let answer = tlc.run(model);
         if let Some(key) = key
             && !matches!(answer.kind, Kind::NotRun)
         {
@@ -162,14 +182,17 @@ impl Cache {
     }
 }
 
-/// What TLC's answer depends on: the modules and configs next to the spec, the config, and
-/// the jar and class path.
-fn key(tlc: &Tlc, tla: &Path, cfg: &Path) -> Option<String> {
+/// What TLC's answer depends on: the modules and configs next to the spec, the config and
+/// whether its symmetry is kept, and the jar and class path.
+fn key(tlc: &Tlc, model: &Model) -> Option<String> {
     let mut hasher = DefaultHasher::new();
-    tla.hash(&mut hasher);
-    cfg.hash(&mut hasher);
-    std::fs::read(cfg).ok()?.hash(&mut hasher);
-    let dir = tla.parent()?;
+    model.tla.hash(&mut hasher);
+    model.cfg.hash(&mut hasher);
+    std::fs::read(&model.cfg).ok()?.hash(&mut hasher);
+    if !model.symmetry {
+        "without symmetry".hash(&mut hasher);
+    }
+    let dir = model.tla.parent()?;
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -189,9 +212,64 @@ fn key(tlc: &Tlc, tla: &Path, cfg: &Path) -> Option<String> {
     Some(format!("{:016x}", hasher.finish()))
 }
 
+/// A TLC config without its comments and its SYMMETRY statements.
+fn without_symmetry(cfg: &str) -> String {
+    let text = without_comments(cfg);
+    let is_name = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("SYMMETRY") {
+        let after = &rest[at + "SYMMETRY".len()..];
+        let whole = !rest[..at].ends_with(is_name) && !after.starts_with(is_name);
+        if !whole {
+            out.push_str(&rest[..at + "SYMMETRY".len()]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        let operand = after.trim_start();
+        rest = &operand[operand.find(|c: char| !is_name(c)).unwrap_or(operand.len())..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A TLC config without `\*` and `(* *)` comments, which may nest.
+fn without_comments(cfg: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    let mut chars = cfg.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('(', Some('*')) => {
+                chars.next();
+                depth += 1;
+            }
+            ('*', Some(')')) if depth > 0 => {
+                chars.next();
+                depth -= 1;
+            }
+            ('\\', Some('*')) if depth == 0 => while chars.next_if(|&c| c != '\n').is_some() {},
+            _ if depth > 0 => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drops_a_configs_symmetry() {
+        let cfg = "SPECIFICATION Spec \\* the spec\nSYMMETRY\n  Perms (* by (* nested *) *)\n\
+            INVARIANT TypeOK\nCONSTANT SYMMETRYish = 1\n";
+        assert_eq!(
+            without_symmetry(cfg),
+            "SPECIFICATION Spec \n \nINVARIANT TypeOK\nCONSTANT SYMMETRYish = 1\n"
+        );
+    }
 
     #[test]
     fn reads_a_violation_and_its_trace() {

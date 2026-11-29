@@ -7,7 +7,8 @@ config it was ported from.
 `pairs.json` lists the ports for the oracle (RFD0003): each entry is a spec and model here, and
 the TLA+ spec and config it was ported from, relative to a checkout of tlaplus/Examples.
 `unported` names the properties of the config the port doesn't check yet, such as
-refinements.
+refinements. `"symmetry": false` marks a port that leaves out the config's `SYMMETRY`, which
+the engine doesn't apply yet; the oracle then runs TLC without it too.
 
 Every spec here parses and every model lowers on each `cargo gc test`, and the engine's tests
 check each pair's answer. The oracle compares them with TLC itself:
