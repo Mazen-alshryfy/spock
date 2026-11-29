@@ -634,10 +634,16 @@ impl Parser {
         })
     }
 
+    /// A path and its new value: `f.g[k] = v`, or `[k] = v` in a map or a sequence.
     fn update(&mut self) -> Result<Update> {
-        let first = self.ident("a field to update")?;
-        let start = first.span;
-        let mut target = vec![UpdateStep::Field(first)];
+        let start = self.span();
+        let mut target = Vec::new();
+        if self.eat(Punct::LBracket) {
+            target.push(UpdateStep::Index(self.expr()?));
+            self.expect(Punct::RBracket)?;
+        } else {
+            target.push(UpdateStep::Field(self.ident("a field or `[key]` to update")?));
+        }
         loop {
             if self.eat(Punct::Dot) {
                 match self.peek().clone() {

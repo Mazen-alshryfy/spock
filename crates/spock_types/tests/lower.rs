@@ -108,6 +108,11 @@ fn well_typed_constructs_lower() {
          symmetry = [Proc];",
     );
     ok(
+        "fn idle(pc: Map<Proc, Pc>, p: Proc) -> Map<Proc, Pc> { pc with { [p] = Idle } }
+         impl State { action stop(self, p: Proc) -> State { self with { pc = idle(self.pc, p) } } }",
+        "",
+    );
+    ok(
         "const N: Int; type Small = 0..N; impl State { fn small(self) -> Bool { all i: Small { i < N } } }",
         "const N = 3;",
     );

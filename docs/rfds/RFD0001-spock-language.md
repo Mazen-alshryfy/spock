@@ -233,7 +233,7 @@ Expressions are Rust's, plus sets, maps and quantifiers:
 | `choose x in s { p }` | the least `x` with `p` | `CHOOSE` |
 | `s.len()`, `s.subsets()`, `maps(s, t)` | size, powerset, all maps | `Cardinality`, `SUBSET`, `[s -> t]` |
 | `if c { a } else { b }`, `match e { .. }` | conditionals | `IF`, `CASE` |
-| `e with { f = 1, m[k].g = 2 }` | update | `[e EXCEPT !.f = 1, ![k].g = 2]` |
+| `e with { f = 1, m[k].g = 2 }`, `m with { [k] = v }` | update | `[e EXCEPT !.f = 1, ![k].g = 2]`, `[m EXCEPT ![k] = v]` |
 | `enabled(self.a(x))` | `a` has a successor | `ENABLED` |
 
 ### Actions
@@ -477,7 +477,8 @@ keys; `maps(s, t)` are those with exactly the keys `s`, TLA+'s `[S -> T]`.
 
 Updates, slices and ranges at their edges:
 
-- `e with { m[k] = v }` adds `k` to `m` or replaces its value. Only a path's last step may
+- `e with { m[k] = v }` adds `k` to `m` or replaces its value, and so does
+  `m with { [k] = v }`. Only a path's last step may
   add a key: `m[k].f = v` and `m[k][j] = v` need `k` in `m`. A sequence's index must be in
   it at every step; sequences grow only by `push` and `++`.
 - `s.slice(i, j)` is the elements from `i` to before `j`, as Rust's `s[i..j]`, and needs
