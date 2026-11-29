@@ -1,14 +1,15 @@
 // EWD998 with channels: the token is a message among the others, in each node's inbox, and
 // a node takes any message from its inbox, not only the first. A port of tlaplus/Examples
-// specifications/ewd998/EWD998Chan.tla with EWD998Chan.cfg. TypeOK is the declared types
-// and `type_ok`. EWD998Spec, that it refines EWD998, waits for refinement in spock, and
-// Spec's fairness matters only to it.
+// specifications/ewd998/EWD998Chan.tla with EWD998Chan.cfg, which checks that it refines
+// EWD998 (EWD998Spec). TypeOK is the declared types and `type_ok`.
 
 const N: Int;
 
 type Node = 0..N;
 
-type Color = | White | Black
+use ewd998 { const N = N; }
+
+type Color = ewd998::Color;
 
 type Msg = | Tok { q: Int, color: Color } | Pl
 
@@ -46,7 +47,7 @@ impl State {
         let nodes = { n for n: Node };
         any holder: Node,
             active in maps(nodes, {false, true}),
-            color in maps(nodes, {White, Black}) {
+            color in maps(nodes, {Color::White, Color::Black}) {
             State {
                 active,
                 color,
@@ -147,6 +148,29 @@ impl State {
     fn state_constraint(self) -> Bool {
         all i: Node { number_of_msg(self.inbox[i]) < 3 && self.counter[i] <= 3 }
     }
+
+    // EWD998Chan's token: the node whose inbox has the token, and its sum and color.
+    fn token(self) -> ewd998::Token {
+        let pos = choose n: Node { token_count(self.inbox[n]) > 0 };
+        let inbox = self.inbox[pos];
+        let j = choose j in 0..inbox.len() { is_tok(inbox[j]) };
+        match inbox[j] {
+            Tok { q, color } => ewd998::Token { pos, q, color },
+            // The chosen message is the token.
+            Pl => ewd998::Token { pos, q: 0, color: White },
+        }
+    }
+
+    // EWD998Chan's EWD998: EWD998 counts only the payload messages in each inbox.
+    fn as_ewd998(self) -> ewd998::State {
+        ewd998::State {
+            active: self.active,
+            color: self.color,
+            counter: self.counter,
+            pending: { n -> number_of_msg(self.inbox[n]) for n: Node },
+            token: self.token(),
+        }
+    }
 }
 
 model three {
@@ -155,5 +179,7 @@ model three {
     next = State::next;
     invariants = [State::type_ok];
     constraints = [State::state_constraint];
+    fairness = [weakly_fair(State::system)];
+    refines = [ewd998::main via State::as_ewd998];
     deadlock = false;
 }

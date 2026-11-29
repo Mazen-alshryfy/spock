@@ -3,12 +3,14 @@
 // initiator, node 0, summing the counters and turning black where a node received a message.
 // The initiator detects termination when the token comes back white with a sum that cancels
 // its own counter. A port of tlaplus/Examples specifications/ewd998/EWD998.tla with
-// EWD998Small.cfg and EWD998.cfg. TypeOK is the declared types and `type_ok`. TDSpec, that
-// it refines AsyncTerminationDetection, waits for refinement in spock.
+// EWD998Small.cfg and EWD998.cfg, which checks that it refines AsyncTerminationDetection
+// (TDSpec). TypeOK is the declared types and `type_ok`.
 
 const N: Int;
 
 type Node = 0..N;
+
+use async_termination_detection { const N = N; }
 
 type Color = | White | Black
 
@@ -149,26 +151,45 @@ impl State {
     fn liveness() -> Temporal {
         leads_to(State::termination, State::termination_detected)
     }
+
+    // TD: AsyncTerminationDetection's variables of the same names.
+    fn as_td(self) -> async_termination_detection::State {
+        async_termination_detection::State {
+            active: self.active,
+            pending: self.pending,
+            termination_detected: self.termination_detected(),
+        }
+    }
+}
+
+// Spec, which ewd998_chan.spock refines.
+spec main {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::system)];
+}
+
+// Spec without its fairness, which ewd998_pcal.spock refines.
+spec safety {
+    init = State::init;
+    next = State::next;
 }
 
 model small {
     const N = 3;
-    init = State::init;
-    next = State::next;
+    spec = main;
     invariants = [State::termination_detection, State::inv, State::type_ok];
     constraints = [State::state_constraint];
-    fairness = [weakly_fair(State::system)];
     deadlock = false;
 }
 
 // EWD998.cfg, whose 219 million states the spec's notes count, as TLC found them in 2021.
 model four {
     const N = 4;
-    init = State::init;
-    next = State::next;
+    spec = main;
     invariants = [State::termination_detection, State::inv, State::type_ok];
     constraints = [State::state_constraint];
     properties = [State::liveness];
-    fairness = [weakly_fair(State::system)];
+    refines = [async_termination_detection::main via State::as_td];
     deadlock = false;
 }

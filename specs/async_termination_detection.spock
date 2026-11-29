@@ -86,12 +86,17 @@ impl State {
     }
 }
 
-model four {
-    const N = 4;
+// Spec, which ewd998.spock refines.
+spec main {
     init = State::init;
     next = State::next;
+    fairness = [weakly_fair(State::detect_termination)];
+}
+
+model four {
+    const N = 4;
+    spec = main;
     invariants = [State::type_ok, State::safe];
     constraints = [State::state_constraint];
     properties = [State::quiescence, State::live];
-    fairness = [weakly_fair(State::detect_termination)];
 }

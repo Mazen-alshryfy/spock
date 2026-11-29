@@ -2,8 +2,8 @@
 // count what they send and receive, and pass a token that sums the counters; the initiator
 // detects termination when the token comes back white with a zero sum. The network is a bag
 // of messages for each node. A port of tlaplus/Examples
-// specifications/ewd998/EWD998PCal.tla with its cfg. Its refinement of EWD998 (EWD998Spec)
-// waits for refinement in spock.
+// specifications/ewd998/EWD998PCal.tla with its cfg, which checks that it refines EWD998's
+// safety (EWD998Spec).
 
 const N: Int;
 
@@ -11,7 +11,9 @@ type Node = 0..N;
 
 const INITIATOR: Int = 0;
 
-type Color = | White | Black
+use ewd998 { const N = N; }
+
+type Color = ewd998::Color;
 
 type Msg = | Tok { q: Int, color: Color } | Pl
 
@@ -126,6 +128,31 @@ impl State {
     fn state_constraint(self) -> Bool {
         all n: Node { self.counter[n] < 3 }
     }
+
+    // EWD998PCal's token: the node whose messages have the token, and its sum and color.
+    fn token(self) -> ewd998::Token {
+        let pos = choose n: Node { any m in self.network[n].keys() { m != Pl } };
+        let tok = choose m in self.network[pos].keys() { m != Pl };
+        match tok {
+            Tok { q, color } => ewd998::Token { pos, q, color },
+            // The chosen message isn't Pl.
+            Pl => ewd998::Token { pos, q: 0, color: White },
+        }
+    }
+
+    // EWD998PCal's EWD998: EWD998 counts only the payload messages to each node.
+    fn as_ewd998(self) -> ewd998::State {
+        ewd998::State {
+            active: self.active,
+            color: self.color,
+            counter: self.counter,
+            pending: {
+                n -> if Pl in self.network[n].keys() { self.network[n][Pl] } else { 0 }
+                for n: Node
+            },
+            token: self.token(),
+        }
+    }
 }
 
 model three {
@@ -134,4 +161,5 @@ model three {
     next = State::next;
     constraints = [State::state_constraint];
     fairness = [all p: Node { weakly_fair(|s: State| s.node(p)) }];
+    refines = [ewd998::safety via State::as_ewd998];
 }
