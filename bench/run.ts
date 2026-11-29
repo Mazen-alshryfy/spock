@@ -9,7 +9,7 @@
 //   node bench/run.ts --examples ~/Developer/github.com/tlaplus/Examples/main \
 //     --tlc ~/.cache/spock/tlc-deps/tools/tla2tools.jar --class-path DIR... \
 //     [--models lamport_mutex,bakery] [--workers 1,4,8,12] [--repeats 3] [--engines spock,tlc]
-//     [--name RUN] [--deadline SECONDS]
+//     [--tlc-repeats N] [--tlc-warmup yes|no] [--name RUN] [--deadline SECONDS]
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -59,7 +59,7 @@ interface Point {
   symmetry: boolean;
   engine: Engine;
   workers: number;
-  warmup: Run;
+  warmup: Run | null;
   runs: Run[];
 }
 
@@ -72,6 +72,10 @@ interface Config {
   models: string[];
   workers: number[];
   repeats: number;
+  /** TLC's measured runs per point, and whether it gets a warm-up: one long TLC run varies
+   * little, and the large models take minutes each. */
+  tlcRepeats: number;
+  tlcWarmup: boolean;
   engines: Engine[];
   deadlineSeconds: number;
   name: string;
@@ -105,6 +109,8 @@ function parseArgs(argv: string[]): Config {
     models: list("--models", "lamport_mutex,bakery,game_of_life,paxos_commit"),
     workers: list("--workers", "1,4,8,12").map(Number),
     repeats: Number(value("--repeats") ?? "3"),
+    tlcRepeats: Number(value("--tlc-repeats") ?? value("--repeats") ?? "3"),
+    tlcWarmup: (value("--tlc-warmup") ?? "yes") === "yes",
     engines,
     deadlineSeconds: Number(value("--deadline") ?? "900"),
     name: value("--name") ?? `${new Date().toISOString().slice(0, 10)}-${commit}`,
@@ -274,7 +280,7 @@ const results = () => ({
   notes: [
     "Each run is the whole command, timed with the wall clock around it: for spock, parsing, " +
       "type checking, compiling and checking; for TLC, the JVM's start as well.",
-    "Each point starts with one unmeasured warm-up run.",
+    "Each point starts with one unmeasured warm-up run, unless tlcWarmup is false for TLC.",
     "TLC runs as spock_oracle runs it, with -workers set per point, and without the " +
       "config's SYMMETRY for a pair whose port leaves symmetry out.",
     "With several workers, TLC's depth is an estimate and its counts can differ; parity is " +
@@ -288,9 +294,10 @@ for (const pair of selected) {
   for (const engine of config.engines) {
     for (const workers of config.workers) {
       const run = () => (engine === "spock" ? runSpock : runTlc)(config, pair, workers);
-      const warmup = run();
+      const tlc = engine === "tlc";
+      const warmup = !tlc || config.tlcWarmup ? run() : null;
       const runs: Run[] = [];
-      for (let i = 0; i < config.repeats; i++) runs.push(run());
+      for (let i = 0; i < (tlc ? config.tlcRepeats : config.repeats); i++) runs.push(run());
       points.push({
         model: pair.model,
         spock: pair.spock,
@@ -303,11 +310,11 @@ for (const pair of selected) {
         runs,
       });
       save(path, results());
-      const a = runs[0]?.answer ?? warmup.answer;
+      const a = (runs[0] ?? warmup)?.answer;
       const wall = median(runs.map((r) => r.wallSeconds));
       console.log(
         `${pair.spock} ${engine} w=${workers}: median ${wall.toFixed(3)} s over ${runs.length}` +
-          ` (${a.kind}, ${a.distinct} distinct, depth ${a.depth}, load ${runs[0]?.load[0].toFixed(1)})`,
+          ` (${a?.kind}, ${a?.distinct} distinct, depth ${a?.depth}, load ${runs[0]?.load[0].toFixed(1)})`,
       );
     }
   }

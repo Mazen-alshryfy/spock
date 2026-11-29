@@ -2,7 +2,10 @@
 // TLC on the same linear axes from zero, each point the median with a bar from the fastest to
 // the slowest run. Prints a table of the medians and ranges, with parity.
 //
-//   node bench/plot.ts bench/results/RUN.json   # writes bench/results/RUN.svg
+//   node bench/plot.ts bench/results/RUN.json [OTHER.json...]   # writes bench/results/RUN.svg
+//
+// Points from the other files are added, so a run of spock alone can be drawn against an
+// earlier run of TLC. A point in RUN.json wins over the same point in another file.
 
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -23,13 +26,22 @@ interface Point {
   runs: Run[];
 }
 
-const file = process.argv[2];
+const [file, ...others] = process.argv.slice(2);
 if (!file) {
-  console.error("usage: node bench/plot.ts bench/results/RUN.json");
+  console.error("usage: node bench/plot.ts bench/results/RUN.json [OTHER.json...]");
   process.exit(2);
 }
 const results = JSON.parse(readFileSync(file, "utf8"));
-const points: Point[] = results.points;
+const points: Point[] = [...results.points];
+const sources = [`${file.split("/").pop()} at ${results.commit.slice(0, 7)}`];
+for (const other of others) {
+  const more = JSON.parse(readFileSync(other, "utf8"));
+  const key = (p: Point) => `${p.spock} ${p.engine} ${p.workers}`;
+  const have = new Set(points.map(key));
+  const added = (more.points as Point[]).filter((p) => !have.has(key(p)));
+  points.push(...added);
+  if (added.length) sources.push(`${other.split("/").pop()} at ${more.commit.slice(0, 7)}`);
+}
 
 const median = (xs: number[]): number => {
   const s = [...xs].sort((a, b) => a - b);
@@ -57,7 +69,7 @@ const parity = (spec: string): string => {
 const fmt = (s: number | undefined) => (s === undefined ? "" : s < 10 ? s.toFixed(2) : s.toFixed(1));
 const cell = (p: Point | undefined) =>
   p ? `${fmt(wall(p))} (${fmt(fastest(p))}–${fmt(slowest(p))})` : "";
-console.log(`Median wall seconds, with the fastest and slowest runs in parentheses.\n`);
+console.log(`Median wall seconds, with the fastest and slowest runs in parentheses. From ${sources.join(" and ")}.\n`);
 console.log(`| spec | answer | workers | spock (s) | TLC (s) | TLC / spock | parity |`);
 console.log(`|---|---|---|---|---|---|---|`);
 for (const spec of specs) {
@@ -78,7 +90,7 @@ const rows = Math.ceil(specs.length / cols);
 const colors = { spock: "#2563eb", tlc: "#ea580c" };
 let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W * cols}" height="${H * rows + 40}" font-family="sans-serif" font-size="12">`;
 svg += `<rect width="100%" height="100%" fill="white"/>`;
-svg += `<text x="16" y="24" font-size="14">Median wall seconds to check, fastest to slowest run as bars, against workers: spock (blue) and TLC (orange). ${results.machine.cpu}, commit ${results.commit.slice(0, 7)}${results.dirty ? " (dirty)" : ""}.</text>`;
+svg += `<text x="16" y="24" font-size="14">Median wall seconds to check, fastest to slowest run as bars, against workers: spock (blue) and TLC (orange). ${results.machine.cpu}. ${sources.join(", ")}${results.dirty ? " (dirty)" : ""}.</text>`;
 specs.forEach((spec, i) => {
   const ox = (i % cols) * W, oy = 40 + Math.floor(i / cols) * H;
   const series = (["spock", "tlc"] as const).map((engine) => ({
