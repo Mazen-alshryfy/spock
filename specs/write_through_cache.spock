@@ -3,9 +3,9 @@
 // memory. A port of tlaplus/Examples specifications/SpecifyingSystems/CachingMemory/
 // WriteThroughCache.tla with MCWriteThroughCache's model, whose Send and Reply put the
 // processor and the value on the interface, and of Liveness/LiveWriteThroughCache.tla with
-// MCLiveWriteThroughCache's. TypeInvariant and LM_Inner_TypeInvariant are the declared types.
-// Its refinements of InternalMemory (LM_Inner_ISpec, LM_Inner_LISpec) wait for refinement in
-// spock, and LM_Inner_Liveness, which says that Do and Rsp steps keep happening, for temporal
+// MCLiveWriteThroughCache's, which check that it refines InternalMemory (LM_Inner_ISpec,
+// LM_Inner_LISpec). TypeInvariant and LM_Inner_TypeInvariant are the declared types.
+// LM_Inner_Liveness, which says that Do and Rsp steps keep happening, waits for temporal
 // properties about steps.
 
 type Proc;
@@ -17,15 +17,12 @@ type Val;
 // The longest the queue to main memory gets.
 const Q_LEN: Int;
 
-type Request =
-    | Rd { adr: Adr }
-    | Wr { adr: Adr, val: Val };
+use internal_memory { type Proc = Proc; type Adr = Adr; type Val = Val; }
 
-// What a processor's buffer holds: its request, the value it read, or nothing.
-type Buf =
-    | Req(Request)
-    | Value(Val)
-    | NoVal;
+// The requests and buffers are the internal memory's.
+type Request = internal_memory::Request;
+
+type Buf = internal_memory::Buf;
 
 type Ctl =
     | Rdy
@@ -189,11 +186,29 @@ impl State {
         any { self.mem_q_wr_if_q_cond(), self.mem_q_rd() }
     }
 
+    // LM!Inner(omem, octl, obuf): memory as it will be, and a waiting processor is busy.
+    fn as_internal(self) -> internal_memory::State {
+        internal_memory::State {
+            mem_int: self.mem_int,
+            mem: self.vmem(),
+            ctl: { p -> as_internal_ctl(self.ctl[p]) for p: Proc },
+            buf: self.buf,
+        }
+    }
+
     fn coherence(self) -> Bool {
         all p: Proc, q: Proc, a: Adr {
             let (x, y) = (self.cache[p][a], self.cache[q][a]);
             x != None && y != None ==> x == y
         }
+    }
+}
+
+fn as_internal_ctl(ctl: Ctl) -> internal_memory::Ctl {
+    match ctl {
+        Rdy => Rdy,
+        Busy | Waiting => Busy,
+        Done => Done,
     }
 }
 
@@ -205,6 +220,7 @@ model two_procs {
     init = State::init;
     next = State::next;
     invariants = [State::coherence];
+    refines = [internal_memory::main via State::as_internal];
 }
 
 // LiveWriteThroughCache's LSpec.
@@ -220,4 +236,5 @@ model live {
         all p: Proc { strongly_fair(|s: State| s.rd_miss_or_do_wr(p)) },
         weakly_fair(State::serve_mem_q),
     ];
+    refines = [internal_memory::live via State::as_internal];
 }
