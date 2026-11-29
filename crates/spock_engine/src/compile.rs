@@ -82,6 +82,14 @@ impl Scope {
     }
 }
 
+/// The element of `e`, if it is a set literal with one.
+fn only_element(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        ExprKind::Set(elements) if elements.len() == 1 => Some(&elements[0]),
+        _ => None,
+    }
+}
+
 /// Whether `e` loops or calls, so that computing it once is worth a cache.
 fn costly(e: &Expr) -> bool {
     let mut costly = false;
@@ -1033,6 +1041,20 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
         if op == BinOp::In {
             return self.membership(a, b, scope);
+        }
+        // A set with one element more or less, without building `{x}`: operands are still
+        // evaluated in order.
+        match (op, only_element(a), only_element(b)) {
+            (BinOp::Union | BinOp::Diff, _, Some(e)) => {
+                let (s, x) = (self.expr(a, scope)?, self.expr(e, scope)?);
+                let op = if op == BinOp::Union { Op2::With } else { Op2::Without };
+                return Ok(self.op2(op, s, x));
+            }
+            (BinOp::Union, Some(e), None) => {
+                let (x, s) = (self.expr(e, scope)?, self.expr(b, scope)?);
+                return Ok(self.op2(Op2::With, s, x));
+            }
+            _ => {}
         }
         let (x, y) = (self.expr(a, scope)?, self.expr(b, scope)?);
         let op = match op {

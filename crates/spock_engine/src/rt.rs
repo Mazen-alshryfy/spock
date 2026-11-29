@@ -247,6 +247,44 @@ impl<'s> Heap<'s> {
         true
     }
 
+    /// Where `x` is among the set `s`'s elements, or where it would go.
+    fn place(&self, s: Word, x: Word) -> std::result::Result<usize, usize> {
+        let store = self.store;
+        let elements = store.words(s);
+        if let Some(i) = guess(elements, x, |e| *e) {
+            return Ok(i);
+        }
+        if x.is_compound() {
+            return search_compound(store, elements, x, |e| *e, Position::Insert);
+        }
+        elements.binary_search_by(|e| cmp(store, *e, x))
+    }
+
+    /// The set `s` with the element `x`, `s | {x}`, without building `{x}` or merging.
+    pub fn with_element(&mut self, s: Word, x: Word) -> Word {
+        let Err(i) = self.place(s, x) else {
+            return s;
+        };
+        let elements = self.store.words(s);
+        let mut out = self.take_scratch();
+        out.extend_from_slice(&elements[..i]);
+        out.push(x);
+        out.extend_from_slice(&elements[i..]);
+        self.intern_scratch(Kind::Set, out)
+    }
+
+    /// The set `s` without the element `x`, `s - {x}`.
+    pub fn without_element(&mut self, s: Word, x: Word) -> Word {
+        let Ok(i) = self.place(s, x) else {
+            return s;
+        };
+        let elements = self.store.words(s);
+        let mut out = self.take_scratch();
+        out.extend_from_slice(&elements[..i]);
+        out.extend_from_slice(&elements[i + 1..]);
+        self.intern_scratch(Kind::Set, out)
+    }
+
     pub fn set_op(&mut self, op: SetOp, a: Word, b: Word) -> Word {
         if a == b {
             return match op {
@@ -673,6 +711,32 @@ mod tests {
                 let held = i >= 0 && i % 2 == 0 && i < 2 * n;
                 let x = pair(&mut heap, i);
                 assert_eq!(heap.contains(s, x), held, "({i}, {}) in {n}", -i);
+            }
+        }
+    }
+
+    #[test]
+    fn a_set_with_or_without_one_element_is_the_union_or_difference() {
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        // Immediate and compound elements, in sets scanned and searched, held or not, at
+        // either end or between: set_op says what each must be.
+        for n in [0, 1, 3, SCAN_MAX as i32, SCAN_MAX as i32 + 1, 3 * SCAN_MAX as i32] {
+            let pair = |heap: &mut Heap, i: i32| heap.tuple(&[int(i), int(-i)]);
+            for compound in [false, true] {
+                let element =
+                    |heap: &mut Heap, i: i32| if compound { pair(heap, i) } else { int(i) };
+                let mut elements: Vec<Word> = (0..n).map(|i| element(&mut heap, 2 * i)).collect();
+                let s = heap.set(&mut elements);
+                for i in [-2, -1, 0, 1, n - 1, n, 2 * n - 2, 2 * n - 1, 2 * n, 2 * n + 1] {
+                    let x = element(&mut heap, i);
+                    let one = heap.set(&mut vec![x]);
+                    let union = heap.set_op(SetOp::Union, s, one);
+                    let diff = heap.set_op(SetOp::Diff, s, one);
+                    let what = format!("{x:?} and a set of {n}");
+                    assert_eq!(heap.with_element(s, x), union, "with {what}");
+                    assert_eq!(heap.without_element(s, x), diff, "without {what}");
+                }
             }
         }
     }

@@ -75,6 +75,10 @@ pub(crate) enum Op2 {
     Range,
     /// Every map with keys `a` and values in `b`.
     Maps,
+    /// The set `a` with the element `b`: `a | {b}`.
+    With,
+    /// The set `a` without the element `b`: `a - {b}`.
+    Without,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
