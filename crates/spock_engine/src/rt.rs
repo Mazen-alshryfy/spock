@@ -1,22 +1,42 @@
-//! What TLA+'s operators do to words: the interpreter's `value.rs` and `builtins.rs`, on
-//! hash-consed values. Every function here mirrors one there, and the differential tests
-//! hold them to it.
+//! The runtime: what operators do to hash-consed values. It still has TLA+'s semantics (32-bit
+//! integers, TLC's order); the compiler from spock_ir brings spock's (RFD0004).
 
 use std::{cmp::Ordering, collections::HashMap, hash::BuildHasherDefault, ops::Deref};
 
-use spock_eval::EvalError;
-
 use crate::{
-    convert::WordHasher,
+    hash::WordHasher,
     order::cmp,
     store::{Kind, Store, StoreWriter},
     word::{Tag, Word},
 };
 
-pub(crate) type Result<T> = std::result::Result<T, EvalError>;
+/// Why evaluating compiled code failed, as a message for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Error {
+        Error { message: message.into() }
+    }
+
+    /// The error, said to have happened while evaluating `what`.
+    pub fn context(self, what: &str) -> Error {
+        Error { message: format!("evaluating {what}: {}", self.message) }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 fn err<T>(message: impl Into<String>) -> Result<T> {
-    Err(EvalError::new(message))
+    Err(Error::new(message))
 }
 
 /// A set's elements: the store's own words, or ones a lazy set was enumerated into.
@@ -80,7 +100,7 @@ impl<'s> Heap<'s> {
     }
 
     pub fn show(&self, w: Word) -> String {
-        crate::convert::to_value(self.store, w).to_string()
+        show(self.store, w)
     }
 
     pub fn as_bool(&self, w: Word) -> Result<bool> {
@@ -384,7 +404,7 @@ impl<'s> Heap<'s> {
         Ok(out)
     }
 
-    /// Whether `x` is an element of the set `s` (`Value::contains`).
+    /// Whether `x` is an element of the set `s`.
     pub fn contains(&mut self, s: Word, x: Word) -> Result<bool> {
         let x = self.normalize(x)?;
         match s.tag() {
@@ -737,7 +757,7 @@ impl<'s> Heap<'s> {
 
     pub fn arith(&self, op: Arith, a: Word, b: Word) -> Result<Word> {
         let (x, y) = (self.as_int(a)?, self.as_int(b)?);
-        let overflow = |what: &str| EvalError::new(format!("integer overflow in {what}"));
+        let overflow = |what: &str| Error::new(format!("integer overflow in {what}"));
         let n = match op {
             Arith::Plus => x.checked_add(y).ok_or_else(|| overflow("+"))?,
             Arith::Minus => x.checked_sub(y).ok_or_else(|| overflow("-"))?,
@@ -871,4 +891,119 @@ pub(crate) enum Arith {
     Exp,
     Div,
     Mod,
+}
+
+/// How `w` is printed in traces and messages.
+pub(crate) fn show(store: &Store, w: Word) -> String {
+    let mut out = String::new();
+    write_word(store, w, &mut out);
+    out
+}
+
+fn write_all(store: &Store, words: &[Word], separator: &str, out: &mut String) {
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            out.push_str(separator);
+        }
+        write_word(store, *w, out);
+    }
+}
+
+fn write_word(store: &Store, w: Word, out: &mut String) {
+    use std::fmt::Write;
+    match w.tag() {
+        Tag::Bool => out.push_str(if w == Word::TRUE { "TRUE" } else { "FALSE" }),
+        Tag::Int => {
+            let _ = write!(out, "{}", w.as_int().expect("an integer"));
+        }
+        Tag::Str => {
+            let _ = write!(out, "{:?}", w.as_text().expect("a string"));
+        }
+        Tag::Model => out.push_str(w.as_text().expect("a model value")),
+        Tag::Set => {
+            out.push('{');
+            write_all(store, store.words(w), ", ", out);
+            out.push('}');
+        }
+        Tag::Seq => {
+            out.push_str("<<");
+            write_all(store, store.words(w), ", ", out);
+            out.push_str(">>");
+        }
+        Tag::Record => {
+            out.push('[');
+            for (i, field) in store.words(w).as_chunks::<2>().0.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(field[0].as_text().expect("a field name"));
+                out.push_str(" |-> ");
+                write_word(store, field[1], out);
+            }
+            out.push(']');
+        }
+        Tag::Fcn => {
+            out.push('(');
+            for (i, pair) in store.words(w).as_chunks::<2>().0.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" @@ ");
+                }
+                write_word(store, pair[0], out);
+                out.push_str(" :> ");
+                write_word(store, pair[1], out);
+            }
+            out.push(')');
+        }
+        Tag::Lazy => {
+            let (kind, p) = store.get(w);
+            match kind {
+                Kind::Interval => {
+                    let _ = write!(out, "{}..{}", p[0].as_int().unwrap(), p[1].as_int().unwrap());
+                }
+                Kind::Nat => out.push_str("Nat"),
+                Kind::Int => out.push_str("Int"),
+                Kind::Strings => out.push_str("STRING"),
+                Kind::Subset => {
+                    out.push_str("SUBSET ");
+                    write_word(store, p[0], out);
+                }
+                Kind::Seqs => {
+                    out.push_str("Seq(");
+                    write_word(store, p[0], out);
+                    out.push(')');
+                }
+                Kind::Functions => {
+                    out.push('[');
+                    write_word(store, p[0], out);
+                    out.push_str(" -> ");
+                    write_word(store, p[1], out);
+                    out.push(']');
+                }
+                Kind::Records => {
+                    out.push('[');
+                    for (i, field) in p.as_chunks::<2>().0.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(field[0].as_text().expect("a field name"));
+                        out.push_str(" : ");
+                        write_word(store, field[1], out);
+                    }
+                    out.push(']');
+                }
+                Kind::Product => write_all(store, p, " \\X ", out),
+                Kind::Union | Kind::Intersection | Kind::Difference => {
+                    let op = match kind {
+                        Kind::Union => " \\cup ",
+                        Kind::Intersection => " \\cap ",
+                        _ => " \\ ",
+                    };
+                    write_word(store, p[0], out);
+                    out.push_str(op);
+                    write_word(store, p[1], out);
+                }
+                Kind::Set | Kind::Seq | Kind::Record | Kind::Fcn => unreachable!("not lazy"),
+            }
+        }
+    }
 }

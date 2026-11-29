@@ -1,19 +1,20 @@
-//! Spock's compiled engine (RFD0004): every value is a machine word, a state is a few words,
-//! and every worker shares one lock-free set of the states seen so far.
+//! Spock's engine (RFD0004): values as machine words, a lock-free seen set shared by every
+//! core, and a register VM that runs compiled models.
+//!
+//! The compiler from spock's typed IR is being written. Until it lands, the runtime has no
+//! caller outside its tests, so dead code is allowed here.
+#![allow(dead_code)]
 
-pub(crate) mod code;
-pub mod compile;
-pub(crate) mod convert;
 pub mod hash;
-pub(crate) mod order;
-pub(crate) mod rt;
-#[cfg(test)]
-mod rt_tests;
-pub mod search;
+pub mod report;
 pub mod seen;
 pub(crate) mod store;
-pub(crate) mod vm;
 pub mod word;
 
-pub use compile::Unsupported;
-pub use search::check;
+pub(crate) mod code;
+pub(crate) mod order;
+pub(crate) mod rt;
+pub(crate) mod search;
+pub(crate) mod vm;
+
+pub use report::{Options, Outcome, Report, State, Unsupported};

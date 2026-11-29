@@ -1,19 +1,9 @@
 //! Runs compiled code (RFD0004): a register machine over words.
 
-use std::sync::Arc;
-
-use spock_eval::{
-    Cx, Env, EvalError, Interp,
-    env::{Closure, FnClosure, OpVal, Slot, StateRef, StatesKey},
-    ir::LocalId,
-    value::Value,
-};
-
 use crate::{
     code::*,
-    convert::Bridge,
-    rt::{Heap, Result},
-    store::{Kind, Store},
+    rt::{Error, Heap, Result},
+    store::Kind,
     word::{Tag, Word},
 };
 
@@ -59,8 +49,6 @@ impl Iter<'_> {
 
 pub(crate) struct Vm<'c, 's> {
     code: &'c Code,
-    interp: &'c Interp,
-    vars: usize,
     pub regs: Vec<Word>,
     iters: Vec<Iter<'s>>,
     builders: Vec<Vec<Word>>,
@@ -69,22 +57,13 @@ pub(crate) struct Vm<'c, 's> {
     stack: Vec<u32>,
     /// The state being built, or the next state of a step being checked.
     pub next: Vec<Word>,
-    /// Names the current state for the interpreter's memos while leaves build a state from
-    /// it, as the enumerator's does: what reads only the current state is computed once.
-    cur_key: Option<StatesKey>,
-    /// The current state as values, once a leaf needs it.
-    cur_values: Option<Vec<Value>>,
-    /// Conversions between words and values that leaves repeat.
-    bridge: Bridge,
 }
 
 impl<'c, 's> Vm<'c, 's> {
-    pub fn new(code: &'c Code, interp: &'c Interp) -> Self {
-        let vars = interp.program.vars.len();
+    /// A machine for `code`, over states of `vars` words.
+    pub fn new(code: &'c Code, vars: usize) -> Self {
         Vm {
             code,
-            interp,
-            vars,
             regs: vec![Word::FALSE; code.regs as usize],
             iters: (0..code.iters).map(|_| Iter::empty()).collect(),
             builders: vec![Vec::new(); code.builders as usize],
@@ -92,9 +71,6 @@ impl<'c, 's> Vm<'c, 's> {
             valid: vec![false; code.slots as usize],
             stack: Vec::with_capacity(64),
             next: vec![Word::FALSE; vars],
-            cur_key: None,
-            cur_values: None,
-            bridge: Bridge::default(),
         }
     }
 
@@ -110,8 +86,6 @@ impl<'c, 's> Vm<'c, 's> {
         for slot in entry.slots.0..entry.slots.1 {
             self.valid[slot as usize] = false;
         }
-        self.cur_key = Some(StatesKey::fresh());
-        self.cur_values = None;
         let base = self.stack.len();
         let r = self.exec(heap, self.code.pos(entry.at), cur, emit, base);
         self.stack.truncate(base);
@@ -181,13 +155,11 @@ impl<'c, 's> Vm<'c, 's> {
                     }
                 }
                 Inst::Fail { message } => {
-                    return Err(EvalError::new(code.messages[message as usize].clone()));
+                    return Err(Error::new(code.messages[message as usize].clone()));
                 }
                 Inst::FailWith { template, value } => {
                     let shown = heap.show(self.regs[value as usize]);
-                    return Err(EvalError::new(
-                        code.messages[template as usize].replace("{}", &shown),
-                    ));
+                    return Err(Error::new(code.messages[template as usize].replace("{}", &shown)));
                 }
                 Inst::IterStart { it, set, order } => {
                     self.iters[it as usize] = iter(heap, self.regs[set as usize], order)?;
@@ -229,7 +201,7 @@ impl<'c, 's> Vm<'c, 's> {
                         }
                         _ => {
                             let shown = heap.show(w);
-                            return Err(EvalError::new(
+                            return Err(Error::new(
                                 code.messages[template as usize].replace("{}", &shown),
                             ));
                         }
@@ -246,113 +218,8 @@ impl<'c, 's> Vm<'c, 's> {
                     self.valid[slot as usize] = true;
                 }
                 Inst::CacheClear { slot } => self.valid[slot as usize] = false,
-                Inst::Leaf { leaf, dst } => self.regs[dst as usize] = self.leaf(heap, leaf, cur)?,
             }
         }
-    }
-
-    /// Evaluates a leaf with the interpreter: the bindings and states as values, the result
-    /// as a word.
-    fn leaf(&mut self, heap: &mut Heap<'s>, leaf: u32, cur: &[Word]) -> Result<Word> {
-        let code = self.code;
-        let leaf = &code.leaves[leaf as usize];
-        let store = heap.store;
-        let env = self.env(store, &leaf.locals);
-        let all = if self.vars == 64 { u64::MAX } else { (1u64 << self.vars) - 1 };
-        if leaf.cur == Src::Cur && self.cur_values.is_none() {
-            let values = cur.iter().map(|w| self.bridge.value(store, *w)).collect();
-            self.cur_values = Some(values);
-        }
-        let next = |vm: &mut Self, src: Src| -> (Option<Vec<Value>>, Option<Vec<Option<Value>>>) {
-            match src {
-                Src::None | Src::Cur => (None, None),
-                Src::Next(m) if m == all => {
-                    (Some((0..vm.vars).map(|i| vm.bridge.value(store, vm.next[i])).collect()), None)
-                }
-                Src::Next(m) => (
-                    None,
-                    Some(
-                        (0..vm.vars)
-                            .map(|i| {
-                                (m & (1 << i) != 0).then(|| vm.bridge.value(store, vm.next[i]))
-                            })
-                            .collect(),
-                    ),
-                ),
-            }
-        };
-        let (cur_full, cur_partial) = next(self, leaf.cur);
-        let (next_full, next_partial) = next(self, leaf.next);
-        let shared = |src: Src| (src == Src::Cur).then_some(self.cur_values.as_deref()).flatten();
-        let c = state_ref(shared(leaf.cur), &cur_full, &cur_partial);
-        let n = state_ref(shared(leaf.next), &next_full, &next_partial);
-        let cx = match (c, n) {
-            (StateRef::None, StateRef::None) => Cx::CONSTANT,
-            (StateRef::Full(c), StateRef::None) => Cx::state(c),
-            (StateRef::Full(c), StateRef::Full(n)) => Cx::step(c, n),
-            // Building the next state from a complete current one.
-            (StateRef::Full(c), n) => Cx::building(StateRef::Full(c), n, self.cur_key),
-            // Building an initial state, where nothing is remembered.
-            (c, n) => Cx::building(c, n, None),
-        };
-        let v = self.interp.eval(leaf.expr, &env, cx)?;
-        self.bridge.word(heap, &v)
-    }
-
-    fn env(&mut self, store: &Store, recipes: &[(LocalId, Recipe)]) -> Env {
-        let mut env = Env::default();
-        for (id, recipe) in recipes {
-            let slot = self.slot(store, recipe);
-            env = env.push(*id, slot);
-        }
-        env
-    }
-
-    fn slot(&mut self, store: &Store, recipe: &Recipe) -> Slot {
-        match recipe {
-            Recipe::Reg(r) => Slot::Value(self.bridge.value(store, self.regs[*r as usize])),
-            Recipe::Const(w) => Slot::Value(self.bridge.value(store, *w)),
-            Recipe::Thunk { cached: Some(slot), .. } if self.valid[*slot as usize] => {
-                Slot::Value(self.bridge.value(store, self.cache[*slot as usize]))
-            }
-            Recipe::Thunk { expr, env, .. } => Slot::thunk(expr, self.env(store, env)),
-            Recipe::User(op, leading) => Slot::Op(OpVal::User {
-                op: *op,
-                leading: leading.iter().map(|r| self.slot(store, r)).collect::<Vec<_>>().into(),
-            }),
-            Recipe::Builtin(b) => Slot::Op(OpVal::Builtin(*b)),
-            Recipe::Closure { params, body, self_id, env } => {
-                Slot::Op(OpVal::Closure(Arc::new(Closure {
-                    params,
-                    body,
-                    env: self.env(store, env),
-                    self_id: *self_id,
-                })))
-            }
-            Recipe::FnDef { binders, recursive, body, self_id, env } => {
-                Slot::FnDef(Arc::new(FnClosure {
-                    binders,
-                    recursive: *recursive,
-                    body,
-                    env: self.env(store, env),
-                    self_id: *self_id,
-                    memo: Default::default(),
-                }))
-            }
-        }
-    }
-}
-
-fn state_ref<'a>(
-    shared: Option<&'a [Value]>,
-    full: &'a Option<Vec<Value>>,
-    partial: &'a Option<Vec<Option<Value>>>,
-) -> StateRef<'a> {
-    match (shared, full, partial) {
-        (Some(shared), _, _) => StateRef::Full(shared),
-        (_, Some(full), _) => StateRef::Full(full),
-        (_, _, Some(partial)) => StateRef::Partial(partial),
-        _ => StateRef::None,
     }
 }
 
@@ -418,7 +285,7 @@ fn op1(heap: &mut Heap, op: Op1, a: Word) -> Result<Word> {
         Op1::Not => Word::bool(!heap.as_bool(a)?),
         Op1::Neg => {
             let n = heap.as_int(a)?;
-            Word::int(n.checked_neg().ok_or_else(|| EvalError::new("integer overflow in -"))?)
+            Word::int(n.checked_neg().ok_or_else(|| Error::new("integer overflow in -"))?)
         }
         Op1::Normalize => heap.normalize(a)?,
         Op1::Elems => match a.tag() {
@@ -426,7 +293,7 @@ fn op1(heap: &mut Heap, op: Op1, a: Word) -> Result<Word> {
             Tag::Lazy if heap.store.get(a).0 == Kind::Interval => a,
             Tag::Lazy => heap.normalize(a)?,
             _ => {
-                return Err(EvalError::new(format!(
+                return Err(Error::new(format!(
                     "expected a set, found {}: {}",
                     heap.kind_name(a),
                     heap.show(a)
@@ -461,11 +328,11 @@ fn op1(heap: &mut Heap, op: Op1, a: Word) -> Result<Word> {
         }
         Op1::RandomElement => match heap.elements(a)?.first() {
             Some(first) => *first,
-            None => return Err(EvalError::new("RandomElement of the empty set")),
+            None => return Err(Error::new("RandomElement of the empty set")),
         },
         Op1::RequireFunction => {
             if !heap.is_function(a) {
-                return Err(EvalError::new(format!(
+                return Err(Error::new(format!(
                     "EXCEPT on {}: {}",
                     heap.kind_name(a),
                     heap.show(a)
@@ -522,7 +389,7 @@ fn op2(heap: &mut Heap, op: Op2, a: Word, b: Word) -> Result<Word> {
         }
         Op2::Assert => {
             if !heap.as_bool(a)? {
-                return Err(EvalError::new(format!("assertion failed: {}", heap.show(b))));
+                return Err(Error::new(format!("assertion failed: {}", heap.show(b))));
             }
             Word::TRUE
         }

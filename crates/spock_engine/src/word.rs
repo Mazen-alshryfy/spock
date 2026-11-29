@@ -5,7 +5,7 @@
 //! which keeps one copy of each distinct value, so two values are equal exactly when their
 //! words are.
 //!
-//! Tags are ordered as the interpreter orders kinds of values (`Value::rank`), so comparing
+//! Tags are ordered as values of different kinds are, so comparing
 //! two words of different kinds is comparing their tags.
 
 use std::{
@@ -147,7 +147,7 @@ fn cell(text: &str) -> &'static &'static str {
         match cells.get(text) {
             Some(cell) => *cell,
             None => {
-                let text: &'static str = spock_eval::value::intern(text);
+                let text: &'static str = Box::leak(Box::<str>::from(text));
                 let cell: &'static &'static str = Box::leak(Box::new(text));
                 cells.insert(text, cell);
                 cell

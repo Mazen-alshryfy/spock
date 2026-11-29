@@ -17,15 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use spock_check::{Options, Outcome, Report, State};
-use spock_eval::{Cx, EvalError, Model};
-
 use crate::{
-    code::{Code, Entry},
-    compile::{MAX_UNROLLED, Program, UNROLLED, Unsupported, compile},
-    convert::to_value,
+    code::{Compiled, Entry},
     hash,
-    rt::Heap,
+    report::{Options, Outcome, Report, State},
+    rt::{Error, Heap, show},
     seen::{Inserted, SeenSet, StateId},
     store::Store,
     vm::Vm,
@@ -56,7 +52,7 @@ fn as_words(words: &[u32]) -> &[Word] {
 enum Problem {
     /// A state the constraints exclude violates an invariant: TLC still checks it.
     Invariant(String, Vec<Word>),
-    ImpliedAction(String, Vec<Word>),
+    StepProperty(String, Vec<Word>),
     Deadlock,
     Error(String),
 }
@@ -76,7 +72,7 @@ struct Level {
 struct Found {
     new: Vec<StateId>,
     /// New states that violate an invariant, or fail evaluating one.
-    violations: Vec<(StateId, Result<String, EvalError>)>,
+    violations: Vec<(StateId, Result<String, Error>)>,
     /// The first problem met, by position.
     event: Option<(u64, Problem)>,
 }
@@ -91,9 +87,7 @@ struct Grow {
 
 struct Shared<'a> {
     workers: usize,
-    code: &'a Code,
-    program: &'a Program,
-    model: &'a Model,
+    compiled: &'a Compiled,
     seen: &'a SeenSet,
     store: &'a Store,
     start: Barrier,
@@ -168,7 +162,7 @@ fn failing<'s>(
     checks: &[(String, Entry)],
     cur: &[Word],
     next: Option<&[Word]>,
-) -> Result<Option<String>, EvalError> {
+) -> Result<Option<String>, Error> {
     for (name, entry) in checks {
         if !vm.holds(heap, entry, cur, next).map_err(|e| e.context(name))? {
             return Ok(Some(name.clone()));
@@ -177,36 +171,30 @@ fn failing<'s>(
     Ok(None)
 }
 
-/// Checks the model with the compiled engine, or says why it can't.
-pub fn check(model: &Model, options: &Options) -> Result<Report, Unsupported> {
-    let report = std::thread::scope(|s| {
+/// Compiles a model into the search's store with `compile`, then checks it on
+/// `options.workers` cores.
+pub(crate) fn check<C>(options: &Options, compile: C) -> Report
+where
+    C: for<'s> FnOnce(&mut Heap<'s>) -> Result<Compiled, Error> + Send,
+{
+    std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(256 << 20)
-            .spawn_scoped(s, || run(model, options))
+            .spawn_scoped(s, || run(options, compile))
             .expect("a thread")
             .join()
             .expect("the search")
-    })?;
-    // Compiled code can't walk every `\A`; where it met one it can't, the interpreter checks
-    // the model.
-    if let Outcome::Error { message, .. } = &report.outcome
-        && message.contains(UNROLLED)
-    {
-        return Err(Unsupported(format!(
-            "\\A in an action over more than {MAX_UNROLLED} bindings, whose body may hold more than once"
-        )));
-    }
-    Ok(report)
+    })
 }
 
-fn run(model: &Model, options: &Options) -> Result<Report, Unsupported> {
+fn run<C>(options: &Options, compile: C) -> Report
+where
+    C: for<'s> FnOnce(&mut Heap<'s>) -> Result<Compiled, Error>,
+{
     let started = Instant::now();
     let workers = options.workers.clamp(1, 255);
-    let vars = model.interp.program.vars.len();
     let store = Store::new(20, workers + 1);
     let mut heap = Heap::new(store.writer(0));
-    // Without a next-state relation there is nothing to compile: only assumptions to check.
-    let compiled = if model.next.is_some() { Some(compile(model, &mut heap)?) } else { None };
     let report = |distinct: usize, generated: u64, depth: u32, outcome: Outcome| Report {
         distinct: distinct as u64,
         generated,
@@ -214,41 +202,26 @@ fn run(model: &Model, options: &Options) -> Result<Report, Unsupported> {
         outcome,
         elapsed: started.elapsed(),
     };
-    for assumption in &model.assumptions {
-        match model.interp.eval_bool(assumption.expr, &assumption.env, Cx::CONSTANT) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Ok(report(
-                    0,
-                    0,
-                    0,
-                    Outcome::AssumptionFalse { name: assumption.name.clone() },
-                ));
-            }
-            Err(err) => {
-                let message = format!("evaluating {}: {err}", assumption.name);
-                return Ok(report(0, 0, 0, Outcome::Error { message, trace: Vec::new() }));
-            }
+    let compiled = match compile(&mut heap) {
+        Ok(compiled) => compiled,
+        Err(err) => {
+            return report(0, 0, 0, Outcome::Error { message: err.message, trace: Vec::new() });
         }
-    }
-    let Some((code, program)) = compiled else {
-        return Ok(report(0, 0, 0, Outcome::Ok));
     };
+    let vars = compiled.vars;
     let seen = SeenSet::new(2 * vars.max(1), 20, workers + 1);
-    let values = |words: &[Word]| -> State {
-        words.iter().map(|w| to_value(&store, *w)).collect::<Vec<_>>().into()
-    };
+    let values = |words: &[Word]| -> State { words.iter().map(|w| show(&store, *w)).collect() };
 
     // Initial states, in the order TLC finds them.
-    let mut walk = Vm::new(&code, &model.interp);
-    let mut checks = Vm::new(&code, &model.interp);
+    let mut walk = Vm::new(&compiled.code, vars);
+    let mut checks = Vm::new(&compiled.code, vars);
     let mut writer = seen.writer(workers);
     let mut initial = Vec::new();
     let mut generated = 0u64;
     let mut outcome = None;
-    let result = walk.run(&mut heap, &program.init, &[], &mut |heap, state| {
+    let result = walk.run(&mut heap, &compiled.init, &[], &mut |heap, state| {
         generated += 1;
-        let in_model = failing(&mut checks, heap, &program.constraints, state, None)?.is_none();
+        let in_model = failing(&mut checks, heap, &compiled.constraints, state, None)?.is_none();
         let mut new = false;
         if in_model {
             let words = as_u32(state);
@@ -259,15 +232,11 @@ fn run(model: &Model, options: &Options) -> Result<Report, Unsupported> {
                 new = true;
             }
         }
-        if new || !in_model {
-            if let Some(name) = failing(&mut checks, heap, &program.invariants, state, None)? {
-                outcome = Some(Outcome::InvariantViolated { name, trace: vec![values(state)] });
-                return Ok(false);
-            }
-            if let Some(name) = failing(&mut checks, heap, &program.implied_inits, state, None)? {
-                outcome = Some(Outcome::PropertyViolated { name, trace: vec![values(state)] });
-                return Ok(false);
-            }
+        if (new || !in_model)
+            && let Some(name) = failing(&mut checks, heap, &compiled.invariants, state, None)?
+        {
+            outcome = Some(Outcome::InvariantViolated { name, trace: vec![values(state)] });
+            return Ok(false);
         }
         if seen.len() * 2 > seen.capacity() || store.len() * 2 > store.capacity() {
             // SAFETY: no worker runs yet, and this thread isn't inserting.
@@ -286,22 +255,15 @@ fn run(model: &Model, options: &Options) -> Result<Report, Unsupported> {
     drop(checks);
     if let Err(err) = result {
         let message = format!("computing the initial states: {err}");
-        return Ok(report(
-            initial.len(),
-            generated,
-            1,
-            Outcome::Error { message, trace: Vec::new() },
-        ));
+        return report(initial.len(), generated, 1, Outcome::Error { message, trace: Vec::new() });
     }
     if let Some(outcome) = outcome {
-        return Ok(report(initial.len(), generated, 1, outcome));
+        return report(initial.len(), generated, 1, outcome);
     }
 
     let shared = Shared {
         workers,
-        code: &code,
-        program: &program,
-        model,
+        compiled: &compiled,
         seen: &seen,
         store: &store,
         start: Barrier::new(workers + 1),
@@ -336,7 +298,7 @@ fn run(model: &Model, options: &Options) -> Result<Report, Unsupported> {
         let (outcome, depth) = search.levels();
         shared.done.store(true, Ordering::Release);
         shared.start.wait();
-        Ok(report(search.distinct, search.generated, depth, outcome))
+        report(search.distinct, search.generated, depth, outcome)
     })
 }
 
@@ -419,9 +381,8 @@ impl Search<'_, '_> {
     fn values(&self, id: StateId) -> State {
         let shared = self.shared;
         // SAFETY: every id here came from this set.
-        let vars = shared.model.interp.program.vars.len();
-        let words = &as_words(unsafe { shared.seen.get(id) })[..vars];
-        words.iter().map(|w| to_value(shared.store, *w)).collect::<Vec<_>>().into()
+        let words = &as_words(unsafe { shared.seen.get(id) })[..shared.compiled.vars];
+        words.iter().map(|w| show(shared.store, *w)).collect()
     }
 
     /// The states from an initial state to `id`, a state of level `level`.
@@ -480,7 +441,7 @@ impl Search<'_, '_> {
         let (pos, problem) = event.expect("an event");
         let index = pos & ((1 << SUCC_BITS) - 1);
         let found_before = match problem {
-            Problem::ImpliedAction(..) => marks.partition_point(|m| *m <= *pos),
+            Problem::StepProperty(..) => marks.partition_point(|m| *m <= *pos),
             _ => marks.partition_point(|m| *m < *pos),
         };
         self.distinct += found_before;
@@ -492,15 +453,13 @@ impl Search<'_, '_> {
             };
         let mut trace = self.trace(depth, parent_of(*pos));
         let store = self.shared.store;
-        let values = |words: &[Word]| -> State {
-            words.iter().map(|w| to_value(store, *w)).collect::<Vec<_>>().into()
-        };
+        let values = |words: &[Word]| -> State { words.iter().map(|w| show(store, *w)).collect() };
         Some(match problem {
             Problem::Invariant(name, state) => {
                 trace.push(values(state));
                 Outcome::InvariantViolated { name: name.clone(), trace }
             }
-            Problem::ImpliedAction(name, state) => {
+            Problem::StepProperty(name, state) => {
                 trace.push(values(state));
                 Outcome::PropertyViolated { name: name.clone(), trace }
             }
@@ -513,8 +472,8 @@ impl Search<'_, '_> {
 fn worker(shared: &Shared, w: usize) {
     let mut heap = Heap::new(shared.store.writer(w + 1));
     let mut writer = shared.seen.writer(w);
-    let mut walk = Vm::new(shared.code, &shared.model.interp);
-    let mut checks = Vm::new(shared.code, &shared.model.interp);
+    let mut walk = Vm::new(&shared.compiled.code, shared.compiled.vars);
+    let mut checks = Vm::new(&shared.compiled.code, shared.compiled.vars);
     loop {
         shared.start.wait();
         if shared.done.load(Ordering::Acquire) {
@@ -539,8 +498,8 @@ fn expand_level<'s>(
     checks: &mut Vm<'_, 's>,
     found: &mut Found,
 ) {
-    let (program, seen) = (shared.program, shared.seen);
-    let vars = shared.model.interp.program.vars.len();
+    let (compiled, seen) = (shared.compiled, shared.seen);
+    let vars = compiled.vars;
     let n = level.frontier.len();
     loop {
         let start = level.claim.fetch_add(CLAIM, Ordering::Relaxed);
@@ -558,15 +517,15 @@ fn expand_level<'s>(
             let cur = &as_words(unsafe { seen.get(level.frontier[p]) })[..vars];
             let mut k = 0u32;
             let mut event = None;
-            let result = walk.run(heap, &program.next, cur, &mut |heap, succ| {
+            let result = walk.run(heap, &compiled.next, cur, &mut |heap, succ| {
                 let at = k;
                 k += 1;
                 assert!(at < 1 << SUCC_BITS, "a state with more than 2^24 successors");
-                let in_model = failing(checks, heap, &program.constraints, succ, None)?.is_none()
-                    && failing(checks, heap, &program.action_constraints, cur, Some(succ))?
+                let in_model = failing(checks, heap, &compiled.constraints, succ, None)?.is_none()
+                    && failing(checks, heap, &compiled.step_constraints, cur, Some(succ))?
                         .is_none();
                 if !in_model
-                    && let Some(name) = failing(checks, heap, &program.invariants, succ, None)?
+                    && let Some(name) = failing(checks, heap, &compiled.invariants, succ, None)?
                 {
                     event = Some((at, Problem::Invariant(name, succ.to_vec())));
                     return Ok(false);
@@ -577,7 +536,7 @@ fn expand_level<'s>(
                     match writer.insert(words, hash::words(words), pos) {
                         Inserted::New(id) => {
                             found.new.push(id);
-                            let checked = failing(checks, heap, &program.invariants, succ, None);
+                            let checked = failing(checks, heap, &compiled.invariants, succ, None);
                             if !matches!(checked, Ok(None)) {
                                 found
                                     .violations
@@ -597,9 +556,9 @@ fn expand_level<'s>(
                 // TLC counts a new state as found before it checks the step's implied actions
                 // (`Worker.addElement`), so a state that violates one still counts.
                 if let Some(name) =
-                    failing(checks, heap, &program.implied_actions, cur, Some(succ))?
+                    failing(checks, heap, &compiled.step_properties, cur, Some(succ))?
                 {
-                    event = Some((at, Problem::ImpliedAction(name, succ.to_vec())));
+                    event = Some((at, Problem::StepProperty(name, succ.to_vec())));
                     return Ok(false);
                 }
                 Ok(true)
@@ -612,9 +571,7 @@ fn expand_level<'s>(
                         Problem::Error(format!("computing the successors of a state: {err}")),
                     ));
                 }
-                Ok(_) if k == 0 && shared.model.check_deadlock => {
-                    event = Some((0, Problem::Deadlock))
-                }
+                Ok(_) if k == 0 && compiled.deadlock => event = Some((0, Problem::Deadlock)),
                 Ok(_) => {}
             }
             if let Some((at, problem)) = event {

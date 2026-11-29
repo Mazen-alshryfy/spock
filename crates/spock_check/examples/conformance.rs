@@ -3,13 +3,10 @@
 //!
 //! cargo gc run --release -p spock_check --example conformance -- <Examples checkout>
 //!     [--max-runtime SECONDS] [--max-distinct N] [--filter TEXT] [--workers N] [--verbose]
-//!     [--via-spock] [--engine auto|compiled|interp]
+//!     [--via-spock]
 //!
 //! `--via-spock` imports each model as `.spock` (`spock import`) into a temporary directory and
 //! checks the import, so a pass says the import kept TLC's answers (RFD0003, Invariants).
-//!
-//! `--engine compiled` checks each model with the compiled engine (RFD0004) and reports a model
-//! it doesn't support as unsupported; `auto` checks that one with the interpreter.
 //!
 //! `--max-runtime` skips the models TLC took longer than that to check, by the manifests.
 //!
@@ -67,7 +64,6 @@ fn main() -> ExitCode {
     let mut java = PathBuf::from("java");
     let mut class_path = Vec::new();
     let mut options = Options::default();
-    let mut engine = "interp".to_string();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--max-distinct" => {
@@ -83,7 +79,6 @@ fn main() -> ExitCode {
             }
             "--verbose" => verbose = true,
             "--via-spock" => via_spock = true,
-            "--engine" => engine = args.next().expect("an engine"),
             "--tlc" => {
                 tlc = args.next().map(|jar| Tlc {
                     jar: PathBuf::from(jar),
@@ -133,21 +128,7 @@ fn main() -> ExitCode {
             } else {
                 Model::load_files(&case.module, Some(&case.config))
             };
-            loaded.and_then(|model| {
-                let report = match engine.as_str() {
-                    "interp" => check(&model, &options),
-                    _ => match spock_engine::check(&model, &options) {
-                        Ok(report) => report,
-                        Err(_) if engine == "auto" => check(&model, &options),
-                        Err(why) => {
-                            return Err(spock_eval::LoadError::unsupported(format!(
-                                "{why}, in the compiled engine"
-                            )));
-                        }
-                    },
-                };
-                Ok((report, model.unchecked.clone()))
-            })
+            loaded.map(|model| (check(&model, &options), model.unchecked.clone()))
         }));
         let seconds = case_started.elapsed().as_secs_f64();
         let line = match run {

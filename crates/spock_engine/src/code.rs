@@ -7,10 +7,6 @@
 //! the code, and compiled code never recurses, so a continuation reads the bindings of the
 //! loops around the code that called it.
 
-use std::sync::Arc;
-
-use spock_eval::ir::{Binder, Builtin, Expr, LocalId, OpId, Param};
-
 use crate::{
     rt::{Arith, SetOp},
     word::Word,
@@ -231,11 +227,6 @@ pub(crate) enum Inst {
     CacheClear {
         slot: u32,
     },
-    /// The interpreter evaluates `leaves[leaf]`.
-    Leaf {
-        leaf: u32,
-        dst: Reg,
-    },
 }
 
 impl Inst {
@@ -247,54 +238,6 @@ impl Inst {
             _ => None,
         }
     }
-}
-
-/// Which state a variable is read from.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Src {
-    /// No state: reading a variable fails.
-    None,
-    /// The current state, complete.
-    Cur,
-    /// The state being built, with these variables assigned.
-    Next(u64),
-}
-
-/// How the interpreter binds a local for a leaf, from the compiled code's registers.
-pub(crate) enum Recipe {
-    Reg(Reg),
-    Const(Word),
-    /// An argument or a `LET` definition, evaluated where the interpreter uses it, unless the
-    /// compiled code has already put its value in the cache slot `cached`.
-    Thunk {
-        expr: &'static Expr,
-        env: Arc<[(LocalId, Recipe)]>,
-        cached: Option<u32>,
-    },
-    User(OpId, Vec<Recipe>),
-    Builtin(Builtin),
-    Closure {
-        params: &'static [Param],
-        body: &'static Expr,
-        self_id: Option<LocalId>,
-        env: Arc<[(LocalId, Recipe)]>,
-    },
-    FnDef {
-        binders: &'static [Binder],
-        recursive: bool,
-        body: &'static Expr,
-        self_id: LocalId,
-        env: Arc<[(LocalId, Recipe)]>,
-    },
-}
-
-/// An expression the interpreter evaluates for the compiled code.
-pub(crate) struct Leaf {
-    pub expr: &'static Expr,
-    /// Outermost first.
-    pub locals: Arc<[(LocalId, Recipe)]>,
-    pub cur: Src,
-    pub next: Src,
 }
 
 /// A compiled check, or walk: where it starts, the register its value is left in, and the
@@ -310,7 +253,6 @@ pub(crate) struct Entry {
 pub(crate) struct Code {
     pub insts: Vec<Inst>,
     pub labels: Vec<u32>,
-    pub leaves: Vec<Leaf>,
     pub masks: Vec<Vec<u32>>,
     pub messages: Vec<String>,
     pub regs: u32,
@@ -334,4 +276,23 @@ impl Code {
     pub fn pos(&self, label: Label) -> usize {
         self.labels[label.0 as usize] as usize
     }
+}
+
+/// A compiled model: its code, and the entries the search runs.
+pub(crate) struct Compiled {
+    pub code: Code,
+    /// The words in a state, one per state variable.
+    pub vars: usize,
+    pub init: Entry,
+    pub next: Entry,
+    /// Checked in every state found, in this order.
+    pub invariants: Vec<(String, Entry)>,
+    /// Checked on every step taken.
+    pub step_properties: Vec<(String, Entry)>,
+    /// A state that fails one is checked, but not explored.
+    pub constraints: Vec<(String, Entry)>,
+    /// A step that fails one isn't taken.
+    pub step_constraints: Vec<(String, Entry)>,
+    /// Whether a state without successors is a deadlock.
+    pub deadlock: bool,
 }

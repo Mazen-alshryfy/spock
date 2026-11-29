@@ -12,6 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 spock_check = { workspace = true }
-spock_engine = { workspace = true }
 spock_eval = { workspace = true }
 spock_syntax = { workspace = true }

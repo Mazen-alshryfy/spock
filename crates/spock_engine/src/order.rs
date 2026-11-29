@@ -1,4 +1,4 @@
-//! TLC's order on words, the interpreter's `Value::cmp`: kinds by tag; booleans, integers,
+//! TLC's order on words: kinds by tag; booleans, integers,
 //! and strings and model values alphabetically; sets, sequences and functions shorter first,
 //! then element by element; records by length, then field names, then values. Equal words
 //! are equal values, so only words that differ are looked into.
@@ -46,7 +46,7 @@ pub(crate) fn cmp(store: &Store, a: Word, b: Word) -> Ordering {
                 Ordering::Equal
             })
         }
-        // Lazy sets are never canonical; they compare as the interpreter's derived order does.
+        // Lazy sets are never canonical; they compare by kind, then parameters.
         Tag::Lazy => {
             let ((ka, x), (kb, y)) = (store.get(a), store.get(b));
             (ka as u8).cmp(&(kb as u8)).then_with(|| cmp_all(store, x, y))
