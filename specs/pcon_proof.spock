@@ -1,0 +1,170 @@
+// Paxos consensus as Lamport's "Byzantizing Paxos by Refinement" writes it: a leader per
+// ballot sends phase 1c messages for values that a quorum's 1b messages show safe, and a 2a
+// message for one of them; acceptors join ballots and vote as in the voting algorithm. A
+// port of tlaplus/Examples specifications/byzpaxos/PConProof.tla with PConProof.cfg. TypeOK
+// is the declared types, with one set of messages per type; VotedFor, DidNotVoteIn and
+// SafeAt are VoteProof's (vote_proof.spock), on the votes the 2b messages record.
+
+type Value;
+
+type Acceptor;
+
+// Every two quorums share an acceptor.
+const QUORUMS: Set<Set<Acceptor>>;
+
+const MAX_BALLOT: Int;
+
+type Ballot = 0..=MAX_BALLOT;
+
+// A phase 1b message: acc joins ballot bal, and reports its last vote, if any.
+struct OneB {
+    acc: Acceptor,
+    bal: Ballot,
+    mbal: -1..=MAX_BALLOT,
+    mval: Option<Value>,
+}
+
+struct State {
+    // The highest ballot each acceptor has joined, or -1.
+    max_bal: Map<Acceptor, -1..=MAX_BALLOT>,
+    // The ballot and value of each acceptor's last vote.
+    max_v_bal: Map<Acceptor, -1..=MAX_BALLOT>,
+    max_v_val: Map<Acceptor, Option<Value>>,
+    one_a: Set<Ballot>,
+    one_b: Set<OneB>,
+    one_c: Set<(Ballot, Value)>,
+    two_a: Set<(Ballot, Value)>,
+    two_b: Set<(Acceptor, Ballot, Value)>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            max_bal: { a -> -1 for a: Acceptor },
+            max_v_bal: { a -> -1 for a: Acceptor },
+            max_v_val: { a -> None for a: Acceptor },
+            one_a: {},
+            one_b: {},
+            one_c: {},
+            two_a: {},
+            two_b: {},
+        }
+    }
+
+    fn voted_for(self, a: Acceptor, b: Int, v: Value) -> Bool {
+        (a, b, v) in self.two_b
+    }
+
+    fn did_not_vote_in(self, a: Acceptor, b: Int) -> Bool {
+        all v: Value { !self.voted_for(a, b, v) }
+    }
+
+    // No value other than v has been or can be chosen in a ballot below b: VoteProof's SA[b].
+    fn safe_at(self, b: Int, v: Value) -> Bool {
+        b == 0
+            || any q in QUORUMS {
+                all a in q { self.max_bal[a] >= b }
+                    && any c in -1..b {
+                        (c != -1
+                            ==> self.safe_at(c, v)
+                                && all a in q, w: Value { self.voted_for(a, c, w) ==> w == v })
+                            && all d in c + 1..b, a in q { self.did_not_vote_in(a, d) }
+                    }
+            }
+    }
+
+    // Whether q's 1b messages for ballot b show that v is safe at b.
+    fn shows_safe_at(self, q: Set<Acceptor>, b: Ballot, v: Value) -> Bool {
+        let q1b = { m for m in self.one_b if m.bal == b && m.acc in q };
+        all a in q { any m in q1b { m.acc == a } }
+            && (all m in q1b { m.mbal == -1 }
+                || any (c, w) in self.one_c {
+                    w == v && all m in q1b { c >= m.mbal && (c == m.mbal ==> m.mval == Some(v)) }
+                })
+    }
+
+    action phase_1a(self, b: Ballot) -> State {
+        self with { one_a = self.one_a | {b} }
+    }
+
+    action phase_1b(self, a: Acceptor, b: Ballot) -> State {
+        require b > self.max_bal[a] && b in self.one_a;
+        let m = OneB { acc: a, bal: b, mbal: self.max_v_bal[a], mval: self.max_v_val[a] };
+        self with { max_bal[a] = b, one_b = self.one_b | {m} }
+    }
+
+    action phase_1c(self, b: Ballot, s: Set<Value>) -> State {
+        require all v in s { any q in QUORUMS { self.shows_safe_at(q, b, v) } };
+        self with { one_c = self.one_c | { (b, v) for v in s } }
+    }
+
+    action phase_2a(self, b: Ballot, v: Value) -> State {
+        require !any (c, w) in self.two_a { c == b };
+        require (b, v) in self.one_c;
+        self with { two_a = self.two_a | {(b, v)} }
+    }
+
+    action phase_2b(self, a: Acceptor, b: Ballot) -> State {
+        require b >= self.max_bal[a];
+        any v: Value {
+            require (b, v) in self.two_a;
+            self with {
+                max_bal[a] = b,
+                max_v_bal[a] = b,
+                max_v_val[a] = Some(v),
+                two_b = self.two_b | {(a, b, v)},
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any a: Acceptor, b: Ballot { any { self.phase_1b(a, b), self.phase_2b(a, b) } },
+            any b: Ballot {
+                any {
+                    self.phase_1a(b),
+                    any s in { v for v: Value }.subsets() { self.phase_1c(b, s) },
+                    any v: Value { self.phase_2a(b, v) },
+                }
+            },
+        }
+    }
+
+    fn p_acc_inv(self) -> Bool {
+        all a: Acceptor {
+            let last = self.max_v_bal[a];
+            self.max_bal[a] >= last
+                && all b in last + 1..self.max_bal[a] { self.did_not_vote_in(a, b) }
+                && (last != -1
+                    ==> match self.max_v_val[a] {
+                        Some(v) => self.voted_for(a, last, v),
+                        None => false,
+                    })
+        }
+    }
+
+    fn p1b_inv(self) -> Bool {
+        all m in self.one_b {
+            self.max_bal[m.acc] >= m.bal && m.bal > m.mbal
+                && all b in m.mbal + 1..m.bal { self.did_not_vote_in(m.acc, b) }
+        }
+    }
+
+    fn p1c_inv(self) -> Bool {
+        all (b, v) in self.one_c { self.safe_at(b, v) }
+    }
+
+    fn p2a_inv(self) -> Bool {
+        all (b, v) in self.two_a { (b, v) in self.one_c }
+    }
+}
+
+model mc {
+    type Value = {v1, v2};
+    type Acceptor = {a1, a2, a3};
+    const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}, {a1, a2, a3}};
+    const MAX_BALLOT = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::p_acc_inv, State::p1b_inv, State::p1c_inv, State::p2a_inv];
+}
