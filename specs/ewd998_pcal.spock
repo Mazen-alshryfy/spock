@@ -1,0 +1,137 @@
+// EWD998, Safra's termination detection on a ring, in PlusCal: nodes send payload messages,
+// count what they send and receive, and pass a token that sums the counters; the initiator
+// detects termination when the token comes back white with a zero sum. The network is a bag
+// of messages for each node. A port of tlaplus/Examples
+// specifications/ewd998/EWD998PCal.tla with its cfg. Its refinement of EWD998 (EWD998Spec)
+// waits for refinement in spock.
+
+const N: Int;
+
+type Node = 0..N;
+
+const INITIATOR: Int = 0;
+
+type Color = | White | Black
+
+type Msg = | Tok { q: Int, color: Color } | Pl
+
+struct State {
+    // The messages on their way to each node, with how many of each.
+    network: Map<Node, Map<Msg, Int>>,
+    active: Map<Node, Bool>,
+    color: Map<Node, Color>,
+    counter: Map<Node, Int>,
+}
+
+fn bag_add(b: Map<Msg, Int>, m: Msg) -> Map<Msg, Int> {
+    if b.contains_key(m) { b with { [m] = b[m] + 1 } } else { b with { [m] = 1 } }
+}
+
+fn bag_remove(b: Map<Msg, Int>, m: Msg) -> Map<Msg, Int> {
+    if b[m] == 1 { b.remove(m) } else { b with { [m] = b[m] - 1 } }
+}
+
+// The node `from` takes msg out of its in-buffer and sends m to `to`, in one step.
+fn pass_msg(
+    net: Map<Node, Map<Msg, Int>>,
+    from: Node,
+    msg: Msg,
+    to: Node,
+    m: Msg,
+) -> Map<Node, Map<Msg, Int>> {
+    let taken = net with { [from] = bag_remove(net[from], msg) };
+    taken with { [to] = bag_add(taken[to], m) }
+}
+
+impl State {
+    action init() -> State {
+        any active in maps({ n for n: Node }, {false, true}) {
+            let token = Tok { q: 0, color: Black };
+            let empty: Map<Msg, Int> = {};
+            State {
+                network: { n -> if n == INITIATOR { {token -> 1} } else { empty } for n: Node },
+                active,
+                color: { n -> Black for n: Node },
+                counter: { n -> 0 for n: Node },
+            }
+        }
+    }
+
+    // An active node sends a payload message to another node.
+    action send_msg(self, p: Node) -> State {
+        require self.active[p];
+        any to: Node {
+            require to != p;
+            self with {
+                network[to] = bag_add(self.network[to], Pl),
+                counter[p] = self.counter[p] + 1,
+            }
+        }
+    }
+
+    // A node receives a payload message, which reactivates it.
+    action recv_msg(self, p: Node) -> State {
+        require Pl in self.network[p].keys();
+        self with {
+            counter[p] = self.counter[p] - 1,
+            active[p] = true,
+            color[p] = Black,
+            network[p] = bag_remove(self.network[p], Pl),
+        }
+    }
+
+    action terminate(self, p: Node) -> State {
+        self with { active[p] = false }
+    }
+
+    // An inactive node other than the initiator passes the token on, adding its counter.
+    action pass_token(self, p: Node) -> State {
+        require p != INITIATOR && !self.active[p];
+        any tok in self.network[p].keys() {
+            require let Tok { q, color } = tok;
+            let shade = if self.color[p] == Black { Black } else { color };
+            let passed = Tok { q: q + self.counter[p], color: shade };
+            self with {
+                network = pass_msg(self.network, p, tok, p - 1, passed),
+                color[p] = White,
+            }
+        }
+    }
+
+    // The initiator starts a new round, unless the token says the system has terminated.
+    action initiate_token(self, p: Node) -> State {
+        require p == INITIATOR;
+        any tok in self.network[p].keys() {
+            require let Tok { q, color } = tok;
+            require self.color[p] == Black || q + self.counter[p] != 0 || color == Black;
+            let fresh = Tok { q: 0, color: White };
+            self with { network = pass_msg(self.network, p, tok, N - 1, fresh), color[p] = White }
+        }
+    }
+
+    action node(self, p: Node) -> State {
+        any {
+            self.send_msg(p),
+            self.recv_msg(p),
+            self.terminate(p),
+            self.pass_token(p),
+            self.initiate_token(p),
+        }
+    }
+
+    action next(self) -> State {
+        any p: Node { self.node(p) }
+    }
+
+    fn state_constraint(self) -> Bool {
+        all n: Node { self.counter[n] < 3 }
+    }
+}
+
+model three {
+    const N = 3;
+    init = State::init;
+    next = State::next;
+    constraints = [State::state_constraint];
+    fairness = [all p: Node { weakly_fair(|s: State| s.node(p)) }];
+}

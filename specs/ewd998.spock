@@ -1,0 +1,174 @@
+// EWD998, Safra's termination detection on a ring: nodes send messages, each counting those
+// it sent minus those it received, and a token travels from node N - 1 down to the
+// initiator, node 0, summing the counters and turning black where a node received a message.
+// The initiator detects termination when the token comes back white with a sum that cancels
+// its own counter. A port of tlaplus/Examples specifications/ewd998/EWD998.tla with
+// EWD998Small.cfg and EWD998.cfg. TypeOK is the declared types and `type_ok`. TDSpec, that
+// it refines AsyncTerminationDetection, waits for refinement in spock.
+
+const N: Int;
+
+type Node = 0..N;
+
+type Color = | White | Black
+
+struct Token {
+    pos: Node,
+    q: Int,
+    color: Color,
+}
+
+struct State {
+    active: Map<Node, Bool>,
+    color: Map<Node, Color>,
+    // The messages each node sent minus those it received.
+    counter: Map<Node, Int>,
+    // The messages on their way to each node.
+    pending: Map<Node, Int>,
+    token: Token,
+}
+
+// The sum of f over the nodes from lo to hi.
+fn sum(f: Map<Node, Int>, lo: Int, hi: Int) -> Int {
+    if lo > hi { 0 } else { f[lo] + sum(f, lo + 1, hi) }
+}
+
+impl State {
+    action init() -> State {
+        let nodes = { n for n: Node };
+        any active in maps(nodes, {false, true}),
+            color in maps(nodes, {White, Black}),
+            pos: Node {
+            State {
+                active,
+                color,
+                counter: { n -> 0 for n: Node },
+                pending: { n -> 0 for n: Node },
+                token: Token { pos, q: 0, color: Black },
+            }
+        }
+    }
+
+    // The previous round was inconclusive: the initiator starts a new one.
+    action initiate_probe(self) -> State {
+        require self.token.pos == 0;
+        require self.token.color == Black
+            || self.color[0] == Black
+            || self.counter[0] + self.token.q > 0;
+        self with { token = Token { pos: N - 1, q: 0, color: White }, color[0] = White }
+    }
+
+    // A passive node passes the token on.
+    action pass_token(self, i: Node) -> State {
+        require !self.active[i] && self.token.pos == i;
+        let shade = if self.color[i] == Black { Black } else { self.token.color };
+        self with {
+            token = Token { pos: i - 1, q: self.token.q + self.counter[i], color: shade },
+            color[i] = White,
+        }
+    }
+
+    action system(self) -> State {
+        any {
+            self.initiate_probe(),
+            any i: Node {
+                require i != 0;
+                self.pass_token(i)
+            },
+        }
+    }
+
+    action send_msg(self, i: Node) -> State {
+        require self.active[i];
+        any j: Node {
+            require j != i;
+            self with { counter[i] = self.counter[i] + 1, pending[j] = self.pending[j] + 1 }
+        }
+    }
+
+    action recv_msg(self, i: Node) -> State {
+        require self.pending[i] > 0;
+        self with {
+            pending[i] = self.pending[i] - 1,
+            counter[i] = self.counter[i] - 1,
+            color[i] = Black,
+            active[i] = true,
+        }
+    }
+
+    action deactivate(self, i: Node) -> State {
+        require self.active[i];
+        self with { active[i] = false }
+    }
+
+    action environment(self) -> State {
+        any i: Node {
+            any { self.send_msg(i), self.recv_msg(i), self.deactivate(i) }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.system(), self.environment() }
+    }
+
+    fn type_ok(self) -> Bool {
+        all i: Node { self.pending[i] >= 0 }
+    }
+
+    fn state_constraint(self) -> Bool {
+        all i: Node { self.counter[i] <= 3 && self.pending[i] <= 3 } && self.token.q <= 9
+    }
+
+    fn termination_detected(self) -> Bool {
+        self.token.pos == 0
+            && self.token.color == White
+            && self.token.q + self.counter[0] == 0
+            && self.color[0] == White
+            && !self.active[0]
+    }
+
+    fn termination(self) -> Bool {
+        all i: Node { !self.active[i] } && sum(self.pending, 0, N - 1) == 0
+    }
+
+    fn termination_detection(self) -> Bool {
+        self.termination_detected() ==> self.termination()
+    }
+
+    // Safra's invariant: P0, and one of P1 to P4.
+    fn inv(self) -> Bool {
+        let t = self.token;
+        let p1 = all i in t.pos + 1..N { !self.active[i] }
+            && if t.pos == N - 1 { t.q == 0 } else { t.q == sum(self.counter, t.pos + 1, N - 1) };
+        let p2 = sum(self.counter, 0, t.pos) + t.q > 0;
+        let p3 = any i in 0..=t.pos { self.color[i] == Black };
+        let p4 = t.color == Black;
+        sum(self.pending, 0, N - 1) == sum(self.counter, 0, N - 1) && (p1 || p2 || p3 || p4)
+    }
+
+    fn liveness() -> Temporal {
+        leads_to(State::termination, State::termination_detected)
+    }
+}
+
+model small {
+    const N = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [State::termination_detection, State::inv, State::type_ok];
+    constraints = [State::state_constraint];
+    fairness = [weakly_fair(State::system)];
+    deadlock = false;
+}
+
+// EWD998.cfg, whose 219 million states the spec's notes count, as TLC found them in 2021.
+model four {
+    const N = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [State::termination_detection, State::inv, State::type_ok];
+    constraints = [State::state_constraint];
+    properties = [State::liveness];
+    fairness = [weakly_fair(State::system)];
+    deadlock = false;
+}
