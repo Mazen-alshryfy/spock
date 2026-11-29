@@ -171,6 +171,35 @@ fn recursion_is_marked_on_functions_and_rejected_on_actions() {
 }
 
 #[test]
+fn constants_come_after_the_bounds_of_the_ranges_they_list() {
+    let source = "const N: Int;
+type Node = 0..N;
+const NODES: Set<Node> = { n for n: Node };
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: NODES.len() } }
+    action next(self) -> State { self }
+}
+model m { const N = 2; init = State::init; next = State::next; }";
+    let program =
+        load("t.spock", source, None).unwrap_or_else(|e| panic!("{}", e.render("t.spock", source)));
+    let names: Vec<&str> = program.consts.iter().map(|c| c.name.as_str()).collect();
+    let at = |name: &str| names.iter().position(|n| *n == name).unwrap();
+    assert!(at("N") < at("N - 1") && at("N - 1") < at("NODES"), "{names:?}");
+    // A constant can't list a range bounded by itself.
+    let cycle = "type Node = 0..N;
+const N: Int = { n for n: Node }.len();
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: N } }
+    action next(self) -> State { self }
+}
+model m { init = State::init; next = State::next; }";
+    let message = load("t.spock", cycle, None).unwrap_err().message;
+    assert_eq!(message, "constant N needs itself, through the bounds of a range");
+}
+
+#[test]
 fn require_let_is_a_match_that_stops_otherwise() {
     let source = format!(
         "{BASE}\nimpl State {{\n action work(self, p: Proc) -> State {{\n require let Busy {{ job }} = self.pc[p];\n self with {{ n = job }}\n }}\n}}\nmodel m {{\n type Proc = {{a, b}};\n init = State::init;\n next = State::next;\n}}"

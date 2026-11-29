@@ -74,6 +74,7 @@ pub fn lower(file: &ast::File, path: &str, model: Option<&str>) -> R<ir::Program
         closures: 0,
     };
     lowerer.run()?;
+    crate::order::order_consts(&mut lowerer.program)?;
     if let Err(invalid) = lowerer.program.validate() {
         return err(
             Span { lo: invalid.span.lo, hi: invalid.span.hi },

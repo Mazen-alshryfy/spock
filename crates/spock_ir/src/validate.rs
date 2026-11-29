@@ -79,11 +79,20 @@ impl<'p> Validator<'p> {
             self.locals(&c.locals)?;
             let scope = Scope { locals: &c.locals, what: &c.name };
             self.expr(&c.value, &scope)?;
+            // A value uses the constants it names and the bounds of the types it lists.
             let mut later = None;
-            c.value.consts(&mut |id| {
+            let mut check = |id: ConstId| {
                 if id.index() >= i {
                     later.get_or_insert(id);
                 }
+            };
+            p.ty_consts(c.ty, &mut check);
+            c.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut check));
+            c.value.visit(&mut |e| {
+                if let ExprKind::Const(id) = e.kind {
+                    check(id);
+                }
+                p.ty_consts(e.ty, &mut check);
             });
             if let Some(id) = later {
                 return Err(invalid(

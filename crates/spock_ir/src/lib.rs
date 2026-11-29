@@ -679,6 +679,44 @@ impl Program {
         finite(self, ty, &mut Vec::new())
     }
 
+    /// Calls `f` on every constant the values of `ty` depend on: the bounds of its ranges,
+    /// also inside sets, maps, sequences, tuples and named types. Listing the values of a type
+    /// needs these constants first.
+    pub fn ty_consts(&self, ty: Ty, f: &mut impl FnMut(ConstId)) {
+        fn walk(p: &Program, ty: Ty, f: &mut impl FnMut(ConstId), seen: &mut Vec<TypeId>) {
+            match p.ty(ty) {
+                Type::Bool | Type::Int => {}
+                Type::Range { lo, hi } => {
+                    f(*lo);
+                    f(*hi);
+                }
+                Type::Set(t) | Type::Seq(t) => walk(p, *t, f, seen),
+                Type::Map(k, v) => {
+                    walk(p, *k, f, seen);
+                    walk(p, *v, f, seen);
+                }
+                Type::Tuple(items) => items.iter().for_each(|t| walk(p, *t, f, seen)),
+                Type::Def(id) => {
+                    if seen.contains(id) {
+                        return;
+                    }
+                    seen.push(*id);
+                    match &p.def(*id).kind {
+                        TypeDefKind::Atoms(_) => {}
+                        TypeDefKind::Struct(fields) => {
+                            fields.iter().for_each(|field| walk(p, field.ty, f, seen))
+                        }
+                        TypeDefKind::Variant(ctors) => ctors
+                            .iter()
+                            .flat_map(|c| &c.fields)
+                            .for_each(|field| walk(p, field.ty, f, seen)),
+                    }
+                }
+            }
+        }
+        walk(self, ty, f, &mut Vec::new())
+    }
+
     /// An action that reaches itself through the actions it takes steps of ([`Step::Bind`]) or
     /// asks about ([`ExprKind::Enabled`]), directly or through the functions it calls. The
     /// engine inlines actions, so a valid program has none; functions may recurse.

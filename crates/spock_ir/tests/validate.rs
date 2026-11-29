@@ -308,4 +308,41 @@ fn validate_rejects_wrong_shapes() {
     assert!(recursive.validate().unwrap_err().message.starts_with("action next reaches itself"));
     assert_eq!(recursive.recursive_action(), Some(ActionId(3)));
     assert_eq!(lost_update().recursive_action(), None);
+
+    // A constant that lists a range's values comes after the range's bounds.
+    let mut early = lost_update();
+    let int = early.intern(Type::Int);
+    let bound = |name: &str, value: i64| Const {
+        name: name.into(),
+        ty: int,
+        locals: vec![],
+        value: Expr { kind: ExprKind::Int(value), ty: int, span: Span::default() },
+        span: Span::default(),
+    };
+    let node = early.intern(Type::Range { lo: ConstId(1), hi: ConstId(2) });
+    let nodes = early.intern(Type::Set(node));
+    let n = Expr { kind: ExprKind::Local(LocalId(0)), ty: node, span: Span::default() };
+    let all_nodes = ExprKind::SetOf {
+        binders: vec![(LocalId(0), Domain::Type(node))],
+        filter: None,
+        value: Box::new(n),
+    };
+    early.consts = vec![
+        Const {
+            name: "NODES".into(),
+            ty: nodes,
+            locals: vec![Local { name: "n".into(), ty: node, span: Span::default() }],
+            value: Expr { kind: all_nodes, ty: nodes, span: Span::default() },
+            span: Span::default(),
+        },
+        bound("0", 0),
+        bound("2", 2),
+    ];
+    let message = early.validate().unwrap_err().message;
+    assert_eq!(message, "constant NODES uses 0, which isn't before it");
+    early.consts.rotate_left(1);
+    if let Type::Range { lo, hi } = &mut early.tys[node.index()] {
+        (*lo, *hi) = (ConstId(0), ConstId(1));
+    }
+    assert_eq!(early.validate(), Ok(()));
 }

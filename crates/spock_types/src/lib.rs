@@ -6,6 +6,7 @@
 //! empty literal (`{}`, `[]`, `None`) needs a position that says its type.
 
 mod lower;
+mod order;
 
 use spock_syntax::{Diagnostic, ast};
 

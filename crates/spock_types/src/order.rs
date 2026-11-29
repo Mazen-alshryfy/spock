@@ -1,0 +1,224 @@
+//! The last pass of lowering: the constants in an order the engine can evaluate them in.
+//!
+//! The front end makes constants as it goes: the declared ones first, in the order their values
+//! name each other, then the bounds of each range type as it lowers the type. A declared
+//! constant whose value lists the values of a range type, such as `{ n for n: Node }` with
+//! `type Node = 0..N;`, needs that range's bounds before it. This pass sorts the constants so
+//! each comes after the constants it names and the bounds of the types it uses, as
+//! [`Program::validate`] checks, and renumbers every use.
+
+use spock_ir::{self as ir, ConstId, Domain, Expr, ExprKind, PathStep, Program, Step, Temporal};
+use spock_syntax::{Diagnostic, Span};
+
+/// Sorts the constants so each uses only earlier ones, keeping their order where it can, and
+/// renumbers every use. A constant that needs itself through a range's bounds is an error.
+pub(crate) fn order_consts(p: &mut Program) -> Result<(), Diagnostic> {
+    let uses: Vec<Vec<usize>> = p.consts.iter().map(|c| uses(p, c)).collect();
+    let mut marks = vec![Mark::New; uses.len()];
+    let mut order = Vec::with_capacity(uses.len());
+    for i in 0..uses.len() {
+        if let Err(cycle) = visit(i, &uses, &mut marks, &mut order) {
+            let c = &p.consts[cycle];
+            return Err(Diagnostic::new(
+                Span { lo: c.span.lo, hi: c.span.hi },
+                format!("constant {} needs itself, through the bounds of a range", c.name),
+            ));
+        }
+    }
+    if order.iter().enumerate().all(|(k, &i)| k == i) {
+        return Ok(());
+    }
+    let mut new = vec![ConstId(0); order.len()];
+    for (k, &i) in order.iter().enumerate() {
+        new[i] = ConstId(k as u32);
+    }
+    for ty in &mut p.tys {
+        if let ir::Type::Range { lo, hi } = ty {
+            *lo = new[lo.index()];
+            *hi = new[hi.index()];
+        }
+    }
+    let mut consts: Vec<Option<ir::Const>> =
+        std::mem::take(&mut p.consts).into_iter().map(Some).collect();
+    for &i in &order {
+        let mut c = consts[i].take().expect("each constant once");
+        expr(&mut c.value, &new);
+        p.consts.push(c);
+    }
+    for f in &mut p.fns {
+        expr(&mut f.body, &new);
+    }
+    for a in &mut p.actions {
+        step(&mut a.body, &new);
+    }
+    for property in &mut p.model.properties {
+        temporal(&mut property.formula, &new);
+    }
+    for fairness in &mut p.model.fairness {
+        fairness.binders.iter_mut().for_each(|(_, d)| domain(d, &new));
+        fairness.args.iter_mut().for_each(|a| expr(a, &new));
+    }
+    Ok(())
+}
+
+/// The constants `c` uses: those it names, and the bounds of every type in it.
+fn uses(p: &Program, c: &ir::Const) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut add = |id: ConstId| out.push(id.index());
+    p.ty_consts(c.ty, &mut add);
+    c.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut add));
+    c.value.visit(&mut |e| {
+        if let ExprKind::Const(id) = e.kind {
+            add(id);
+        }
+        p.ty_consts(e.ty, &mut add);
+    });
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    New,
+    Open,
+    Done,
+}
+
+/// Puts `i` in `order` after everything it uses; `Err` names a constant that needs itself.
+fn visit(
+    i: usize,
+    uses: &[Vec<usize>],
+    marks: &mut [Mark],
+    order: &mut Vec<usize>,
+) -> Result<(), usize> {
+    match marks[i] {
+        Mark::Done => return Ok(()),
+        Mark::Open => return Err(i),
+        Mark::New => {}
+    }
+    marks[i] = Mark::Open;
+    for &used in &uses[i] {
+        visit(used, uses, marks, order)?;
+    }
+    marks[i] = Mark::Done;
+    order.push(i);
+    Ok(())
+}
+
+fn expr(e: &mut Expr, new: &[ConstId]) {
+    match &mut e.kind {
+        ExprKind::Const(id) => *id = new[id.index()],
+        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Atom(..) | ExprKind::Local(_) => {}
+        ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => expr(a, new),
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+            expr(a, new);
+            expr(b, new);
+        }
+        ExprKind::Builtin(_, args)
+        | ExprKind::Call(_, args)
+        | ExprKind::Struct(_, args)
+        | ExprKind::Ctor(_, _, args)
+        | ExprKind::Tuple(args)
+        | ExprKind::Set(args)
+        | ExprKind::Seq(args)
+        | ExprKind::Enabled(_, args) => args.iter_mut().for_each(|a| expr(a, new)),
+        ExprKind::If { cond, then, otherwise } => {
+            expr(cond, new);
+            expr(then, new);
+            expr(otherwise, new);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr(scrutinee, new);
+            arms.iter_mut().for_each(|(_, arm)| expr(arm, new));
+        }
+        ExprKind::Let { value, body, .. } => {
+            expr(value, new);
+            expr(body, new);
+        }
+        ExprKind::Map(pairs) => pairs.iter_mut().for_each(|(k, v)| {
+            expr(k, new);
+            expr(v, new);
+        }),
+        ExprKind::Update { base, updates } => {
+            expr(base, new);
+            for (path, value) in updates {
+                for path_step in path {
+                    if let PathStep::Index(key) = path_step {
+                        expr(key, new);
+                    }
+                }
+                expr(value, new);
+            }
+        }
+        ExprKind::Quant { binders, body, .. } => {
+            binders.iter_mut().for_each(|(_, d)| domain(d, new));
+            expr(body, new);
+        }
+        ExprKind::SetOf { binders, filter, value } => {
+            binders.iter_mut().for_each(|(_, d)| domain(d, new));
+            if let Some(filter) = filter {
+                expr(filter, new);
+            }
+            expr(value, new);
+        }
+        ExprKind::Choose { domain: d, body: value, .. }
+        | ExprKind::MapOf { domain: d, value, .. } => {
+            domain(d, new);
+            expr(value, new);
+        }
+    }
+}
+
+fn domain(d: &mut Domain, new: &[ConstId]) {
+    if let Domain::Set(set) = d {
+        expr(set, new);
+    }
+}
+
+fn step(s: &mut Step, new: &[ConstId]) {
+    match s {
+        Step::Yield(e) => expr(e, new),
+        Step::Stop => {}
+        Step::Let { value, then, .. } => {
+            expr(value, new);
+            step(then, new);
+        }
+        Step::OneOf { domain: d, then, .. } => {
+            domain(d, new);
+            step(then, new);
+        }
+        Step::Any(branches) => branches.iter_mut().for_each(|b| step(b, new)),
+        Step::If { cond, then, otherwise } => {
+            expr(cond, new);
+            step(then, new);
+            step(otherwise, new);
+        }
+        Step::Match { scrutinee, arms } => {
+            expr(scrutinee, new);
+            arms.iter_mut().for_each(|(_, arm)| step(arm, new));
+        }
+        Step::Bind { args, then, .. } => {
+            args.iter_mut().for_each(|a| expr(a, new));
+            step(then, new);
+        }
+    }
+}
+
+fn temporal(t: &mut Temporal, new: &[ConstId]) {
+    match t {
+        Temporal::State(_, args) | Temporal::Step(_, args) => {
+            args.iter_mut().for_each(|a| expr(a, new))
+        }
+        Temporal::Not(a) | Temporal::Always(a) | Temporal::Eventually(a) => temporal(a, new),
+        Temporal::And(items) | Temporal::Or(items) => {
+            items.iter_mut().for_each(|item| temporal(item, new))
+        }
+        Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) => {
+            temporal(a, new);
+            temporal(b, new);
+        }
+        Temporal::All(_, d, body) | Temporal::Any(_, d, body) => {
+            domain(d, new);
+            temporal(body, new);
+        }
+    }
+}
