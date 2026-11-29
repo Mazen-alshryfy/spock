@@ -48,3 +48,12 @@ model five_disks {
     next = State::next;
     invariants = [State::not_solved];
 }
+
+// Hanoi_anim.cfg: the same check with three disks, as the animation draws it.
+model three_disks {
+    const D = 3;
+    const N = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_solved];
+}
