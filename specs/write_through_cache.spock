@@ -1,0 +1,217 @@
+// A write-through cache, from Lamport's Specifying Systems: each processor reads from its own
+// cache, and writes go to every cache that holds the address and, through a queue, to main
+// memory. A port of tlaplus/Examples specifications/SpecifyingSystems/CachingMemory/
+// WriteThroughCache.tla with MCWriteThroughCache's model, whose Send and Reply put the
+// processor and the value on the interface. TypeInvariant and LM_Inner_TypeInvariant are the
+// declared types. Its refinement of InternalMemory (LM_Inner_ISpec) waits for refinement in
+// spock.
+
+type Proc;
+
+type Adr;
+
+type Val;
+
+// The longest the queue to main memory gets.
+const Q_LEN: Int;
+
+type Request =
+    | Rd { adr: Adr }
+    | Wr { adr: Adr, val: Val };
+
+// What a processor's buffer holds: its request, the value it read, or nothing.
+type Buf =
+    | Req(Request)
+    | Value(Val)
+    | NoVal;
+
+type Ctl =
+    | Rdy
+    | Busy
+    | Waiting
+    | Done;
+
+struct State {
+    mem_int: (Proc, Buf),
+    wmem: Map<Adr, Val>,
+    ctl: Map<Proc, Ctl>,
+    buf: Map<Proc, Buf>,
+    // None is TLA+'s NoVal: the cache doesn't hold the address.
+    cache: Map<Proc, Map<Adr, Option<Val>>>,
+    mem_q: Seq<(Proc, Request)>,
+}
+
+fn requests() -> Set<Request> {
+    { Rd { adr } for adr: Adr } | { Wr { adr, val } for adr: Adr, val: Val }
+}
+
+// Memory with the writes in a queue done, in order.
+fn written(mem: Map<Adr, Val>, q: Seq<(Proc, Request)>) -> Map<Adr, Val> {
+    if q.is_empty() {
+        mem
+    } else {
+        match q.head().1 {
+            Rd { .. } => written(mem, q.tail()),
+            Wr { adr, val } => written(mem with { [adr] = val }, q.tail()),
+        }
+    }
+}
+
+impl State {
+    // MCInitMemInt is the interface holding a processor and NoVal.
+    action init() -> State {
+        let wmem = one_of(maps({ a for a: Adr }, { v for v: Val }));
+        let p = choose p: Proc { true };
+        State {
+            mem_int: (p, NoVal),
+            wmem,
+            ctl: { p -> Rdy for p: Proc },
+            buf: { p -> NoVal for p: Proc },
+            cache: { p -> { a -> None for a: Adr } for p: Proc },
+            mem_q: [],
+        }
+    }
+
+    // TLA+'s vmem: memory as it will be once the queue is done.
+    fn vmem(self) -> Map<Adr, Val> {
+        written(self.wmem, self.mem_q)
+    }
+
+    action req(self, p: Proc) -> State {
+        require self.ctl[p] == Rdy;
+        any req in requests() {
+            self with { mem_int = (p, Req(req)), buf[p] = Req(req), ctl[p] = Busy }
+        }
+    }
+
+    action rsp(self, p: Proc) -> State {
+        require self.ctl[p] == Done;
+        self with { mem_int = (p, self.buf[p]), ctl[p] = Rdy }
+    }
+
+    // A busy or waiting processor's buffer holds its request, so the other arms take no step.
+    action rd_miss(self, p: Proc) -> State {
+        require self.ctl[p] == Busy;
+        match self.buf[p] {
+            Req(Rd { adr }) => {
+                require self.cache[p][adr] == None;
+                require self.mem_q.len() < Q_LEN;
+                self with { mem_q = self.mem_q.push((p, Rd { adr })), ctl[p] = Waiting }
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    action do_rd(self, p: Proc) -> State {
+        require self.ctl[p] == Busy || self.ctl[p] == Waiting;
+        match self.buf[p] {
+            Req(Rd { adr }) => match self.cache[p][adr] {
+                Some(v) => self with { buf[p] = Value(v), ctl[p] = Done },
+                None => {
+                    require false;
+                    self
+                },
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    action do_wr(self, p: Proc) -> State {
+        require self.ctl[p] == Busy;
+        match self.buf[p] {
+            Req(Wr { adr, val }) => {
+                require self.mem_q.len() < Q_LEN;
+                let cache = {
+                    q -> if p == q || self.cache[q][adr] != None {
+                        self.cache[q] with { [adr] = Some(val) }
+                    } else {
+                        self.cache[q]
+                    }
+                    for q: Proc
+                };
+                self with {
+                    cache = cache,
+                    mem_q = self.mem_q.push((p, Wr { adr, val })),
+                    buf[p] = NoVal,
+                    ctl[p] = Done,
+                }
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    action mem_q_wr(self) -> State {
+        require !self.mem_q.is_empty();
+        match self.mem_q.head().1 {
+            Wr { adr, val } => self with { wmem[adr] = val, mem_q = self.mem_q.tail() },
+            Rd { .. } => {
+                require false;
+                self
+            },
+        }
+    }
+
+    action mem_q_rd(self) -> State {
+        require !self.mem_q.is_empty();
+        let (p, r) = self.mem_q.head();
+        match r {
+            Rd { adr } => self with {
+                mem_q = self.mem_q.tail(),
+                cache[p][adr] = Some(self.vmem()[adr]),
+            },
+            Wr { .. } => {
+                require false;
+                self
+            },
+        }
+    }
+
+    // A waiting processor's buffer holds the read it waits for.
+    action evict(self, p: Proc, a: Adr) -> State {
+        require self.ctl[p] == Waiting ==> self.buf[p] != Req(Rd { adr: a });
+        self with { cache[p][a] = None }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Proc {
+                any {
+                    self.req(p),
+                    self.rsp(p),
+                    self.rd_miss(p),
+                    self.do_rd(p),
+                    self.do_wr(p),
+                    any a: Adr { self.evict(p, a) },
+                }
+            },
+            self.mem_q_wr(),
+            self.mem_q_rd(),
+        }
+    }
+
+    fn coherence(self) -> Bool {
+        all p: Proc, q: Proc, a: Adr {
+            let (x, y) = (self.cache[p][a], self.cache[q][a]);
+            x != None && y != None ==> x == y
+        }
+    }
+}
+
+model two_procs {
+    type Proc = {p1, p2};
+    type Adr = {a1};
+    type Val = {v1, v2};
+    const Q_LEN = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::coherence];
+}
