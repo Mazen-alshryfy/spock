@@ -295,6 +295,8 @@
     "unported": ["Convergence"], "action_composition": true },
   { "spock": "specs/bosco.spock", "model": "four",
     "tla": "specifications/bosco/bosco.tla", "cfg": "specifications/bosco/bosco.cfg" },
+  { "spock": "specs/aba_asyn_byz.spock", "model": "four",
+    "tla": "specifications/aba-asyn-byz/aba_asyn_byz.tla", "cfg": "specifications/aba-asyn-byz/aba_asyn_byz.cfg" },
   { "spock": "specs/dining_philosophers.spock", "model": "anim",
     "tla": "specifications/DiningPhilosophers/DiningPhilosophers_anim.tla", "cfg": "specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg" }
 ]
