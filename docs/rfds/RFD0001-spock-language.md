@@ -194,8 +194,8 @@ A range is an `Int` with bounds. Arithmetic on ranges gives `Int`, and a range i
 where types are checked at run time: on every reached state, the way TLC checks `TypeOK`.
 Each field of the state whose type has a range anywhere in it (`pc: 0..3`,
 `counts: Map<Proc, 0..N>`, a constructor's field) is an invariant named after the field
-and its type, such as `State.pc in 0..=2`. These come before the model's invariants, in
-field order, so a state whose `pc` holds `4` violates `State.pc in 0..=2`. Elsewhere, in
+and its type, as declared: `State.pc: 0..=2`. These come before the model's invariants, in
+field order, so a state whose `pc` holds `4` violates `State.pc: 0..=2`. Elsewhere, in
 parameters, results and `let`, a range is an `Int`.
 
 ### Constants

@@ -142,10 +142,10 @@ impl Files<'_> {
     }
 
     /// Where the invariant or property `name` is declared: a function's name in its
-    /// declaration, or for a field's range check, `State.x in 0..=N - 1`, the field.
+    /// declaration, or for a field's range check, `State.x: 0..=N - 1`, the field.
     fn function(&self, name: &str) -> Option<spock_ir::Span> {
         let Some(function) = self.program.fns.iter().find(|f| f.name == name) else {
-            let (field, _) = name.split_once(" in ")?;
+            let (field, _) = name.split_once(": ")?;
             let (state, field) = field.split_once('.')?;
             if state != self.program.def(self.program.state).name {
                 return None;

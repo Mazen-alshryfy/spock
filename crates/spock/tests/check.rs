@@ -90,6 +90,21 @@ fn values_print_as_spock_writes_them() {
 }
 
 #[test]
+fn a_range_check_points_at_the_field() {
+    let run = spock(&["check", "crates/spock/tests/fixtures/range.spock"]);
+    assert_eq!(run.code, 12);
+    let expected = "\
+error: invariant State.x: 0..=2 is violated
+ --> crates/spock/tests/fixtures/range.spock:4:5
+  |
+4 |     x: 0..3,
+  |     ^^^^^^^
+a shortest behavior to a state that violates it, 4 states:
+";
+    assert!(run.stdout.starts_with(expected), "{}", run.stdout);
+}
+
+#[test]
 fn the_json_report_writes_values_as_serde_does() {
     let (code, report) = json(&["check", "crates/spock/tests/fixtures/values.spock"]);
     assert_eq!(code, 12);
