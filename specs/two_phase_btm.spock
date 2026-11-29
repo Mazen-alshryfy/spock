@@ -1,0 +1,208 @@
+// Two-phase commit with a backup transaction manager (Lamport, after Murat Demirbas): the
+// transaction manager may fail after deciding, and a backup takes over and decides again. A
+// port of tlaplus/Examples specifications/transaction_commit/2PCwithBTM.tla with its model.
+// TypeOK is the declared types.
+
+type RM;
+
+// Whether a resource manager, and the transaction manager, may fail.
+const RM_MAY_FAIL: Bool;
+
+const TM_MAY_FAIL: Bool;
+
+type RMState =
+    | Working
+    | Prepared
+    | Committed
+    | Aborted
+    | Failed;
+
+type TMState =
+    | Init
+    | Commit
+    | Abort
+    | Hidden;
+
+// PlusCal's labels, for each kind of process.
+type RmPc =
+    | RS
+    | Done;
+
+type TmPc =
+    | TS
+    | TC
+    | F1
+    | TA
+    | F2
+    | Done;
+
+type BtmPc =
+    | BTS
+    | BTC
+    | BTA
+    | Done;
+
+struct State {
+    rm_state: Map<RM, RMState>,
+    tm_state: TMState,
+    // PlusCal's pc, for the resource managers, the transaction manager (process 0) and the
+    // backup (process 10).
+    rm_pc: Map<RM, RmPc>,
+    tm_pc: TmPc,
+    btm_pc: BtmPc,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            rm_state: { r -> Working for r: RM },
+            tm_state: Init,
+            rm_pc: { r -> RS for r: RM },
+            tm_pc: TS,
+            btm_pc: BTS,
+        }
+    }
+
+    fn can_commit(self) -> Bool {
+        all r: RM { self.rm_state[r] == Prepared } || any r: RM { self.rm_state[r] == Committed }
+    }
+
+    fn can_abort(self) -> Bool {
+        any r: RM { self.rm_state[r] in {Aborted, Failed} }
+            && !any r: RM { self.rm_state[r] == Committed }
+    }
+
+    // A resource manager.
+    action rs(self, r: RM) -> State {
+        require self.rm_pc[r] == RS;
+        if self.rm_state[r] in {Working, Prepared} {
+            any {
+                {
+                    require self.rm_state[r] == Working;
+                    self with { rm_state[r] = Prepared }
+                },
+                {
+                    require self.tm_state == Commit;
+                    self with { rm_state[r] = Committed }
+                },
+                {
+                    require self.rm_state[r] == Working || self.tm_state == Abort;
+                    self with { rm_state[r] = Aborted }
+                },
+                if RM_MAY_FAIL && !any q: RM { self.rm_state[q] == Failed } {
+                    self with { rm_state[r] = Failed }
+                } else {
+                    self
+                },
+            }
+        } else {
+            self with { rm_pc[r] = RmPc::Done }
+        }
+    }
+
+    // The transaction manager, a step for each label.
+
+    action ts(self) -> State {
+        require self.tm_pc == TS;
+        any {
+            {
+                require self.can_commit();
+                self with { tm_pc = TC }
+            },
+            {
+                require self.can_abort();
+                self with { tm_pc = TA }
+            },
+        }
+    }
+
+    action tc(self) -> State {
+        require self.tm_pc == TC;
+        self with { tm_state = Commit, tm_pc = F1 }
+    }
+
+    action f1(self) -> State {
+        require self.tm_pc == F1;
+        let tm_state = if TM_MAY_FAIL { Hidden } else { self.tm_state };
+        self with { tm_state = tm_state, tm_pc = TmPc::Done }
+    }
+
+    action ta(self) -> State {
+        require self.tm_pc == TA;
+        self with { tm_state = Abort, tm_pc = F2 }
+    }
+
+    action f2(self) -> State {
+        require self.tm_pc == F2;
+        let tm_state = if TM_MAY_FAIL { Hidden } else { self.tm_state };
+        self with { tm_state = tm_state, tm_pc = TmPc::Done }
+    }
+
+    action t_manager(self) -> State {
+        any { self.ts(), self.tc(), self.f1(), self.ta(), self.f2() }
+    }
+
+    // The backup transaction manager.
+
+    action bts(self) -> State {
+        require self.btm_pc == BTS && self.tm_state == Hidden;
+        any {
+            {
+                require self.can_commit();
+                self with { btm_pc = BTC }
+            },
+            {
+                require self.can_abort();
+                self with { btm_pc = BTA }
+            },
+        }
+    }
+
+    action btc(self) -> State {
+        require self.btm_pc == BTC;
+        self with { tm_state = Commit, btm_pc = BtmPc::Done }
+    }
+
+    action bta(self) -> State {
+        require self.btm_pc == BTA;
+        self with { tm_state = Abort, btm_pc = BtmPc::Done }
+    }
+
+    action bt_manager(self) -> State {
+        any { self.bts(), self.btc(), self.bta() }
+    }
+
+    action terminating(self) -> State {
+        require all r: RM { self.rm_pc[r] == RmPc::Done };
+        require self.tm_pc == TmPc::Done && self.btm_pc == BtmPc::Done;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.t_manager(),
+            self.bt_manager(),
+            any r: RM { self.rs(r) },
+            self.terminating(),
+        }
+    }
+
+    // No resource manager aborts while another commits.
+    fn consistency(self) -> Bool {
+        all r1: RM, r2: RM { !(self.rm_state[r1] == Aborted && self.rm_state[r2] == Committed) }
+    }
+}
+
+model three_rms {
+    type RM = {rm1, rm2, rm3};
+    const RM_MAY_FAIL = true;
+    const TM_MAY_FAIL = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistency];
+    fairness = [
+        all r: RM { weakly_fair(|s: State| s.rs(r)) },
+        weakly_fair(State::t_manager),
+        weakly_fair(State::bt_manager),
+    ];
+}
