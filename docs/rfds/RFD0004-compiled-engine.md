@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-28
-- Updated: 2026-11-29 (slice 4: a slot per key; checks of what a step changed)
+- Updated: 2026-11-29 (slice 4: a slot per key; checks of what a step changed; loops)
 
 ## Summary
 
@@ -352,6 +352,16 @@ Still to come in slice 4:
   the code uses `self` as a value.
 - **Expressions.** Each operation compiles to one instruction on a known kind of value. An
   operation that fails reports the span of its expression.
+- **Loops.** What a loop's iterations don't change is worked out less often, and nobody can
+  tell. A `let` or a `require` that reads no local of the loop moves in front of it when it
+  can't fail; a `require` moves only past statements and a domain that can't fail either, so
+  it hides no error. `any b in B, f in F { require f < b; .. }` tests `f < b` once for each
+  `b` and `f`, and the rest of the loop never runs for the pairs it rules out. A costly value
+  that has to stay, a quantifier, a comprehension, `choose` or a call, is computed once each
+  time the loop around it starts and kept until it starts again. Successors keep their
+  order, since a `require` outside a loop rules out the iterations it ruled out inside.
+- **Constants** in the code, literals included, are each in a register set when a VM is
+  made, which no instruction writes.
 - **Domains.** `Domain::Type` enumerates the type's values in order, once, when compiling.
   `choose` takes the first element of its domain, in order, for which its body holds.
 - **`enabled(a)`** runs `a` and stops at its first yield.
@@ -421,6 +431,9 @@ support yet is an error at compile time, with its span.
 - **One word per value.** Two values are equal exactly when their words are.
 - **One array of slots per state.** Two states are equal exactly when their slots are. A
   state outside its types is reported, never stored.
+- **Moving code changes no answer.** A statement leaves a loop only if it can't fail, and a
+  kept value is kept only while nothing it reads changes. `tests/loops.rs` checks each
+  operation that can fail, and values kept across loops of each kind and depth.
 - **Every read of the state is noted.** A predicate of one state reads only the fields the
   compiler noted for it, so in a successor that changes none of them it holds as it did in
   the parent. `tests/reads.rs` reads a field in each way the code can.
