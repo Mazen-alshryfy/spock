@@ -4,19 +4,20 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-26
-- Updated: 2026-11-29
+- Updated: 2026-11-29 (after the pivot: results keyed on the lowered program, in two stages)
 
 ## Summary
 
-Spock keys every result by everything it depends on: the spock build, the spec
-(every file it reads), the code linked to it, and the run parameters that can
-change the answer. It keeps results and explored state
-spaces in a content-addressed cache built from the mechanisms of `oxc_cache`
-(from the `oxfmt --cache` work): BLAKE3 digests, a checksummed and atomically
-written cache directory, a store bounded by generations, and the build's binary
-digest. If none of the inputs changed, spock prints the earlier answer without
-exploring. If only the invariants changed, it checks the stored states instead
-of exploring again.
+Spock keys every result by everything it depends on: the spock build, the
+model it checked as the front end lowered it (every file the model was lowered
+from), and the run parameters that can change the answer. It keeps results,
+and later explored state spaces, in a content-addressed cache built from the
+mechanisms of `oxc_cache` (from the `oxfmt --cache` work): BLAKE3 digests, a
+checksummed and atomically written cache directory, a store bounded by
+generations, and the build's binary digest. If nothing the result depends on
+changed, spock prints the earlier answer without exploring. In a second stage,
+if only the invariants changed, it checks the stored states instead of
+exploring again.
 
 ## Motivation
 
@@ -57,15 +58,15 @@ the user's cache directory (`~/Library/Caches/spock` on macOS,
 repository share it.
 
 ```console
-$ spock check specs/paxos_commit.spock      # explores, then saves the result and the states
+$ spock check specs/paxos_commit.spock      # explores, then saves the result (and, in stage 2, the states)
 two_rms: ok, 1,321,761 distinct states, depth 28 (15,242,979 generated in 2.86 s)
 
 $ spock check specs/paxos_commit.spock      # nothing changed
 two_rms: ok, 1,321,761 distinct states, depth 28 (15,242,979 generated in 2.86 s)
-spock: answered from the cache (checked 2026-11-26 10:31:07)
+spock: answered from the cache (checked 2026-11-26T10:31:07Z)
 
 $ $EDITOR specs/paxos_commit.spock          # edit only State::consistent
-$ spock check specs/paxos_commit.spock
+$ spock check specs/paxos_commit.spock      # stage 2
 two_rms: ok, 1,321,761 distinct states, depth 28 (15,242,979 generated in 0.40 s)
 spock: re-checked the invariants on 1,321,761 cached states
 ```
@@ -85,93 +86,104 @@ unchanged.
 
 ## Reference-level explanation
 
+### Stages
+
+1. **Results** (first). A run whose key is in the cache prints the stored
+   answer. This needs no new engine work and little disk.
+2. **State spaces** (later). A run whose state graph is unchanged re-checks
+   the stored states. It needs the engine to write and read its states, and
+   disk: about as many bytes as the states take in memory.
+
+The policy lives in a crate of its own, `spock_check`: "check a model,
+answered from the cache when nothing it depends on changed". `spock check`
+calls it, and so does anything else that checks a model. The engine stays a
+pure function from a program and options to a report; it doesn't read files
+or know about the cache. `spock_cache` keeps the mechanisms, vendored from
+oxc_cache.
+
 ### What a result depends on
 
 | Input | Decides the result | Decides the state space |
 |---|---|---|
-| The spock build: version and binary digest (`BuildId`) | yes | yes |
-| What the run read: the spec's files, every path it looked for one at and didn't find, and the linked code | yes, by content | no |
-| The state graph: the state type, constants' values, `init`, `next`, constraints, symmetry and view, and the definitions they use | (covered by what was read) | yes, semantically |
-| Parameters that change the answer: the model, `--max-distinct` | yes | the model |
+| The spock build: the binary's digest (`BuildId`) | yes | yes |
+| The lowered program, with spans: every file the model was lowered from, through `use` too | yes | no |
+| The state graph: the state type, constants' values, `init`, `next`, constraints, symmetry and view, and the definitions they use, without spans | (covered by the program) | yes |
+| Parameters that change the answer: `--max-distinct` | yes | no |
 | Workers, output format, cache location | no | no |
 
-A run records what it reads with oxc_cache's `Recorder`: each file as it reads
-it, and each path where it looked for a file and found nothing. That second
-kind matters once a spec can `use` other files (RFD0001): a file added where
-the run looked for one would change what it reads, so the earlier answer no
-longer holds. The recording is the run's `Inputs`.
+The **result key** is `Digest::of` a versioned struct of the build, the
+lowered `spock_ir::Program` and the parameters. The program is what the
+engine reads, so a key over it covers every file the front end read for this
+model, whoever read it, and nothing else: an edit to another model, or to a
+comment in a way that moves no span, keeps the key. Spans are in the key
+because errors and their locations are part of the answer. A hit still parses
+and lowers the spec, which takes milliseconds, and the stored report is
+rendered from the current sources, as an uncached report would be.
 
-The **result key** is the digest of the build, `Inputs::fingerprint` (what
-was read, not when) and the parameters. A run is identified by its **shape**:
-the build, the current directory, the path arguments, the model chosen, `--link` and
-the parameters. Each shape keeps its last run's `Inputs` and result key in
-`runs/`. The next run of that shape first calls `Inputs::recheck`, which takes
-a `stat` of each input, reads only the files whose `stat` changed, and returns
-`None` if anything reads differently. If everything holds, the result key is
-the same, and the answer comes from the store without parsing the spec.
+The **worker count** is left out because the engine's report is the same with
+any number of workers, violations included: RFD0004's search cuts a level at
+the problem's parent by position, and every engine test asserts that 1 and 4
+workers report the same counts, depth, outcome and trace. If the engine ever
+gives that up (RFD0004 allows another order than TLC's, as long as it stays
+deterministic), the worker count goes into the key.
 
-The **state-space key** covers only what decides which states are
-reachable. It is the digest of the model's `spock_ir` reachable from `init`,
-`next`, the constraints, symmetry and view, with spans left out, and of the
-constants' values. An edit that leaves that IR the same, such as a
-comment, formatting, an invariant, or a definition `next` doesn't use, keeps
-the state space.
+The **state-space key** (stage 2) covers only what decides which states are
+reachable: the digest of the program reachable from `init`, `next`, the
+constraints, symmetry and view, with spans left out, and of the constants'
+values. An edit that leaves it the same, such as a comment, formatting, an
+invariant, or a definition `next` doesn't use, keeps the state space.
 
-A key is `Digest::of` (BLAKE3 over JSON, which is self-delimiting) of a
-versioned struct. `FORMAT` (`v1`) names the on-disk layout, and a different
-version's directory is never read. Recorded paths are as the run named them,
-so a run from the same place in another worktree records the same paths. The
-state-space key has no paths, so worktrees share state spaces wherever they
-run from.
+`FORMAT` (`v1`) names the on-disk layout, and a different version's directory
+is never read. The program's paths are as the run named them, so a run from
+the same place in another worktree has the same key, and worktrees share
+results.
 
 ### What is not cached
 
-A result that can't be keyed by everything it depends on isn't kept. Spock has
-nothing whose result depends on something outside the inputs, such as the
-time, randomness or the environment, and nothing that prints during a run,
-whose output a cached answer wouldn't repeat. If it gets any, a run that uses
-them is uncacheable, and says so on stderr.
+- A run that didn't finish: interrupted, or killed.
+- A report of the engine failing (`the engine failed: …`), which is a bug, not
+  an answer about the model.
+
+Everything else the engine reports is a function of the key: verdicts,
+counterexamples, errors in the spec, and runs stopped by `--max-distinct`.
+Nothing in spock depends on the time, randomness or the environment. If
+something ever does, a run that uses it is uncacheable, and says so on stderr.
 
 ### Storage
 
 ```text
 <cache>/v1/
   builds                 binary digests by path and stat (oxc_cache BuildId)
-  runs/<shape>           each run shape's last Inputs and result key
-  store                  results by result key (oxc_cache Store)
-  spaces/<key>.space     explored state spaces, by state-space key
+  store                  reports by result key (oxc_cache Store)
+  spaces/<key>.space     explored state spaces, by state-space key (stage 2)
 ```
 
-- **Results** live in the `Store`, which is bounded by generations (128 runs)
-  and size (64 MiB). A result is the verdict, the counts, the depth, the
-  counterexample (states and action labels), and when and how long the
-  original run took.
-- **State spaces** are one file each. A space file holds a header (format,
-  key, the state's fields, status), the states in breadth-first order,
-  each state's parent, and two bits per state: *expanded* and *has
+- **Results** live in the `Store`, bounded by generations (128 runs) and size
+  (64 MiB). A result is the engine's `Report` (verdict, counts, depth,
+  counterexample with each step's action and arguments, unchecked
+  properties, and how long the run took), encoded with postcard, and when it
+  was checked.
+- **State spaces** (stage 2) are one file each. A space file holds a header
+  (format, key, the state's fields, status), the states in breadth-first
+  order, each state's parent, and two bits per state: *expanded* and *has
   successors*. The payload is checksummed with BLAKE3 and written through a
   temporary file and a rename. `spaces/` keeps the 32 most recently used
   spaces, and a hit touches its file.
-- **Inputs** are rechecked by `stat`, so an unchanged file isn't read. As in
-  oxc_cache, a `stat` is trusted only outside the 2-second racy window, and
-  a file is hashed from the same bytes the run parsed (`Recorder::read`,
-  which spock adds to the vendored crate).
 
 ### Answering a run
 
-1. Recheck the last `Inputs` of this run's shape. If they hold and the
-   store has their result, print it and exit with its code (**result
-   hit**). The spec isn't parsed.
-2. Otherwise, load the spec and the model with a `Recorder`. If the spec
-   uses anything uncacheable, run uncached.
-3. **State-space hit:** load the states and check the invariants on them, one
-   level at a time. A violation found at level *k* is a shortest
+1. Load the spec and the model, as without the cache. A spec that doesn't
+   load is reported as before; errors in loading aren't cached.
+2. Compute the result key. If the store has it, render the stored report and
+   exit with its code (**result hit**).
+3. **State-space hit** (stage 2): load the states and check the invariants on
+   them, one level at a time. A violation found at level *k* is a shortest
    counterexample: levels before *k* are complete and had none. Then check
    for deadlock: an expanded state with no successors. If the space was
    partial (the earlier run stopped at a violation) and no violation was
    found, resume the search from the states not yet expanded.
 4. **Miss:** explore.
-5. Save the result, and the state space if it grew.
+5. Save the report, and in stage 2 the state space if it grew.
 
 ### Failure semantics
 
@@ -183,12 +195,10 @@ writing at once each merge into the store as it is on disk when they save.
 ### Invariants
 
 - A run answered from the cache prints the same stdout and exits with the
-  same code as the same run without the cache. The only difference allowed is
-  which of several shortest counterexamples is shown, which also varies
-  between uncached runs with more than one worker.
-- A cached answer is only used under a key covering the build, the content
-  of every file the run read, every path it found missing, and the
-  parameters.
+  same code as the same run without the cache, with any number of workers.
+  The time it reports (`seconds` in `--json`) is the original run's.
+- A cached answer is only used under a key covering the build, the lowered
+  program with its spans, and the parameters.
 - A stored state space is only used under a key covering the build and the
   semantic digest of the state graph.
 
@@ -196,10 +206,14 @@ writing at once each merge into the store as it is on disk when they save.
 
 - The vendored `spock_cache` keeps oxc_cache's property tests (digests,
   corruption, retention, stat races).
-- End-to-end tests: run, edit (comment, invariant, `next`, constant, linked
-  file), run again. Each run's stdout and exit code must equal a `--no-cache`
-  run's, and stderr must name the path the cache took (result hit, re-check,
-  or exploration).
+- `spock_check`'s tests: a hit's report equals a fresh run's; the key changes
+  with a constant, an invariant, `next`, a used file, a span and
+  `--max-distinct`, and not with the worker count or another model's edit;
+  a report of the engine failing isn't stored.
+- End-to-end: each run's stdout and exit code equal a `--no-cache` run's, and
+  stderr names the path the cache took (result hit, re-check, or
+  exploration). The oracle's `--baseline` sweep, run once with the cache and
+  once without, gives the same answers on every paired model.
 - Corrupting or truncating any cache file makes the next run explore.
 
 ## Drawbacks
@@ -213,6 +227,13 @@ writing at once each merge into the store as it is on disk when they save.
 
 ## Rationale and alternatives
 
+- **Key results on the files a run read** (oxc_cache's `Recorder` and
+  `Inputs`, rechecked by `stat`), as this RFD did before the pivot. A hit
+  then skips even parsing. But every reader of a file, the front end's `use`
+  included, would have to record through the cache, and a hit already costs
+  only a parse and a lowering, milliseconds. The lowered program covers the
+  same files with no plumbing. A `stat`-checked fast path can come later if
+  loading ever shows up in a profile.
 - **Hash whole files for the state space too:** simpler, but then a comment
   edit would re-explore, and editing an invariant is exactly the loop people
   run most often.
@@ -240,9 +261,10 @@ writing at once each merge into the store as it is on disk when they save.
 ### Before acceptance
 
 - Should the cache be on by default? This RFD says yes, because a hit can't
-  change an answer. `oxfmt` makes it opt-in.
+  change an answer. `oxfmt` makes it opt-in. (Asked of Leo, 2026-11-29.)
 - Is `--link` the right name and grain, or should a `spock.toml` declare each
-  model's linked code once?
+  model's linked code once? Links matter only once runs read code (trace
+  validation, generated constants), so stage 1 has none.
 
 ### During implementation
 
