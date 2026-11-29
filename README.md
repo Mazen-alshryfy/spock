@@ -47,7 +47,7 @@ external oracle checks that on ports of the TLA+ examples.
 
 Status: spock checks invariants, step properties, deadlock, the safety parts of temporal
 properties, and a refinement's steps and initial states. Next is liveness under fairness,
-which also checks a refinement's fairness, then symmetry and views. [`specs/`](specs/) has 117
+which also checks a refinement's fairness, then symmetry and views. [`specs/`](specs/) has 118
 ports of tlaplus/Examples; the oracle checks 152 of their models against TLC, or everystate
 where TLC takes too long, and spock agrees on every one, short of the liveness it doesn't
 check yet. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
