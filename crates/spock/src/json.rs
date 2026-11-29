@@ -33,10 +33,21 @@ struct Json<'a> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Kind<'a> {
     Ok,
-    Invariant { name: &'a str },
-    StepProperty { name: &'a str },
+    Invariant {
+        name: &'a str,
+    },
+    StepProperty {
+        name: &'a str,
+    },
+    /// A temporal property.
+    Property {
+        name: &'a str,
+    },
     Deadlock,
-    Error { message: &'a str, location: Option<Location> },
+    Error {
+        message: &'a str,
+        location: Option<Location>,
+    },
 }
 
 /// The report of a check that ran.
@@ -50,6 +61,7 @@ pub fn report(
         Outcome::Ok => Kind::Ok,
         Outcome::InvariantViolated { name, .. } => Kind::Invariant { name },
         Outcome::PropertyViolated { name, .. } => Kind::StepProperty { name },
+        Outcome::TemporalViolated { name, .. } => Kind::Property { name },
         Outcome::Deadlock { .. } => Kind::Deadlock,
         Outcome::Error { message, .. } => Kind::Error { message, location },
     };

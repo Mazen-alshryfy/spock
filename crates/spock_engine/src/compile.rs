@@ -132,15 +132,16 @@ enum Yield {
     Flag { reg: Reg, mark: Reg, done: Label },
 }
 
-/// Compiles `program` for the search. Its constants are run, and interned in `heap`.
-pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
+/// Compiles `program` for the search, with `initial` checked on every initial state. Its
+/// constants are run, and interned in `heap`.
+pub(crate) fn compile(program: &Program, initial: &[FnId], heap: &mut Heap) -> R<Compiled> {
     let model = &program.model;
     let unsupported = |what: &str| -> R<Compiled> {
         Err(Error::new(format!("the engine doesn't check {what} yet")).at(model.span))
     };
     // Symmetry and views change which states count, so a check without them would give
-    // other answers. Temporal properties don't change the safety checks' answers: they are
-    // reported as unchecked until the engine checks them.
+    // other answers. The liveness parts of temporal properties don't change the safety
+    // checks' answers: they are reported as unchecked until the engine checks them.
     if !model.symmetry.is_empty() {
         return unsupported("symmetry");
     }
@@ -168,6 +169,7 @@ pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
             .collect()
     };
     let invariants = checks(&model.invariants, &[Src::Cur])?;
+    let initial = checks(initial, &[Src::Cur])?;
     let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
     let constraints = checks(&model.constraints, &[Src::Cur])?;
     let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next])?;
@@ -181,6 +183,7 @@ pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
         next,
         types,
         invariants,
+        initial,
         step_properties,
         constraints,
         step_constraints,
@@ -1677,7 +1680,7 @@ mod tests {
         let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
         let store = Store::new(12, 1);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = compile(&program, &mut heap).expect("the spec compiles");
+        let compiled = compile(&program, &[], &mut heap).expect("the spec compiles");
         compiled
             .code
             .insts

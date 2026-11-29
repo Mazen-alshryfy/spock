@@ -188,9 +188,15 @@ impl Files<'_> {
     }
 
     /// Where the invariant or property `name` is declared: a function's name in its
-    /// declaration, or for a field's range check, `State.x: 0..=N - 1`, the field.
+    /// declaration, a temporal property's declaration, or for a field's range check,
+    /// `State.x: 0..=N - 1`, the field.
     fn function(&self, name: &str) -> Option<spock_ir::Span> {
         let Some(function) = self.program.fns.iter().find(|f| f.name == name) else {
+            // A part of a temporal property is checked under the property's name.
+            let properties = &self.program.model.properties;
+            if let Some(property) = properties.iter().find(|p| p.name == name) {
+                return Some(property.span);
+            }
             let (field, _) = name.split_once(": ")?;
             let (state, field) = field.split_once('.')?;
             if state != self.program.def(self.program.state).name {
@@ -241,6 +247,10 @@ fn text(files: &Files, report: &Report) -> String {
             files.error(format!("step property {name} is violated"), files.function(name))
                 + &behavior("a shortest behavior whose last step violates it", trace)
         }
+        Outcome::TemporalViolated { name, trace } => {
+            files.error(format!("temporal property {name} is violated"), files.function(name))
+                + &behavior("a behavior that violates it", trace)
+        }
         Outcome::Deadlock { trace } => {
             files.error("deadlock".to_owned(), None)
                 + &behavior("a shortest behavior to a state with no successor", trace)
@@ -256,7 +266,7 @@ fn text(files: &Files, report: &Report) -> String {
     out += &format!("{model}: {}\n", show::summary(report));
     if !report.unchecked.is_empty() {
         out += &format!(
-            "warning: the engine doesn't check temporal properties yet, so it didn't check {}\n",
+            "warning: the engine doesn't check liveness yet, so it didn't check all of {}\n",
             report.unchecked.join(", ")
         );
     }

@@ -18,12 +18,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use spock_ir::{ActionId, Program};
+use spock_ir::{ActionId, FnId, Program};
 
 use crate::{
     code::{Arg, Compiled, Fields, Predicate, Src},
     compile::compile,
-    hash,
+    hash, properties,
     report::{
         ENGINE_FAILED, Options, Outcome, Report, State, Value, decode, decode_fields,
         decode_overflowing, decode_state,
@@ -59,8 +59,8 @@ fn as_words(words: &[u32]) -> &[Word] {
 
 enum Problem {
     /// A state the constraints exclude fails its types or an invariant: RFD0001 checks it,
-    /// as TLC does, though it isn't counted or explored. Its name, and its fields.
-    Invariant(String, Vec<Value>),
+    /// as TLC does, though it isn't counted or explored. What it fails, and its fields.
+    Invariant(Violation, Vec<Value>),
     /// A state the constraints let in, outside its types because a map field holds a key
     /// outside its slots, so the seen set can't hold it: the name of its first field outside
     /// its type, and its fields. It counts as found, as a new state that breaks an invariant.
@@ -85,7 +85,7 @@ struct Level {
 struct Found {
     new: Vec<StateId>,
     /// New states that violate an invariant, or fail evaluating one.
-    violations: Vec<(StateId, Result<String, Error>)>,
+    violations: Vec<(StateId, Result<Violation, Error>)>,
     /// The first problem met, by position.
     event: Option<(u64, Problem)>,
     /// When finding initial states: each unit of `init` run, with the states it found.
@@ -227,20 +227,48 @@ fn failing_among<'s>(
     Ok(None)
 }
 
-/// The name of the first check `state` fails: its types (RFD0001), then the invariants. Its
-/// `parent`, if it has one, is a state the search explores, within its types.
+/// A check a state fails.
+#[derive(Debug)]
+enum Violation {
+    /// Its types or an invariant.
+    Invariant(String),
+    /// A part of a temporal property about the first state, failed by an initial state.
+    Initial(String),
+}
+
+impl Violation {
+    fn outcome(&self, trace: Vec<State>) -> Outcome {
+        match self {
+            Violation::Invariant(name) => Outcome::InvariantViolated { name: name.clone(), trace },
+            Violation::Initial(name) => Outcome::TemporalViolated { name: name.clone(), trace },
+        }
+    }
+}
+
+/// The first check `state` fails: its types (RFD0001), then the invariants, then, for an
+/// initial state, the parts of temporal properties about the first state, as TLC orders them.
+/// Its `parent`, if it has one, is a state the search explores, within its types; a state
+/// without one is initial.
 fn violated<'s>(
     vm: &mut Vm<'_, 's>,
     heap: &mut Heap<'s>,
     compiled: &Compiled,
     state: &[Word],
     parent: Option<&[Word]>,
-) -> Result<Option<String>, Error> {
+) -> Result<Option<Violation>, Error> {
     if let Some(name) = compiled.types.failing(heap.store, state, parent) {
-        return Ok(Some(name.to_owned()));
+        return Ok(Some(Violation::Invariant(name.to_owned())));
     }
     let changed = changes(compiled, &compiled.invariants, state, parent);
-    failing(vm, heap, &compiled.invariants, state, None, changed)
+    if let Some(name) = failing(vm, heap, &compiled.invariants, state, None, changed)? {
+        return Ok(Some(Violation::Invariant(name)));
+    }
+    if parent.is_none()
+        && let Some(name) = failing(vm, heap, &compiled.initial, state, None, Fields::ALL)?
+    {
+        return Ok(Some(Violation::Initial(name)));
+    }
+    Ok(None)
 }
 
 /// The fields of `state` that `checks` of one state must look at again: those the step from
@@ -272,16 +300,23 @@ fn overflowing(
     let name = name.expect("an overflowing field has a range in its key type").to_owned();
     let layout = &compiled.code.layout;
     let fields = decode_overflowing(shared.program, layout, store, state, overflow);
-    if in_model { Problem::Overflow(name, fields) } else { Problem::Invariant(name, fields) }
+    if in_model {
+        Problem::Overflow(name, fields)
+    } else {
+        Problem::Invariant(Violation::Invariant(name), fields)
+    }
 }
 
-/// Compiles `program` and checks it on `options.workers` cores.
+/// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
+/// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options) -> Report {
     let started = Instant::now();
+    let lowered = properties::lower(program);
+    let (program, initial) = (&*lowered.program, &lowered.initial[..]);
     let joined = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(256 << 20)
-            .spawn_scoped(s, || run(program, options))
+            .spawn_scoped(s, || run(program, initial, options))
             .expect("a thread")
             .join()
     });
@@ -293,7 +328,7 @@ pub(crate) fn check(program: &Program, options: &Options) -> Report {
         outcome: failed(&*panic),
         unchecked: Vec::new(),
     });
-    report.unchecked = program.model.properties.iter().map(|p| p.name.clone()).collect();
+    report.unchecked = lowered.unchecked;
     report
 }
 
@@ -307,7 +342,7 @@ fn failed(panic: &(dyn std::any::Any + Send)) -> Outcome {
     Outcome::Error { message: format!("{ENGINE_FAILED}: {why}"), span: None, trace: Vec::new() }
 }
 
-fn run(program: &Program, options: &Options) -> Report {
+fn run(program: &Program, initial: &[FnId], options: &Options) -> Report {
     let started = Instant::now();
     let workers = options.workers.clamp(1, 255);
     let store = Store::new(20, workers + 1);
@@ -320,7 +355,7 @@ fn run(program: &Program, options: &Options) -> Report {
         elapsed: started.elapsed(),
         unchecked: Vec::new(),
     };
-    let compiled = match compile(program, &mut heap) {
+    let compiled = match compile(program, initial, &mut heap) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome =
@@ -469,7 +504,7 @@ impl Search<'_, '_> {
             self.generated = before(mark) + 1;
             let trace = vec![self.values(id)];
             let outcome = match result {
-                Ok(name) => Outcome::InvariantViolated { name: name.clone(), trace },
+                Ok(violation) => violation.outcome(trace),
                 Err(err) => error(err, trace),
             };
             return Some((outcome, 1));
@@ -479,10 +514,13 @@ impl Search<'_, '_> {
         self.distinct = new.partition_point(|(m, _)| *m < *pos) + usize::from(counted);
         self.generated = before(*pos)
             + u64::from(matches!(problem, Problem::Invariant(..) | Problem::Overflow(..)));
+        let initial = |fields: &[Value]| {
+            vec![State { action: None, args: Vec::new(), fields: fields.to_vec() }]
+        };
         let outcome = match problem {
-            Problem::Invariant(name, fields) | Problem::Overflow(name, fields) => {
-                let trace = vec![State { action: None, args: Vec::new(), fields: fields.clone() }];
-                Outcome::InvariantViolated { name: name.clone(), trace }
+            Problem::Invariant(violation, fields) => violation.outcome(initial(fields)),
+            Problem::Overflow(name, fields) => {
+                Outcome::InvariantViolated { name: name.clone(), trace: initial(fields) }
             }
             Problem::Error(err) => error(err, Vec::new()),
             Problem::StepProperty(..) | Problem::Deadlock => unreachable!("init takes no steps"),
@@ -665,7 +703,7 @@ impl Search<'_, '_> {
             let fields = self.fields(words);
             trace.push(self.step_at(&level.frontier, mark, fields));
             let outcome = match result {
-                Ok(name) => Outcome::InvariantViolated { name: name.clone(), trace },
+                Ok(violation) => violation.outcome(trace),
                 Err(err) => Outcome::Error { message: err.message.clone(), span: err.span, trace },
             };
             return Some((outcome, true));
@@ -688,7 +726,11 @@ impl Search<'_, '_> {
             };
         let mut trace = self.trace(depth, parent_of(*pos));
         let outcome = match problem {
-            Problem::Invariant(name, fields) | Problem::Overflow(name, fields) => {
+            Problem::Invariant(violation, fields) => {
+                trace.push(self.step_at(&level.frontier, *pos, fields.clone()));
+                violation.outcome(trace)
+            }
+            Problem::Overflow(name, fields) => {
                 trace.push(self.step_at(&level.frontier, *pos, fields.clone()));
                 Outcome::InvariantViolated { name: name.clone(), trace }
             }
@@ -782,9 +824,9 @@ fn find_initial<'c, 's>(
             failing(checks, heap, &compiled.constraints, state, None, Fields::ALL)?.is_none();
         if !in_model {
             // RFD0001, as TLC: a state the constraints exclude is still checked.
-            if let Some(name) = violated(checks, heap, compiled, state, None)? {
+            if let Some(violation) = violated(checks, heap, compiled, state, None)? {
                 let fields = shared.fields(heap.store, state);
-                found.event = Some((emit.pos, Problem::Invariant(name, fields)));
+                found.event = Some((emit.pos, Problem::Invariant(violation, fields)));
                 cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
                 return Ok(false);
             }
@@ -877,9 +919,11 @@ fn expand_level<'s>(
                     .is_none();
                 // RFD0001, as TLC: a successor the constraints exclude is checked, and so is
                 // the step to it, below, but it isn't counted or explored.
-                if !in_model && let Some(name) = violated(checks, heap, compiled, succ, Some(cur))?
+                if !in_model
+                    && let Some(violation) = violated(checks, heap, compiled, succ, Some(cur))?
                 {
-                    event = Some((at, Problem::Invariant(name, shared.fields(heap.store, succ))));
+                    let fields = shared.fields(heap.store, succ);
+                    event = Some((at, Problem::Invariant(violation, fields)));
                     return Ok(false);
                 }
                 if in_model {

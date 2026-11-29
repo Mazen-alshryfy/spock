@@ -1,0 +1,17 @@
+// A temporal property whose part about the first state fails on the second initial state.
+struct State { x: Int }
+
+impl State {
+    action init() -> State {
+        let x = one_of({0, 1});
+        State { x }
+    }
+    action next(self) -> State { self }
+    fn starts_at_zero() -> Temporal { |s: State| s.x == 0 }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    properties = [State::starts_at_zero];
+}

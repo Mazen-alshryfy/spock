@@ -480,6 +480,9 @@ pub(crate) struct Compiled {
     pub types: TypeChecks,
     /// Checked in every state found, in this order.
     pub invariants: Vec<Predicate>,
+    /// Checked in every initial state, after the invariants: the parts of temporal properties
+    /// about the first state (TLC's implied inits).
+    pub initial: Vec<Predicate>,
     /// Checked on every step that changes the state.
     pub step_properties: Vec<Predicate>,
     /// A successor that fails one isn't reached.

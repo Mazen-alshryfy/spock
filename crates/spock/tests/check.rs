@@ -143,6 +143,25 @@ fn the_json_report_writes_values_as_serde_does() {
 }
 
 #[test]
+fn a_temporal_property_false_of_an_initial_state_is_reported_as_a_property() {
+    let (code, report) = json(&["check", "crates/spock/tests/fixtures/property.spock"]);
+    assert_eq!(code, 13);
+    assert_eq!(report["outcome"], json!({ "kind": "property", "name": "State::starts_at_zero" }));
+    assert_eq!(report["trace"], json!([{ "action": null, "args": [], "state": { "x": 1 } }]));
+    assert_eq!(report["unchecked"], json!([]));
+    let run = spock(&["check", "crates/spock/tests/fixtures/property.spock"]);
+    let expected = "\
+error: temporal property State::starts_at_zero is violated
+  --> crates/spock/tests/fixtures/property.spock:16:19
+   |
+16 |     properties = [State::starts_at_zero];
+   |                   ^^^^^^^^^^^^^^^^^^^^^
+a behavior that violates it, 1 state:
+";
+    assert!(run.stdout.starts_with(expected), "{}", run.stdout);
+}
+
+#[test]
 fn the_json_report_has_the_counts_of_a_complete_run() {
     let (code, report) = json(&["check", "specs/ewd840.spock", "--model", "ring_of_3"]);
     assert_eq!(code, 0);
