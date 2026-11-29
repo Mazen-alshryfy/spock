@@ -102,5 +102,7 @@
   { "spock": "specs/cigarette_smokers.spock", "model": "three_ingredients",
     "tla": "specifications/CigaretteSmokers/CigaretteSmokers.tla", "cfg": "specifications/CigaretteSmokers/CigaretteSmokers.cfg" },
   { "spock": "specs/lock.spock", "model": "two_procs",
-    "tla": "specifications/locks_auxiliary_vars/Lock.tla", "cfg": "specifications/locks_auxiliary_vars/Lock.cfg" }
+    "tla": "specifications/locks_auxiliary_vars/Lock.tla", "cfg": "specifications/locks_auxiliary_vars/Lock.cfg" },
+  { "spock": "specs/majority.spock", "model": "three_values",
+    "tla": "specifications/Majority/MCMajority.tla", "cfg": "specifications/Majority/MCMajority.cfg" }
 ]
