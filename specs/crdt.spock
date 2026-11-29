@@ -1,0 +1,89 @@
+// A grow-only counter CRDT: each node increments its own entry and gossips its view, which
+// the receiver merges by taking maxima. A port of tlaplus/Examples specifications/
+// FiniteMonotonic/CRDT.tla with MCCRDT's model, whose next-state relation may follow a step
+// with a reduction that subtracts the least entry from all, TLA+'s action composition
+// (`\cdot`), to keep the state space finite. TypeOK is the declared types and `type_ok`.
+// Convergence waits for a fairness that is neither weak nor strong: FairSpec asks that
+// eventually every step be a gossip, `<>[][\E n, o \in Node : Gossip(n, o)]_vars`.
+
+type Node;
+
+struct State {
+    // Each node's view of every node's count.
+    counter: Map<Node, Map<Node, Int>>,
+}
+
+fn max(a: Int, b: Int) -> Int {
+    if a > b { a } else { b }
+}
+
+impl State {
+    action init() -> State {
+        State { counter: { n -> { o -> 0 for o: Node } for n: Node } }
+    }
+
+    action increment(self, n: Node) -> State {
+        self with { counter[n][n] = self.counter[n][n] + 1 }
+    }
+
+    action gossip(self, n: Node, o: Node) -> State {
+        let merged = { v -> max(self.counter[n][v], self.counter[o][v]) for v: Node };
+        self with { counter[o] = merged }
+    }
+
+    action next(self) -> State {
+        any {
+            any n: Node { self.increment(n) },
+            any n: Node, o: Node { self.gossip(n, o) },
+        }
+    }
+
+    action reduction(self) -> State {
+        let m = { self.counter[n][o] for n: Node, o: Node }.min();
+        self with { counter = { n -> { o -> self.counter[n][o] - m for o: Node } for n: Node } }
+    }
+
+    // Increment(n) \cdot Reduction.
+    action increment_and_reduction(self, n: Node) -> State {
+        let s = self.increment(n);
+        s.reduction()
+    }
+
+    // Gossip(n, o) \cdot Reduction.
+    action gossip_and_reduction(self, n: Node, o: Node) -> State {
+        let s = self.gossip(n, o);
+        s.reduction()
+    }
+
+    // MCCRDT's ReductionNext: a step, or a step and then a reduction.
+    action reduction_next(self) -> State {
+        any n: Node, o: Node {
+            any {
+                self.increment(n),
+                self.gossip(n, o),
+                self.increment_and_reduction(n),
+                self.gossip_and_reduction(n, o),
+            }
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all n: Node, o: Node { self.counter[n][o] >= 0 }
+    }
+
+    fn safety(self) -> Bool {
+        all n: Node, o: Node { self.counter[n][n] >= self.counter[o][n] }
+    }
+
+    fn constraint(self) -> Bool {
+        all n: Node { self.counter[n][n] <= 3 }
+    }
+}
+
+model mc {
+    type Node = {n1, n2, n3};
+    init = State::init;
+    next = State::reduction_next;
+    invariants = [State::type_ok, State::safety];
+    constraints = [State::constraint];
+}
