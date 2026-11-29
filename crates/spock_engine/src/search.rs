@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use spock_ir::Program;
+use spock_ir::{ActionId, Program};
 
 use crate::{
     code::{Compiled, Entry},
@@ -310,6 +310,8 @@ fn run(program: &Program, options: &Options) -> Report {
         }
         let mut search = Search {
             shared: &shared,
+            heap,
+            walk: Vm::new(&compiled.code, vars),
             frontiers: vec![initial.into()],
             distinct: 0,
             generated,
@@ -332,6 +334,9 @@ fn run(program: &Program, options: &Options) -> Report {
 
 struct Search<'a, 'm> {
     shared: &'a Shared<'m>,
+    /// For finding the action that took each step of a trace, by running `next` again.
+    heap: Heap<'m>,
+    walk: Vm<'m, 'm>,
     /// Every level's states, in TLC's order.
     frontiers: Vec<Arc<[StateId]>>,
     distinct: usize,
@@ -413,18 +418,44 @@ impl Search<'_, '_> {
         decode_state(shared.program, shared.store, words, None)
     }
 
-    /// The states from an initial state to `id`, a state of level `level`.
-    fn trace(&self, mut level: usize, mut id: StateId) -> Vec<State> {
-        let mut trace = Vec::new();
-        loop {
-            trace.push(self.values(id));
-            if level == 0 {
-                break;
+    /// The action of `next` whose `k`th successor of `parent` is.
+    fn action_of(&mut self, parent: StateId, k: u64) -> Option<ActionId> {
+        let shared = self.shared;
+        // SAFETY: every id here came from this set.
+        let cur = as_words(unsafe { shared.seen.get(parent) })[..shared.compiled.vars].to_vec();
+        let (mut i, mut action) = (0, None);
+        let _ = self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, _, a| {
+            if i == k {
+                action = Some(ActionId(a));
+                return Ok(false);
             }
-            let parent = (self.shared.seen.mark(id) >> SUCC_BITS) as usize;
-            id = self.frontiers[level - 1][parent];
+            i += 1;
+            Ok(true)
+        });
+        action
+    }
+
+    /// The state found at `pos` in the frontier `level`, as a trace step.
+    fn step_at(&mut self, frontier: &[StateId], pos: u64, words: &[Word]) -> State {
+        let parent = frontier[(pos >> SUCC_BITS) as usize];
+        let action = self.action_of(parent, pos & ((1 << SUCC_BITS) - 1));
+        decode_state(self.shared.program, self.shared.store, words, action)
+    }
+
+    /// The states from an initial state to `id`, a state of level `level`, each with the
+    /// action that reached it.
+    fn trace(&mut self, mut level: usize, mut id: StateId) -> Vec<State> {
+        let mut trace = Vec::new();
+        while level > 0 {
+            let mark = self.shared.seen.mark(id);
+            let frontier = self.frontiers[level - 1].clone();
+            // SAFETY: every id here came from this set.
+            let words = &as_words(unsafe { self.shared.seen.get(id) })[..self.shared.compiled.vars];
+            trace.push(self.step_at(&frontier, mark, words));
+            id = frontier[(mark >> SUCC_BITS) as usize];
             level -= 1;
         }
+        trace.push(self.values(id));
         trace.reverse();
         trace
     }
@@ -458,7 +489,9 @@ impl Search<'_, '_> {
             self.distinct += marks.partition_point(|m| *m <= mark);
             self.generated += before(mark) + (mark & ((1 << SUCC_BITS) - 1)) + 1;
             let mut trace = self.trace(depth, parent_of(mark));
-            trace.push(self.values(id));
+            // SAFETY: the id came from this set.
+            let words = &as_words(unsafe { seen.get(id) })[..self.shared.compiled.vars];
+            trace.push(self.step_at(&level.frontier, mark, words));
             return Some(match result {
                 Ok(name) => Outcome::InvariantViolated { name: name.clone(), trace },
                 Err(err) => Outcome::Error { message: err.message.clone(), span: err.span, trace },
@@ -478,16 +511,13 @@ impl Search<'_, '_> {
                 _ => 1,
             };
         let mut trace = self.trace(depth, parent_of(*pos));
-        let store = self.shared.store;
-        let program = self.shared.program;
-        let values = |words: &[Word]| -> State { decode_state(program, store, words, None) };
         Some(match problem {
             Problem::Invariant(name, state) => {
-                trace.push(values(state));
+                trace.push(self.step_at(&level.frontier, *pos, state));
                 Outcome::InvariantViolated { name: name.clone(), trace }
             }
             Problem::StepProperty(name, state) => {
-                trace.push(values(state));
+                trace.push(self.step_at(&level.frontier, *pos, state));
                 Outcome::PropertyViolated { name: name.clone(), trace }
             }
             Problem::Deadlock => Outcome::Deadlock { trace },

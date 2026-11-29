@@ -5,9 +5,9 @@
 mod common;
 
 use spock_engine::{Options, Outcome, Report, Value, check};
-use spock_ir::{ActionId, Program, TypeId};
+use spock_ir::{ActionId, Program};
 
-use common::{DONE, PC, PROC, STATE, lost_update};
+use common::{DONE, PC, PROC, lost_update};
 
 /// Checks `program` with 1 and 4 workers, which must give the same report. A check that runs
 /// away stops with an error instead of hanging the test.
@@ -40,7 +40,10 @@ fn the_lost_update_breaks_its_invariant() {
     assert_eq!(last.fields[1], proc_map([done.clone(), done]));
     assert_eq!(last.fields[2], proc_map([Value::Int(0), Value::Int(0)]));
     assert_eq!(trace[0].fields[0], Value::Int(0));
-    let _ = (STATE, TypeId(0));
+    // Both processes read 0 before either writes. The actions are `read` (1) and `write` (2).
+    let actions: Vec<Option<ActionId>> = trace.iter().map(|s| s.action).collect();
+    let (read, write) = (Some(ActionId(1)), Some(ActionId(2)));
+    assert_eq!(actions, [None, read, read, write, write]);
 }
 
 #[test]
@@ -62,7 +65,9 @@ fn when_both_are_done_it_deadlocks() {
         panic!("expected a deadlock, got {:?}", report.outcome);
     };
     assert_eq!(trace.len(), 5);
-    // Each step names the action that took it.
+    // Each step names the action that took it: each process reads, then writes.
     let actions: Vec<Option<ActionId>> = trace.iter().map(|s| s.action).collect();
-    assert_eq!(actions[0], None);
+    assert_eq!(actions[0], None, "an initial state has no action");
+    let count = |a| actions.iter().filter(|x| **x == Some(ActionId(a))).count();
+    assert_eq!((count(1), count(2)), (2, 2), "two reads and two writes: {actions:?}");
 }
