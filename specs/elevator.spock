@@ -1,0 +1,364 @@
+// A multi-car elevator system: people pick floors and call elevators, the closest stationary
+// or approaching elevator is dispatched to a call, and elevators open their doors, let people
+// in and out, and move. A port of tlaplus/Examples specifications/MultiCarElevator/
+// Elevator.tla with ElevatorSafetySmall.cfg and ElevatorLivenessMedium.cfg.
+//
+// A person's location is a floor or an elevator. Calls and elevators share one type of
+// direction, as TLA+'s strings do; a call's is never Stationary, which `type_ok` checks with
+// the rest of TypeInvariant that the declared types don't say.
+
+type Person;
+
+type Elevator;
+
+const FLOOR_COUNT: Int;
+
+type Floor = 1..=FLOOR_COUNT;
+
+type Dir = | Up | Down | Stationary
+
+struct Call {
+    floor: Floor,
+    direction: Dir,
+}
+
+type Location = | OnFloor(Floor) | In(Elevator)
+
+struct PersonState {
+    location: Location,
+    destination: Floor,
+    waiting: Bool,
+}
+
+struct ElevatorState {
+    floor: Floor,
+    direction: Dir,
+    doors_open: Bool,
+    buttons_pressed: Set<Floor>,
+}
+
+const CALLS: Set<Call> = { Call { floor: f, direction: d } for f: Floor, d in {Up, Down} };
+
+struct State {
+    person_state: Map<Person, PersonState>,
+    active_elevator_calls: Set<Call>,
+    elevator_state: Map<Elevator, ElevatorState>,
+}
+
+fn get_distance(f1: Int, f2: Int) -> Int {
+    if f1 > f2 { f1 - f2 } else { f2 - f1 }
+}
+
+// The direction from floor current to floor destination.
+fn get_direction(current: Int, destination: Int) -> Dir {
+    if destination > current { Up } else { Down }
+}
+
+impl State {
+    // Elevator e is in position to serve call c at once.
+    fn can_service_call(self, e: Elevator, c: Call) -> Bool {
+        let es = self.elevator_state[e];
+        c.floor == es.floor && c.direction == es.direction
+    }
+
+    // The people waiting on floor f to go in direction d.
+    fn people_waiting(self, f: Floor, d: Dir) -> Set<Person> {
+        {
+            p for p: Person
+            if self.person_state[p].location == OnFloor(f)
+                && self.person_state[p].waiting
+                && get_direction(f, self.person_state[p].destination) == d
+        }
+    }
+
+    action init() -> State {
+        let people = {
+            PersonState { location: OnFloor(l), destination: d, waiting: false }
+            for l: Floor, d: Floor
+        };
+        let elevators = {
+            ElevatorState {
+                floor: f,
+                direction: Stationary,
+                doors_open: false,
+                buttons_pressed: {},
+            }
+            for f: Floor
+        };
+        any person_state in maps({ p for p: Person }, people),
+            elevator_state in maps({ e for e: Elevator }, elevators) {
+            State { person_state, active_elevator_calls: {}, elevator_state }
+        }
+    }
+
+    action pick_new_destination(self, p: Person) -> State {
+        let ps = self.person_state[p];
+        require !ps.waiting;
+        require let OnFloor(location) = ps.location;
+        any f: Floor {
+            require f != location;
+            self with { person_state[p].destination = f }
+        }
+    }
+
+    // A person who isn't waiting is on a floor.
+    action call_elevator(self, p: Person) -> State {
+        let ps = self.person_state[p];
+        require !ps.waiting && ps.location != OnFloor(ps.destination);
+        require let OnFloor(location) = ps.location;
+        let call = Call { floor: location, direction: get_direction(location, ps.destination) };
+        let served = any e: Elevator {
+            self.can_service_call(e, call) && self.elevator_state[e].doors_open
+        };
+        let calls = if served {
+            self.active_elevator_calls
+        } else {
+            self.active_elevator_calls | {call}
+        };
+        self with { active_elevator_calls = calls, person_state[p].waiting = true }
+    }
+
+    action open_elevator_doors(self, e: Elevator) -> State {
+        let es = self.elevator_state[e];
+        require !es.doors_open;
+        require any call in self.active_elevator_calls { self.can_service_call(e, call) }
+            || es.floor in es.buttons_pressed;
+        let here = Call { floor: es.floor, direction: es.direction };
+        self with {
+            elevator_state[e].doors_open = true,
+            elevator_state[e].buttons_pressed = es.buttons_pressed - {es.floor},
+            active_elevator_calls = self.active_elevator_calls - {here},
+        }
+    }
+
+    // Everyone waiting here to go the elevator's way gets in.
+    action enter_elevator(self, e: Elevator) -> State {
+        let es = self.elevator_state[e];
+        require es.doors_open && es.direction != Stationary;
+        let getting_on = self.people_waiting(es.floor, es.direction);
+        require !getting_on.is_empty();
+        let destinations = { self.person_state[p].destination for p in getting_on };
+        let people = {
+            p -> if p in getting_on {
+                self.person_state[p] with { location = In(e) }
+            } else {
+                self.person_state[p]
+            }
+            for p: Person
+        };
+        self with {
+            person_state = people,
+            elevator_state[e].buttons_pressed = es.buttons_pressed | destinations,
+        }
+    }
+
+    // Everyone in the elevator who is going to this floor gets out.
+    action exit_elevator(self, e: Elevator) -> State {
+        let es = self.elevator_state[e];
+        let getting_off = {
+            p for p: Person
+            if self.person_state[p].location == In(e)
+                && self.person_state[p].destination == es.floor
+        };
+        require es.doors_open && !getting_off.is_empty();
+        let people = {
+            p -> if p in getting_off {
+                self.person_state[p] with { location = OnFloor(es.floor), waiting = false }
+            } else {
+                self.person_state[p]
+            }
+            for p: Person
+        };
+        self with { person_state = people }
+    }
+
+    action close_elevator_doors(self, e: Elevator) -> State {
+        require !enabled(self.enter_elevator(e)) && !enabled(self.exit_elevator(e));
+        require self.elevator_state[e].doors_open;
+        self with { elevator_state[e].doors_open = false }
+    }
+
+    fn next_floor(self, e: Elevator) -> Int {
+        let es = self.elevator_state[e];
+        if es.direction == Up { es.floor + 1 } else { es.floor - 1 }
+    }
+
+    // An elevator moves on unless it must stop here, for a button or for a call no other
+    // elevator here can serve.
+    action move_elevator(self, e: Elevator) -> State {
+        let es = self.elevator_state[e];
+        require es.direction != Stationary && !es.doors_open && !(es.floor in es.buttons_pressed);
+        require all call in self.active_elevator_calls {
+            self.can_service_call(e, call)
+                ==> any e2: Elevator { e != e2 && self.can_service_call(e2, call) }
+        };
+        let next = self.next_floor(e);
+        require 1 <= next && next <= FLOOR_COUNT;
+        self with { elevator_state[e].floor = next }
+    }
+
+    // An elevator stops once it can go no further.
+    action stop_elevator(self, e: Elevator) -> State {
+        require !enabled(self.open_elevator_doors(e)) && !self.elevator_state[e].doors_open;
+        let next = self.next_floor(e);
+        require next < 1 || next > FLOOR_COUNT;
+        self with { elevator_state[e].direction = Stationary }
+    }
+
+    // The closest stationary or approaching elevator goes to the call's floor, if stationary.
+    action dispatch_elevator(self, c: Call) -> State {
+        require c in self.active_elevator_calls;
+        let stationary = { e for e: Elevator if self.elevator_state[e].direction == Stationary };
+        let approaching = {
+            e for e: Elevator
+            if self.elevator_state[e].direction == c.direction
+                && (self.elevator_state[e].floor == c.floor
+                    || get_direction(self.elevator_state[e].floor, c.floor) == c.direction)
+        };
+        let candidates = stationary | approaching;
+        require !candidates.is_empty();
+        let closest = choose e in candidates {
+            all e2 in candidates {
+                get_distance(self.elevator_state[e].floor, c.floor)
+                    <= get_distance(self.elevator_state[e2].floor, c.floor)
+            }
+        };
+        if closest in stationary {
+            self with {
+                elevator_state[closest].floor = c.floor,
+                elevator_state[closest].direction = c.direction,
+            }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Person {
+                any { self.pick_new_destination(p), self.call_elevator(p) }
+            },
+            any e: Elevator {
+                any {
+                    self.open_elevator_doors(e),
+                    self.enter_elevator(e),
+                    self.exit_elevator(e),
+                    self.close_elevator_doors(e),
+                    self.move_elevator(e),
+                    self.stop_elevator(e),
+                }
+            },
+            any c in CALLS { self.dispatch_elevator(c) },
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all c in self.active_elevator_calls { c.direction != Stationary }
+    }
+
+    fn safety_invariant(self) -> Bool {
+        // A floor's button is pressed in an elevator only if someone in it is going there.
+        all e: Elevator {
+            all f in self.elevator_state[e].buttons_pressed {
+                any p: Person {
+                    self.person_state[p].location == In(e) && self.person_state[p].destination == f
+                }
+            }
+        }
+            // People ride only toward their floor.
+            && all p: Person, e: Elevator {
+                let ps = self.person_state[p];
+                let es = self.elevator_state[e];
+                ps.location == In(e) && es.floor != ps.destination
+                    ==> es.direction == get_direction(es.floor, ps.destination)
+            }
+            // No call without someone waiting on it.
+            && all c in self.active_elevator_calls {
+                !self.people_waiting(c.floor, c.direction).is_empty()
+            }
+    }
+
+    fn calls_are_served() -> Temporal {
+        all c in CALLS {
+            leads_to(
+                |s: State| c in s.active_elevator_calls,
+                |s: State| any e: Elevator { s.can_service_call(e, c) },
+            )
+        }
+    }
+
+    fn people_arrive() -> Temporal {
+        all p: Person {
+            leads_to(
+                |s: State| s.person_state[p].waiting,
+                |s: State| s.person_state[p].location == OnFloor(s.person_state[p].destination),
+            )
+        }
+    }
+
+    fn temporal_assumptions() -> Fairness {
+        [
+            all p: Person { weakly_fair(|s: State| s.call_elevator(p)) },
+            all e: Elevator { weakly_fair(|s: State| s.open_elevator_doors(e)) },
+            all e: Elevator { weakly_fair(|s: State| s.enter_elevator(e)) },
+            all e: Elevator { weakly_fair(|s: State| s.exit_elevator(e)) },
+            all e: Elevator { strongly_fair(|s: State| s.close_elevator_doors(e)) },
+            all e: Elevator { strongly_fair(|s: State| s.move_elevator(e)) },
+            all e: Elevator { weakly_fair(|s: State| s.stop_elevator(e)) },
+            all c in CALLS { strongly_fair(|s: State| s.dispatch_elevator(c)) },
+        ]
+    }
+}
+
+model safety_small {
+    type Person = {p1, p2};
+    type Elevator = {e1, e2};
+    const FLOOR_COUNT = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety_invariant];
+    fairness = State::temporal_assumptions;
+}
+
+// TemporalInvariant is calls_are_served and people_arrive.
+model liveness_medium {
+    type Person = {p1, p2};
+    type Elevator = {e1, e2};
+    const FLOOR_COUNT = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety_invariant];
+    properties = [State::calls_are_served, State::people_arrive];
+    fairness = State::temporal_assumptions;
+}
+
+model safety_medium {
+    type Person = {p1, p2, p3};
+    type Elevator = {e1, e2, e3};
+    const FLOOR_COUNT = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety_invariant];
+    fairness = State::temporal_assumptions;
+}
+
+model safety_large {
+    type Person = {p1, p2, p3};
+    type Elevator = {e1, e2};
+    const FLOOR_COUNT = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety_invariant];
+    fairness = State::temporal_assumptions;
+}
+
+model liveness_large {
+    type Person = {p1, p2};
+    type Elevator = {e1, e2};
+    const FLOOR_COUNT = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety_invariant];
+    properties = [State::calls_are_served, State::people_arrive];
+    fairness = State::temporal_assumptions;
+}
