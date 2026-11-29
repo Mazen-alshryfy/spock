@@ -45,5 +45,7 @@
   { "spock": "specs/cf1s_folklore.spock", "model": "four_procs",
     "tla": "specifications/cf1s-folklore/cf1s_folklore.tla", "cfg": "specifications/cf1s-folklore/cf1s_folklore.cfg" },
   { "spock": "specs/token_ring.spock", "model": "six",
-    "tla": "specifications/ewd426/TokenRing.tla", "cfg": "specifications/ewd426/TokenRing.cfg" }
+    "tla": "specifications/ewd426/TokenRing.tla", "cfg": "specifications/ewd426/TokenRing.cfg" },
+  { "spock": "specs/readers_writers.spock", "model": "three",
+    "tla": "specifications/ReadersWriters/MC.tla", "cfg": "specifications/ReadersWriters/MC.cfg" }
 ]

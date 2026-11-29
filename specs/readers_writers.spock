@@ -1,0 +1,102 @@
+// Readers and writers sharing a resource, served in the order they ask, so that everyone is
+// served: many readers at once, or one writer. A port of tlaplus/Examples
+// specifications/ReadersWriters/ReadersWriters.tla with MC.cfg. TypeOK is the declared types.
+
+const NUM_ACTORS: Int;
+
+type Actor = 1..=NUM_ACTORS;
+
+type Access =
+    | Read
+    | Write;
+
+struct State {
+    readers: Set<Actor>,
+    writers: Set<Actor>,
+    // The requests waiting, the first first.
+    waiting: Seq<(Access, Actor)>,
+}
+
+impl State {
+    action init() -> State {
+        State { readers: {}, writers: {}, waiting: [] }
+    }
+
+    fn waiting_to(self, access: Access) -> Set<Actor> {
+        { actor for (kind, actor) in self.waiting.elements() if kind == access }
+    }
+
+    action try_read(self, actor: Actor) -> State {
+        require !(actor in self.waiting_to(Read));
+        self with { waiting = self.waiting.push((Read, actor)) }
+    }
+
+    action try_write(self, actor: Actor) -> State {
+        require !(actor in self.waiting_to(Write));
+        self with { waiting = self.waiting.push((Write, actor)) }
+    }
+
+    // The first request is served once no one writes, and a write once no one reads either.
+    action read_or_write(self) -> State {
+        require !self.waiting.is_empty() && self.writers.is_empty();
+        let (access, actor) = self.waiting.head();
+        match access {
+            Read => self with { readers = self.readers | {actor}, waiting = self.waiting.tail() },
+            Write => {
+                require self.readers.is_empty();
+                self with { writers = self.writers | {actor}, waiting = self.waiting.tail() }
+            },
+        }
+    }
+
+    action stop(self) -> State {
+        any actor in self.readers | self.writers {
+            if actor in self.readers {
+                self with { readers = self.readers - {actor} }
+            } else {
+                self with { writers = self.writers - {actor} }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any actor: Actor { self.try_read(actor) },
+            any actor: Actor { self.try_write(actor) },
+            self.read_or_write(),
+            self.stop(),
+        }
+    }
+
+    fn safety(self) -> Bool {
+        !(!self.readers.is_empty() && !self.writers.is_empty()) && self.writers.len() <= 1
+    }
+
+    // Every actor reads, writes, and stops each, again and again.
+    fn liveness() -> Temporal {
+        all actor: Actor {
+            always(eventually(|s: State| actor in s.readers))
+                && always(eventually(|s: State| actor in s.writers))
+                && always(eventually(|s: State| !(actor in s.readers)))
+                && always(eventually(|s: State| !(actor in s.writers)))
+        }
+    }
+
+    fn fairness() -> Fairness {
+        [
+            all actor: Actor { weakly_fair(|s: State| s.try_read(actor)) },
+            all actor: Actor { weakly_fair(|s: State| s.try_write(actor)) },
+            weakly_fair(State::read_or_write),
+            weakly_fair(State::stop),
+        ]
+    }
+}
+
+model three {
+    const NUM_ACTORS = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [State::safety];
+    fairness = State::fairness;
+    properties = [State::liveness];
+}
