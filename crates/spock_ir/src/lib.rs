@@ -467,7 +467,10 @@ pub struct Model {
 }
 
 /// A temporal property: `always(..)`, `eventually(..)` and `leads_to(..)` of state and step
-/// predicates, which must hold on every behavior that satisfies the model's fairness.
+/// predicates, which must hold on every behavior that satisfies the model's fairness. A step
+/// predicate has `always`, `eventually` or `leads_to` around it, through any `!`, `&&`, `||`,
+/// `==>` and quantifiers: it is TLA+'s `[A]_state` under `always` and `<<A>>_state` under
+/// `eventually`, as the nearest one says once negations are pushed to the predicates.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Property {
     pub name: String,

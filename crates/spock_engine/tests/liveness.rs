@@ -7,12 +7,16 @@
 mod common;
 
 use spock_engine::{Ending, Outcome, Report, Value};
-use spock_ir::ActionId;
+use spock_ir::{ActionId, Program, Temporal};
 
-use common::{check_both, load};
+use common::{check_both, check_unvalidated, load};
 
 /// A clock of three hours, from 1, checking `model`.
 fn clock(model: &str) -> Report {
+    check_both(&clock_program(model))
+}
+
+fn clock_program(model: &str) -> Program {
     let source = format!(
         "struct State {{ hr: Int }}
         impl State {{
@@ -33,10 +37,10 @@ fn clock(model: &str) -> Report {
             fn divides() -> Temporal {{ eventually(|s: State| 6 / (s.hr - 2) == 6) }}
             fn stays() -> Temporal {{ eventually(|s: State, next: State| next.hr == s.hr) }}
             fn moves(self, next: State) -> Bool {{ next.hr != self.hr }}
+            fn always_moves() -> Temporal {{ always(State::moves) }}
             fn only_stutters() -> Temporal {{
                 !(always(State::moves) && !eventually(State::moves))
             }}
-            fn first_moves() -> Temporal {{ State::moves ==> always(State::moves) }}
             fn never_stops_at_three() -> Temporal {{ !eventually(always(|s: State| s.hr == 3)) }}
             fn three_or_stuck() -> Temporal {{
                 eventually(|s: State| s.hr == 3) || always(|s: State| s.hr == 1)
@@ -51,7 +55,7 @@ fn clock(model: &str) -> Report {
         }}
         model m {{ init = State::init; next = State::next; {model} }}"
     );
-    check_both(&load(&source, "m"))
+    load(&source, "m")
 }
 
 /// The hours of a report's trace, and the index the last steps back to.
@@ -180,8 +184,14 @@ fn an_error_in_a_liveness_formula_is_the_report() {
 #[test]
 fn a_step_predicate_outside_always_and_eventually_is_an_error() {
     // Whether the first step moves depends on whether it stutters, which a TLA formula can't
-    // tell.
-    let report = clock("properties = [State::first_moves];");
+    // tell. `Program::validate` rejects it, so the program is edited after it's lowered:
+    // `always(moves)` becomes `moves ==> always(moves)`.
+    let mut program = clock_program("properties = [State::always_moves];");
+    let always = program.model.properties[0].formula.clone();
+    let Temporal::Always(moves) = always.clone() else { panic!("not always: {always:?}") };
+    program.model.properties[0].formula = Temporal::Implies(moves, Box::new(always));
+    assert!(program.validate().is_err(), "validate rejects it too");
+    let report = check_unvalidated(&program, 1_000);
     let Outcome::Error { message, .. } = &report.outcome else {
         panic!("not an error: {:?}", report.outcome);
     };

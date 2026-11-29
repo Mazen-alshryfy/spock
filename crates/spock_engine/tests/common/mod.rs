@@ -271,6 +271,11 @@ pub fn check_both(program: &Program) -> Report {
 /// bound if a check doesn't fire need a small cap to fail fast.
 pub fn check_capped(program: &Program, max_distinct: u64) -> Report {
     assert_eq!(program.validate(), Ok(()));
+    check_unvalidated(program, max_distinct)
+}
+
+/// [`check_capped`] of a program `validate` may reject: for what the engine does with one.
+pub fn check_unvalidated(program: &Program, max_distinct: u64) -> Report {
     let options = |workers| Options { workers, progress: false, max_distinct: Some(max_distinct) };
     let one = check(program, &options(1));
     let four = check(program, &options(4));

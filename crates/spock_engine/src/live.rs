@@ -368,6 +368,8 @@ fn nnf(
         Formula::Atom { f, step } => {
             let stutter = match under {
                 _ if !*step => None,
+                // `Program::validate` rejects it, so only a program that wasn't validated
+                // gets here.
                 Under::Nothing => {
                     let message = "a step predicate in a temporal formula needs `always` or \
                                    `eventually` around it, as TLA+'s `[][A]_v` and `<><<A>>_v`";

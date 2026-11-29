@@ -558,7 +558,7 @@ impl<'p> Validator<'p> {
         for property in &m.properties {
             self.locals(&property.locals)?;
             let scope = Scope { locals: &property.locals, what: &property.name };
-            self.temporal(&property.formula, property.span, &scope)?;
+            self.temporal(&property.formula, false, property.span, &scope)?;
         }
         for fairness in &m.fairness {
             self.locals(&fairness.locals)?;
@@ -580,24 +580,45 @@ impl<'p> Validator<'p> {
         Ok(())
     }
 
-    fn temporal(&self, formula: &Temporal, span: Span, scope: &Scope) -> Result {
+    /// `formula`, which `always`, `eventually` or `leads_to` encloses if `timed`. A step
+    /// predicate needs one around it: it is TLA+'s `[A]_state` under `always` and
+    /// `<<A>>_state` under `eventually`, and under neither it would depend on whether the
+    /// first step stutters, which TLA+'s level check rejects.
+    fn temporal(&self, formula: &Temporal, timed: bool, span: Span, scope: &Scope) -> Result {
+        let go = |f: &Temporal, timed: bool| self.temporal(f, timed, span, scope);
         match formula {
             Temporal::State(f, args) => self.predicate_call(*f, 1, args, span, scope),
-            Temporal::Step(f, args) => self.predicate_call(*f, 2, args, span, scope),
-            Temporal::Not(a) | Temporal::Always(a) | Temporal::Eventually(a) => {
-                self.temporal(a, span, scope)
+            Temporal::Step(f, args) => {
+                self.predicate_call(*f, 2, args, span, scope)?;
+                match timed {
+                    true => Ok(()),
+                    false => Err(invalid(
+                        span,
+                        format!(
+                            "a step predicate in {} needs `always` or `eventually` around it, \
+                             as TLA+'s `[][A]_v` and `<><<A>>_v`",
+                            scope.what
+                        ),
+                    )),
+                }
             }
+            Temporal::Not(a) => go(a, timed),
+            Temporal::Always(a) | Temporal::Eventually(a) => go(a, true),
             Temporal::And(items) | Temporal::Or(items) => {
-                items.iter().try_for_each(|t| self.temporal(t, span, scope))
+                items.iter().try_for_each(|t| go(t, timed))
             }
-            Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) => {
-                self.temporal(a, span, scope)?;
-                self.temporal(b, span, scope)
+            Temporal::Implies(a, b) => {
+                go(a, timed)?;
+                go(b, timed)
+            }
+            Temporal::LeadsTo(a, b) => {
+                go(a, true)?;
+                go(b, true)
             }
             Temporal::All(local, domain, body) | Temporal::Any(local, domain, body) => {
                 self.local(*local, span, scope)?;
                 self.domain(domain, span, scope)?;
-                self.temporal(body, span, scope)
+                go(body, timed)
             }
         }
     }

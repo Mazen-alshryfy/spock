@@ -262,6 +262,73 @@ fn the_lost_update_is_valid() {
     assert_eq!(program.show(program.state_fields()[1].ty), "Map<Proc, Pc>");
 }
 
+/// The step predicate `with_property` adds, `moves(self, next)`.
+const MOVES: FnId = FnId(1);
+
+/// The lost update with the step predicate [`MOVES`] and the property `p`, `formula`, whose
+/// one local is `q: Proc`.
+fn with_property(formula: Temporal) -> Program {
+    let mut program = lost_update();
+    let state = program.intern(Type::Def(STATE));
+    let bool_ty = program.intern(Type::Bool);
+    let local = |name: &str| Local { name: name.into(), ty: state, span: Span::default() };
+    assert_eq!(program.fns.len(), MOVES.index());
+    program.fns.push(Function {
+        name: "moves".into(),
+        params: 2,
+        locals: vec![local("self"), local("next")],
+        ret: bool_ty,
+        body: Expr { kind: ExprKind::Bool(true), ty: bool_ty, span: Span::default() },
+        recursive: false,
+        span: Span::default(),
+    });
+    let proc_ty = program.intern(Type::Def(PROC));
+    let locals = vec![Local { name: "q".into(), ty: proc_ty, span: Span::default() }];
+    let span = Span::default();
+    program.model.properties.push(Property { name: "p".into(), locals, formula, span });
+    program
+}
+
+#[test]
+fn a_step_predicate_needs_always_or_eventually_around_it() {
+    use Temporal::*;
+    let moves = || Step(MOVES, vec![]);
+    let no_lost_update = || State(FnId(0), vec![]);
+    let proc_ty = lost_update().intern(Type::Def(PROC));
+    let every_proc = |body| All(LocalId(0), Domain::Type(proc_ty), Box::new(body));
+    let message = "a step predicate in p needs `always` or `eventually` around it, as TLA+'s \
+                   `[][A]_v` and `<><<A>>_v`";
+    let outside = [
+        ("moves", moves()),
+        ("!moves", Not(Box::new(moves()))),
+        (
+            "moves ==> always(moves)",
+            Implies(Box::new(moves()), Box::new(Always(Box::new(moves())))),
+        ),
+        (
+            "eventually(no_lost_update) && moves",
+            And(vec![Eventually(Box::new(no_lost_update())), moves()]),
+        ),
+        ("no_lost_update ==> moves", Implies(Box::new(no_lost_update()), Box::new(moves()))),
+        ("all q: Proc { moves }", every_proc(moves())),
+    ];
+    for (name, formula) in outside {
+        let invalid = with_property(formula).validate().unwrap_err();
+        assert_eq!(invalid.message, message, "{name}");
+    }
+    let inside = [
+        ("always(moves)", Always(Box::new(moves()))),
+        ("!eventually(moves)", Not(Box::new(Eventually(Box::new(moves()))))),
+        ("always(!moves)", Always(Box::new(Not(Box::new(moves()))))),
+        ("always(all q: Proc { moves })", Always(Box::new(every_proc(moves())))),
+        ("leads_to(moves, no_lost_update)", LeadsTo(Box::new(moves()), Box::new(no_lost_update()))),
+        ("leads_to(no_lost_update, moves)", LeadsTo(Box::new(no_lost_update()), Box::new(moves()))),
+    ];
+    for (name, formula) in inside {
+        assert_eq!(with_property(formula).validate(), Ok(()), "{name}");
+    }
+}
+
 #[test]
 fn validate_rejects_wrong_shapes() {
     let mut next_with_param = lost_update();
