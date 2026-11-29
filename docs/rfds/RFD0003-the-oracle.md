@@ -44,7 +44,7 @@ PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock did
        spock: no error, 302 distinct, 1817 generated, depth 9
        TLC:   no error, 302 distinct, 2001 generated, depth 9
 ...
-49 pairs: 29 pass, 20 partial, 0 fail, 0 skipped
+71 pairs: 36 pass, 35 partial, 0 fail, 0 skipped
 ```
 
 - `--pairs` names the pairs file, `specs/pairs.json` by default.
