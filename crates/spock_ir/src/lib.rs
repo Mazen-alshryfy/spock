@@ -1,0 +1,656 @@
+//! A checked model, ready to compile (RFD0001).
+//!
+//! `spock_ir` is the contract between spock's front end and its engine. The front end parses a
+//! `.spock` module, checks its types, picks one model, and lowers both into a [`Program`]: every
+//! name is resolved to an id, every expression carries its type, abstract types are the atoms
+//! the model gave them, and every constant is bound. The engine compiles a [`Program`] and
+//! checks it. Nothing in here is evaluated: constants are expressions the engine evaluates when
+//! it compiles.
+//!
+//! The IR has no syntax sugar. A `require c;` is an [`Step::If`] whose `else` is
+//! [`Step::Stop`], `any x in S { .. }` and `let x = one_of(S);` are both [`Step::OneOf`], an
+//! `Option<T>` is a [`TypeDef`] of two constructors, and a closure is a [`Function`].
+//!
+//! Ids index the tables of the [`Program`]: a [`TypeId`] indexes [`Program::types`], a [`Ty`]
+//! [`Program::tys`], and so on. A [`LocalId`] indexes the `locals` of the body it appears in.
+//! [`Program::validate`] checks that every id is in range and that the model's functions have
+//! the shapes it needs.
+
+use std::fmt;
+
+mod validate;
+
+pub use validate::Invalid;
+
+/// A model and everything it uses, closed over: no free names, no unbound constants.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Program {
+    /// The source files, for [`Span::file`].
+    pub files: Vec<String>,
+    /// Every type an expression or a declaration has, each once: equal types have equal [`Ty`].
+    pub tys: Vec<Type>,
+    /// Structs, variants and atom types.
+    pub types: Vec<TypeDef>,
+    pub consts: Vec<Const>,
+    pub fns: Vec<Function>,
+    pub actions: Vec<Action>,
+    /// The struct every state is a value of.
+    pub state: TypeId,
+    pub model: Model,
+}
+
+macro_rules! id {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub u32);
+
+        impl $name {
+            pub fn index(self) -> usize {
+                self.0 as usize
+            }
+        }
+    };
+}
+
+id!(
+    /// An index into [`Program::tys`].
+    Ty
+);
+id!(
+    /// An index into [`Program::types`].
+    TypeId
+);
+id!(
+    /// An index into [`Program::consts`].
+    ConstId
+);
+id!(
+    /// An index into [`Program::fns`].
+    FnId
+);
+id!(
+    /// An index into [`Program::actions`].
+    ActionId
+);
+id!(
+    /// An index into the `locals` of the [`Function`], [`Action`], [`Const`], [`Property`] or
+    /// [`Fairness`] the expression is in.
+    LocalId
+);
+
+/// Where something is in the source: byte offsets into [`Program::files`]`[file]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Span {
+    pub file: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+/// A type. Every type but [`Type::Int`] and [`Type::Seq`] has finitely many values once the
+/// constants are known, and a [`Type::Set`] or [`Type::Map`] of finite types is finite too.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Type {
+    Bool,
+    /// A 64-bit signed integer. Overflow is an error.
+    Int,
+    /// The integers `lo..=hi`, both ends included and both constants. A range is an `Int` with
+    /// a bound: arithmetic on it gives `Int`, and the bound is checked where RFD0001 says types
+    /// are checked (every reached state).
+    Range {
+        lo: ConstId,
+        hi: ConstId,
+    },
+    /// A struct, a variant or an atom type of [`Program::types`].
+    Def(TypeId),
+    Set(Ty),
+    /// A finite map: a function from a finite set of keys of the first type to values of the
+    /// second. Its keys are any subset of the key type, so a map can grow and shrink.
+    Map(Ty, Ty),
+    /// A finite sequence, indexed from 0.
+    Seq(Ty),
+    Tuple(Vec<Ty>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeDef {
+    pub name: String,
+    pub kind: TypeDefKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeDefKind {
+    /// Fields in the order they are declared.
+    Struct(Vec<Field>),
+    /// Constructors in the order they are declared. A constructor's index is its position.
+    Variant(Vec<Ctor>),
+    /// An abstract type (`type Proc;`) and the atoms the model gave it (`type Proc = {a, b};`),
+    /// in the model's order. An atom's index is its position.
+    Atoms(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub name: String,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+/// A constructor of a variant. Its payload is its fields, in order. A positional payload
+/// (`Some(T)`) has fields named `0`, `1`, and so on; a constructor without a payload has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ctor {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub span: Span,
+}
+
+/// A constant: a module's `const N: Int;` with the value the model gave it, or a constant the
+/// front end made, such as the bounds of a range. Its value may use earlier constants but no
+/// state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Const {
+    pub name: String,
+    pub ty: Ty,
+    pub locals: Vec<Local>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+/// A variable of a body: a parameter, a `let`, or a binder of a quantifier, a `choose`, a
+/// comprehension, a pattern or a step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Local {
+    pub name: String,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+/// A pure function: `fn f(params) -> T { body }`, or a lifted closure. It may be recursive.
+/// A method's first parameter is `self`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Function {
+    pub name: String,
+    /// The parameters are `locals[0..params]`.
+    pub params: u32,
+    pub locals: Vec<Local>,
+    pub ret: Ty,
+    pub body: Expr,
+    pub span: Span,
+}
+
+/// An action: `action f(params) -> State { body }`. Its successors are the states its body
+/// yields, none or many. An `init` action has no `self`; any other has `self: State` first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Action {
+    pub name: String,
+    /// The parameters are `locals[0..params]`.
+    pub params: u32,
+    pub locals: Vec<Local>,
+    pub body: Step,
+    pub span: Span,
+}
+
+/// The body of an action: a tree of choices whose leaves yield states or stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Yield one successor, a value of the state type.
+    Yield(Expr),
+    /// Yield nothing: the action is not enabled on this path.
+    Stop,
+    Let {
+        local: LocalId,
+        value: Expr,
+        then: Box<Step>,
+    },
+    /// One branch for each element of `domain`, with `local` bound to it. An empty domain has
+    /// no branches.
+    OneOf {
+        local: LocalId,
+        domain: Domain,
+        then: Box<Step>,
+    },
+    /// Every branch: the successors are all of theirs.
+    Any(Vec<Step>),
+    If {
+        cond: Expr,
+        then: Box<Step>,
+        otherwise: Box<Step>,
+    },
+    /// The first arm whose pattern matches. The front end checks that the arms cover every
+    /// value.
+    Match {
+        scrutinee: Expr,
+        arms: Vec<(Pattern, Step)>,
+    },
+    /// One branch for each successor of `action(args)`, with `local` bound to it.
+    /// `self.a(x)` in tail position is a bind whose `then` yields `local`.
+    Bind {
+        local: LocalId,
+        action: ActionId,
+        args: Vec<Expr>,
+        then: Box<Step>,
+    },
+}
+
+/// What a quantifier, `choose`, comprehension or [`Step::OneOf`] ranges over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Domain {
+    /// The elements of a set.
+    Set(Expr),
+    /// Every value of a finite type: `all p: Proc { .. }`.
+    Type(Ty),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExprKind {
+    Bool(bool),
+    Int(i64),
+    /// An atom of an atom type, by index.
+    Atom(TypeId, u32),
+    Const(ConstId),
+    Local(LocalId),
+    /// A struct's field, by index.
+    Field(Box<Expr>, u32),
+    /// A tuple's component, by index.
+    Component(Box<Expr>, u32),
+    /// `map[key]`, an error if `key` isn't a key, or `seq[i]`, an error if `i` is out of range.
+    Index(Box<Expr>, Box<Expr>),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Builtin(Builtin, Vec<Expr>),
+    Call(FnId, Vec<Expr>),
+    If {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Box<Expr>,
+    },
+    /// The first arm whose pattern matches. The front end checks that the arms cover every
+    /// value.
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<(Pattern, Expr)>,
+    },
+    Let {
+        local: LocalId,
+        value: Box<Expr>,
+        body: Box<Expr>,
+    },
+    /// A struct with every field, in the declared order.
+    Struct(TypeId, Vec<Expr>),
+    /// A variant's constructor, by index, with its payload in order.
+    Ctor(TypeId, u32, Vec<Expr>),
+    Tuple(Vec<Expr>),
+    Set(Vec<Expr>),
+    Seq(Vec<Expr>),
+    /// A map from its keys to its values. A key given twice is an error.
+    Map(Vec<(Expr, Expr)>),
+    /// `base with { path = value, .. }`: `base` with each path replaced, in order. A map key
+    /// that isn't there is added.
+    Update {
+        base: Box<Expr>,
+        updates: Vec<(Vec<PathStep>, Expr)>,
+    },
+    /// `all` (`exists == false`) or `any` (`exists == true`) over every combination of the
+    /// binders' domains. A later domain may use earlier binders.
+    Quant {
+        exists: bool,
+        binders: Vec<(LocalId, Domain)>,
+        body: Box<Expr>,
+    },
+    /// The least element of `domain`, in spock's value order, for which `body` holds; an error
+    /// if there is none.
+    Choose {
+        local: LocalId,
+        domain: Box<Domain>,
+        body: Box<Expr>,
+    },
+    /// `{ value for binders if filter }`: the set of `value` for every combination for which
+    /// `filter` holds.
+    SetOf {
+        binders: Vec<(LocalId, Domain)>,
+        filter: Option<Box<Expr>>,
+        value: Box<Expr>,
+    },
+    /// `{ local -> value for local in domain }`: the map from each element to its value.
+    MapOf {
+        local: LocalId,
+        domain: Box<Domain>,
+        value: Box<Expr>,
+    },
+    /// Whether `action(args)` has a successor.
+    Enabled(ActionId, Vec<Expr>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathStep {
+    Field(u32),
+    Component(u32),
+    /// A map key or a sequence index.
+    Index(Expr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnOp {
+    Not,
+    Neg,
+}
+
+/// `And`, `Or` and `Implies` evaluate their right side only when they need it. Arithmetic is
+/// on `Int`; overflow and division by zero are errors. `Div` rounds toward zero and `Rem` has
+/// the sign of the dividend, as in Rust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    And,
+    Or,
+    Implies,
+    /// Any two values of the same type.
+    Eq,
+    Ne,
+    /// Integers only.
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    /// Sets: `|`, `&` and `-`.
+    Union,
+    Intersect,
+    Diff,
+    /// `x in s`.
+    In,
+    /// `s <= t` on sets: every element of `s` is in `t`.
+    Subset,
+    /// `a ++ b` on sequences.
+    Concat,
+}
+
+/// The built-in functions. Each lists its arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Builtin {
+    /// `(set | seq | map) -> Int`: the number of elements or keys.
+    Len,
+    /// `map -> Set<K>`.
+    Keys,
+    /// `(map, key) -> Bool`.
+    HasKey,
+    /// `(map, key) -> map`: without that key.
+    Remove,
+    /// `(lo: Int, hi: Int) -> Set<Int>`: `lo..=hi`.
+    RangeSet,
+    /// `Set<Set<T>> -> Set<T>`.
+    UnionAll,
+    /// `Set<T> -> Set<Set<T>>`.
+    Subsets,
+    /// `(Set<K>, Set<V>) -> Set<Map<K, V>>`: every map whose keys are exactly the first set.
+    Maps,
+    /// `(seq, T) -> seq`: `x` appended.
+    Push,
+    /// `Seq<T> -> T`, an error if it is empty.
+    Head,
+    /// `Seq<T> -> Seq<T>`, an error if it is empty.
+    Tail,
+    /// `(seq, from: Int, to: Int) -> seq`: the elements `from..to`.
+    Slice,
+    /// `Seq<T> -> Set<T>`.
+    Elements,
+    /// `Set<Int> -> Int`, an error if empty.
+    Min,
+    Max,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pattern {
+    Wild,
+    Bind(LocalId),
+    Bool(bool),
+    Int(i64),
+    Atom(TypeId, u32),
+    /// A constructor and patterns for its payload, in order.
+    Ctor(TypeId, u32, Vec<Pattern>),
+    Tuple(Vec<Pattern>),
+    /// Alternatives, which bind the same locals.
+    Or(Vec<Pattern>),
+}
+
+/// What a model checks. The functions it names have these shapes, which
+/// [`Program::validate`] checks:
+/// - `init`: an action without parameters.
+/// - `next`: an action whose only parameter is `self: State`.
+/// - invariants and constraints: `fn(self: State) -> Bool`.
+/// - step properties and step constraints: `fn(self: State, next: State) -> Bool`.
+/// - `view`: `fn(self: State) -> T`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Model {
+    pub name: String,
+    pub init: ActionId,
+    pub next: ActionId,
+    /// Must hold in every reached state, in this order.
+    pub invariants: Vec<FnId>,
+    /// Must hold for every step `(s, t)`: TLA+'s `[][P]_vars`.
+    pub step_properties: Vec<FnId>,
+    /// A reached state that fails one is reported but not explored further (TLC's
+    /// `CONSTRAINT`).
+    pub constraints: Vec<FnId>,
+    /// A step that fails one isn't taken (TLC's `ACTION_CONSTRAINT`).
+    pub step_constraints: Vec<FnId>,
+    pub properties: Vec<Property>,
+    pub fairness: Vec<Fairness>,
+    /// Atom types whose atoms can be permuted without changing any answer.
+    pub symmetry: Vec<TypeId>,
+    /// States with equal views are the same state.
+    pub view: Option<FnId>,
+    /// Whether a state without successors is an error.
+    pub deadlock: bool,
+    pub span: Span,
+}
+
+/// A temporal property: `always(..)`, `eventually(..)` and `leads_to(..)` of state and step
+/// predicates, which must hold on every behavior that satisfies the model's fairness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Property {
+    pub name: String,
+    /// The binders of [`Temporal::All`] and [`Temporal::Any`].
+    pub locals: Vec<Local>,
+    pub formula: Temporal,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Temporal {
+    /// `pred(state, args)`: a `fn(self: State, ..) -> Bool` of the current state. The args are
+    /// expressions over the property's locals.
+    State(FnId, Vec<Expr>),
+    /// `pred(state, next, args)`: a `fn(self: State, next: State, ..) -> Bool` of a step.
+    Step(FnId, Vec<Expr>),
+    Not(Box<Temporal>),
+    And(Vec<Temporal>),
+    Or(Vec<Temporal>),
+    Implies(Box<Temporal>, Box<Temporal>),
+    Always(Box<Temporal>),
+    Eventually(Box<Temporal>),
+    /// `leads_to(p, q)`: TLA+'s `p ~> q`.
+    LeadsTo(Box<Temporal>, Box<Temporal>),
+    /// For every element of a constant domain.
+    All(LocalId, Domain, Box<Temporal>),
+    Any(LocalId, Domain, Box<Temporal>),
+}
+
+/// `weakly_fair(..)` or `strongly_fair(..)` of an action, for every combination of the binders'
+/// constant domains: TLA+'s `\A p \in P: WF_vars(A(p))`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fairness {
+    pub strong: bool,
+    pub locals: Vec<Local>,
+    pub binders: Vec<(LocalId, Domain)>,
+    /// The action, applied to the state and to `args`, which are expressions over the binders.
+    pub action: ActionId,
+    pub args: Vec<Expr>,
+    /// What a step of the action must change to count: a `fn(self: State) -> T`. Without one,
+    /// any step that changes the state counts.
+    pub changes: Option<FnId>,
+    pub span: Span,
+}
+
+impl Expr {
+    /// Calls `f` on this expression and every expression inside it, outside in.
+    pub fn visit(&self, f: &mut dyn FnMut(&Expr)) {
+        f(self);
+        let domain = |d: &Domain, f: &mut dyn FnMut(&Expr)| {
+            if let Domain::Set(set) = d {
+                set.visit(f);
+            }
+        };
+        match &self.kind {
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Atom(..)
+            | ExprKind::Const(_)
+            | ExprKind::Local(_) => {}
+            ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => a.visit(f),
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+                a.visit(f);
+                b.visit(f);
+            }
+            ExprKind::Builtin(_, args)
+            | ExprKind::Call(_, args)
+            | ExprKind::Struct(_, args)
+            | ExprKind::Ctor(_, _, args)
+            | ExprKind::Tuple(args)
+            | ExprKind::Set(args)
+            | ExprKind::Seq(args)
+            | ExprKind::Enabled(_, args) => args.iter().for_each(|a| a.visit(f)),
+            ExprKind::If { cond, then, otherwise } => {
+                cond.visit(f);
+                then.visit(f);
+                otherwise.visit(f);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                scrutinee.visit(f);
+                arms.iter().for_each(|(_, arm)| arm.visit(f));
+            }
+            ExprKind::Let { value, body, .. } => {
+                value.visit(f);
+                body.visit(f);
+            }
+            ExprKind::Map(pairs) => pairs.iter().for_each(|(k, v)| {
+                k.visit(f);
+                v.visit(f);
+            }),
+            ExprKind::Update { base, updates } => {
+                base.visit(f);
+                for (path, value) in updates {
+                    for step in path {
+                        if let PathStep::Index(key) = step {
+                            key.visit(f);
+                        }
+                    }
+                    value.visit(f);
+                }
+            }
+            ExprKind::Quant { binders, body, .. } => {
+                binders.iter().for_each(|(_, d)| domain(d, f));
+                body.visit(f);
+            }
+            ExprKind::SetOf { binders, filter, value } => {
+                binders.iter().for_each(|(_, d)| domain(d, f));
+                if let Some(filter) = filter {
+                    filter.visit(f);
+                }
+                value.visit(f);
+            }
+            ExprKind::Choose { domain: d, body: value, .. }
+            | ExprKind::MapOf { domain: d, value, .. } => {
+                domain(d, f);
+                value.visit(f);
+            }
+        }
+    }
+
+    /// Calls `f` on every constant this expression uses.
+    pub fn consts(&self, f: &mut impl FnMut(ConstId)) {
+        self.visit(&mut |e| {
+            if let ExprKind::Const(id) = e.kind {
+                f(id);
+            }
+        });
+    }
+}
+
+impl Program {
+    pub fn ty(&self, ty: Ty) -> &Type {
+        &self.tys[ty.index()]
+    }
+
+    pub fn def(&self, id: TypeId) -> &TypeDef {
+        &self.types[id.index()]
+    }
+
+    /// The fields of the state struct.
+    pub fn state_fields(&self) -> &[Field] {
+        match &self.def(self.state).kind {
+            TypeDefKind::Struct(fields) => fields,
+            _ => &[],
+        }
+    }
+
+    /// The [`Ty`] of `ty`, added if it is new.
+    pub fn intern(&mut self, ty: Type) -> Ty {
+        match self.tys.iter().position(|t| *t == ty) {
+            Some(i) => Ty(i as u32),
+            None => {
+                self.tys.push(ty);
+                Ty(self.tys.len() as u32 - 1)
+            }
+        }
+    }
+
+    /// `ty` as spock writes it: `Map<Proc, Set<Int>>`.
+    pub fn show(&self, ty: Ty) -> String {
+        struct Show<'p>(&'p Program, Ty);
+        impl fmt::Display for Show<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let Show(program, ty) = *self;
+                match program.ty(ty) {
+                    Type::Bool => write!(f, "Bool"),
+                    Type::Int => write!(f, "Int"),
+                    Type::Range { lo, hi } => write!(
+                        f,
+                        "{}..={}",
+                        program.consts[lo.index()].name,
+                        program.consts[hi.index()].name
+                    ),
+                    Type::Def(id) => write!(f, "{}", program.def(*id).name),
+                    Type::Set(t) => write!(f, "Set<{}>", Show(program, *t)),
+                    Type::Map(k, v) => {
+                        write!(f, "Map<{}, {}>", Show(program, *k), Show(program, *v))
+                    }
+                    Type::Seq(t) => write!(f, "Seq<{}>", Show(program, *t)),
+                    Type::Tuple(items) => {
+                        write!(f, "(")?;
+                        for (i, t) in items.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{}", Show(program, *t))?;
+                        }
+                        write!(f, ")")
+                    }
+                }
+            }
+        }
+        Show(self, ty).to_string()
+    }
+}

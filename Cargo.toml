@@ -13,6 +13,7 @@ spock_cache = { path = "crates/spock_cache" }
 spock_check = { path = "crates/spock_check" }
 spock_engine = { path = "crates/spock_engine" }
 spock_eval = { path = "crates/spock_eval" }
+spock_ir = { path = "crates/spock_ir" }
 spock_syntax = { path = "crates/spock_syntax" }
 
 blake3 = "1.8.2"

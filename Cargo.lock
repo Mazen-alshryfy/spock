@@ -461,6 +461,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "spock_ir"
+version = "0.0.1"
+
+[[package]]
 name = "spock_syntax"
 version = "0.0.1"
 

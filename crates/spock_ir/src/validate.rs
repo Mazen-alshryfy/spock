@@ -1,0 +1,552 @@
+//! [`Program::validate`]: every id in range, every arity right, and the model's functions in
+//! the shapes the engine needs. It doesn't check types beyond those shapes: the front end
+//! does, and a hand-built program in a test is trusted for the rest.
+
+use std::fmt;
+
+use crate::{
+    Action, ActionId, ConstId, Domain, Expr, ExprKind, FnId, Function, Local, LocalId, PathStep,
+    Pattern, Program, Span, Step, Temporal, Ty, Type, TypeDefKind, TypeId,
+};
+
+/// What is wrong with a program, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invalid {
+    pub message: String,
+    pub span: Span,
+}
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+type Result<T = ()> = std::result::Result<T, Invalid>;
+
+impl Program {
+    /// Checks the program's ids, arities and model, and returns the first problem.
+    pub fn validate(&self) -> Result {
+        let v = Validator { program: self };
+        v.tables()?;
+        v.model()
+    }
+}
+
+struct Validator<'p> {
+    program: &'p Program,
+}
+
+/// The locals an expression may use, and where it is, for messages.
+struct Scope<'a> {
+    locals: &'a [Local],
+    what: &'a str,
+}
+
+fn invalid(span: Span, message: impl Into<String>) -> Invalid {
+    Invalid { message: message.into(), span }
+}
+
+impl<'p> Validator<'p> {
+    fn tables(&self) -> Result {
+        let p = self.program;
+        for ty in &p.tys {
+            self.type_ids(ty)?;
+        }
+        for def in &p.types {
+            match &def.kind {
+                TypeDefKind::Struct(fields) => {
+                    for field in fields {
+                        self.ty(field.ty, field.span)?;
+                    }
+                }
+                TypeDefKind::Variant(ctors) => {
+                    for field in ctors.iter().flat_map(|c| &c.fields) {
+                        self.ty(field.ty, field.span)?;
+                    }
+                }
+                TypeDefKind::Atoms(_) => {}
+            }
+        }
+        let state = self.type_id(p.state, Span::default())?;
+        if !matches!(p.def(state).kind, TypeDefKind::Struct(_)) {
+            return Err(invalid(p.def(state).span, "the state type isn't a struct"));
+        }
+        for (i, c) in p.consts.iter().enumerate() {
+            self.ty(c.ty, c.span)?;
+            self.locals(&c.locals)?;
+            let scope = Scope { locals: &c.locals, what: &c.name };
+            self.expr(&c.value, &scope)?;
+            let mut later = None;
+            c.value.consts(&mut |id| {
+                if id.index() >= i {
+                    later.get_or_insert(id);
+                }
+            });
+            if let Some(id) = later {
+                return Err(invalid(
+                    c.span,
+                    format!(
+                        "constant {} uses {}, which isn't before it",
+                        c.name,
+                        p.consts[id.index()].name
+                    ),
+                ));
+            }
+        }
+        for f in &p.fns {
+            self.function(f)?;
+        }
+        for a in &p.actions {
+            self.action(a)?;
+        }
+        Ok(())
+    }
+
+    fn type_ids(&self, ty: &Type) -> Result {
+        let span = Span::default();
+        match ty {
+            Type::Bool | Type::Int => Ok(()),
+            Type::Range { lo, hi } => {
+                self.const_id(*lo, span)?;
+                self.const_id(*hi, span).map(drop)
+            }
+            Type::Def(id) => self.type_id(*id, span).map(drop),
+            Type::Set(t) | Type::Seq(t) => self.ty(*t, span),
+            Type::Map(k, v) => {
+                self.ty(*k, span)?;
+                self.ty(*v, span)
+            }
+            Type::Tuple(items) => items.iter().try_for_each(|t| self.ty(*t, span)),
+        }
+    }
+
+    fn ty(&self, ty: Ty, span: Span) -> Result {
+        if ty.index() < self.program.tys.len() {
+            Ok(())
+        } else {
+            Err(invalid(span, format!("type {} is out of range", ty.0)))
+        }
+    }
+
+    fn type_id(&self, id: TypeId, span: Span) -> Result<TypeId> {
+        if id.index() < self.program.types.len() {
+            Ok(id)
+        } else {
+            Err(invalid(span, format!("type definition {} is out of range", id.0)))
+        }
+    }
+
+    fn const_id(&self, id: ConstId, span: Span) -> Result {
+        if id.index() < self.program.consts.len() {
+            Ok(())
+        } else {
+            Err(invalid(span, format!("constant {} is out of range", id.0)))
+        }
+    }
+
+    fn fn_id(&self, id: FnId, span: Span) -> Result<&'p Function> {
+        self.program
+            .fns
+            .get(id.index())
+            .ok_or_else(|| invalid(span, format!("function {} is out of range", id.0)))
+    }
+
+    fn action_id(&self, id: ActionId, span: Span) -> Result<&'p Action> {
+        self.program
+            .actions
+            .get(id.index())
+            .ok_or_else(|| invalid(span, format!("action {} is out of range", id.0)))
+    }
+
+    fn locals(&self, locals: &[Local]) -> Result {
+        locals.iter().try_for_each(|l| self.ty(l.ty, l.span))
+    }
+
+    fn function(&self, f: &Function) -> Result {
+        self.ty(f.ret, f.span)?;
+        self.locals(&f.locals)?;
+        if f.params as usize > f.locals.len() {
+            return Err(invalid(f.span, format!("{} has more parameters than locals", f.name)));
+        }
+        self.expr(&f.body, &Scope { locals: &f.locals, what: &f.name })
+    }
+
+    fn action(&self, a: &Action) -> Result {
+        self.locals(&a.locals)?;
+        if a.params as usize > a.locals.len() {
+            return Err(invalid(a.span, format!("{} has more parameters than locals", a.name)));
+        }
+        self.step(&a.body, &Scope { locals: &a.locals, what: &a.name })
+    }
+
+    fn local(&self, id: LocalId, span: Span, scope: &Scope) -> Result {
+        if id.index() < scope.locals.len() {
+            Ok(())
+        } else {
+            Err(invalid(span, format!("local {} is out of range in {}", id.0, scope.what)))
+        }
+    }
+
+    fn domain(&self, domain: &Domain, span: Span, scope: &Scope) -> Result {
+        match domain {
+            Domain::Set(set) => self.expr(set, scope),
+            Domain::Type(ty) => self.ty(*ty, span),
+        }
+    }
+
+    fn binders(&self, binders: &[(LocalId, Domain)], span: Span, scope: &Scope) -> Result {
+        for (local, domain) in binders {
+            self.local(*local, span, scope)?;
+            self.domain(domain, span, scope)?;
+        }
+        Ok(())
+    }
+
+    fn step(&self, step: &Step, scope: &Scope) -> Result {
+        match step {
+            Step::Yield(state) => self.expr(state, scope),
+            Step::Stop => Ok(()),
+            Step::Let { local, value, then } => {
+                self.local(*local, value.span, scope)?;
+                self.expr(value, scope)?;
+                self.step(then, scope)
+            }
+            Step::OneOf { local, domain, then } => {
+                self.local(*local, Span::default(), scope)?;
+                self.domain(domain, Span::default(), scope)?;
+                self.step(then, scope)
+            }
+            Step::Any(branches) => branches.iter().try_for_each(|b| self.step(b, scope)),
+            Step::If { cond, then, otherwise } => {
+                self.expr(cond, scope)?;
+                self.step(then, scope)?;
+                self.step(otherwise, scope)
+            }
+            Step::Match { scrutinee, arms } => {
+                self.expr(scrutinee, scope)?;
+                for (pattern, arm) in arms {
+                    self.pattern(pattern, scrutinee.span, scope)?;
+                    self.step(arm, scope)?;
+                }
+                Ok(())
+            }
+            Step::Bind { local, action, args, then } => {
+                let span = args.first().map_or_else(Span::default, |a| a.span);
+                self.local(*local, span, scope)?;
+                self.call(self.action_id(*action, span)?.params, args, span, scope)?;
+                self.step(then, scope)
+            }
+        }
+    }
+
+    /// A call of a predicate on `states` states and then `args`.
+    fn predicate_call(
+        &self,
+        f: FnId,
+        states: u32,
+        args: &[Expr],
+        span: Span,
+        scope: &Scope,
+    ) -> Result {
+        let f = self.fn_id(f, span)?;
+        if f.params != states + args.len() as u32 {
+            return Err(invalid(
+                span,
+                format!(
+                    "{} takes {} parameters, not {} states and {} arguments",
+                    f.name,
+                    f.params,
+                    states,
+                    args.len()
+                ),
+            ));
+        }
+        args.iter().try_for_each(|a| self.expr(a, scope))
+    }
+
+    fn call(&self, params: u32, args: &[Expr], span: Span, scope: &Scope) -> Result {
+        if args.len() != params as usize {
+            return Err(invalid(
+                span,
+                format!("a call with {} arguments to {params} parameters", args.len()),
+            ));
+        }
+        args.iter().try_for_each(|a| self.expr(a, scope))
+    }
+
+    fn pattern(&self, pattern: &Pattern, span: Span, scope: &Scope) -> Result {
+        match pattern {
+            Pattern::Wild | Pattern::Bool(_) | Pattern::Int(_) => Ok(()),
+            Pattern::Bind(local) => self.local(*local, span, scope),
+            Pattern::Atom(ty, atom) => self.atom(*ty, *atom, span),
+            Pattern::Ctor(ty, ctor, fields) => {
+                self.ctor(*ty, *ctor, fields.len(), span)?;
+                fields.iter().try_for_each(|f| self.pattern(f, span, scope))
+            }
+            Pattern::Tuple(items) | Pattern::Or(items) => {
+                items.iter().try_for_each(|p| self.pattern(p, span, scope))
+            }
+        }
+    }
+
+    fn atom(&self, ty: TypeId, atom: u32, span: Span) -> Result {
+        match &self.program.def(self.type_id(ty, span)?).kind {
+            TypeDefKind::Atoms(atoms) if (atom as usize) < atoms.len() => Ok(()),
+            _ => Err(invalid(
+                span,
+                format!("atom {atom} of {} doesn't exist", self.program.def(ty).name),
+            )),
+        }
+    }
+
+    fn ctor(&self, ty: TypeId, ctor: u32, arity: usize, span: Span) -> Result {
+        let def = self.program.def(self.type_id(ty, span)?);
+        match &def.kind {
+            TypeDefKind::Variant(ctors) => match ctors.get(ctor as usize) {
+                Some(c) if c.fields.len() == arity => Ok(()),
+                Some(c) => Err(invalid(
+                    span,
+                    format!("{} takes {} fields, not {arity}", c.name, c.fields.len()),
+                )),
+                None => {
+                    Err(invalid(span, format!("constructor {ctor} of {} doesn't exist", def.name)))
+                }
+            },
+            _ => Err(invalid(span, format!("{} isn't a variant", def.name))),
+        }
+    }
+
+    fn field_count(&self, ty: TypeId, span: Span) -> Result<usize> {
+        let def = self.program.def(self.type_id(ty, span)?);
+        match &def.kind {
+            TypeDefKind::Struct(fields) => Ok(fields.len()),
+            _ => Err(invalid(span, format!("{} isn't a struct", def.name))),
+        }
+    }
+
+    fn expr(&self, expr: &Expr, scope: &Scope) -> Result {
+        let span = expr.span;
+        self.ty(expr.ty, span)?;
+        match &expr.kind {
+            ExprKind::Bool(_) | ExprKind::Int(_) => Ok(()),
+            ExprKind::Atom(ty, atom) => self.atom(*ty, *atom, span),
+            ExprKind::Const(id) => self.const_id(*id, span),
+            ExprKind::Local(id) => self.local(*id, span, scope),
+            ExprKind::Field(base, field) => {
+                self.expr(base, scope)?;
+                match self.program.ty(base.ty) {
+                    Type::Def(id) if (*field as usize) < self.field_count(*id, span)? => Ok(()),
+                    _ => Err(invalid(
+                        span,
+                        format!("field {field} of a {} doesn't exist", self.program.show(base.ty)),
+                    )),
+                }
+            }
+            ExprKind::Component(base, i) => {
+                self.expr(base, scope)?;
+                match self.program.ty(base.ty) {
+                    Type::Tuple(items) if (*i as usize) < items.len() => Ok(()),
+                    _ => Err(invalid(
+                        span,
+                        format!("component {i} of a {} doesn't exist", self.program.show(base.ty)),
+                    )),
+                }
+            }
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+                self.expr(a, scope)?;
+                self.expr(b, scope)
+            }
+            ExprKind::Unary(_, a) => self.expr(a, scope),
+            ExprKind::Builtin(_, args)
+            | ExprKind::Tuple(args)
+            | ExprKind::Set(args)
+            | ExprKind::Seq(args) => args.iter().try_for_each(|a| self.expr(a, scope)),
+            ExprKind::Call(f, args) => self.call(self.fn_id(*f, span)?.params, args, span, scope),
+            ExprKind::If { cond, then, otherwise } => {
+                self.expr(cond, scope)?;
+                self.expr(then, scope)?;
+                self.expr(otherwise, scope)
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.expr(scrutinee, scope)?;
+                for (pattern, arm) in arms {
+                    self.pattern(pattern, span, scope)?;
+                    self.expr(arm, scope)?;
+                }
+                Ok(())
+            }
+            ExprKind::Let { local, value, body } => {
+                self.local(*local, span, scope)?;
+                self.expr(value, scope)?;
+                self.expr(body, scope)
+            }
+            ExprKind::Struct(ty, fields) => {
+                let count = self.field_count(*ty, span)?;
+                if fields.len() != count {
+                    return Err(invalid(
+                        span,
+                        format!(
+                            "{} has {count} fields, not {}",
+                            self.program.def(*ty).name,
+                            fields.len()
+                        ),
+                    ));
+                }
+                fields.iter().try_for_each(|f| self.expr(f, scope))
+            }
+            ExprKind::Ctor(ty, ctor, fields) => {
+                self.ctor(*ty, *ctor, fields.len(), span)?;
+                fields.iter().try_for_each(|f| self.expr(f, scope))
+            }
+            ExprKind::Map(pairs) => pairs.iter().try_for_each(|(k, v)| {
+                self.expr(k, scope)?;
+                self.expr(v, scope)
+            }),
+            ExprKind::Update { base, updates } => {
+                self.expr(base, scope)?;
+                for (path, value) in updates {
+                    for step in path {
+                        if let PathStep::Index(key) = step {
+                            self.expr(key, scope)?;
+                        }
+                    }
+                    self.expr(value, scope)?;
+                }
+                Ok(())
+            }
+            ExprKind::Quant { binders, body, .. } => {
+                self.binders(binders, span, scope)?;
+                self.expr(body, scope)
+            }
+            ExprKind::Choose { local, domain, body } => {
+                self.local(*local, span, scope)?;
+                self.domain(domain, span, scope)?;
+                self.expr(body, scope)
+            }
+            ExprKind::SetOf { binders, filter, value } => {
+                self.binders(binders, span, scope)?;
+                if let Some(filter) = filter {
+                    self.expr(filter, scope)?;
+                }
+                self.expr(value, scope)
+            }
+            ExprKind::MapOf { local, domain, value } => {
+                self.local(*local, span, scope)?;
+                self.domain(domain, span, scope)?;
+                self.expr(value, scope)
+            }
+            ExprKind::Enabled(action, args) => {
+                self.call(self.action_id(*action, span)?.params, args, span, scope)
+            }
+        }
+    }
+
+    fn model(&self) -> Result {
+        let p = self.program;
+        let m = &p.model;
+        let state = p.tys.iter().position(|t| *t == Type::Def(p.state)).map(|i| Ty(i as u32));
+        let is_state = |local: Option<&Local>| local.is_some_and(|l| Some(l.ty) == state);
+        let init = self.action_id(m.init, m.span)?;
+        if init.params != 0 {
+            return Err(invalid(init.span, format!("init action {} takes parameters", init.name)));
+        }
+        let next = self.action_id(m.next, m.span)?;
+        if next.params != 1 || !is_state(next.locals.first()) {
+            return Err(invalid(
+                next.span,
+                format!("next action {} must take only self: State", next.name),
+            ));
+        }
+        let bool_ty = p.tys.iter().position(|t| *t == Type::Bool).map(|i| Ty(i as u32));
+        let predicate = |id: FnId, states: usize, what: &str| -> Result {
+            let f = self.fn_id(id, m.span)?;
+            let shaped = f.params as usize == states
+                && f.locals[..states].iter().all(|l| Some(l.ty) == state)
+                && Some(f.ret) == bool_ty;
+            if shaped {
+                Ok(())
+            } else {
+                let params = if states == 1 { "self: State" } else { "self: State, next: State" };
+                Err(invalid(f.span, format!("{what} {} must be fn({params}) -> Bool", f.name)))
+            }
+        };
+        for id in &m.invariants {
+            predicate(*id, 1, "invariant")?;
+        }
+        for id in &m.constraints {
+            predicate(*id, 1, "constraint")?;
+        }
+        for id in &m.step_properties {
+            predicate(*id, 2, "step property")?;
+        }
+        for id in &m.step_constraints {
+            predicate(*id, 2, "step constraint")?;
+        }
+        if let Some(view) = m.view {
+            let f = self.fn_id(view, m.span)?;
+            if f.params != 1 || !is_state(f.locals.first()) {
+                return Err(invalid(
+                    f.span,
+                    format!("view {} must be fn(self: State) -> T", f.name),
+                ));
+            }
+        }
+        for id in &m.symmetry {
+            let def = p.def(self.type_id(*id, m.span)?);
+            if !matches!(def.kind, TypeDefKind::Atoms(_)) {
+                return Err(invalid(
+                    def.span,
+                    format!("symmetry over {}, which isn't an atom type", def.name),
+                ));
+            }
+        }
+        for property in &m.properties {
+            self.locals(&property.locals)?;
+            let scope = Scope { locals: &property.locals, what: &property.name };
+            self.temporal(&property.formula, property.span, &scope)?;
+        }
+        for fairness in &m.fairness {
+            self.locals(&fairness.locals)?;
+            let scope = Scope { locals: &fairness.locals, what: "fairness" };
+            self.binders(&fairness.binders, fairness.span, &scope)?;
+            let action = self.action_id(fairness.action, fairness.span)?;
+            if action.params as usize != fairness.args.len() + 1 || !is_state(action.locals.first())
+            {
+                return Err(invalid(
+                    fairness.span,
+                    format!("fairness of {} must give every parameter after self", action.name),
+                ));
+            }
+            fairness.args.iter().try_for_each(|a| self.expr(a, &scope))?;
+            if let Some(changes) = fairness.changes {
+                self.fn_id(changes, fairness.span)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn temporal(&self, formula: &Temporal, span: Span, scope: &Scope) -> Result {
+        match formula {
+            Temporal::State(f, args) => self.predicate_call(*f, 1, args, span, scope),
+            Temporal::Step(f, args) => self.predicate_call(*f, 2, args, span, scope),
+            Temporal::Not(a) | Temporal::Always(a) | Temporal::Eventually(a) => {
+                self.temporal(a, span, scope)
+            }
+            Temporal::And(items) | Temporal::Or(items) => {
+                items.iter().try_for_each(|t| self.temporal(t, span, scope))
+            }
+            Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) => {
+                self.temporal(a, span, scope)?;
+                self.temporal(b, span, scope)
+            }
+            Temporal::All(local, domain, body) | Temporal::Any(local, domain, body) => {
+                self.local(*local, span, scope)?;
+                self.domain(domain, span, scope)?;
+                self.temporal(body, span, scope)
+            }
+        }
+    }
+}
