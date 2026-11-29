@@ -106,5 +106,9 @@
   { "spock": "specs/majority.spock", "model": "three_values",
     "tla": "specifications/Majority/MCMajority.tla", "cfg": "specifications/Majority/MCMajority.cfg" },
   { "spock": "specs/single_lane_bridge.spock", "model": "two_each_way",
-    "tla": "specifications/SingleLaneBridge/MC.tla", "cfg": "specifications/SingleLaneBridge/MC.cfg" }
+    "tla": "specifications/SingleLaneBridge/MC.tla", "cfg": "specifications/SingleLaneBridge/MC.cfg" },
+  { "spock": "specs/binary_search.spock", "model": "five_values",
+    "tla": "specifications/LoopInvariance/MCBinarySearch.tla", "cfg": "specifications/LoopInvariance/MCBinarySearch.cfg" },
+  { "spock": "specs/quicksort.spock", "model": "three_values",
+    "tla": "specifications/LoopInvariance/MCQuicksort.tla", "cfg": "specifications/LoopInvariance/MCQuicksort.cfg" }
 ]
