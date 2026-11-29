@@ -1,33 +1,24 @@
 // German's cache coherence protocol with data: german_control.spock's caches and channels
 // carry values, a cache with exclusive access writes, and an invalidated exclusive copy goes
 // back to memory. A port of tlaplus/Examples specifications/GermanProtocol/GermanData.tla
-// with MCGermanData's model. TypeOK is the declared types and `type_ok`. Its refinement of
-// GermanControl (Refinement) waits for refinement in spock, and its symmetry for the engine,
-// so the oracle runs TLC without it.
+// with MCGermanData's model, which checks that it refines GermanControl (Refinement). TypeOK
+// is the declared types and `type_ok`. Its symmetry waits for the engine, so the oracle runs
+// TLC without it.
 
 type Node;
 
 type Data;
 
-type CacheState =
-    | I
-    | S
-    | E;
+use german_control { type Node = Node; }
 
-// What a cache asks the home node for, on channel 1.
-type Request =
-    | ReqS
-    | ReqE;
+// The caches' states and the channels' commands are german_control.spock's.
+type CacheState = german_control::CacheState;
 
-// What the home node sends a cache, on channel 2.
-type ToCache =
-    | Inv
-    | GntS
-    | GntE;
+type Request = german_control::Request;
 
-// What a cache answers an invalidation with, on channel 3.
-type Ack =
-    | InvAck;
+type ToCache = german_control::ToCache;
+
+type Ack = german_control::Ack;
 
 // A cache line: None is TLA+'s NoData.
 struct Line {
@@ -96,7 +87,7 @@ impl State {
 
     action send_req(self, i: Node) -> State {
         require self.chan1[i].cmd == None;
-        any c in {ReqS, ReqE} {
+        any c: Request {
             require self.cache[i].state in (if c == ReqS { {I} } else { {I, S} });
             self with { chan1[i].cmd = Some(c) }
         }
@@ -237,6 +228,21 @@ impl State {
                     }
         }
     }
+
+    // Abstract: GermanControl's state forgets the data.
+    fn as_control(self) -> german_control::State {
+        german_control::State {
+            cache: { i -> self.cache[i].state for i: Node },
+            chan1: { i -> self.chan1[i].cmd for i: Node },
+            chan2: { i -> self.chan2[i].cmd for i: Node },
+            chan3: { i -> self.chan3[i].cmd for i: Node },
+            inv_set: self.inv_set,
+            shr_set: self.shr_set,
+            ex_gntd: self.ex_gntd,
+            cur_cmd: self.cur_cmd,
+            cur_ptr: self.cur_ptr,
+        }
+    }
 }
 
 model two_nodes {
@@ -253,4 +259,5 @@ model two_nodes {
         State::exclusive_isolation,
         State::writeback_carries_latest,
     ];
+    refines = [german_control::main via State::as_control];
 }

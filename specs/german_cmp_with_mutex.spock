@@ -185,9 +185,14 @@ impl State {
     }
 }
 
-model two_nodes {
-    type Node = {n1, n2};
+// Spec, which german_control.spock refines.
+spec main {
     init = State::init;
     next = State::next;
+}
+
+model two_nodes {
+    type Node = {n1, n2};
+    spec = main;
     invariants = [State::coherence, State::lemma_1];
 }

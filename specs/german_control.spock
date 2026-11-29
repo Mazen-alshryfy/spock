@@ -1,31 +1,22 @@
 // German's cache coherence protocol, its control part: caches ask a home node for shared or
 // exclusive access over three channels, and the home node invalidates the other copies
 // before it grants exclusive access. A port of tlaplus/Examples
-// specifications/GermanProtocol/GermanControl.tla with MCGermanControl's model. TypeOK is
-// the declared types. Its refinement of GermanCMPWithMutex (Refinement) waits for
-// refinement in spock, and its symmetry for the engine, so the oracle runs TLC without it.
+// specifications/GermanProtocol/GermanControl.tla with MCGermanControl's model, which checks
+// that it refines GermanCMPWithMutex (Refinement). TypeOK is the declared types. Its symmetry
+// waits for the engine, so the oracle runs TLC without it.
 
 type Node;
 
-type CacheState =
-    | I
-    | S
-    | E;
+use german_cmp_with_mutex { type Node = Node; }
 
-// What a cache asks the home node for, on channel 1.
-type Request =
-    | ReqS
-    | ReqE;
+// The caches' states and the channels' messages are the CMP abstraction's.
+type CacheState = german_cmp_with_mutex::CacheState;
 
-// What the home node sends a cache, on channel 2.
-type ToCache =
-    | Inv
-    | GntS
-    | GntE;
+type Request = german_cmp_with_mutex::Request;
 
-// What a cache answers an invalidation with, on channel 3.
-type Ack =
-    | InvAck;
+type ToCache = german_cmp_with_mutex::ToCache;
+
+type Ack = german_cmp_with_mutex::Ack;
 
 struct State {
     cache: Map<Node, CacheState>,
@@ -60,7 +51,7 @@ impl State {
 
     action send_req(self, i: Node) -> State {
         require self.chan1[i] == None;
-        any c in {ReqS, ReqE} {
+        any c: Request {
             require self.cache[i] in (if c == ReqS { {I} } else { {I, S} });
             self with { chan1[i] = Some(c) }
         }
@@ -135,11 +126,35 @@ impl State {
                     && (self.cache[i] == S ==> self.cache[j] in {I, S})
         }
     }
+
+    // MCGermanControl's Abstract: the CMP abstraction's state, which never names Other.
+    fn as_cmp(self) -> german_cmp_with_mutex::State {
+        german_cmp_with_mutex::State {
+            cache: self.cache,
+            chan1: self.chan1,
+            chan2: self.chan2,
+            chan3: self.chan3,
+            inv_set: self.inv_set,
+            shr_set: self.shr_set,
+            ex_gntd: self.ex_gntd,
+            cur_cmd: self.cur_cmd,
+            cur_ptr: match self.cur_ptr {
+                Some(n) => Some(At(n)),
+                None => None,
+            },
+        }
+    }
+}
+
+// Spec, which german_data.spock refines.
+spec main {
+    init = State::init;
+    next = State::next;
 }
 
 model two_nodes {
     type Node = {n1, n2};
-    init = State::init;
-    next = State::next;
+    spec = main;
     invariants = [State::coherence];
+    refines = [german_cmp_with_mutex::main via State::as_cmp];
 }
