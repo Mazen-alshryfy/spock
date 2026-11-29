@@ -247,6 +247,9 @@ A binder is a name, or a tuple of names that takes each element apart:
 the binders of temporal formulas and fairness are names. A map comprehension's key is its
 binder, or its binders' names in a tuple.
 
+Braces after a match arm's `=>` start a block, as in Rust, so a set or a map as an arm's
+value goes in parentheses: `Some(v) => ({ (v, t) for t in ts })`, `None => ({})`.
+
 ### Actions
 
 An action's body is a few statements and then a step:

@@ -825,12 +825,26 @@ impl Parser {
     }
 
     /// An arm's or a branch's body: a block if it starts with `{`, else an expression.
+    /// A match arm's body. Braces there start a block, as in Rust, so a set or a map needs
+    /// parentheses, and when braces that don't make a block would make one, the error says so.
     fn branch(&mut self) -> Result<Expr> {
-        if self.at(Punct::LBrace) {
-            let block = self.block()?;
-            Ok(Expr { span: block.span, kind: ExprKind::Block(block) })
-        } else {
-            self.expr()
+        if !self.at(Punct::LBrace) {
+            return self.expr();
+        }
+        let save = self.pos;
+        let error = match self.block() {
+            Ok(block) => return Ok(Expr { span: block.span, kind: ExprKind::Block(block) }),
+            Err(error) => error,
+        };
+        self.pos = save;
+        let start = self.bump().span;
+        match self.braces(start) {
+            Ok(Expr { kind: ExprKind::Block(_), .. }) | Err(_) => Err(error),
+            Ok(value) => Err(Diagnostic::new(
+                value.span,
+                "after `=>`, braces start a block, so a set or a map here needs parentheses: \
+                 `({ .. })`",
+            )),
         }
     }
 

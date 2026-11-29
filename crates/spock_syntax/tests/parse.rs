@@ -230,4 +230,17 @@ fn errors_say_what_to_write() {
         "expected `use`, `const`, `type`, `struct`, `impl`, `fn`, `action`, `spec` or `model`, found `let`"
     );
     assert_eq!(error("fn f(n: Int) -> Int { let in = 1; in }"), "expected a pattern, found `in`");
+    let arm = "after `=>`, braces start a block, so a set or a map here needs parentheses: \
+               `({ .. })`";
+    for body in ["{ (v, t) for t in s }", "{}", "{ v, 1 }", "{ v -> 1 }"] {
+        let source = format!(
+            "fn f(o: Option<Int>, s: Set<Int>) -> Set<Int> {{ match o {{ Some(v) => {body}, None => ({{}}) }} }}"
+        );
+        assert_eq!(error(&source), arm, "{body}");
+    }
+    // A block that doesn't parse otherwise keeps its own error.
+    assert_eq!(
+        error("fn f(o: Option<Int>) -> Int { match o { Some(v) => { v; }, None => 0 } }"),
+        "only `let` and `require` end with `;`: a block ends with its value"
+    );
 }
