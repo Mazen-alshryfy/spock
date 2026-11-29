@@ -1,0 +1,170 @@
+// Dijkstra's mutual exclusion algorithm of 1965, the first for N processes, in PlusCal: a
+// process that wants its critical section clears its b, takes the turn k when its holder is
+// idle, and enters once no other process has cleared its c. A port of tlaplus/Examples
+// specifications/dijkstra-mutex/DijkstraMutex.tla with its toolbox models LSpec-model and
+// Safety-4-processors. Each PlusCal label is an action of the same name.
+
+type Proc;
+
+// TLA+'s temp holds defaultInitValue, a process, or a set of processes.
+type Temp = | Default | One(Proc) | Many(Set<Proc>)
+
+type Pc = | Li0 | Li1 | Li2 | Li3a | Li3b | Li3c | Li3d | Li4a | Li4b | Cs | Li5 | Li6 | Ncs
+
+struct State {
+    b: Map<Proc, Bool>,
+    c: Map<Proc, Bool>,
+    // The process whose turn it is.
+    k: Proc,
+    pc: Map<Proc, Pc>,
+    temp: Map<Proc, Temp>,
+}
+
+impl State {
+    action init() -> State {
+        any k: Proc {
+            State {
+                b: { i -> true for i: Proc },
+                c: { i -> true for i: Proc },
+                k,
+                pc: { i -> Li0 for i: Proc },
+                temp: { i -> Default for i: Proc },
+            }
+        }
+    }
+
+    action li0(self, p: Proc) -> State {
+        require self.pc[p] == Li0;
+        self with { b[p] = false, pc[p] = Li1 }
+    }
+
+    action li1(self, p: Proc) -> State {
+        require self.pc[p] == Li1;
+        self with { pc[p] = if self.k != p { Li2 } else { Li4a } }
+    }
+
+    action li2(self, p: Proc) -> State {
+        require self.pc[p] == Li2;
+        self with { c[p] = true, pc[p] = Li3a }
+    }
+
+    action li3a(self, p: Proc) -> State {
+        require self.pc[p] == Li3a;
+        self with { temp[p] = One(self.k), pc[p] = Li3b }
+    }
+
+    action li3b(self, p: Proc) -> State {
+        require self.pc[p] == Li3b;
+        require let One(holder) = self.temp[p];
+        self with { pc[p] = if self.b[holder] { Li3c } else { Li3d } }
+    }
+
+    action li3c(self, p: Proc) -> State {
+        require self.pc[p] == Li3c;
+        self with { k = p, pc[p] = Li3d }
+    }
+
+    action li3d(self, p: Proc) -> State {
+        require self.pc[p] == Li3d;
+        self with { pc[p] = Li1 }
+    }
+
+    action li4a(self, p: Proc) -> State {
+        require self.pc[p] == Li4a;
+        self with { c[p] = false, temp[p] = Many({ q for q: Proc } - {p}), pc[p] = Li4b }
+    }
+
+    // Look at the other processes one at a time; start over if one has cleared its c.
+    action li4b(self, p: Proc) -> State {
+        require self.pc[p] == Li4b;
+        require let Many(others) = self.temp[p];
+        if others.is_empty() {
+            self with { pc[p] = Cs }
+        } else {
+            any j in others {
+                let pc = if !self.c[j] { Li1 } else { Li4b };
+                self with { temp[p] = Many(others - {j}), pc[p] = pc }
+            }
+        }
+    }
+
+    action cs(self, p: Proc) -> State {
+        require self.pc[p] == Cs;
+        self with { pc[p] = Li5 }
+    }
+
+    action li5(self, p: Proc) -> State {
+        require self.pc[p] == Li5;
+        self with { c[p] = true, pc[p] = Li6 }
+    }
+
+    action li6(self, p: Proc) -> State {
+        require self.pc[p] == Li6;
+        self with { b[p] = true, pc[p] = Ncs }
+    }
+
+    action ncs(self, p: Proc) -> State {
+        require self.pc[p] == Ncs;
+        self with { pc[p] = Li0 }
+    }
+
+    action process(self, p: Proc) -> State {
+        any {
+            self.li0(p),
+            self.li1(p),
+            self.li2(p),
+            self.li3a(p),
+            self.li3b(p),
+            self.li3c(p),
+            self.li3d(p),
+            self.li4a(p),
+            self.li4b(p),
+            self.cs(p),
+            self.li5(p),
+            self.li6(p),
+            self.ncs(p),
+        }
+    }
+
+    action next(self) -> State {
+        any p: Proc { self.process(p) }
+    }
+
+    // LSpec's fairness leaves a process in its noncritical section free to stay there.
+    action process_outside_ncs(self, p: Proc) -> State {
+        require self.pc[p] != Ncs;
+        self.process(p)
+    }
+
+    fn mutual_exclusion(self) -> Bool {
+        all i: Proc, j: Proc { i != j ==> !(self.pc[i] == Cs && self.pc[j] == Cs) }
+    }
+
+    fn deadlock_freedom() -> Temporal {
+        all i: Proc {
+            leads_to(
+                |s: State| !(s.pc[i] in {Li5, Li6, Ncs}),
+                |s: State| any j: Proc { s.pc[j] == Cs },
+            )
+        }
+    }
+}
+
+// LSpec-model: three processes, with LSpec's fairness.
+model three {
+    type Proc = {p1, p2, p3};
+    init = State::init;
+    next = State::next;
+    invariants = [State::mutual_exclusion];
+    properties = [State::deadlock_freedom];
+    fairness = [all p: Proc { weakly_fair(|s: State| s.process_outside_ncs(p)) }];
+}
+
+// Safety-4-processors, whose 33,288,512 states TLC found in 2011.
+model four {
+    type Proc = {p1, p2, p3, p4};
+    init = State::init;
+    next = State::next;
+    invariants = [State::mutual_exclusion];
+    fairness = [all p: Proc { weakly_fair(|s: State| s.process(p)) }];
+}
