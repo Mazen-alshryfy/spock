@@ -1,6 +1,8 @@
 // Paxos without explicit leaders or learners (Lamport): acceptors vote in numbered ballots,
 // and a value is chosen once a quorum votes for it in one ballot. A port of tlaplus/Examples
-// specifications/Paxos/Paxos.tla with MCPaxos's model.
+// specifications/Paxos/Paxos.tla with MCPaxos's model, and of
+// PaxosHowToWinATuringAward/Paxos.tla with MCPaxosTiny and MCPaxosSmall. That Paxos has the
+// same actions; its Inv is inv1 to inv3 and inv5, without Voting's invariant.
 //
 // TLA+ keeps one set of records with a `type` field; here each kind of message has its own
 // set, which determines the same state graph. Inv's conjuncts are TypeOK, the declared types,
@@ -132,6 +134,11 @@ impl State {
             }
     }
 
+    // An acceptor votes only in a ballot it joined.
+    fn inv1(self) -> Bool {
+        all a: Acceptor { self.max_bal[a] >= self.max_vbal[a] }
+    }
+
     // An acceptor's last vote is one of its votes.
     fn inv2(self) -> Bool {
         all a: Acceptor {
@@ -157,6 +164,13 @@ impl State {
         }
     }
 
+    // A vote follows the acceptor's highest ballot and a 2a message.
+    fn inv5(self) -> Bool {
+        all m in self.phase2b {
+            self.max_vbal[m.acc] >= m.bal && Phase2a { bal: m.bal, val: m.val } in self.phase2a
+        }
+    }
+
     // Voting's invariant, without its TypeOK: votes are safe, and one ballot has one value.
     fn inv4(self) -> Bool {
         all a: Acceptor, b: Ballot, v: Value { self.voted_for(a, b, v) ==> self.safe_at(b, v) }
@@ -174,4 +188,26 @@ model one_acceptor {
     init = State::init;
     next = State::next;
     invariants = [State::inv2, State::inv3, State::inv4];
+}
+
+// PaxosHowToWinATuringAward's MCPaxosTiny.
+model three_acceptors {
+    type Acceptor = {a1, a2, a3};
+    type Value = {v1, v2};
+    const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}};
+    const MAX_BALLOT = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv1, State::inv2, State::inv3, State::inv5];
+}
+
+// PaxosHowToWinATuringAward's MCPaxosSmall.
+model three_ballots {
+    type Acceptor = {a1, a2, a3};
+    type Value = {v1, v2};
+    const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}};
+    const MAX_BALLOT = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv1, State::inv2, State::inv3, State::inv5];
 }

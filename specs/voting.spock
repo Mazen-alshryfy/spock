@@ -1,8 +1,10 @@
 // The voting algorithm that Paxos refines (Lamport): acceptors join ballots and vote in them,
 // for values a quorum shows to be safe. A port of tlaplus/Examples
-// specifications/Paxos/Voting.tla with MCVoting's model. TypeOK is the declared types. The
-// refinement of Consensus (ConsensusSpecBar) waits for refinement in spock, and MCVoting's
-// symmetry for the engine, so the oracle runs TLC without it.
+// specifications/Paxos/Voting.tla with MCVoting's model, and of
+// PaxosHowToWinATuringAward/Voting.tla, the same spec, with that directory's MCVoting. TypeOK
+// is the declared types. The refinement of Consensus (ConsensusSpecBar, C!Spec) waits for
+// refinement in spock, and MCVoting's symmetry for the engine, so the oracle runs TLC without
+// it.
 
 type Acceptor;
 
@@ -91,6 +93,18 @@ model three_acceptors {
     type Value = {v1, v2};
     const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}};
     const MAX_BALLOT = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+
+// PaxosHowToWinATuringAward's MCVoting: ballots 0 to 2.
+model three_ballots {
+    type Acceptor = {a1, a2, a3};
+    type Value = {v1, v2};
+    const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}};
+    const MAX_BALLOT = 2;
     init = State::init;
     next = State::next;
     invariants = [State::inv];
