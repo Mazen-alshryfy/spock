@@ -2,10 +2,10 @@
 // and stops at the first violating state, then walks back to an initial state for a
 // counterexample. A port of tlaplus/Examples specifications/TLC/TLCMC.tla, with the TestGraphs
 // harness's cfg: graph 7 of StateGraphs.tla, one worker, and a Constraint that holds of every
-// state, so the port leaves it out. TLA+'s S, C, T and L are `unexplored`, `explored`, `tree`
-// and `level`, and `i` counts from 0. Of the assertions, the one that can fail is the invariant
-// `initials_explored`; the others hold by construction. Refinement, of MCReachability, waits
-// for refinement in spock.
+// state, so the port leaves it out. The cfg also checks that it refines MCReachability
+// (Refinement), which holds only with that Constraint. TLA+'s S, C, T and L are `unexplored`,
+// `explored`, `tree` and `level`, and `i` counts from 0. Of the assertions, the one that can
+// fail is the invariant `initials_explored`; the others hold by construction.
 
 const N: Int;
 
@@ -23,6 +23,13 @@ const COUNTEREXAMPLES: Set<Seq<Vertex>>;
 
 // Workers: the search takes any of the first K unexplored vertices.
 const K: Int;
+
+use mc_reachability {
+    const N = N;
+    const INITIALS = INITIALS;
+    const ACTIONS = ACTIONS;
+    const VIOLATIONS = VIOLATIONS;
+}
 
 type Pc = | Init | InitPost | Scsr | Each | Trc | Done
 
@@ -200,6 +207,31 @@ impl State {
     fn fairness() -> Fairness {
         [weakly_fair(|s: State| s.next())]
     }
+
+    // The edges to the successors still to process, from the vertex being explored. In an
+    // arm, braces would start a block, so the sets are in parentheses.
+    fn pending(self) -> Set<(Vertex, Vertex)> {
+        match self.state {
+            Some(v) => ({ (v, s) for s in self.successors }),
+            None => ({}),
+        }
+    }
+
+    // MCR, the mapping TLCMC's Refinement checks: the frontier as a set, the tree with the
+    // edges still to process, and their successors as MCReachability's triples. TLA+'s LET
+    // gives a successor level 0 at init, initPost and an empty scsr, where there are no
+    // successors, so each is one past its vertex's.
+    fn as_mcr(self) -> mc_reachability::State {
+        mc_reachability::State {
+            frontier: self.unexplored.elements(),
+            explored: self.explored,
+            tree: self.tree.elements() | self.pending(),
+            level: self.level,
+            successors: { (self.level[v] + 1, s, v) for (v, s) in self.pending() },
+            done: !self.counterexample.is_empty(),
+            counterexample: self.counterexample,
+        }
+    }
 }
 
 model graph_7 {
@@ -232,4 +264,5 @@ model graph_7 {
     invariants = [State::initials_explored];
     properties = [State::termination, State::live];
     fairness = State::fairness;
+    refines = [mc_reachability::main via State::as_mcr];
 }

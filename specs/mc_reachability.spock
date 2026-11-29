@@ -1,0 +1,161 @@
+// The search that TLC's refines: a frontier set, from which any vertex may be explored next,
+// over a graph given as a constant, stopping at the first violating state and walking back to
+// an initial state for a counterexample. A port of tlaplus/Examples
+// specifications/TLC/MCReachability.tla, with the TestMCReachability harness's cfg: graph 7
+// of StateGraphs.tla. TLA+'s S, C, T and L are `frontier`, `explored`, `tree` and `level`.
+// tlcmc.spock refines it. Exploring in every order makes graph 7's states more than any
+// checker here gets through: spock passes 25 million distinct states at depth 44 in 30 s.
+
+const N: Int;
+
+type Vertex = 1..=N;
+
+const INITIALS: Set<Vertex>;
+
+// Each vertex's successors: TLA+'s G.actions.
+const ACTIONS: Map<Vertex, Set<Vertex>>;
+
+const VIOLATIONS: Set<Vertex>;
+
+// A successor to process: its level, the successor and the vertex it succeeds.
+type Successor = (Int, Vertex, Vertex);
+
+struct State {
+    frontier: Set<Vertex>,
+    explored: Set<Vertex>,
+    tree: Set<(Vertex, Vertex)>,
+    level: Map<Vertex, Int>,
+    successors: Set<Successor>,
+    done: Bool,
+    counterexample: Seq<Vertex>,
+}
+
+fn successors_of(v: Vertex) -> Set<Vertex> {
+    ACTIONS[v] - {v}
+}
+
+// The vertex the search reached v from.
+fn predecessor(tree: Set<(Vertex, Vertex)>, v: Vertex) -> Vertex {
+    (choose pair in tree { pair.1 == v }).0
+}
+
+impl State {
+    action init() -> State {
+        State {
+            frontier: INITIALS,
+            explored: {},
+            tree: {},
+            level: {},
+            successors: {},
+            done: false,
+            counterexample: [],
+        }
+    }
+
+    // Checks an initial vertex.
+    action init_check(self) -> State {
+        require !self.done && self.successors.is_empty();
+        any v in self.frontier - self.explored {
+            self with {
+                explored = self.explored | {v},
+                level[v] = 0,
+                done = v in VIOLATIONS,
+                counterexample = if v in VIOLATIONS { [v] } else { self.counterexample },
+            }
+        }
+    }
+
+    // Takes any vertex of the frontier, and its successors not yet explored.
+    action explore(self) -> State {
+        require !self.done && self.successors.is_empty();
+        require self.frontier <= self.explored && !self.frontier.is_empty();
+        any v in self.frontier {
+            let succs = successors_of(v) - self.explored;
+            let deadlock = successors_of(v).is_empty();
+            self with {
+                frontier = self.frontier - {v},
+                successors = { (self.level[v] + 1, t, v) for t in succs },
+                tree = self.tree | { (v, t) for t in succs },
+                done = deadlock,
+                counterexample = if deadlock { [v] } else { self.counterexample },
+            }
+        }
+    }
+
+    // Processes one successor.
+    action each(self) -> State {
+        require !self.done;
+        any succ in self.successors {
+            let (lvl, t, from) = succ;
+            self with {
+                successors = self.successors - {succ},
+                explored = self.explored | {t},
+                frontier = self.frontier | {t},
+                level[t] = lvl,
+                done = t in VIOLATIONS,
+                counterexample = if t in VIOLATIONS { [from, t] } else { self.counterexample },
+            }
+        }
+    }
+
+    // Walks the tree back from the violation to an initial vertex.
+    action trc(self) -> State {
+        require self.done && !self.counterexample.is_empty();
+        let first = self.counterexample.head();
+        require !(first in INITIALS);
+        self with { counterexample = [predecessor(self.tree, first)] ++ self.counterexample }
+    }
+
+    action terminating(self) -> State {
+        require self.done;
+        self
+    }
+
+    action next(self) -> State {
+        any { self.init_check(), self.explore(), self.each(), self.trc(), self.terminating() }
+    }
+
+    fn termination() -> Temporal {
+        eventually(|s: State| s.done || (s.frontier.is_empty() && s.successors.is_empty()))
+    }
+
+    // With violations, a counterexample from an initial vertex to a violating one.
+    fn found_a_counterexample(self) -> Bool {
+        let cx = self.counterexample;
+        VIOLATIONS.is_empty()
+            || !cx.is_empty() && cx[cx.len() - 1] in VIOLATIONS && cx[0] in INITIALS
+    }
+
+    fn live() -> Temporal {
+        eventually(always(|s: State| s.found_a_counterexample()))
+    }
+}
+
+// Spec, which tlcmc.spock refines.
+spec main {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::next)];
+}
+
+model graph_7 {
+    const N = 50;
+    const INITIALS = {1};
+    const ACTIONS = {
+        1 -> {8, 35}, 2 -> {15, 46, 22, 23, 50}, 3 -> {20, 26, 34}, 4 -> {5, 18, 28, 37, 43},
+        5 -> {18, 28}, 6 -> {44}, 7 -> {14, 29}, 8 -> {42, 45}, 9 -> {20, 49},
+        10 -> {10, 12, 31, 47}, 11 -> {1, 8, 29, 30, 35, 42}, 12 -> {22, 31},
+        13 -> {10, 12, 22, 27}, 14 -> {23, 24, 48}, 15 -> {9, 22, 49}, 16 -> {9, 35, 50},
+        17 -> {10}, 18 -> {21, 25, 39}, 19 -> {7, 29, 33, 43}, 20 -> {16, 41}, 21 -> {},
+        22 -> {4, 36, 39, 47}, 23 -> {7}, 24 -> {12, 22, 23}, 25 -> {5, 6, 39, 44}, 26 -> {3, 35},
+        27 -> {10, 13, 17}, 28 -> {6, 25, 33, 32, 43}, 29 -> {23, 30, 40, 45}, 30 -> {23, 50},
+        31 -> {24, 38}, 32 -> {19, 33}, 33 -> {6, 7, 14, 38, 48}, 34 -> {3, 9, 20},
+        35 -> {3, 20, 41}, 36 -> {10, 38, 47}, 37 -> {21, 43}, 38 -> {6, 10, 36, 48},
+        39 -> {36, 38, 39}, 40 -> {19, 43}, 41 -> {16}, 42 -> {29, 45}, 43 -> {32}, 44 -> {38, 39},
+        45 -> {40}, 46 -> {9, 15, 16, 50}, 47 -> {17}, 48 -> {24, 31}, 49 -> {13, 22, 34},
+        50 -> {35, 23, 50}
+    };
+    const VIOLATIONS = {50};
+    spec = main;
+    properties = [State::termination, State::live];
+}

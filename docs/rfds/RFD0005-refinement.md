@@ -294,11 +294,12 @@ fairness`. The engine checks the step property today, and reports the temporal p
 unchecked until it checks temporal properties; the initial states need no liveness, only
 the predicate on each initial state, so the engine can check them first.
 
-The front end implements this RFD. 25 models of 21 ports refine another port's spec, as
+The front end implements this RFD. 26 models of 22 ports refine another port's spec, as
 their TLC configs check: SpecificationRefinement, the allocators, the vouchers, Misra's
 reachability, EWD840, EWD998 and its PlusCal and channel versions, Peterson, the
 alternating bit, the barriers, the PCR stages, German's protocol, the write-through cache,
-and Paxos, Voting and VoteProof down to Consensus. Each refinement's steps hold, but for
+Paxos, Voting and VoteProof down to Consensus, and TLCMC, which refines MCReachability,
+ported for it and not paired. Each refinement's steps hold, but for
 `increment_racy.spock`'s, which gives TLC's answer for bad.cfg: 12 distinct states, and a
 step that loses an increment after 5 states.
 

@@ -315,6 +315,5 @@
     "tla": "specifications/braf/BufferedRandomAccessFile.tla", "cfg": "specifications/braf/BufferedRandomAccessFile.cfg",
     "unported": ["Inv2CanAlwaysBeRestored", "Safety", "FlushBufferCorrect", "SeekCorrect", "SeekEstablishesInv2", "Write1Correct", "Read1Correct", "WriteAtMostCorrect", "ReadCorrect"], "symmetry": false },
   { "spock": "specs/tlcmc.spock", "model": "graph_7",
-    "tla": "specifications/TLC/TestGraphs.tla", "cfg": "specifications/TLC/TestGraphs.cfg",
-    "unported": ["Refinement"] }
+    "tla": "specifications/TLC/TestGraphs.tla", "cfg": "specifications/TLC/TestGraphs.cfg" }
 ]
