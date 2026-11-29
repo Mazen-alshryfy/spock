@@ -209,5 +209,9 @@
     "tla": "specifications/allocator/AllocatorRefinement.tla", "cfg": "specifications/allocator/AllocatorRefinement.cfg",
     "unported": ["SimpleAllocator"] },
   { "spock": "specs/find_highest.spock", "model": "mc",
-    "tla": "specifications/LearnProofs/MCFindHighest.tla", "cfg": "specifications/LearnProofs/MCFindHighest.cfg" }
+    "tla": "specifications/LearnProofs/MCFindHighest.tla", "cfg": "specifications/LearnProofs/MCFindHighest.cfg" },
+  { "spock": "specs/bcast_byz.spock", "model": "four",
+    "tla": "specifications/bcastByz/bcastByz.tla", "cfg": "specifications/bcastByz/bcastByz.cfg" },
+  { "spock": "specs/bcast_byz.spock", "model": "no_bcast",
+    "tla": "specifications/bcastByz/bcastByz.tla", "cfg": "specifications/bcastByz/bcastByzNoBcast.cfg" }
 ]

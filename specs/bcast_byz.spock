@@ -1,0 +1,166 @@
+// Reliable broadcast that tolerates Byzantine faults (Srikanth and Toueg): a process that got
+// the INIT message echoes it, a process echoes once N - 2T processes did, and it accepts once
+// N - T did. Faulty processes may send any echo. A port of tlaplus/Examples
+// specifications/bcastByz/bcastByz.tla with bcastByz.cfg and bcastByzNoBcast.cfg.
+//
+// ECHO is the only message, so a message is its sender. TypeOK is the declared types and
+// `type_ok`.
+
+const N: Int;
+
+const T: Int;
+
+const F: Int;
+
+type Proc = 1..=N;
+
+const PROCS: Set<Proc> = { p for p: Proc };
+
+type Pc = | V0 | V1 | SE | AC
+
+struct State {
+    // The correct and the faulty processes: chosen at the start, and fixed.
+    corr: Set<Proc>,
+    faulty: Set<Proc>,
+    pc: Map<Proc, Pc>,
+    // The echoes each process received, and those the correct processes sent.
+    rcvd: Map<Proc, Set<Proc>>,
+    sent: Set<Proc>,
+}
+
+impl State {
+    // Some processes got the INIT message, and F processes are faulty.
+    action init() -> State {
+        any corr in PROCS.subsets(), pc in maps(PROCS, {V0, V1}) {
+            require corr.len() == N - F;
+            State { corr, faulty: PROCS - corr, pc, rcvd: { p -> {} for p: Proc }, sent: {} }
+        }
+    }
+
+    // No process got the INIT message.
+    action init_no_bcast() -> State {
+        let s = State::init();
+        require all p: Proc { s.pc[p] == V0 };
+        s
+    }
+
+    // The faulty processes may send any echo.
+    fn byz_msgs(self) -> Set<Proc> {
+        self.faulty
+    }
+
+    action upon_v1(self, p: Proc) -> State {
+        require self.pc[p] == V1;
+        self with { pc[p] = SE, sent = self.sent | {p} }
+    }
+
+    action upon_non_faulty(self, p: Proc) -> State {
+        require self.pc[p] in {V0, V1};
+        require self.rcvd[p].len() >= N - 2 * T && self.rcvd[p].len() < N - T;
+        self with { pc[p] = SE, sent = self.sent | {p} }
+    }
+
+    action upon_accept_not_sent_before(self, p: Proc) -> State {
+        require self.pc[p] in {V0, V1};
+        require self.rcvd[p].len() >= N - T;
+        self with { pc[p] = AC, sent = self.sent | {p} }
+    }
+
+    action upon_accept_sent_before(self, p: Proc) -> State {
+        require self.pc[p] == SE;
+        require self.rcvd[p].len() >= N - T;
+        self with { pc[p] = AC }
+    }
+
+    // Process p receives some echoes, from correct senders or also from faulty ones, and
+    // then acts on what it has received.
+    action step_receiving(self, p: Proc, include_byz: Bool) -> State {
+        let senders = if include_byz { self.sent | self.byz_msgs() } else { self.sent };
+        any new in senders.subsets() {
+            let s = self with { rcvd[p] = self.rcvd[p] | new };
+            any {
+                s.upon_v1(p),
+                s.upon_non_faulty(p),
+                s.upon_accept_not_sent_before(p),
+                s.upon_accept_sent_before(p),
+            }
+        }
+    }
+
+    // A correct process steps, or the system stutters, so that it never deadlocks.
+    action next(self) -> State {
+        any {
+            any p in self.corr { self.step_receiving(p, true) },
+            self,
+        }
+    }
+
+    action step_from_correct_senders(self) -> State {
+        any p in self.corr { self.step_receiving(p, false) }
+    }
+
+    fn type_ok(self) -> Bool {
+        all p: Proc { self.rcvd[p] <= self.sent | self.byz_msgs() }
+    }
+
+    fn fc_constraints(self) -> Bool {
+        self.corr | self.faulty == PROCS
+            && self.faulty == PROCS - self.corr
+            && self.corr.len() >= N - T
+            && self.faulty.len() <= T
+            && self.byz_msgs().len() == self.faulty.len()
+    }
+
+    fn unforg(self) -> Bool {
+        all p in self.corr { self.pc[p] != AC }
+    }
+
+    fn all_corr_v0(self) -> Bool {
+        all p in self.corr { self.pc[p] == V0 }
+    }
+
+    fn all_corr_v1(self) -> Bool {
+        all p in self.corr { self.pc[p] == V1 }
+    }
+
+    fn all_corr_ac(self) -> Bool {
+        all p in self.corr { self.pc[p] == AC }
+    }
+
+    fn some_corr_ac(self) -> Bool {
+        any p in self.corr { self.pc[p] == AC }
+    }
+
+    fn corr_ltl() -> Temporal {
+        State::all_corr_v1 ==> eventually(State::all_corr_ac)
+    }
+
+    fn relay_ltl() -> Temporal {
+        always(State::some_corr_ac ==> eventually(State::all_corr_ac))
+    }
+
+    fn unforg_ltl() -> Temporal {
+        State::all_corr_v0 ==> always(State::unforg)
+    }
+}
+
+model four {
+    const N = 4;
+    const T = 1;
+    const F = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::fc_constraints];
+    properties = [State::corr_ltl, State::relay_ltl, State::unforg_ltl];
+    fairness = [weakly_fair(State::step_from_correct_senders)];
+}
+
+model no_bcast {
+    const N = 10;
+    const T = 3;
+    const F = 2;
+    init = State::init_no_bcast;
+    next = State::next;
+    invariants = [State::type_ok, State::fc_constraints, State::unforg];
+    properties = [State::corr_ltl, State::relay_ltl];
+}
