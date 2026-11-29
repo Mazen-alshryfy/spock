@@ -79,12 +79,9 @@ pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
     let unsupported = |what: &str| -> R<Compiled> {
         Err(Error::new(format!("the engine doesn't check {what} yet")).at(model.span))
     };
-    if !model.properties.is_empty() {
-        return unsupported("temporal properties");
-    }
-    if !model.fairness.is_empty() {
-        return unsupported("fairness");
-    }
+    // Symmetry and views change which states count, so a check without them would give
+    // other answers. Temporal properties don't change the safety checks' answers: they are
+    // reported as unchecked until the engine checks them.
     if !model.symmetry.is_empty() {
         return unsupported("symmetry");
     }

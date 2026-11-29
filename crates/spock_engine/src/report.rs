@@ -32,6 +32,9 @@ pub struct Report {
     pub depth: u32,
     pub elapsed: Duration,
     pub outcome: Outcome,
+    /// The model's temporal properties, which the engine doesn't check yet: the outcome is
+    /// about the rest of the model.
+    pub unchecked: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

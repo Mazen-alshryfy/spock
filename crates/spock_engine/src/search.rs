@@ -186,13 +186,16 @@ pub(crate) fn check(program: &Program, options: &Options) -> Report {
             .expect("a thread")
             .join()
     });
-    joined.unwrap_or_else(|panic| Report {
+    let mut report = joined.unwrap_or_else(|panic| Report {
         distinct: 0,
         generated: 0,
         depth: 0,
         elapsed: started.elapsed(),
         outcome: failed(&*panic),
-    })
+        unchecked: Vec::new(),
+    });
+    report.unchecked = program.model.properties.iter().map(|p| p.name.clone()).collect();
+    report
 }
 
 /// The report of a bug in the engine: a panic, caught so a check ends instead of hanging.
@@ -216,6 +219,7 @@ fn run(program: &Program, options: &Options) -> Report {
         depth,
         outcome,
         elapsed: started.elapsed(),
+        unchecked: Vec::new(),
     };
     let compiled = match compile(program, &mut heap) {
         Ok(compiled) => compiled,
