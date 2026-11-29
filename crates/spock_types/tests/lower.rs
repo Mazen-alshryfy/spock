@@ -149,6 +149,19 @@ fn well_typed_constructs_lower() {
         }",
         "",
     );
+    // `None`, `{}` and `[]` take their type from another branch.
+    ok(
+        "impl State {
+            fn job(self, p: Proc) -> Int {
+                let a = if self.n > 0 { None } else { Some(self.n) };
+                let b = match self.pc[p] { Idle => None, Busy { job } => Some(job) };
+                let c = if self.n > 0 { {} } else { {self.n} };
+                let d = match a { None => [], Some(x) => [x] };
+                if a == b && c.len() == d.len() { 1 } else { 0 }
+            }
+        }",
+        "",
+    );
     // A closure's own binders aren't its parameters.
     ok(
         "impl State {
@@ -249,6 +262,13 @@ fn errors_say_what_is_wrong() {
     assert_eq!(
         error("impl State { fn f(self) -> Bool { all Some(x) in {Some(1)} { x > 0 } } }", ""),
         "a binder is a name or a tuple of names"
+    );
+    assert_eq!(
+        error(
+            "impl State { fn f(self) -> Bool { let a = if self.n > 0 { None } else { None }; true } }",
+            ""
+        ),
+        "None needs a type here, such as a field's or a parameter's"
     );
     let key = "a map comprehension's key is its binder, `{ k -> v for k in s }`, or its \
                binders' names in a tuple, `{ (a, b) -> v for a: A, b: B }`";

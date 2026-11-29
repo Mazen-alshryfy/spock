@@ -429,8 +429,9 @@ scrutinee, or a binder's domain, without parentheses.
 
 The checker computes each expression's type from its parts, and checks it against the type
 its position declares: a parameter, a field, a result, a `let` with an annotation. Empty
-literals (`{}`, `[]`, `None`) need such a position. Two types are compatible if they are
-equal once ranges are read as `Int`. There are no implicit conversions.
+literals (`{}`, `[]`, `None`) need such a position, or another branch of their `if` or
+`match`: `if done { None } else { Some(x) }`. Two types are compatible if they are equal
+once ranges are read as `Int`. There are no implicit conversions.
 
 `match` must cover every value of its scrutinee's type; the checker says which
 constructor is missing.

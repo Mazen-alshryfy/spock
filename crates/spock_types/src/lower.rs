@@ -1118,11 +1118,18 @@ impl<'a> Lowerer<'a> {
             ExprKind::If { cond, then, otherwise } => {
                 let bool_ty = self.bool_ty();
                 let cond = self.expr(b, cond, Some(bool_ty))?;
-                let then = self.block(b, then, want)?;
                 let Some(otherwise) = otherwise else {
                     return err(span, "an `if` that has a value needs an `else`");
                 };
-                let otherwise = self.expr(b, otherwise, Some(want.unwrap_or(then.ty)))?;
+                // `if c { None } else { Some(x) }` takes its type from the `else`.
+                let (then, otherwise) = if want.is_none() && needs_context(&then.tail) {
+                    let otherwise = self.expr(b, otherwise, None)?;
+                    (self.block(b, then, Some(otherwise.ty))?, otherwise)
+                } else {
+                    let then = self.block(b, then, want)?;
+                    let otherwise = self.expr(b, otherwise, Some(want.unwrap_or(then.ty)))?;
+                    (then, otherwise)
+                };
                 let ty = then.ty;
                 Ok(self.mk(
                     K::If {
@@ -1138,7 +1145,17 @@ impl<'a> Lowerer<'a> {
                 let scrutinee = self.expr(b, scrutinee, None)?;
                 let mut lowered = Vec::new();
                 let mut ty = want;
-                for arm in arms {
+                // An arm that is `None`, `{}` or `[]` takes its type from a later arm, so the
+                // first arm that has a type of its own goes first.
+                let mut order: Vec<usize> = (0..arms.len()).collect();
+                if want.is_none()
+                    && let Some(first) = arms.iter().position(|arm| !needs_context(&arm.body))
+                {
+                    order.remove(first);
+                    order.insert(0, first);
+                }
+                for i in order {
+                    let arm = &arms[i];
                     b.enter();
                     let result = (|| {
                         let pattern = self.pattern(b, &arm.pattern, scrutinee.ty, &mut None)?;
@@ -1148,8 +1165,11 @@ impl<'a> Lowerer<'a> {
                     b.leave();
                     let (pattern, body) = result?;
                     ty = ty.or(Some(body.ty));
-                    lowered.push((pattern, body));
+                    lowered.push((i, pattern, body));
                 }
+                lowered.sort_by_key(|(i, _, _)| *i);
+                let lowered: Vec<(ir::Pattern, ir::Expr)> =
+                    lowered.into_iter().map(|(_, pattern, body)| (pattern, body)).collect();
                 let patterns: Vec<&ir::Pattern> = lowered.iter().map(|(p, _)| p).collect();
                 self.exhaustive(scrutinee.ty, &patterns, span)?;
                 let Some(ty) = ty else { return err(span, "a `match` needs an arm") };
@@ -2960,6 +2980,17 @@ impl<'a> Lowerer<'a> {
 struct Bound {
     binders: Vec<(LocalId, ir::Domain)>,
     parts: Vec<(LocalId, ir::Expr)>,
+}
+
+/// Whether an expression's type comes only from where it is: `None`, `{}` and `[]`, alone or
+/// in a block.
+fn needs_context(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ExprKind::Path(p) => p.segments.len() == 1 && p.text() == "None",
+        ExprKind::Set(items) | ExprKind::Seq(items) => items.is_empty(),
+        ExprKind::Block(block) => block.stmts.is_empty() && needs_context(&block.tail),
+        _ => false,
+    }
 }
 
 /// The names a binder's pattern binds, in order.
