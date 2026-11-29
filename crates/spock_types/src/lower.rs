@@ -527,7 +527,7 @@ impl<'a> Lowerer<'a> {
         }
         let id = ConstId(self.program.consts.len() as u32);
         self.program.consts.push(ir::Const {
-            name: format!("({})", spock_syntax_text(e)),
+            name: bound_text(e, minus),
             ty: int,
             locals: body.locals,
             value,
@@ -3042,12 +3042,28 @@ fn block_names<'e>(b: &'e ast::Block, out: &mut HashSet<&'e str>) {
     names_in(&b.tail, out);
 }
 
-/// A short rendering of a bound, for a constant's name.
-fn spock_syntax_text(e: &Expr) -> String {
-    match &e.kind {
-        ExprKind::Int(n) => n.to_string(),
-        ExprKind::Path(p) => p.text(),
-        _ => "bound".to_owned(),
+/// A range's bound as spock writes it, for its constant's name: `N - 1` for the end of `0..N`.
+fn bound_text(e: &Expr, minus: Option<i64>) -> String {
+    fn text(e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Int(n) => n.to_string(),
+            ExprKind::Path(p) => p.text(),
+            ExprKind::Unary { op: ast::UnaryOp::Neg, operand } => format!("-{}", text(operand)),
+            ExprKind::Binary { op, lhs, rhs } => {
+                let side = |e: &Expr| match e.kind {
+                    ExprKind::Binary { .. } => format!("({})", text(e)),
+                    _ => text(e),
+                };
+                format!("{} {} {}", side(lhs), op.text(), side(rhs))
+            }
+            _ => "..".to_owned(),
+        }
+    }
+    match (&e.kind, minus) {
+        (ExprKind::Int(n), Some(m)) => (n - m).to_string(),
+        (ExprKind::Binary { .. }, Some(m)) => format!("({}) - {m}", text(e)),
+        (_, Some(m)) => format!("{} - {m}", text(e)),
+        (_, None) => text(e),
     }
 }
 

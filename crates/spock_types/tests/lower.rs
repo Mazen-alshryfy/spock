@@ -36,6 +36,10 @@ fn the_lost_update_lowers_to_its_parts() {
     let names: Vec<&str> = program.state_fields().iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["x", "pc", "reg"]);
     assert_eq!(program.show(program.state_fields()[1].ty), "Map<Proc, Pc>");
+    let (path, source) = specs().into_iter().find(|(p, _)| p.ends_with("ewd840.spock")).unwrap();
+    let ring = load(&path, &source, None).unwrap();
+    let types: Vec<String> = ring.state_fields().iter().map(|f| ring.show(f.ty)).collect();
+    assert_eq!(types, ["Map<0..=N - 1, Bool>", "Map<0..=N - 1, Color>", "0..=N - 1", "Color"]);
     let proc = program.types.iter().find(|t| t.name == "Proc").unwrap();
     assert_eq!(proc.kind, TypeDefKind::Atoms(vec!["a".into(), "b".into()]));
     let next = &program.actions[program.model.next.index()];
