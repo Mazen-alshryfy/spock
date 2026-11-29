@@ -1,7 +1,7 @@
 // The coffee can problem (Scholten, via Dijkstra and Gries): take two beans out of a can; if
 // they have the same color put a black one in, and if not put the white one back. What color
 // is the last bean? A port of tlaplus/Examples specifications/CoffeeCan/CoffeeCan.tla with
-// its 100 and 1000 bean configs. TypeInvariant is the declared types.
+// its 100, 1000 and 3000 bean configs. TypeInvariant is the declared types.
 
 const MAX_BEAN_COUNT: Int;
 
@@ -88,6 +88,15 @@ model hundred_beans {
 
 model thousand_beans {
     const MAX_BEAN_COUNT = 1000;
+    init = State::init;
+    next = State::next;
+    step_properties = [State::monotonic_decrease, State::loop_invariant];
+    fairness = [weakly_fair(State::next)];
+    properties = [State::eventually_terminates, State::termination_hypothesis];
+}
+
+model three_thousand_beans {
+    const MAX_BEAN_COUNT = 3000;
     init = State::init;
     next = State::next;
     step_properties = [State::monotonic_decrease, State::loop_invariant];
