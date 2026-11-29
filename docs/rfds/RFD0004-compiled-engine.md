@@ -383,6 +383,32 @@ Still to come in slice 4:
   as TLC names `A \cdot B` (decided with the syntax session and by Leo, 2026-11-29; until then, the
   action whose body yielded the state named it).
 
+### Machine code
+
+Cranelift translates the finished bytecode into one function (`vm/native.rs`, slice 5).
+
+- **Starting a run.** A run starts at any entry the search, the checks or the liveness
+  check runs. It returns where the VM's loop would.
+- **Blocks.** Every instruction a jump can reach starts a block, so nothing dispatches on
+  instructions.
+- **Returns.** A `Call` or `CallFn` returns through a jump table over the instructions
+  after calls, numbered densely. The start of a run goes through the same table.
+- **Registers.** For now they live in the VM's register file, which machine code and the
+  runtime share.
+- **What is machine code.** Moves, constants, the state's slots, tests, equality, and the
+  comparisons and sums of small integers.
+- **Helpers.** Everything else calls an `extern "C"` helper that does what the VM's loop
+  does, with the VM's own state and the runtime.
+- **Panics.** A helper that panics returns a code instead of unwinding through machine
+  code. The run raises the panic again in Rust, so the search reports it as it reports any
+  other.
+
+The first cut was implemented on 2026-11-29. It passes every engine test, and the oracle
+sweep gives the VM's answers on every pair. Next come registers in machine registers,
+helpers inlined where the profile says so, then the timing table. Until machine code
+replaces the VM, `SPOCK_VM=1` runs the VM instead, to compare the two. The VM still runs
+constants while compiling.
+
 ### The search
 
 The search goes breadth first, one level at a time:
@@ -485,8 +511,8 @@ support yet is an error at compile time, with its span.
 
 ### Security, privacy, and observability
 
-Machine code is written to memory mapped `MAP_JIT`, and is executable only while it isn't
-writable (`pthread_jit_write_protect_np` on macOS). With `--progress`, a run prints the
+Machine code is mapped by Cranelift's JIT module, and is executable only once it is
+finished and no longer writable. With `--progress`, a run prints the
 compile time, the layout of each field, and states per second for each level.
 
 ### Rollout and validation
@@ -509,9 +535,10 @@ compile time, the layout of each field, and states per second for each level.
 4. **Slice 4, in progress.** Layouts from declared types. Done: a slot per key for maps
    with few, finite keys. Next: bit fields, nested maps, bit sets. Target: within 5x of
    hand-compiled code on one core.
-5. **Slice 5.** Machine code, through Cranelift (The backend). Target: within 3x of
-   hand-compiled code, and 100x TLC with all cores on the large models. The VM stays
-   until machine code gives the same answers on every pair, as the oracle checks.
+5. **Slice 5, in progress.** Machine code, through Cranelift (The backend, Machine code).
+   Target: within 3x of hand-compiled code, and 100x TLC with all cores on the large
+   models. The VM stays until machine code gives the same answers on every pair, as the
+   oracle checks.
 6. **Symmetry and views** (RFD0007), from 2026-11-29, before slice 5. Liveness under
    fairness, refinement's fairness included, is RFD0006's.
 
