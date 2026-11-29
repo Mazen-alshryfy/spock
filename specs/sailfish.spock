@@ -26,6 +26,9 @@ const CORRECT: Set<Node> = { n for n: Node } - BYZANTINE;
 
 const QUORUMS: Set<Set<Node>>;
 
+// The blocking sets, which hold a correct node.
+const BLOCKING: Set<Set<Node>>;
+
 // The leader of round r is SCHEDULE[(r - 1) % SCHEDULE.len()].
 const SCHEDULE: Seq<Node>;
 
@@ -35,6 +38,39 @@ const GST: Int;
 struct Dag {
     vs: Set<Vertex>,
     es: Set<(Vertex, Vertex)>,
+}
+
+// TLCSailfish1's assumptions, Sailfish's and BlockDag's. That nodes are finite and the
+// Byzantine nodes are nodes are their types.
+// RoundsStartAtOne: the rounds are 1..=MAX_ROUND, of which there is one at least.
+fn rounds_start_at_one() -> Bool {
+    MAX_ROUND >= 1
+}
+
+// LeadersAreNodes: the schedule names a node for each round.
+fn leaders_are_nodes() -> Bool {
+    SCHEDULE.len() >= 1
+}
+
+fn gst_is_a_round_number() -> Bool {
+    GST >= 0
+}
+
+fn correct_nodes_form_quorum() -> Bool {
+    CORRECT in QUORUMS
+}
+
+// An additional vote cannot turn a quorum into a non-quorum.
+fn quorums_are_monotone() -> Bool {
+    all q in QUORUMS, s in { n for n: Node }.subsets() { q <= s ==> s in QUORUMS }
+}
+
+fn quorum_minus_byzantine_is_blocking() -> Bool {
+    all q in QUORUMS { q - BYZANTINE in BLOCKING }
+}
+
+fn blocking_sets_intersect_quorums() -> Bool {
+    all b in BLOCKING, q in QUORUMS { !(b & q).is_empty() }
 }
 
 struct State {
@@ -265,10 +301,20 @@ model three_nodes {
     const MAX_ROUND = 5;
     const BYZANTINE = {n1};
     const QUORUMS = {{n1, n3}, {n2, n3}, {n1, n2, n3}};
+    const BLOCKING = {{n3}, {n1, n3}, {n2, n3}, {n1, n2, n3}};
     const SCHEDULE = [n1, n2, n3];
     const GST = 3;
     init = State::init;
     next = State::next;
+    assumptions = [
+        rounds_start_at_one,
+        leaders_are_nodes,
+        gst_is_a_round_number,
+        correct_nodes_form_quorum,
+        quorums_are_monotone,
+        quorum_minus_byzantine_is_blocking,
+        blocking_sets_intersect_quorums,
+    ];
     invariants = [State::type_ok, State::agreement, State::liveness];
     constraints = [State::bounded];
 }
