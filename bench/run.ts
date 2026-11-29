@@ -26,6 +26,9 @@ interface Pair {
   model: string;
   tla: string;
   cfg: string;
+  /** False when the port leaves out the config's symmetry, which the engine doesn't apply
+   * yet: TLC then checks the config without its SYMMETRY line, as spock_oracle does. */
+  symmetry?: boolean;
 }
 
 /** What a check found, as either engine reports it. */
@@ -52,6 +55,8 @@ interface Point {
   spock: string;
   tla: string;
   cfg: string;
+  /** Whether TLC applied the config's symmetry. */
+  symmetry: boolean;
   engine: Engine;
   workers: number;
   warmup: Run;
@@ -165,10 +170,31 @@ function parseTlc(stdout: string): Answer {
   return { kind, name, distinct: num(counts?.[2]), generated: num(counts?.[1]), depth: num(depth?.[1]) };
 }
 
+/** A TLC config without its comments, which may nest, and without SYMMETRY and its operand,
+ * as spock_oracle's without_symmetry (crates/spock_oracle/src/tlc.rs). */
+function withoutSymmetry(cfg: string): string {
+  let text = "";
+  let depth = 0;
+  for (let i = 0; i < cfg.length; i++) {
+    const [c, next] = [cfg[i], cfg[i + 1]];
+    if (c === "(" && next === "*") [depth, i] = [depth + 1, i + 1];
+    else if (c === "*" && next === ")" && depth > 0) [depth, i] = [depth - 1, i + 1];
+    else if (c === "\\" && next === "*" && depth === 0) while (i + 1 < cfg.length && cfg[i + 1] !== "\n") i++;
+    else if (depth === 0) text += c;
+  }
+  return text.replace(/(?<![A-Za-z0-9_])SYMMETRY(?![A-Za-z0-9_])\s*[A-Za-z0-9_]*/g, "");
+}
+
 let tlcVersion: string | null = null;
 
 function runTlc(config: Config, pair: Pair, workers: number): Run {
   const scratch = mkdtempSync(join(tmpdir(), "spock-bench-"));
+  let cfg = join(config.examples, pair.cfg);
+  if (pair.symmetry === false) {
+    const stripped = join(scratch, "without-symmetry.cfg");
+    writeFileSync(stripped, withoutSymmetry(readFileSync(cfg, "utf8")));
+    cfg = stripped;
+  }
   const load = loadavg();
   const started = performance.now();
   const out = spawnSync(
@@ -187,7 +213,7 @@ function runTlc(config: Config, pair: Pair, workers: number): Run {
       "-metadir",
       join(scratch, "meta"),
       "-config",
-      join(config.examples, pair.cfg),
+      cfg,
       join(config.examples, pair.tla),
     ],
     { cwd: scratch, encoding: "utf8", timeout: config.deadlineSeconds * 1000, maxBuffer: 1 << 28 },
@@ -249,7 +275,8 @@ const results = () => ({
     "Each run is the whole command, timed with the wall clock around it: for spock, parsing, " +
       "type checking, compiling and checking; for TLC, the JVM's start as well.",
     "Each point starts with one unmeasured warm-up run.",
-    "TLC runs as spock_oracle runs it, with -workers set per point.",
+    "TLC runs as spock_oracle runs it, with -workers set per point, and without the " +
+      "config's SYMMETRY for a pair whose port leaves symmetry out.",
     "With several workers, TLC's depth is an estimate and its counts can differ; parity is " +
       "judged on its 1-worker answer.",
     "The machine is shared: each run records the load averages at its start.",
@@ -264,7 +291,17 @@ for (const pair of selected) {
       const warmup = run();
       const runs: Run[] = [];
       for (let i = 0; i < config.repeats; i++) runs.push(run());
-      points.push({ model: pair.model, spock: pair.spock, tla: pair.tla, cfg: pair.cfg, engine, workers, warmup, runs });
+      points.push({
+        model: pair.model,
+        spock: pair.spock,
+        tla: pair.tla,
+        cfg: pair.cfg,
+        symmetry: pair.symmetry !== false,
+        engine,
+        workers,
+        warmup,
+        runs,
+      });
       save(path, results());
       const a = runs[0]?.answer ?? warmup.answer;
       const wall = median(runs.map((r) => r.wallSeconds));
