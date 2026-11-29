@@ -47,5 +47,7 @@
   { "spock": "specs/token_ring.spock", "model": "six",
     "tla": "specifications/ewd426/TokenRing.tla", "cfg": "specifications/ewd426/TokenRing.cfg" },
   { "spock": "specs/readers_writers.spock", "model": "three",
-    "tla": "specifications/ReadersWriters/MC.tla", "cfg": "specifications/ReadersWriters/MC.cfg" }
+    "tla": "specifications/ReadersWriters/MC.tla", "cfg": "specifications/ReadersWriters/MC.cfg" },
+  { "spock": "specs/chameneos.spock", "model": "four",
+    "tla": "specifications/Chameneos/Chameneos.tla", "cfg": "specifications/Chameneos/Chameneos.cfg" }
 ]

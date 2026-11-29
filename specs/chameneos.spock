@@ -1,0 +1,90 @@
+// The chameneos game, a benchmark of symmetrical cooperation (Kaiser and Pradat-Peyre): two
+// chameneos meet at a meeting place and both take the color neither had, or keep theirs if
+// they had the same, until N meetings have taken place and the rest fade. A port of
+// tlaplus/Examples specifications/Chameneos/Chameneos.tla with Chameneos.cfg. TypeOK is the
+// declared types.
+
+// The meetings to take place, and the chameneos.
+const N: Int;
+
+const M: Int;
+
+type Id = 1..=M;
+
+type Hue =
+    | Blue
+    | Red
+    | Yellow
+    | Faded;
+
+struct State {
+    // Each chameneos's color and the meetings it took part in.
+    chameneoses: Map<Id, (Hue, 0..=N)>,
+    meeting_place: Option<Id>,
+    num_meetings: Int,
+}
+
+// The color two chameneos take when they meet.
+fn complement(c1: Hue, c2: Hue) -> Hue {
+    if c1 == c2 { c1 } else { choose c in {Blue, Red, Yellow} - {c1, c2} { true } }
+}
+
+impl State {
+    action init() -> State {
+        let colors = { (c, 0) for c in {Blue, Red, Yellow} };
+        let chameneoses = one_of(maps(1..=M, colors));
+        State { chameneoses, meeting_place: None, num_meetings: 0 }
+    }
+
+    action meet(self, id: Id) -> State {
+        let (hue, met) = self.chameneoses[id];
+        match self.meeting_place {
+            None => if self.num_meetings < N {
+                self with { meeting_place = Some(id) }
+            } else {
+                self with { chameneoses[id] = (Faded, met) }
+            },
+            Some(other) => {
+                require other != id;
+                let (other_hue, other_met) = self.chameneoses[other];
+                let new = complement(hue, other_hue);
+                self with {
+                    meeting_place = None,
+                    chameneoses[id] = (new, met + 1),
+                    chameneoses[other] = (new, other_met + 1),
+                    num_meetings = self.num_meetings + 1,
+                }
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any id: Id {
+            require self.chameneoses[id].0 != Faded;
+            self.meet(id)
+        }
+    }
+
+    fn total_met(self, ids: Set<Id>) -> Int {
+        if ids.is_empty() {
+            0
+        } else {
+            let id = choose id in ids { true };
+            self.chameneoses[id].1 + self.total_met(ids - {id})
+        }
+    }
+
+    // Once N meetings took place, each counted by both chameneos, the counts sum to 2N.
+    fn sum_met(self) -> Bool {
+        self.num_meetings == N ==> self.total_met(1..=M) == 2 * N
+    }
+}
+
+model four {
+    const N = 4;
+    const M = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [State::sum_met];
+    deadlock = false;
+}
