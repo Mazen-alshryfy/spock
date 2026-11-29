@@ -581,6 +581,10 @@ crate; the engine may change it after telling the front end.
 | `spock` | the command | front end |
 | `spock_oracle` | parity with TLC, an external tool (RFD0003) | front end |
 
+Logos generates the lexer from the token definitions, and the parser is written by hand,
+recursive descent over Logos's tokens, so that each error can say what to write (Leo's
+decision, 2026-11-29).
+
 ### Validation
 
 - The parser and the type checker have tests of every construct and every error.

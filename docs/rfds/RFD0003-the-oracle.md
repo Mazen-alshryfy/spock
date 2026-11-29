@@ -192,7 +192,8 @@ invariant, 13 a property, 150 an error.
   (`null` for an initial state or when the engine doesn't say), and the action's arguments
   after `self`. The action is the innermost one the step reaches through tail calls on
   `self`, as TLC names a step by the innermost disjunct it went through, so a composition,
-  `let s = self.a(n); s.b()`, is named by the action it is in (RFD0004).
+  `let s = self.a(n); s.b()`, is named by the action it is in (RFD0004; Leo's decision,
+  2026-11-29).
 - Values follow serde's conventions for the Rust types they would be: a `Bool` or an `Int` is
   a JSON boolean or number, a struct an object of its fields, a tuple, sequence or set an
   array (a set's in spock's value order), a map an array of `[key, value]` pairs, an atom its
