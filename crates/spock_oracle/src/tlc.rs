@@ -79,7 +79,13 @@ pub fn parse(stdout: &str) -> Answer {
             answer.kind = Kind::Ok;
         } else if let Some(rest) = line.strip_prefix("Error: Invariant ") {
             answer.kind = Kind::Invariant;
-            answer.name = rest.strip_suffix(" is violated.").map(str::to_owned);
+            if let Some(name) = rest.strip_suffix(" is violated by the initial state:") {
+                // TLC prints the state without a "State 1:" line.
+                answer.name = Some(name.to_owned());
+                trace = trace.max(1);
+            } else {
+                answer.name = rest.strip_suffix(" is violated.").map(str::to_owned);
+            }
         } else if let Some(rest) = line.strip_prefix("Error: Action property ") {
             answer.kind = Kind::StepProperty;
             answer.name = rest.split(' ').next().map(str::to_owned);
@@ -215,5 +221,15 @@ mod tests {
         );
         let error = parse("Error: Cannot find source file for module Foo.\n");
         assert_eq!(error.kind, Kind::Error);
+    }
+
+    #[test]
+    fn reads_a_violation_by_an_initial_state() {
+        let answer = parse(
+            "Error: Invariant Inv is violated by the initial state:\nx = 5\n\n\
+             2 states generated, 1 distinct states found, 0 states left on queue.\n",
+        );
+        assert_eq!(answer.kind, Kind::Invariant);
+        assert_eq!((answer.name.as_deref(), answer.trace), (Some("Inv"), Some(1)));
     }
 }
