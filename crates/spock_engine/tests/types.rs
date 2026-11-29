@@ -1,5 +1,6 @@
 //! Range types are checked on every state found (RFD0001), at any depth of a value, and a
-//! violation is reported like an invariant's, named after the field and its type. Each spec
+//! violation is reported like an invariant's, named after the field and its type. A constant
+//! outside its range type is an error at its declaration. Each spec
 //! here breaks a range through one kind of value; the trace lengths are counted by hand.
 
 mod common;
@@ -35,13 +36,13 @@ fn violation(report: &Report) -> (&str, usize) {
 fn a_field_outside_its_range_is_a_violation() {
     let report = spec("", "x: 0..3", "x: 0", "self with { x = self.x + 1 }");
     // 0, 1, 2, then 3, which isn't in 0..3.
-    assert_eq!(violation(&report), ("State.x: 0..=2", 4));
+    assert_eq!(violation(&report), ("State.x in 0..=2", 4));
 }
 
 #[test]
 fn an_initial_state_outside_its_range_is_a_violation() {
     let report = spec("", "x: 0..3", "x: 5", "self");
-    assert_eq!(violation(&report), ("State.x: 0..=2", 1));
+    assert_eq!(violation(&report), ("State.x in 0..=2", 1));
 }
 
 #[test]
@@ -67,15 +68,15 @@ fn ranges_are_checked_in_map_values_and_keys() {
     assert_eq!(violation(&values).1, 3, "{{A -> 2}} is the third state");
     let keys =
         spec("", "m: Map<0..2, Bool>", "m: {0 -> true}", "self with { m[self.m.len()] = true }");
-    assert_eq!(violation(&keys), ("State.m: Map<0..=1, Bool>", 3));
+    assert_eq!(violation(&keys), ("State.m in Map<0..=1, Bool>", 3));
 }
 
 #[test]
 fn ranges_are_checked_in_sets_and_sequences() {
     let set = spec("", "s: Set<0..2>", "s: {0}", "self with { s = self.s | {self.s.len()} }");
-    assert_eq!(violation(&set), ("State.s: Set<0..=1>", 3));
+    assert_eq!(violation(&set), ("State.s in Set<0..=1>", 3));
     let seq = spec("", "q: Seq<0..2>", "q: [0]", "self with { q = self.q.push(self.q.len()) }");
-    assert_eq!(violation(&seq), ("State.q: Seq<0..=1>", 3));
+    assert_eq!(violation(&seq), ("State.q in Seq<0..=1>", 3));
 }
 
 #[test]
@@ -86,7 +87,7 @@ fn ranges_are_checked_in_structs_tuples_and_payloads() {
         "p: Point { x: 0, y: false }",
         "self with { p.x = self.p.x + 1 }",
     );
-    assert_eq!(violation(&point), ("State.p: Point", 3));
+    assert_eq!(violation(&point), ("State.p in Point", 3));
     // Line holds a range only through Point, declared after it.
     let line = spec(
         "struct Line { from: Point, to: Point } struct Point { x: 0..2, y: Bool }",
@@ -94,7 +95,7 @@ fn ranges_are_checked_in_structs_tuples_and_payloads() {
         "l: Line { from: Point { x: 0, y: false }, to: Point { x: 0, y: false } }",
         "self with { l.to.x = self.l.to.x + 1 }",
     );
-    assert_eq!(violation(&line), ("State.l: Line", 3));
+    assert_eq!(violation(&line), ("State.l in Line", 3));
     let tuple =
         spec("", "t: (0..2, Bool)", "t: (0, false)", "self with { t = (self.t.0 + 1, true) }");
     assert_eq!(violation(&tuple).1, 3);
@@ -117,5 +118,23 @@ fn ranges_are_checked_in_recursive_types() {
         "self with { l = Cons { head: self.n, tail: self.l }, n = self.n + 1 }",
     );
     // Nil, then lists with heads 0, 1 and 2.
-    assert_eq!(violation(&report), ("State.l: List", 4));
+    assert_eq!(violation(&report), ("State.l in List", 4));
+}
+
+#[test]
+fn a_constant_outside_its_range_type_is_an_error_at_its_declaration() {
+    let source = "const N: 1..=3;
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: N } }
+            action next(self) -> State { self }
+        }
+        model m { const N = 5; init = State::init; next = State::next; }";
+    let report = check_capped(&load(source, "m"), 1_000);
+    let Outcome::Error { message, span: Some(span), trace } = &report.outcome else {
+        panic!("not an error with a location: {:?}", report.outcome);
+    };
+    assert_eq!(message, "the constant N is outside its type 1..=3");
+    assert_eq!(&source[span.lo as usize..span.hi as usize], "const N: 1..=3;");
+    assert!(trace.is_empty());
 }

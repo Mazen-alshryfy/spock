@@ -93,6 +93,7 @@ pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
     let mut c = Compiler::new(program, heap);
     c.constants()?;
     let types = TypeChecks::new(program, |bound| int_of(c.heap.store, c.consts[bound.index()]));
+    types.constants(program, c.heap.store, &c.consts)?;
     let init = c.action_entry(model.init, false)?;
     let next = c.action_entry(model.next, true)?;
     let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<(String, Entry)>> {

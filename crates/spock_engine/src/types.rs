@@ -1,12 +1,13 @@
-//! Range types, checked on every state found. RFD0001: "a range is checked where types are
-//! checked at run time: on every reached state, the way TLC checks `TypeOK`." A field whose
-//! type holds a range, at any depth, must hold only values within it. A field whose type
-//! holds none is never looked at.
+//! Range types, checked on every state found and on the constants. RFD0001: "a range is
+//! checked where types are checked at run time: on every reached state, the way TLC checks
+//! `TypeOK`." A field whose type holds a range, at any depth, must hold only values within
+//! it, and so must a constant. A field whose type holds none is never looked at.
 
 use spock_ir::{ConstId, Program, Ty, Type, TypeDef, TypeDefKind, TypeId};
 
 use crate::{
     order::{data_of, int_of},
+    rt::Error,
     store::Store,
     word::Word,
 };
@@ -38,6 +39,8 @@ pub(crate) struct TypeChecks {
     /// Each state field whose type holds a range: its index, the name a violation is
     /// reported by, and what to check.
     fields: Vec<(usize, String, Plan)>,
+    /// Each constant whose declared type holds a range, by index, with what to check.
+    consts: Vec<(usize, Plan)>,
     /// The plan of each named type that holds a range, by type id.
     defs: Vec<Option<DefPlan>>,
 }
@@ -69,10 +72,30 @@ impl TypeChecks {
             .collect();
         let state = &program.def(program.state).name;
         let fields = program.state_fields().iter().enumerate().filter_map(|(i, field)| {
-            let name = format!("{state}.{}: {}", field.name, program.show(field.ty));
+            let name = format!("{state}.{} in {}", field.name, program.show(field.ty));
             planner.plan(field.ty).map(|plan| (i, name, plan))
         });
-        TypeChecks { fields: fields.collect(), defs }
+        let consts = program.consts.iter().enumerate();
+        let consts = consts.filter_map(|(i, c)| planner.plan(c.ty).map(|plan| (i, plan)));
+        TypeChecks { fields: fields.collect(), consts: consts.collect(), defs }
+    }
+
+    /// Fails at the first constant whose value, in `values`, is outside its declared type.
+    pub(crate) fn constants(
+        &self,
+        program: &Program,
+        store: &Store,
+        values: &[Word],
+    ) -> Result<(), Error> {
+        match self.consts.iter().find(|(i, plan)| !self.holds(store, values[*i], plan)) {
+            Some((i, _)) => {
+                let c = &program.consts[*i];
+                let message =
+                    format!("the constant {} is outside its type {}", c.name, program.show(c.ty));
+                Err(Error::new(message).at(c.span))
+            }
+            None => Ok(()),
+        }
     }
 
     /// The name of the first of `state`'s fields that holds a value outside its type.
