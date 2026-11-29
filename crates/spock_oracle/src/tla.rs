@@ -19,19 +19,49 @@ pub struct Model {
     /// True to turn on TLA+'s action composition, `\cdot`, as Examples' CI does for the
     /// models that use it.
     pub action_composition: bool,
+    /// The spec to check instead of the config's SPECIFICATION, or INIT and NEXT.
+    pub specification: Option<String>,
+    /// The properties to check instead of the config's PROPERTIES.
+    pub properties: Option<Vec<String>>,
 }
 
 impl Model {
-    /// The config to check: the model's own, or a copy without its SYMMETRY in `scratch`.
+    /// The config to check: the model's own, or a copy in `scratch` that changes what the
+    /// model says to change.
     pub fn config(&self, scratch: &Scratch) -> Result<PathBuf, String> {
-        if self.symmetry {
+        if self.symmetry && self.specification.is_none() && self.properties.is_none() {
             return Ok(self.cfg.clone());
         }
-        let cfg = scratch.0.join("without-symmetry.cfg");
+        let cfg = scratch.0.join("edited.cfg");
         std::fs::read_to_string(&self.cfg)
-            .and_then(|text| std::fs::write(&cfg, without_symmetry(&text)))
+            .and_then(|text| std::fs::write(&cfg, self.edit(&text)))
             .map_err(|err| format!("{}: {err}", self.cfg.display()))?;
         Ok(cfg)
+    }
+
+    /// The config without its comments, its SYMMETRY if the model drops it, and its spec and
+    /// properties if the model gives others, which follow it.
+    fn edit(&self, cfg: &str) -> String {
+        let text = without_comments(cfg);
+        let mut out = String::new();
+        for (keyword, statement) in statements(&text) {
+            let replaced = match keyword {
+                "SYMMETRY" => !self.symmetry,
+                "SPECIFICATION" | "INIT" | "NEXT" => self.specification.is_some(),
+                "PROPERTY" | "PROPERTIES" => self.properties.is_some(),
+                _ => false,
+            };
+            if !replaced {
+                out.push_str(statement);
+            }
+        }
+        if let Some(spec) = &self.specification {
+            out.push_str(&format!("\nSPECIFICATION {spec}\n"));
+        }
+        if let Some(properties) = &self.properties {
+            out.push_str(&format!("\nPROPERTIES {}\n", properties.join(" ")));
+        }
+        out
     }
 }
 
@@ -121,7 +151,8 @@ impl Cache {
 }
 
 /// What a checker's answer depends on: the modules and configs next to the spec, the config,
-/// whether its symmetry is kept and action composition on, and the checker's own files.
+/// whether its symmetry is kept and action composition on, the spec and properties checked
+/// instead of the config's, and the checker's own files.
 fn key(checker: &dyn Checker, model: &Model) -> Option<String> {
     let mut hasher = DefaultHasher::new();
     model.tla.hash(&mut hasher);
@@ -132,6 +163,12 @@ fn key(checker: &dyn Checker, model: &Model) -> Option<String> {
     }
     if model.action_composition {
         "with action composition".hash(&mut hasher);
+    }
+    if let Some(spec) = &model.specification {
+        ("with the spec", spec).hash(&mut hasher);
+    }
+    if let Some(properties) = &model.properties {
+        ("with the properties", properties).hash(&mut hasher);
     }
     let dir = model.tla.parent()?;
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -153,25 +190,51 @@ fn key(checker: &dyn Checker, model: &Model) -> Option<String> {
     Some(format!("{:016x}", hasher.finish()))
 }
 
-/// A TLC config without its comments and its SYMMETRY statements.
-fn without_symmetry(cfg: &str) -> String {
-    let text = without_comments(cfg);
+/// The words that start a statement of a TLC config.
+const KEYWORDS: [&str; 18] = [
+    "CONSTANT",
+    "CONSTANTS",
+    "INIT",
+    "NEXT",
+    "SPECIFICATION",
+    "INVARIANT",
+    "INVARIANTS",
+    "PROPERTY",
+    "PROPERTIES",
+    "CONSTRAINT",
+    "CONSTRAINTS",
+    "ACTION_CONSTRAINT",
+    "ACTION_CONSTRAINTS",
+    "SYMMETRY",
+    "VIEW",
+    "CHECK_DEADLOCK",
+    "POSTCONDITION",
+    "ALIAS",
+];
+
+/// A comment-free TLC config cut into its statements, each a keyword and its text up to the
+/// next keyword. What comes before the first has the keyword "".
+fn statements(text: &str) -> Vec<(&str, &str)> {
     let is_name = |c: char| c.is_alphanumeric() || c == '_';
-    let mut out = String::new();
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("SYMMETRY") {
-        let after = &rest[at + "SYMMETRY".len()..];
-        let whole = !rest[..at].ends_with(is_name) && !after.starts_with(is_name);
-        if !whole {
-            out.push_str(&rest[..at + "SYMMETRY".len()]);
-            rest = after;
+    let mut starts: Vec<(usize, &str)> = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        let len = rest.find(|c: char| !is_name(c)).unwrap_or(rest.len());
+        if len == 0 {
+            at += rest.chars().next().map_or(1, char::len_utf8);
             continue;
         }
-        out.push_str(&rest[..at]);
-        let operand = after.trim_start();
-        rest = &operand[operand.find(|c: char| !is_name(c)).unwrap_or(operand.len())..];
+        if let Some(keyword) = KEYWORDS.iter().find(|k| **k == &rest[..len]) {
+            starts.push((at, keyword));
+        }
+        at += len;
     }
-    out.push_str(rest);
+    let mut out = vec![("", &text[..starts.first().map_or(text.len(), |s| s.0)])];
+    for (i, (start, keyword)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map_or(text.len(), |s| s.0);
+        out.push((*keyword, &text[*start..end]));
+    }
     out
 }
 
@@ -202,13 +265,41 @@ fn without_comments(cfg: &str) -> String {
 mod tests {
     use super::*;
 
+    fn model(symmetry: bool) -> Model {
+        Model {
+            tla: PathBuf::from("M.tla"),
+            cfg: PathBuf::from("M.cfg"),
+            symmetry,
+            action_composition: false,
+            specification: None,
+            properties: None,
+        }
+    }
+
     #[test]
     fn drops_a_configs_symmetry() {
         let cfg = "SPECIFICATION Spec \\* the spec\nSYMMETRY\n  Perms (* by (* nested *) *)\n\
             INVARIANT TypeOK\nCONSTANT SYMMETRYish = 1\n";
         assert_eq!(
-            without_symmetry(cfg),
-            "SPECIFICATION Spec \n \nINVARIANT TypeOK\nCONSTANT SYMMETRYish = 1\n"
+            model(false).edit(cfg),
+            "SPECIFICATION Spec \nINVARIANT TypeOK\nCONSTANT SYMMETRYish = 1\n"
+        );
+    }
+
+    #[test]
+    fn checks_another_spec_and_other_properties() {
+        let cfg = "CONSTANTS\n  Node = {n1, n2}\nSPECIFICATION\n    WriteFairSpec\n\
+            INVARIANTS TypeOK\nPROPERTIES\n    Convergence \\* or AllCommit\n    AC5\n\
+            CONSTRAINT Constraint\n";
+        let edited = Model {
+            specification: Some("InsufficientlyFairSpecA".into()),
+            properties: Some(vec!["AllCommit".into()]),
+            ..model(true)
+        };
+        assert_eq!(
+            edited.edit(cfg),
+            "CONSTANTS\n  Node = {n1, n2}\nINVARIANTS TypeOK\nCONSTRAINT Constraint\n\
+            \nSPECIFICATION InsufficientlyFairSpecA\n\nPROPERTIES AllCommit\n"
         );
     }
 
@@ -239,12 +330,7 @@ mod tests {
         std::fs::write(dir.join("M.cfg"), "SPECIFICATION Spec\n").unwrap();
         std::fs::write(dir.join("checker"), "").unwrap();
         let checker = Absent { tool: dir.join("checker") };
-        let model = Model {
-            tla: dir.join("M.tla"),
-            cfg: dir.join("M.cfg"),
-            symmetry: true,
-            action_composition: false,
-        };
+        let model = Model { tla: dir.join("M.tla"), cfg: dir.join("M.cfg"), ..model(true) };
         let mut cache = Cache::default();
         assert_eq!(cache.answer(&checker, &model).kind, Kind::NotRun);
         let printed =

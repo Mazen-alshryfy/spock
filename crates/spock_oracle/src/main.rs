@@ -62,10 +62,31 @@ struct Pair {
     /// then holds spock to everystate's answer.
     #[serde(default = "keep")]
     tlc: bool,
+    /// The spec to check instead of the config's, for a model the config documents but
+    /// leaves out, such as a spec its comments list.
+    specification: Option<String>,
+    /// The properties to check instead of the config's, such as those its comments list as
+    /// wrong, to show that TLC finds what violates them.
+    properties: Option<Vec<String>>,
 }
 
 fn keep() -> bool {
     true
+}
+
+/// How the checkers' config differs from the pair's: ", with SPECIFICATION Spec".
+fn edits(pair: &Pair) -> String {
+    let mut how = String::new();
+    if let Some(spec) = &pair.specification {
+        how += &format!(", with SPECIFICATION {spec}");
+    }
+    if let Some(properties) = &pair.properties {
+        how += &format!(", with PROPERTIES {}", properties.join(" "));
+    }
+    if !pair.symmetry {
+        how += ", without SYMMETRY";
+    }
+    how
 }
 
 struct Options {
@@ -207,8 +228,10 @@ fn against_tla(
             cfg: examples.join(&pair.cfg),
             symmetry: pair.symmetry,
             action_composition: pair.action_composition,
+            specification: pair.specification.clone(),
+            properties: pair.properties.clone(),
         };
-        let how = if pair.symmetry { "" } else { ", without SYMMETRY" };
+        let how = edits(pair);
         let tlc = if pair.tlc {
             let answer = tlc_runs.answer(checkers.tlc, &model);
             if let Some(path) = &tlc_cache {

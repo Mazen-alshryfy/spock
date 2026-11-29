@@ -104,6 +104,14 @@ The oracle exits with 1 if a pair fails.
    for the models whose manifest lists the feature. `"tlc": false` says one-worker TLC
    takes too long or too much disk on the model: the oracle runs everystate alone on it,
    and holds spock to everystate's answer.
+
+   A config may document models it doesn't check: MCReplicatedLog.cfg lists, in comments,
+   specs whose fairness is too weak for Convergence, and ACP_NB_TLC.cfg properties that
+   are wrong, "to check that TLC does its job". `"specification": "InsufficientlyFairSpecA"`
+   checks that spec instead of the config's, and `"properties": ["AllCommit"]` those
+   properties instead of the config's; the checkers run on a copy of the config that says
+   so. They are how the oracle shows that spock finds the violations TLC finds, temporal
+   ones above all, which the corpus's own configs rarely have.
 3. Run the oracle with `--filter` on it.
 
 ## Reference-level explanation
@@ -204,19 +212,20 @@ What TLC prints is cached in `target/spock-oracle/tlc.json`, and the oracle read
 answer from it each time, so reading TLC's output better needs no new run. The key is a
 digest of the spec and config paths, the contents of every `.tla` and `.cfg` file in the
 spec's directory, whether the config's symmetry is dropped and action composition is on,
-and the jar's and class path's sizes and times. A run without a verdict (TLC didn't run, or
-didn't finish) isn't cached. `--no-cache` ignores the cache.
+the spec and properties a pair checks instead of the config's, and the jar's and class
+path's sizes and times. A run without a verdict (TLC didn't run, or didn't finish) isn't
+cached. `--no-cache` ignores the cache.
 
 ### Running everystate
 
 The oracle runs `everystate -json -workers 1 -config <cfg> <tla>` in a scratch directory,
-with `-cdot` for action composition, and on the same copy of the config without its
-SYMMETRY as TLC. everystate gives the same answer with any number of workers; one keeps its
-run comparable with TLC's. It prints one JSON object, whose `status` gives the kind: `ok`;
-`invariant` and `invariant-init` an invariant; `action-property` a step property;
-`liveness`, and `implied-init` for a property false of an initial state, a temporal
-property; `deadlock`; `assumption`; `incomplete` no answer; and anything else an error. Its
-`trace` gives the counterexample's length.
+with `-cdot` for action composition, on the config TLC checks, or the same edited copy.
+everystate gives the same answer with any number of workers; one keeps its run comparable
+with TLC's. It prints one JSON object, whose `status` gives the kind: `ok`; `invariant` and
+`invariant-init` an invariant; `action-property` a step property; `liveness`, and
+`implied-init` for a property false of an initial state, a temporal property; `deadlock`;
+`assumption`; `incomplete` no answer; and anything else an error. Its `trace` gives the
+counterexample's length.
 
 What everystate prints is cached in `target/spock-oracle/everystate.json`, keyed as TLC's
 is, with the binary's size and time for the jar's.

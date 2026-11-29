@@ -14,6 +14,9 @@ and names its `spec` in `refines` (RFD0005).
 `"action_composition": true` turns on TLC's experimental `\cdot`, which the config's spec
 uses, as tlaplus/Examples' CI does. `"tlc": false` marks a model that one-worker TLC takes too
 long or too much disk on; the oracle holds the port to everystate's answer instead.
+`"specification"` and `"properties"` check a spec or properties the config lists in its
+comments instead of its own, such as properties it says are wrong, so that the oracle shows
+spock finds what violates them.
 
 Every spec here parses and every model lowers on each `cargo gc test`, and the engine's tests
 check a few small ports against TLC's answers. The oracle checks every pair against TLC
