@@ -287,7 +287,7 @@ fn run(program: &Program, options: &Options) -> Report {
     if let Err(err) = result {
         let message = format!("computing the initial states: {}", err.message);
         let outcome = Outcome::Error { message, span: err.span, trace: Vec::new() };
-        return report(initial.len(), generated, 1, outcome);
+        return report(initial.len(), generated, u32::from(!initial.is_empty()), outcome);
     }
     if let Some(outcome) = outcome {
         return report(initial.len(), generated, 1, outcome);

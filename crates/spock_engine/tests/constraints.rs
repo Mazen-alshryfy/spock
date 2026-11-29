@@ -61,3 +61,16 @@ fn a_state_whose_successors_the_constraints_exclude_is_not_a_deadlock() {
     let report = counter("fn small(self) -> Bool { self.x < 2 }", "constraints = [State::small];");
     assert_eq!(report.outcome, Outcome::Ok);
 }
+
+#[test]
+fn an_error_computing_the_initial_states_is_at_depth_zero() {
+    let source = "struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 1 / 0 } }
+            action next(self) -> State { self }
+        }
+        model m { init = State::init; next = State::next; }";
+    let report = check_capped(&load(source, "m"), 1_000);
+    assert!(matches!(report.outcome, Outcome::Error { .. }), "{:?}", report.outcome);
+    assert_eq!((report.distinct, report.depth), (0, 0));
+}
