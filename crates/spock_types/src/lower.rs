@@ -256,8 +256,8 @@ struct Lowerer<'a> {
     options: HashMap<Ty, TypeId>,
     option_inner: HashMap<TypeId, Ty>,
     closures: u32,
-    /// The action made for each action a refinement asks about, which steps to a given state
-    /// (`make.rs`).
+    /// The action made for each action that `steps_to` or a refinement asks about, which
+    /// steps to a given state (`make.rs`).
     steps_to: HashMap<ActionId, ActionId>,
 }
 
@@ -272,6 +272,17 @@ enum Ctx {
     },
     /// The binders of a temporal property or a fairness.
     Formula,
+}
+
+/// A call of an action, lowered: `self.step(p)`, `State::step(s, p)`.
+struct ActionCall {
+    action: ActionId,
+    /// The arguments, `self` first for a method.
+    args: Vec<ir::Expr>,
+    /// The types the action takes them as.
+    params: Vec<Ty>,
+    /// The state its steps reach: what the action returns.
+    state: Ty,
 }
 
 /// A declared constant: its item, in `unit`, and its value, in `value_unit`, which is another
@@ -1951,14 +1962,36 @@ impl<'a> Lowerer<'a> {
             "enabled" => {
                 self.positional(args)?;
                 let [arg] = args else { return err(span, "enabled takes one action call") };
-                let Some((action, args, _)) = self.action_call(b, &arg.value)? else {
+                let Some(call) = self.action_call(b, &arg.value)? else {
                     return err(
                         arg.value.span,
                         "enabled takes an action call: `enabled(self.step(p))`",
                     );
                 };
                 let ty = self.bool_ty();
-                return Ok(self.mk(K::Enabled(action, args), ty, span));
+                return Ok(self.mk(K::Enabled(call.action, call.args), ty, span));
+            }
+            "steps_to" => {
+                self.positional(args)?;
+                let [call, target] = args else {
+                    return err(span, "steps_to takes an action call and a state");
+                };
+                let Some(call) = self.action_call(b, &call.value)? else {
+                    return err(
+                        call.value.span,
+                        "steps_to takes an action call: `steps_to(self.step(p), next)`",
+                    );
+                };
+                let target_span = target.value.span;
+                let target = self.expr(b, &target.value, Some(call.state))?;
+                self.expect_ty(target.ty, call.state, target_span)?;
+                let taken =
+                    make::Taken { action: call.action, params: call.params, state: call.state };
+                let make = make::Make { bool_ty: self.bool_ty(), at: self.sp(span) };
+                let to = self.action_to(make, &taken, None);
+                let mut args = call.args;
+                args.push(target);
+                return Ok(self.mk(K::Enabled(to, args), make.bool_ty, span));
             }
             "one_of" => return err(span, "one_of chooses in an action: `let x = one_of(s);`"),
             "always" | "eventually" | "leads_to" | "weakly_fair" | "strongly_fair" => {
@@ -2033,7 +2066,8 @@ impl<'a> Lowerer<'a> {
                     return err(
                         span,
                         format!(
-                            "{key} is an action: it takes a step, in an action or in `enabled(..)`"
+                            "{key} is an action: it takes a step, in an action, `enabled(..)` \
+                             or `steps_to(..)`"
                         ),
                     );
                 }
@@ -2878,13 +2912,18 @@ impl<'a> Lowerer<'a> {
                         then: Box::new(then),
                     });
                 }
-                if let Some((action, args, ret)) = self.action_call(b, value)? {
+                if let Some(call) = self.action_call(b, value)? {
                     let PatternKind::Path(name) = &pattern.kind else {
                         return err(pattern.span, "a step binds a name");
                     };
-                    let local = b.bind(&name.text(), ret, pattern.span);
+                    let local = b.bind(&name.text(), call.state, pattern.span);
                     let then = self.step_stmts(b, rest, tail, state)?;
-                    return Ok(ir::Step::Bind { local, action, args, then: Box::new(then) });
+                    return Ok(ir::Step::Bind {
+                        local,
+                        action: call.action,
+                        args: call.args,
+                        then: Box::new(then),
+                    });
                 }
                 let value = self.expr(b, value, want)?;
                 let lets = self.let_pattern(b, pattern, value, *span)?;
@@ -2958,14 +2997,14 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Block(block) => self.step_block(b, block, state),
             _ => {
-                if let Some((action, args, ret)) = self.action_call(b, e)? {
-                    self.expect_ty(ret, state, e.span)?;
-                    let local = b.bind("(step)", ret, e.span);
-                    let yielded = self.mk(ir::ExprKind::Local(local), ret, e.span);
+                if let Some(call) = self.action_call(b, e)? {
+                    self.expect_ty(call.state, state, e.span)?;
+                    let local = b.bind("(step)", call.state, e.span);
+                    let yielded = self.mk(ir::ExprKind::Local(local), call.state, e.span);
                     return Ok(ir::Step::Bind {
                         local,
-                        action,
-                        args,
+                        action: call.action,
+                        args: call.args,
                         then: Box::new(ir::Step::Yield(yielded)),
                     });
                 }
@@ -2975,7 +3014,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// `e` as a call of an action: `self.step(p)`, `s.step(p)`, `State::step(s, p)`, `step(p)`.
-    fn action_call(&mut self, b: &mut Body, e: &Expr) -> R<Option<(ActionId, Vec<ir::Expr>, Ty)>> {
+    fn action_call(&mut self, b: &mut Body, e: &Expr) -> R<Option<ActionCall>> {
         match &e.kind {
             ExprKind::Method { receiver, method, args } => {
                 // Lower the receiver only if its type could have the action.
@@ -2994,7 +3033,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let mut lowered = vec![recv];
                 lowered.extend(self.call_args(b, args, &params[1..], &key, e.span)?);
-                Ok(Some((id, lowered, ret)))
+                Ok(Some(ActionCall { action: id, args: lowered, params, state: ret }))
             }
             ExprKind::Call { callee, args } => {
                 let ExprKind::Path(path) = &callee.kind else { return Ok(None) };
@@ -3004,7 +3043,7 @@ impl<'a> Lowerer<'a> {
                     return Ok(None);
                 };
                 let args = self.call_args(b, args, &params, &key, e.span)?;
-                Ok(Some((id, args, ret)))
+                Ok(Some(ActionCall { action: id, args, params, state: ret }))
             }
             _ => Ok(None),
         }

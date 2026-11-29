@@ -276,6 +276,9 @@ action next_to(self, target: consensus::State) -> consensus::State {
 }
 ```
 
+A spec asks the same question with `steps_to` (RFD0001), which lowers to the same action:
+`enabled(x.next_to(y))` is `steps_to(x.next(), y)`.
+
 A refinement `refines = [s via f]` then lowers to:
 
 - **The steps:** a step property, `f(self) == f(next) || enabled(f(self).next_to(f(next)))`.
@@ -290,9 +293,9 @@ A refinement `refines = [s via f]` then lowers to:
 
 They are named by the refinement: the step property `refines consensus::main via
 State::as_consensus`, and the temporal properties `.. : initial states` and `.. :
-fairness`. The engine checks the step property today, and reports the temporal properties
-unchecked until it checks temporal properties; the initial states need no liveness, only
-the predicate on each initial state, so the engine can check them first.
+fairness`. The engine checks the steps and the initial states, which need no liveness,
+only the predicate on each initial state, and reports the fairness unchecked until it
+checks liveness (RFD0006).
 
 The front end implements this RFD. 26 models of 22 ports refine another port's spec, as
 their TLC configs check: SpecificationRefinement, the allocators, the vouchers, Misra's
@@ -321,11 +324,11 @@ step that loses an increment after 5 states.
 - **TLA+'s implicit substitution.** `INSTANCE Consensus` gives `Value` and `chosen` by
   their names. Spock writes everything out (RFD0001), and a refinement mapping is where a
   silent match by name hides the most.
-- **Refinement as a step property written by hand,** as the lowering shows a port can
-  today. That covers the steps but not the initial states, which a step property can't
-  check, or fairness; every port would repeat the higher-level spec as a second struct
-  and write the same `next_to`; and the report would name a function, not the
-  refinement. `refines` says it once.
+- **Refinement as a step property written by hand,** `f(self) == f(next) ||
+  steps_to(f(self).next(), f(next))`, as a port can. That covers the steps but not the
+  initial states, which a step property can't check, or fairness; without `use`, every
+  port would repeat the higher-level spec as a second struct; and the report would name a
+  function, not the refinement. `refines` says it once.
 - **New IR for the checks.** An earlier draft added `ExprKind::StepsTo` and
   `Model::refines` for the engine to run. `enabled` of a generated action asks the same
   question, and the checks are a step property and a temporal property, so the engine
@@ -351,12 +354,7 @@ step that loses an increment after 5 states.
 1. **Auxiliary variables.** Some refinements need a history or prophecy variable that the
    refining spec adds only for the mapping (Peterson's LockHS, `locks_auxiliary_vars`).
    A history variable is a field of the refining `State`; prophecy is out of scope.
-2. **`steps_to` in specs.** TLA+ properties that say what a kind of step implies need to
-   ask whether a step is an action's: braf checks
-   `[][\A o \in Offset : Seek(o) => RAF!Seek(o)]_vars` and six more like it. Should step
-   properties write `steps_to(self.seek(o), next)` directly? It would lower as `next_to`
-   does.
-3. **Naming specs.** TLA+ names its formulas `Spec`, `FairSpec` and `LiveSpec`. This RFD
+2. **Naming specs.** TLA+ names its formulas `Spec`, `FairSpec` and `LiveSpec`. This RFD
    writes `spec main`; should one name be the convention, or should a file's only spec
    need no name, as a file's only model needs no `--model`?
 

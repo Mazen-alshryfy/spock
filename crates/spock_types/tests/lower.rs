@@ -434,7 +434,7 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(
         error("impl State { fn f(self) -> Bool { self.next() == self } }", ""),
-        "State::next is an action: it takes a step, in an action or in `enabled(..)`"
+        "State::next is an action: it takes a step, in an action, `enabled(..)` or `steps_to(..)`"
     );
     assert_eq!(
         error("impl State { action a(self) -> State { if self.n > 0 { self } } }", ""),
@@ -510,6 +510,40 @@ fn a_refinement_is_a_step_property_and_temporal_properties() {
     let spec = load(&path, &source, Some("counter_itself")).unwrap();
     assert_eq!(spec.actions[spec.model.init.index()].name, "counter::State::init");
     assert_eq!(spec.model.fairness.len(), 1);
+}
+
+#[test]
+fn steps_to_is_enabled_of_an_action_made_once_for_each_action() {
+    let path = format!("{}/tests/files/inline.spock", env!("CARGO_MANIFEST_DIR"));
+    let source = |property: &str| {
+        format!(
+            "struct State {{ x: Int }}
+impl State {{
+    action init() -> State {{ State {{ x: 0 }} }}
+    action up(self, by: Int) -> State {{ State {{ x: self.x + by }} }}
+    action next(self) -> State {{ self.up(1) }}
+    fn p(self, next: State) -> Bool {{ {property} }}
+}}
+model m {{ init = State::init; next = State::next; step_properties = [State::p]; }}"
+        )
+    };
+    let program =
+        load(&path, &source("steps_to(self.up(1), next) || steps_to(self.up(2), next)"), None)
+            .unwrap_or_else(|d| panic!("{d}"));
+    let made: Vec<&str> = program
+        .actions
+        .iter()
+        .map(|a| a.name.as_str())
+        .filter(|name| name.ends_with("(to a state)"))
+        .collect();
+    assert_eq!(made, ["State::up (to a state)"]);
+    let error = |property: &str| load(&path, &source(property), None).unwrap_err().message;
+    assert_eq!(error("steps_to(self.up(1))"), "steps_to takes an action call and a state");
+    assert_eq!(
+        error("steps_to(self.x, next)"),
+        "steps_to takes an action call: `steps_to(self.step(p), next)`"
+    );
+    assert_eq!(error("steps_to(self.up(1), 3)"), "expected `State`, found `Int`");
 }
 
 #[test]

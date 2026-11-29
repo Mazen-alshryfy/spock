@@ -143,6 +143,20 @@ fn the_json_report_writes_values_as_serde_does() {
 }
 
 #[test]
+fn steps_to_says_which_action_a_step_is() {
+    let fixture = "crates/spock/tests/fixtures/steps.spock";
+    let run = spock(&["check", fixture, "--model", "either"]);
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert!(run.stdout.starts_with("either: ok, 4 distinct states, depth 4 ("), "{}", run.stdout);
+    let (code, report) = json(&["check", fixture, "--model", "up_only"]);
+    assert_eq!(code, 13);
+    assert_eq!(report["outcome"], json!({ "kind": "step_property", "name": "State::counts" }));
+    let actions: Vec<&Value> =
+        report["trace"].as_array().unwrap().iter().map(|s| &s["action"]).collect();
+    assert_eq!(actions, [&Value::Null, &json!("State::up"), &json!("State::reset")]);
+}
+
+#[test]
 fn a_temporal_property_false_of_an_initial_state_is_reported_as_a_property() {
     let (code, report) = json(&["check", "crates/spock/tests/fixtures/property.spock"]);
     assert_eq!(code, 13);

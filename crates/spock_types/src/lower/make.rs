@@ -1,7 +1,7 @@
 //! What the front end makes beyond what a spec says: expressions, functions and actions, all
 //! at one span. Whether an action steps from `x` to `y` is `enabled` of an action made here,
-//! which takes the action's step and requires that it reach `y`: refinement (RFD0005) asks it
-//! of the spec it refines.
+//! which takes the action's step and requires that it reach `y`: `steps_to` asks it, and
+//! refinement (RFD0005) asks it of the spec it refines.
 
 use spock_ir::{self as ir, ActionId, BinOp, ExprKind as K, FnId, LocalId, Step, Ty};
 

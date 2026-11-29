@@ -240,6 +240,7 @@ Expressions are Rust's, plus sets, maps and quantifiers:
 | `if c { a } else { b }`, `match e { .. }` | conditionals | `IF`, `CASE` |
 | `e with { f = 1, m[k].g = 2 }`, `m with { [k] = v }` | update | `[e EXCEPT !.f = 1, ![k].g = 2]`, `[m EXCEPT ![k] = v]` |
 | `enabled(self.a(x))` | `a` has a successor | `ENABLED` |
+| `steps_to(self.a(x), t)` | `t` is a successor of `a` | the action `A(x)`, of a step |
 
 A binder is a name, or a tuple of names that takes each element apart:
 `{ v for (b, v) in votes if b > 0 }`. A later binder's domain can't use those names, and
@@ -451,10 +452,11 @@ once ranges are read as `Int`. There are no implicit conversions.
 no arm covers, as a pattern: "this `match` doesn't cover `(Some(_), false)`". Only `_` or a
 name covers an `Int` or a range.
 
-A `fn` may not call an action, except inside `enabled(..)`. An action may call functions
-and actions. Functions may be recursive; actions may not, since a step that takes a step of
-itself has no end. `one_of`, `require` and `any` with steps appear only in actions; `always`,
-`eventually`, `leads_to` and closures only in temporal properties and fairness.
+A `fn` may not call an action, except inside `enabled(..)` and `steps_to(..)`. An action
+may call functions and actions. Functions may be recursive; actions may not, since a step
+that takes a step of itself has no end. `one_of`, `require` and `any` with steps appear
+only in actions; `always`, `eventually`, `leads_to` and closures only in temporal
+properties and fairness.
 
 The checker reports the first error in each constant's value and in each function's and
 action's body, so one run shows them all, in the order the file has them. An error in a
@@ -499,6 +501,9 @@ where `Init` holds of the states `init` returns, `Next` holds of the steps `(s, 
 - `[][P]_state` for a step property `P`: every non-stuttering step satisfies `P`.
 - Temporal properties hold on every behavior that satisfies the fairness.
 - `enabled(a)` is true when `a` has a successor from the current state.
+- `steps_to(a, t)` is true when `t` is one of `a`'s successors from the current state. A
+  step property asks it of `next` to say which action a step is: `steps_to(self.send(m),
+  next)` is TLA+'s `Send(m)` read as a formula of the step.
 
 `a && b`, `a || b` and `a ==> b` evaluate `b` only when `a` doesn't decide them, as TLC
 does, so `i < s.len() && s[i] == x` never indexes out of range. A binder over a type
@@ -534,6 +539,8 @@ The front end lowers a module and one model to `spock_ir::Program`
 - `require`, `any`, `one_of` and action calls become one small step tree (`Yield`,
   `Stop`, `Let`, `OneOf`, `Any`, `If`, `Match`, `Bind`);
 - closures are lifted into functions, with what they capture as extra parameters;
+- `steps_to(a, t)` is `enabled` of an action the front end makes, once for each action,
+  which takes `a`'s step and stops unless it reaches `t`;
 - each function says whether it is recursive;
 - `Option<T>` is a variant with constructors `None` and `Some`.
 
