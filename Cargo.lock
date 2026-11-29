@@ -177,6 +177,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "humantime"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -410,10 +416,12 @@ version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
+ "spock_check",
  "spock_engine",
  "spock_ir",
  "spock_syntax",
  "spock_types",
+ "tempfile",
 ]
 
 [[package]]
@@ -433,9 +441,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "spock_check"
+version = "0.0.1"
+dependencies = [
+ "humantime",
+ "postcard",
+ "serde",
+ "spock_cache",
+ "spock_engine",
+ "spock_ir",
+ "spock_types",
+ "tempfile",
+]
+
+[[package]]
 name = "spock_engine"
 version = "0.0.1"
 dependencies = [
+ "serde",
  "spock_ir",
  "spock_types",
 ]
@@ -443,6 +466,9 @@ dependencies = [
 [[package]]
 name = "spock_ir"
 version = "0.0.1"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "spock_oracle"

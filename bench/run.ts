@@ -146,12 +146,26 @@ const noAnswer = (kind: string): Answer => ({
   depth: null,
 });
 
+/** Each binary's flag to check without its cache (RFD0002), so every run explores; builds
+ * from before the cache have none. */
+const noCacheFlags = new Map<string, string[]>();
+function noCache(bin: string): string[] {
+  let flags = noCacheFlags.get(bin);
+  if (!flags) {
+    const usage = spawnSync(bin, ["help"], { encoding: "utf8" }).stdout ?? "";
+    flags = usage.includes("--no-cache") ? ["--no-cache"] : [];
+    noCacheFlags.set(bin, flags);
+  }
+  return flags;
+}
+
 function runSpock(config: Config, bin: string, pair: Pair, workers: number): Run {
+  const flags = noCache(bin);
   const load = loadavg();
   const started = performance.now();
   const out = spawnSync(
     bin,
-    ["check", pair.spock, "--model", pair.model, "--workers", String(workers), "--json"],
+    ["check", pair.spock, "--model", pair.model, "--workers", String(workers), "--json", ...flags],
     { encoding: "utf8", timeout: config.deadlineSeconds * 1000, maxBuffer: 1 << 28 },
   );
   const wallSeconds = (performance.now() - started) / 1000;

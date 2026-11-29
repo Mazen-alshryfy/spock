@@ -18,12 +18,14 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 mod validate;
 
 pub use validate::Invalid;
 
 /// A model and everything it uses, closed over: no free names, no unbound constants.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Program {
     /// The source files, for [`Span::file`].
     pub files: Vec<String>,
@@ -42,7 +44,7 @@ pub struct Program {
 macro_rules! id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(pub u32);
 
         impl $name {
@@ -80,7 +82,7 @@ id!(
 );
 
 /// Where something is in the source: byte offsets into [`Program::files`]`[file]`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Span {
     pub file: u32,
     pub lo: u32,
@@ -89,7 +91,7 @@ pub struct Span {
 
 /// A type. Every type but [`Type::Int`] and [`Type::Seq`] has finitely many values once the
 /// constants are known, and a [`Type::Set`] or [`Type::Map`] of finite types is finite too.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Bool,
     /// A 64-bit signed integer. Overflow is an error.
@@ -112,14 +114,14 @@ pub enum Type {
     Tuple(Vec<Ty>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TypeDef {
     pub name: String,
     pub kind: TypeDefKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum TypeDefKind {
     /// Fields in the order they are declared.
     Struct(Vec<Field>),
@@ -130,7 +132,7 @@ pub enum TypeDefKind {
     Atoms(Vec<String>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub name: String,
     pub ty: Ty,
@@ -139,7 +141,7 @@ pub struct Field {
 
 /// A constructor of a variant. Its payload is its fields, in order. A positional payload
 /// (`Some(T)`) has fields named `0`, `1`, and so on; a constructor without a payload has none.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Ctor {
     pub name: String,
     pub fields: Vec<Field>,
@@ -149,7 +151,7 @@ pub struct Ctor {
 /// A constant: a module's `const N: Int;` with the value the model gave it, or a constant the
 /// front end made, such as the bounds of a range. Its value may use earlier constants but no
 /// state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Const {
     pub name: String,
     pub ty: Ty,
@@ -160,7 +162,7 @@ pub struct Const {
 
 /// A variable of a body: a parameter, a `let`, or a binder of a quantifier, a `choose`, a
 /// comprehension, a pattern or a step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Local {
     pub name: String,
     pub ty: Ty,
@@ -169,7 +171,7 @@ pub struct Local {
 
 /// A pure function: `fn f(params) -> T { body }`, or a lifted closure. It may be recursive.
 /// A method's first parameter is `self`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Function {
     pub name: String,
     /// The parameters are `locals[0..params]`.
@@ -185,7 +187,7 @@ pub struct Function {
 
 /// An action: `action f(params) -> State { body }`. Its successors are the states its body
 /// yields, none or many. An `init` action has no `self`; any other has `self: State` first.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Action {
     pub name: String,
     /// The parameters are `locals[0..params]`.
@@ -196,7 +198,7 @@ pub struct Action {
 }
 
 /// The body of an action: a tree of choices whose leaves yield states or stop.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     /// Yield one successor, a value of the state type.
     Yield(Expr),
@@ -238,7 +240,7 @@ pub enum Step {
 }
 
 /// What a quantifier, `choose`, comprehension or [`Step::OneOf`] ranges over.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Domain {
     /// The elements of a set.
     Set(Expr),
@@ -246,14 +248,14 @@ pub enum Domain {
     Type(Ty),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: Ty,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
     Bool(bool),
     Int(i64),
@@ -333,7 +335,7 @@ pub enum ExprKind {
     Enabled(ActionId, Vec<Expr>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum PathStep {
     Field(u32),
     Component(u32),
@@ -341,7 +343,7 @@ pub enum PathStep {
     Index(Expr),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnOp {
     Not,
     Neg,
@@ -350,7 +352,7 @@ pub enum UnOp {
 /// `And`, `Or` and `Implies` evaluate their right side only when they need it. Arithmetic is
 /// on `Int`; overflow and division by zero are errors. `Div` rounds toward zero and `Rem` has
 /// the sign of the dividend, as in Rust.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinOp {
     And,
     Or,
@@ -381,7 +383,7 @@ pub enum BinOp {
 }
 
 /// The built-in functions. Each lists its arguments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Builtin {
     /// `(set | seq | map) -> Int`: the number of elements or keys.
     Len,
@@ -414,7 +416,7 @@ pub enum Builtin {
     Max,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Pattern {
     Wild,
     Bind(LocalId),
@@ -435,7 +437,7 @@ pub enum Pattern {
 /// - invariants and constraints: `fn(self: State) -> Bool`.
 /// - step properties and step constraints: `fn(self: State, next: State) -> Bool`.
 /// - `view`: `fn(self: State) -> T`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
     pub name: String,
     pub init: ActionId,
@@ -464,7 +466,7 @@ pub struct Model {
 
 /// A temporal property: `always(..)`, `eventually(..)` and `leads_to(..)` of state and step
 /// predicates, which must hold on every behavior that satisfies the model's fairness.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Property {
     pub name: String,
     /// The binders of [`Temporal::All`] and [`Temporal::Any`].
@@ -473,7 +475,7 @@ pub struct Property {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Temporal {
     /// `pred(state, args)`: a `fn(self: State, ..) -> Bool` of the current state. The args are
     /// expressions over the property's locals.
@@ -495,7 +497,7 @@ pub enum Temporal {
 
 /// `weakly_fair(..)` or `strongly_fair(..)` of an action, for every combination of the binders'
 /// constant domains: TLA+'s `\A p \in P: WF_vars(A(p))`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Fairness {
     pub strong: bool,
     pub locals: Vec<Local>,

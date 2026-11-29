@@ -11,9 +11,13 @@ name = "spock"
 path = "src/main.rs"
 
 [dependencies]
+spock_check = { workspace = true }
 spock_engine = { workspace = true }
 spock_ir = { workspace = true }
 spock_syntax = { workspace = true }
 spock_types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

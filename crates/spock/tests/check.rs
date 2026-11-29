@@ -1,7 +1,7 @@
 //! `spock check` as people and the oracle run it: its text, its JSON report (RFD0003) and its
 //! exit codes (TLC's).
 
-use std::process::Command;
+use std::{path::PathBuf, process::Command, sync::OnceLock};
 
 use serde_json::{Value, json};
 
@@ -11,9 +11,16 @@ struct Run {
     stderr: String,
 }
 
+/// A cache of these tests' own, so they neither read nor fill the user's.
+fn cache() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| tempfile::tempdir().expect("a temporary directory").keep())
+}
+
 fn spock(args: &[&str]) -> Run {
     let output = Command::new(env!("CARGO_BIN_EXE_spock"))
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .env("SPOCK_CACHE_DIR", cache())
         .args(args)
         .args(["--workers", "2"])
         .output()
@@ -195,4 +202,25 @@ fn every_pair_names_a_model_that_lowers() {
             panic!("{spec} {model}: {}", d.render(spec, &source));
         }
     }
+}
+
+#[test]
+fn a_second_run_is_answered_from_the_cache_with_the_same_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = dir.path().to_str().unwrap();
+    let args = ["check", "specs/two_phase.spock", "--cache-dir", location];
+    let first = spock(&args);
+    let second = spock(&args);
+    assert_eq!((second.code, &second.stdout), (first.code, &first.stdout));
+    assert!(!first.stderr.contains("answered from the cache"), "{}", first.stderr);
+    assert!(
+        second.stderr.starts_with("spock: answered from the cache (checked "),
+        "{}",
+        second.stderr
+    );
+    // The cached run prints the first run's time; a fresh run takes its own.
+    let untimed = |stdout: &str| stdout.split(" generated in ").next().unwrap().to_string();
+    let uncached = spock(&[&args[..], &["--no-cache"]].concat());
+    assert_eq!((uncached.code, untimed(&uncached.stdout)), (first.code, untimed(&first.stdout)));
+    assert!(!uncached.stderr.contains("answered from the cache"), "{}", uncached.stderr);
 }

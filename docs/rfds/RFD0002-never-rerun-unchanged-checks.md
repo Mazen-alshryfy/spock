@@ -52,7 +52,7 @@ the inputs are the same as before, so it can't be trusted to skip work.
 ## Guide-level explanation
 
 The cache is on by default. `--no-cache` skips it for one run, and
-`--cache-location` (or `SPOCK_CACHE_DIR`) moves it. Its default location is
+`--cache-dir` (or `SPOCK_CACHE_DIR`) moves it. Its default location is
 the user's cache directory (`~/Library/Caches/spock` on macOS,
 `$XDG_CACHE_HOME/spock` or `~/.cache/spock` elsewhere), so all worktrees of a
 repository share it.
@@ -158,8 +158,12 @@ something ever does, a run that uses it is uncacheable, and says so on stderr.
   spaces/<key>.space     explored state spaces, by state-space key (stage 2)
 ```
 
-- **Results** live in the `Store`, bounded by generations (128 runs) and size
-  (64 MiB). A result is the engine's `Report` (verdict, counts, depth,
+- **Results** live in the `Store`, bounded by generations and size: a
+  report no check used in the last 4,096 checks that found something new is
+  dropped, and past 16 MiB the oldest go first. One check is one generation,
+  and a sweep of the paired models is 150, so the bound keeps a few builds'
+  sweeps. Reports are small (the 150 models' take 36 KB), and the store is
+  read whole on every check, so the size cap matters more than the count. A result is the engine's `Report` (verdict, counts, depth,
   counterexample with each step's action and arguments, unchecked
   properties, and how long the run took), encoded with postcard, and when it
   was checked.
@@ -240,7 +244,7 @@ writing at once each merge into the store as it is on disk when they save.
 - **Per-definition incremental exploration:** reuse part of the graph after
   `next` changes. Out of scope (see non-goals).
 - **A project-local cache (`.spock/`):** easier to see, but worktrees would
-  not share it. `--cache-location` covers CI caching of a known directory.
+  not share it. `--cache-dir` covers CI caching of a known directory.
 
 ## Prior art
 

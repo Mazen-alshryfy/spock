@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use spock_ir::{ActionId, Program, Span, Ty, Type, TypeDefKind, TypeId};
 
 use crate::{
@@ -10,6 +12,9 @@ use crate::{
     store::Store,
     word::Word,
 };
+
+/// How an error's message starts when the engine itself failed (a panic), rather than the model.
+pub(crate) const ENGINE_FAILED: &str = "the engine failed";
 
 pub struct Options {
     pub workers: usize,
@@ -26,7 +31,8 @@ impl Default for Options {
     }
 }
 
-#[derive(Debug)]
+/// What a check found. It serializes, so a cache can keep it (RFD0002).
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Report {
     pub distinct: u64,
     pub generated: u64,
@@ -38,7 +44,7 @@ pub struct Report {
     pub unchecked: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     /// Every state was explored and nothing was violated.
     Ok,
@@ -65,6 +71,11 @@ impl Outcome {
         }
     }
 
+    /// Whether the engine failed: a bug in spock, not an answer about the model.
+    pub fn is_engine_failure(&self) -> bool {
+        matches!(self, Outcome::Error { message, .. } if message.starts_with(ENGINE_FAILED))
+    }
+
     pub fn trace(&self) -> &[State] {
         match self {
             Outcome::Ok => &[],
@@ -78,7 +89,7 @@ impl Outcome {
 
 /// A state in a trace, and the action that reached it: the action whose body yielded it,
 /// with its arguments after `self`. None for an initial state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub action: Option<ActionId>,
     /// The action's arguments after `self`, in order.
@@ -89,7 +100,7 @@ pub struct State {
 
 /// A value, decoded from words, to be printed with the program's names. It mirrors the IR's
 /// literals.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Value {
     Bool(bool),
     Int(i64),

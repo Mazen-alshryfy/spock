@@ -5,18 +5,25 @@
 //! for people, or as RFD0003's JSON report. `--ir` prints the model's IR instead, for working on
 //! the engine. The exit codes are TLC's: 0 when nothing is violated, 11 a deadlock, 12 an
 //! invariant, 13 a property, 150 an error in the spec.
+//!
+//! A check is answered from the cache when the same build checked the same model with the same
+//! options before (RFD0002): the output and exit code are the same, and a line on stderr says
+//! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
+//! it from the user's cache directory.
 
 mod json;
 mod show;
 
-use std::process::ExitCode;
+use std::{path::PathBuf, process::ExitCode};
 
+use spock_check::Cache;
 use spock_engine::{Options, Outcome, Report};
 use spock_ir::Program;
 use spock_syntax::{Diagnostic, Span, line_col};
 
 const USAGE: &str = "usage:
-  spock check X.spock [--model NAME] [--workers N] [--max-distinct N] [--json] [--ir]";
+  spock check X.spock [--model NAME] [--workers N] [--max-distinct N] [--json] [--ir]
+              [--no-cache] [--cache-dir DIR]";
 
 /// The exit code for an error in the spec, as TLC's.
 const SPEC_ERROR: u8 = 150;
@@ -39,6 +46,8 @@ struct Args {
     ir: bool,
     json: bool,
     options: Options,
+    /// Where the cache is, or `None` to check without one.
+    cache: Option<PathBuf>,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Option<Args> {
@@ -47,6 +56,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Option<Args> {
     let mut ir = false;
     let mut json = false;
     let mut options = Options { progress: true, ..Options::default() };
+    let mut cache = Cache::default_path();
+    let mut no_cache = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" => model = Some(args.next()?),
@@ -54,11 +65,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Option<Args> {
             "--max-distinct" => options.max_distinct = Some(args.next()?.parse().ok()?),
             "--ir" => ir = true,
             "--json" => json = true,
+            "--no-cache" => no_cache = true,
+            "--cache-dir" => cache = Some(args.next()?.into()),
             _ if spec.is_none() && !arg.starts_with("--") => spec = Some(arg),
             _ => return None,
         }
     }
-    Some(Args { spec: spec?, model, ir, json, options })
+    let cache = if no_cache { None } else { cache };
+    Some(Args { spec: spec?, model, ir, json, options, cache })
 }
 
 fn check(args: impl Iterator<Item = String>) -> ExitCode {
@@ -98,7 +112,12 @@ fn check(args: impl Iterator<Item = String>) -> ExitCode {
         println!("{program:#?}");
         return ExitCode::SUCCESS;
     }
-    let report = spock_engine::check(&program, &args.options);
+    let cache = args.cache.as_deref().and_then(Cache::open);
+    let checked = spock_check::check(&program, &args.options, cache.as_ref());
+    if let Some(note) = checked.source.note() {
+        eprintln!("spock: {note}");
+    }
+    let report = checked.report;
     let files = Files { spec, source: &source, program: &program };
     if args.json {
         let location = match &report.outcome {
