@@ -2,11 +2,12 @@
 //! hash-consed values. Every function here mirrors one there, and the differential tests
 //! hold them to it.
 
-use std::{cmp::Ordering, ops::Deref};
+use std::{cmp::Ordering, collections::HashMap, hash::BuildHasherDefault, ops::Deref};
 
 use spock_eval::EvalError;
 
 use crate::{
+    convert::WordHasher,
     order::cmp,
     store::{Kind, Store, StoreWriter},
     word::{Tag, Word},
@@ -38,11 +39,21 @@ impl Deref for Elements<'_> {
 pub(crate) struct Heap<'s> {
     pub store: &'s Store,
     writer: StoreWriter<'s>,
+    /// The sets lazy sets were enumerated into. A lazy set's word always names the same set,
+    /// so `ack[p] = Proc`, with `Proc == 1..N`, enumerates `Proc` once per worker.
+    normalized: HashMap<Word, Word, BuildHasherDefault<WordHasher>>,
 }
+
+/// How many enumerated lazy sets a heap remembers before it forgets them all.
+const NORMALIZED_LIMIT: usize = 1 << 12;
+
+/// The most elements `elements` interns a lazy set's enumeration with, so it is remembered.
+/// A larger one, such as a `SUBSET` iterated once, is made, used and dropped.
+const REMEMBERED_ELEMENTS: usize = 64;
 
 impl<'s> Heap<'s> {
     pub fn new(writer: StoreWriter<'s>) -> Heap<'s> {
-        Heap { store: writer.store(), writer }
+        Heap { store: writer.store(), writer, normalized: HashMap::default() }
     }
 
     pub fn cmp(&self, a: Word, b: Word) -> Ordering {
@@ -170,15 +181,37 @@ impl<'s> Heap<'s> {
         if w.tag() != Tag::Lazy {
             return Ok(w);
         }
+        if let Some(set) = self.normalized.get(&w) {
+            return Ok(*set);
+        }
         let elements = self.enumerate(w)?;
-        Ok(self.intern(Kind::Set, &elements))
+        Ok(self.remember_normalized(w, &elements))
+    }
+
+    fn remember_normalized(&mut self, lazy: Word, elements: &[Word]) -> Word {
+        let set = self.intern(Kind::Set, elements);
+        if self.normalized.len() >= NORMALIZED_LIMIT {
+            self.normalized.clear();
+        }
+        self.normalized.insert(lazy, set);
+        set
     }
 
     /// The elements of a set, in order.
     pub fn elements(&mut self, w: Word) -> Result<Elements<'s>> {
         match w.tag() {
             Tag::Set => Ok(Elements::Stored(self.store.words(w))),
-            Tag::Lazy => Ok(Elements::Made(self.enumerate(w)?)),
+            Tag::Lazy => {
+                if let Some(set) = self.normalized.get(&w) {
+                    return Ok(Elements::Stored(self.store.words(*set)));
+                }
+                let elements = self.enumerate(w)?;
+                if elements.len() > REMEMBERED_ELEMENTS {
+                    return Ok(Elements::Made(elements));
+                }
+                let set = self.remember_normalized(w, &elements);
+                Ok(Elements::Stored(self.store.words(set)))
+            }
             _ => err(format!("expected a set, found {}: {}", self.kind_name(w), self.show(w))),
         }
     }
@@ -373,8 +406,8 @@ impl<'s> Heap<'s> {
     }
 
     fn lazy_contains(&mut self, s: Word, x: Word) -> Result<bool> {
-        let (kind, params) = self.store.get(s);
-        let p: Vec<Word> = params.to_vec();
+        let store = self.store;
+        let (kind, p) = store.get(s);
         Ok(match kind {
             Kind::Interval => {
                 matches!(x.as_int(), Some(n) if p[0].as_int().unwrap() <= n && n <= p[1].as_int().unwrap())
@@ -398,16 +431,13 @@ impl<'s> Heap<'s> {
                 _ => false,
             },
             Kind::Functions => {
-                if !self.is_function(x) {
+                if !self.is_function(x) || !self.has_domain(x, p[0])? {
                     return Ok(false);
                 }
-                let domain = self.domain(x)?;
-                let domain = self.normalize(domain)?;
-                if domain != self.normalize(p[0])? {
-                    return Ok(false);
-                }
-                for (_, v) in self.pairs(x)? {
-                    if !self.contains(p[1], v)? {
+                // A sequence holds only its values; other functions hold keys and values.
+                let (first, step) = if x.tag() == Tag::Seq { (0, 1) } else { (1, 2) };
+                for v in store.words(x).iter().skip(first).step_by(step) {
+                    if !self.contains(p[1], *v)? {
                         return Ok(false);
                     }
                 }
@@ -440,9 +470,39 @@ impl<'s> Heap<'s> {
         })
     }
 
+    /// Whether the function `f`'s domain is the set `d`, without building the domain.
+    fn has_domain(&mut self, f: Word, d: Word) -> Result<bool> {
+        let store = self.store;
+        let words = store.words(f);
+        if f.tag() == Tag::Seq
+            && let Some(Kind::Interval) = self.lazy_kind(d)
+        {
+            let (_, bounds) = store.get(d);
+            let (lo, hi) = (bounds[0].as_int().unwrap(), bounds[1].as_int().unwrap());
+            return Ok(if words.is_empty() {
+                lo > hi
+            } else {
+                lo == 1 && usize::try_from(hi).is_ok_and(|hi| hi == words.len())
+            });
+        }
+        let d = self.normalize(d)?;
+        if d.tag() != Tag::Set {
+            return Ok(false);
+        }
+        let keys = store.words(d);
+        Ok(if f.tag() == Tag::Seq {
+            keys.len() == words.len()
+                && keys.iter().enumerate().all(|(i, k)| *k == Word::int(i as i32 + 1))
+        } else {
+            keys.len() * 2 == words.len()
+                && keys.iter().zip(words.iter().step_by(2)).all(|(k, w)| k == w)
+        })
+    }
+
     /// Whether every element of `a` is in `b`.
     pub fn subseteq(&mut self, a: Word, b: Word) -> Result<bool> {
-        for x in self.elements(a)?.to_vec() {
+        let elements = self.elements(a)?;
+        for &x in elements.iter() {
             if !self.contains(b, x)? {
                 return Ok(false);
             }

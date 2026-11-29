@@ -63,9 +63,7 @@ NotSolved == big /= 4
     assert_eq!((verdict.as_str(), length), ("invariant NotSolved", 7));
 }
 
-#[test]
-fn a_variable_a_step_doesnt_name_keeps_its_value() {
-    let queue = r"---- MODULE Queue ----
+const QUEUE: &str = r"---- MODULE Queue ----
 EXTENDS Naturals, Sequences
 CONSTANTS Msgs, Max
 VARIABLES q, sent, got, seen
@@ -76,11 +74,31 @@ Recv == q /= <<>> /\ q' = Tail(q) /\ got' = [got EXCEPT ![Head(q).msg] = @ + 1]
 Next == (\E m \in Msgs : Send(m)) \/ Recv
 Bounded == sent <= 4
 Counted == sent = Len(q) + got[CHOOSE m \in Msgs : TRUE] + got[CHOOSE m \in Msgs : FALSE \/ TRUE]
+TypeOK == /\ q \in Seq([msg : Msgs, n : 0..10])
+          /\ got \in [Msgs -> 0..5]
+          /\ seen \in SUBSET (0..10)
+          /\ [i \in 1..2 |-> sent] \in [1..2 -> 0..5]
+GotOnce == got \in [Msgs -> 0..1]
+WrongDomain == [i \in 1..2 |-> sent] \in [1..3 -> 0..5]
 ====";
+
+#[test]
+fn a_variable_a_step_doesnt_name_keeps_its_value() {
+    let queue = QUEUE;
     let config = "CONSTANTS Msgs = {a, b}\nMax = 2\nINIT Init\nNEXT Next\nCONSTRAINT Bounded";
     assert_eq!(agree(queue, config).0, "ok");
     let sum = "INVARIANT Counted";
     assert_eq!(agree(queue, &format!("{config}\n{sum}")).0, "invariant Counted");
+}
+
+#[test]
+fn membership_in_constant_sets_is_decided_alike() {
+    let config = "CONSTANTS Msgs = {a, b}\nMax = 2\nINIT Init\nNEXT Next\nCONSTRAINT Bounded";
+    let queue = QUEUE;
+    assert_eq!(agree(queue, &format!("{config}\nINVARIANT TypeOK")).0, "ok");
+    assert_eq!(agree(queue, &format!("{config}\nINVARIANT GotOnce")).0, "invariant GotOnce");
+    let wrong = agree(queue, &format!("{config}\nINVARIANT WrongDomain"));
+    assert_eq!((wrong.0.as_str(), wrong.3), ("invariant WrongDomain", 1));
 }
 
 #[test]

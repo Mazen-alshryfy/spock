@@ -251,6 +251,7 @@ pub(crate) fn compile(model: &Model, heap: &mut Heap) -> CResult<(Code, Program)
         ids: 0,
         globals: HashMap::new(),
         folded: HashMap::new(),
+        folded_sets: HashMap::new(),
         reads_next: HashMap::new(),
         messages: HashMap::new(),
         masks: HashMap::new(),
@@ -314,6 +315,8 @@ struct Compiler<'m, 'h, 's> {
     ids: usize,
     globals: HashMap<(OpId, bool), u32>,
     folded: HashMap<OpId, Result<Word, String>>,
+    /// Constant sets in a membership test, folded once, by the expression's address.
+    folded_sets: HashMap<usize, Result<Word, String>>,
     reads_next: HashMap<usize, bool>,
     messages: HashMap<String, u32>,
     masks: HashMap<u64, u32>,
@@ -1300,6 +1303,44 @@ impl<'m, 'h, 's> Compiler<'m, 'h, 's> {
         folded
     }
 
+    /// Whether `e` is a constant wherever it is: it reads no state, and refers to no local,
+    /// not even one it binds itself, which keeps the check simple and conservative.
+    fn closed_constant(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(_)
+            | Expr::PrimedVar(_)
+            | Expr::Prime(_)
+            | Expr::Unchanged(_)
+            | Expr::Enabled(_)
+            | Expr::BoxAction(..)
+            | Expr::AngleAction(..)
+            | Expr::Temporal(..)
+            | Expr::Local(_)
+            | Expr::CallLocal(..)
+            | Expr::OpArg(OpRef::Local(_)) => false,
+            Expr::Call(op, _) | Expr::ApplyFnDef(op, ..) | Expr::OpArg(OpRef::User { op, .. })
+                if !self.interp.is_constant(*op) =>
+            {
+                false
+            }
+            _ => !any_child(e, &mut |child| !self.closed_constant(child)),
+        }
+    }
+
+    /// The value of the constant set `e`, computed by the interpreter once.
+    fn fold_set(&mut self, e: &'static Expr) -> Result<Word, String> {
+        let at = std::ptr::from_ref(e).addr();
+        if let Some(folded) = self.folded_sets.get(&at) {
+            return folded.clone();
+        }
+        let folded = match self.interp.eval(e, &Env::default(), Cx::CONSTANT) {
+            Ok(v) => to_word(self.heap, &v).map_err(|e| e.to_string()),
+            Err(err) => Err(err.to_string()),
+        };
+        self.folded_sets.insert(at, folded.clone());
+        folded
+    }
+
     fn folded(&mut self, op: OpId) -> Reg {
         match self.fold(op) {
             Ok(w) => self.konst(w),
@@ -1695,6 +1736,23 @@ impl<'m, 'h, 's> Compiler<'m, 'h, 's> {
     /// Whether `x` is in the set `set` denotes, without enumerating the set where its
     /// expression says how to test membership (`Interp::member`).
     fn member(&mut self, x: Reg, set: &'static Expr, env: &CEnv, cx: Cxs) -> CResult<Reg> {
+        // A set the interpreter keeps lazy, built from constants only, is folded once: TypeOK's
+        // `network \in [Proc -> [Proc -> Seq(Message)]]` is then one membership test, which
+        // the runtime decides as the interpreter's `member` does, without loops of bytecode.
+        let lazy = matches!(
+            set,
+            Expr::FnSet(..)
+                | Expr::RecordSet(_)
+                | Expr::Times(_)
+                | Expr::Builtin(Builtin::Seq | Builtin::Powerset, _)
+        );
+        if lazy
+            && self.closed_constant(set)
+            && let Ok(w) = self.fold_set(set)
+        {
+            let s = self.konst(w);
+            return Ok(self.op2(Op2::In, x, s));
+        }
         match set {
             Expr::SetFilter(binder, pred) => {
                 let Some(base) = &binder.set else {
