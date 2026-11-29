@@ -25,7 +25,7 @@ impl State {
     // The live neighbours of the cell at (x, y).
     fn score(self, x: Int, y: Int) -> Int {
         let neighbours = { (dx, dy) for dx in -1..=1, dy in -1..=1 if dx != 0 || dy != 0 };
-        { d for d in neighbours if self.alive(x + d.0, y + d.1) }.len()
+        { (dx, dy) for (dx, dy) in neighbours if self.alive(x + dx, y + dy) }.len()
     }
 
     // A live cell stays alive with two or three live neighbours, and a dead one comes alive
