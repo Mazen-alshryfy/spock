@@ -1,0 +1,200 @@
+// Booth's algorithm for the least rotation of a string, in PlusCal: it finds the k such that
+// rotating b left by k gives the lexicographically least rotation, the least such k if
+// several do. A port of tlaplus/Examples specifications/LeastCircularSubstring/
+// LeastCircularSubstring.tla, with the parts of its ZSequences it uses, and
+// MCLeastCircularSubstring's models, which check every string of up to MAX_STRING_LENGTH
+// characters. ZSequences' sequences count from 0, as spock's do. Each PlusCal label is an
+// action of the same name.
+
+const CHAR_SET_SIZE: Int;
+
+const MAX_STRING_LENGTH: Int;
+
+type Char = 0..CHAR_SET_SIZE;
+
+// TLA+'s nil.
+const NIL: Int = -1;
+
+type Pc = | L3 | L5 | L6 | L7 | L8 | L9 | L10 | L11 | L12 | L13 | L14 | Lvr | Done
+
+struct State {
+    b: Seq<Char>,
+    n: Int,
+    // The failure function, over 0 to 2n.
+    f: Map<Int, Int>,
+    i: Int,
+    j: Int,
+    k: Int,
+    pc: Pc,
+}
+
+// The strings of length n.
+fn strings(n: Int) -> Set<Seq<Char>> {
+    if n == 0 { {[]} } else { { s.push(c) for s in strings(n - 1), c: Char } }
+}
+
+// ZSequences' \preceq, from index i on.
+fn lex_leq(a: Seq<Char>, b: Seq<Char>, i: Int) -> Bool {
+    if i == a.len() || i == b.len() {
+        a.len() <= b.len()
+    } else if a[i] < b[i] {
+        true
+    } else if a[i] > b[i] {
+        false
+    } else {
+        lex_leq(a, b, i + 1)
+    }
+}
+
+// s rotated left by r, for r an index of s.
+fn rotation(s: Seq<Char>, r: Int) -> Seq<Char> {
+    s.slice(r, s.len()) ++ s.slice(0, r)
+}
+
+fn is_least_minimal_rotation(s: Seq<Char>, r: Int) -> Bool {
+    let least = rotation(s, r);
+    all shift in 0..s.len() {
+        let other = rotation(s, shift);
+        lex_leq(least, other, 0) && (least == other ==> r <= shift)
+    }
+}
+
+impl State {
+    action init() -> State {
+        any len in 0..=MAX_STRING_LENGTH {
+            any b in strings(len) {
+                State {
+                    b,
+                    n: len,
+                    f: { x -> NIL for x in 0..=2 * len },
+                    i: NIL,
+                    j: 1,
+                    k: 0,
+                    pc: L3,
+                }
+            }
+        }
+    }
+
+    action l3(self) -> State {
+        require self.pc == L3;
+        self with { pc = if self.j < 2 * self.n { L5 } else { Done } }
+    }
+
+    action l5(self) -> State {
+        require self.pc == L5;
+        self with { i = self.f[self.j - self.k - 1], pc = L6 }
+    }
+
+    // The characters the loop compares.
+    fn differ(self) -> Bool {
+        self.b[self.j % self.n] != self.b[(self.k + self.i + 1) % self.n]
+    }
+
+    fn less(self) -> Bool {
+        self.b[self.j % self.n] < self.b[(self.k + self.i + 1) % self.n]
+    }
+
+    action l6(self) -> State {
+        require self.pc == L6;
+        self with { pc = if self.differ() && self.i != NIL { L7 } else { L10 } }
+    }
+
+    action l7(self) -> State {
+        require self.pc == L7;
+        self with { pc = if self.less() { L8 } else { L9 } }
+    }
+
+    action l8(self) -> State {
+        require self.pc == L8;
+        self with { k = self.j - self.i - 1, pc = L9 }
+    }
+
+    action l9(self) -> State {
+        require self.pc == L9;
+        self with { i = self.f[self.i], pc = L6 }
+    }
+
+    action l10(self) -> State {
+        require self.pc == L10;
+        self with { pc = if self.differ() && self.i == NIL { L11 } else { L14 } }
+    }
+
+    action l11(self) -> State {
+        require self.pc == L11;
+        self with { pc = if self.less() { L12 } else { L13 } }
+    }
+
+    action l12(self) -> State {
+        require self.pc == L12;
+        self with { k = self.j, pc = L13 }
+    }
+
+    action l13(self) -> State {
+        require self.pc == L13;
+        self with { f[self.j - self.k] = NIL, pc = Lvr }
+    }
+
+    action l14(self) -> State {
+        require self.pc == L14;
+        self with { f[self.j - self.k] = self.i + 1, pc = Lvr }
+    }
+
+    action lvr(self) -> State {
+        require self.pc == Lvr;
+        self with { j = self.j + 1, pc = L3 }
+    }
+
+    action terminating(self) -> State {
+        require self.pc == Done;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.l3(),
+            self.l5(),
+            self.l6(),
+            self.l7(),
+            self.l8(),
+            self.l9(),
+            self.l10(),
+            self.l11(),
+            self.l12(),
+            self.l13(),
+            self.l14(),
+            self.lvr(),
+            self.terminating(),
+        }
+    }
+
+    fn type_invariant(self) -> Bool {
+        let top = 2 * self.n;
+        self.n == self.b.len()
+            && self.f.keys() == { x for x in 0..=top }
+            && all x in 0..=top { (0 <= self.f[x] && self.f[x] <= top) || self.f[x] == NIL }
+            && ((0 <= self.i && self.i <= top) || self.i == NIL)
+            && ((0 <= self.j && self.j <= top) || self.j == 1)
+            && ((0 <= self.k && self.k < self.n) || self.k == 0)
+    }
+
+    fn correctness(self) -> Bool {
+        self.pc == Done ==> is_least_minimal_rotation(self.b, self.k)
+    }
+}
+
+model small {
+    const CHAR_SET_SIZE = 2;
+    const MAX_STRING_LENGTH = 6;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_invariant, State::correctness];
+}
+
+model medium {
+    const CHAR_SET_SIZE = 3;
+    const MAX_STRING_LENGTH = 8;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_invariant, State::correctness];
+}
