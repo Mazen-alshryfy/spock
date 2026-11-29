@@ -119,6 +119,52 @@ MultiPaxos_MC_small is checked without its symmetry, by both spock and TLC, so i
   probably goes to set operations and recursion over values, such as a set of edges
   filtered vertex by vertex, rather than to its state. It is the next to profile.
 
+The runs at 3fe70cb compare four engines on the same eleven models, from the same specs:
+spock on machine code (slice 5's first cut), spock on the VM (the same build with
+`SPOCK_VM=1`), TLC, and everystate 0.4.1. MultiPaxos_MC_small now runs under its
+SYMMETRY in all four, with 343,796 states. spock leaves nothing unchecked on any of the
+models, so all four check the same things. Every point gives the same verdict and distinct
+states. spock's times are medians of 3 runs after a warm-up, everystate's too, and TLC's
+are one run each. They are in `bench/results/2026-11-29-3fe70cb-{jit-vm,tlc,everystate}.json`.
+In wall seconds, 1 worker and then 12:
+
+| Model | Distinct | JIT, 1 | VM, 1 | TLC, 1 | everystate, 1 | JIT, 12 | VM, 12 | TLC, 12 | everystate, 12 |
+|---|---|---|---|---|---|---|---|---|---|
+| MCLamportMutex | 724,274 | 1.86 | 2.41 | 13.1 | 6.81 | 0.30 | 0.38 | 3.52 | 1.24 |
+| MCBakery | 655,200 | 1.67 | 2.41 | 8.44 | 5.67 | 0.34 | 0.38 | 5.18 | 2.29 |
+| GameOfLife | 65,536 | 0.98 | 1.78 | 9.40 | 9.43 | 0.21 | 0.30 | 2.66 | 8.13 |
+| PaxosCommit | 1,321,761 | 6.42 | 8.10 | 156.4 | 34.9 | 1.16 | 1.27 | 22.9 | 6.00 |
+| VoteProof | 6,962 | 0.20 | 0.27 | 9.97 | 4.64 | 0.05 | 0.05 | 2.97 | 2.22 |
+| MCPaxos | 25 | 0.014 | 0.010 | 0.66 | 0.009 | 0.017 | 0.013 | 0.87 | 0.009 |
+| TLCSailfish1 | 109,604 | 4.94 | 7.01 | 39.3 | 30.8 | 1.18 | 1.55 | 7.78 | 5.18 |
+| cf1s_folklore | 2,057,174 | 7.34 | 9.49 | 174.3 | 11.2 | 3.08 | 3.12 | 30.9 | 6.52 |
+| MultiPaxos_MC_small | 343,796 | 0.94 | 1.41 | 20.5 | 7.97 | 0.18 | 0.23 | 4.56 | 1.70 |
+| SlushMedium | 9,886,336 | 25.6 | 41.9 | 254.9 | 101.4 | 4.97 | 6.24 | 45.0 | 18.0 |
+| MCBoulanger | 7,866,982 | 26.4 | 43.4 | 210.0 | 190.9 | 4.41 | 7.50 | 34.9 | 29.1 |
+
+Leaving out MCPaxos, whose 25 states leave only the start of each command:
+
+- **Against TLC**, machine code is 5.0 to 49.6 times faster on one worker, with a median of
+  9.8, and 6.6 to 64.3 times on 12, with a median of 12.1. VoteProof's ratios are the
+  largest, since TLC's time there is mostly fixed costs.
+- **Against everystate**, it is 1.5 to 23 times faster on one worker, with a median of 5.8,
+  and 2.1 to 48 times on 12, with a median of 5.9. everystate is fastest on MCPaxos, at 9
+  ms against 14, the time spock takes to start and make machine code.
+  cf1s_folklore is the closest, at 1.5 and 2.1 times. spock's 12 workers are only 2.4
+  times faster than its one there. Its two liveness properties are probably checked on
+  one core, and that is the next to profile.
+- **Against the VM**, machine code is 1.26 to 1.82 times faster on one worker, with a
+  median of 1.43, and 1.01 to 1.70 times on 12. It still keeps registers in memory and
+  calls helpers for most operations.
+- **The machine was shared.** Other sessions put the load at 5 to 30 while TLC and
+  everystate ran, and as high as 62 at times. During spock's runs it was 5 to 10,
+  including spock's own workers. TLC's one-worker times are 0 to 15% slower than in the
+  quieter run at cf38bef, so the ratios lean somewhat in spock's favour. Each run records
+  its load. MCBoulanger's VM point on 12 workers is noisy, with runs of 5.8, 7.5 and 11.1 s.
+- **Against the goals**, MCLamportMutex takes 1.86 s on one core, 12 times the
+  hand-compiled 0.157 s, against a target of 3 times. With all cores, the large models
+  are 6.6 to 25 times TLC with all cores, against a target of 100 times.
+
 ## Goals
 
 - **Every model compiles.** There is no interpreter and no fallback. A construct the
