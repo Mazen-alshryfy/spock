@@ -1,0 +1,91 @@
+// The four lemmas about reachability that Misra's algorithm's proof uses, which TLC checks on
+// every graph of three nodes. A port of tlaplus/Examples specifications/MisraReachability/
+// MCReachabilityTest.tla with MCReachabilityTestAllGraphs.cfg: its ASSUME holds the lemmas
+// of ReachabilityProofs.tla for each successor function in SuccSet1, every function from the
+// nodes to sets of nodes. The config bounds Seq(Nodes) by the number of nodes (LimitedSeq),
+// so paths here are sequences of at most that many nodes. The model has no behavior: it
+// checks only its assumptions.
+
+type Node;
+
+type Graph = Map<Node, Set<Node>>;
+
+fn nodes() -> Set<Node> {
+    { n for n: Node }
+}
+
+// LimitedSeq(Nodes): the sequences of at most as many nodes as there are, of at most n here.
+fn paths(n: Int) -> Set<Seq<Node>> {
+    if n == 0 {
+        {[]}
+    } else {
+        let shorter = paths(n - 1);
+        shorter | { p ++ [x] for p in shorter, x in nodes() }
+    }
+}
+
+fn is_path_from_to(succ: Graph, p: Seq<Node>, m: Node, n: Node) -> Bool {
+    p.len() > 0
+        && p[0] == m
+        && p[p.len() - 1] == n
+        && all i in 0..p.len() - 1 { p[i + 1] in succ[p[i]] }
+}
+
+fn exists_path(succ: Graph, m: Node, n: Node) -> Bool {
+    any p in paths(nodes().len()) { is_path_from_to(succ, p, m, n) }
+}
+
+fn reachable_from(succ: Graph, s: Set<Node>) -> Set<Node> {
+    { n for n in nodes() if any m in s { exists_path(succ, m, n) } }
+}
+
+fn reachable_0(succ: Graph) -> Bool {
+    all s in nodes().subsets() {
+        let reached = reachable_from(succ, s);
+        all n in s { n in reached }
+    }
+}
+
+fn reachable_1(succ: Graph) -> Bool {
+    all s in nodes().subsets(), t in nodes().subsets() {
+        (all n in s { succ[n] <= s | t })
+            ==> s | reachable_from(succ, t) == reachable_from(succ, s | t)
+    }
+}
+
+fn reachable_2(succ: Graph) -> Bool {
+    all s in nodes().subsets() {
+        let reached = reachable_from(succ, s);
+        all n in s { reached == reachable_from(succ, s | succ[n]) && n in reached }
+    }
+}
+
+fn reachable_3(succ: Graph) -> Bool {
+    reachable_from(succ, {}).is_empty()
+}
+
+// SuccSet1 == [Nodes -> SUBSET Nodes].
+fn graphs() -> Set<Graph> {
+    maps(nodes(), nodes().subsets())
+}
+
+fn lemma_0() -> Bool {
+    all succ in graphs() { reachable_0(succ) }
+}
+
+fn lemma_1() -> Bool {
+    all succ in graphs() { reachable_1(succ) }
+}
+
+fn lemma_2() -> Bool {
+    all succ in graphs() { reachable_2(succ) }
+}
+
+fn lemma_3() -> Bool {
+    all succ in graphs() { reachable_3(succ) }
+}
+
+model all_graphs {
+    type Node = {n1, n2, n3};
+    assumptions = [lemma_0, lemma_1, lemma_2, lemma_3];
+}

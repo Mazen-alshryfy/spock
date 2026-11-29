@@ -374,5 +374,7 @@
   { "spock": "specs/transitive_closure.spock", "model": "up_to_three",
     "tla": "specifications/TransitiveClosure/TransitiveClosure.tla", "cfg": "specifications/TransitiveClosure/TransitiveClosure.cfg" },
   { "spock": "specs/stones.spock", "model": "forty_pounds",
-    "tla": "specifications/Stones/Stones.tla", "cfg": "specifications/Stones/Stones.cfg" }
+    "tla": "specifications/Stones/Stones.tla", "cfg": "specifications/Stones/Stones.cfg" },
+  { "spock": "specs/reachability_test.spock", "model": "all_graphs",
+    "tla": "specifications/MisraReachability/MCReachabilityTest.tla", "cfg": "specifications/MisraReachability/MCReachabilityTestAllGraphs.cfg" }
 ]
