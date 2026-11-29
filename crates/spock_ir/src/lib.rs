@@ -222,7 +222,7 @@ pub enum Step {
         otherwise: Box<Step>,
     },
     /// The first arm whose pattern matches. The front end checks that the arms cover every
-    /// value.
+    /// value; in a program that isn't from it, no arm matching is an error at the scrutinee.
     Match {
         scrutinee: Expr,
         arms: Vec<(Pattern, Step)>,
@@ -277,7 +277,7 @@ pub enum ExprKind {
         otherwise: Box<Expr>,
     },
     /// The first arm whose pattern matches. The front end checks that the arms cover every
-    /// value.
+    /// value; in a program that isn't from it, no arm matching is an error at the scrutinee.
     Match {
         scrutinee: Box<Expr>,
         arms: Vec<(Pattern, Expr)>,

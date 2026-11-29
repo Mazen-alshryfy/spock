@@ -483,7 +483,7 @@ Updates, slices and ranges at their edges:
 Errors stop the check and are reported with their source location: integer overflow,
 division by zero, a missing map key, a sequence index out of range, `head` or `tail` of
 an empty sequence, `choose` with no element, a map literal with a key twice, and a
-recursion that doesn't end within the engine's limit.
+recursion more than 100,000 calls deep.
 
 ### The IR
 
@@ -573,10 +573,6 @@ crate; the engine may change it after telling the front end.
    with other constants. This RFD covers one file.
 4. **Division.** `/` and `%` round toward zero, as in Rust. TLA+'s `\div` and `%` round
    down. Ports use `div_euclid` and `rem_euclid` where it matters. Keep Rust's?
-
-### During implementation
-
-- How deep a recursion may go before it is an error.
 
 ### Out of scope
 
