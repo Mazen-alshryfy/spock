@@ -1,0 +1,128 @@
+// Lamport's mutual exclusion (Time, Clocks, and the Ordering of Events, 1978): processes
+// order their requests by logical clocks, over FIFO channels. A port of tlaplus/Examples
+// specifications/lamport_mutex/LamportMutex.tla, with MCLamportMutex's model.
+//
+// TLA+ receives a request, an acknowledgement and a release in three actions, each enabled
+// by the kind of message at the head of the channel; here one action matches on it. TypeOK is
+// the declared types.
+
+const N: Int;
+
+const MAX_CLOCK: Int;
+
+type Proc = 1..=N;
+
+type Message = | Req(Int) | Ack | Rel
+
+struct State {
+    // Each process's logical clock.
+    clock: Map<Proc, Int>,
+    // req[p][q] is the clock of q's request as p knows it, 0 for none.
+    req: Map<Proc, Map<Proc, Int>>,
+    // The processes that acknowledged p's request.
+    ack: Map<Proc, Set<Proc>>,
+    // network[p][q] is the channel from p to q, oldest message first.
+    network: Map<Proc, Map<Proc, Seq<Message>>>,
+    // The processes in their critical section.
+    crit: Set<Proc>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            clock: { p -> 1 for p: Proc },
+            req: { p -> { q -> 0 for q: Proc } for p: Proc },
+            ack: { p -> {} for p: Proc },
+            network: { p -> { q -> [] for q: Proc } for p: Proc },
+            crit: {},
+        }
+    }
+
+    // p's request comes before q's, as p knows them: q has none, or p's is older, with ties
+    // going to the lower process.
+    fn beats(self, p: Proc, q: Proc) -> Bool {
+        let known = self.req[p];
+        known[q] == 0 || known[p] < known[q] || (known[p] == known[q] && p < q)
+    }
+
+    // The channels from s once s sends m to every other process.
+    fn broadcast(self, s: Proc, m: Message) -> Map<Proc, Seq<Message>> {
+        { r -> if s == r { self.network[s][r] } else { self.network[s][r].push(m) } for r: Proc }
+    }
+
+    action request(self, p: Proc) -> State {
+        require self.req[p][p] == 0;
+        self with {
+            req[p][p] = self.clock[p],
+            network[p] = self.broadcast(p, Req(self.clock[p])),
+            ack[p] = {p},
+        }
+    }
+
+    // p receives the oldest message q sent it.
+    action receive(self, p: Proc, q: Proc) -> State {
+        let channel = self.network[q][p];
+        require !channel.is_empty();
+        match channel.head() {
+            Req(c) => self with {
+                req[p][q] = c,
+                clock[p] = if c > self.clock[p] { c + 1 } else { self.clock[p] + 1 },
+                network[q][p] = channel.tail(),
+                network[p][q] = self.network[p][q].push(Ack),
+            },
+            Ack => self with { ack[p] = self.ack[p] | {q}, network[q][p] = channel.tail() },
+            Rel => self with { req[p][q] = 0, network[q][p] = channel.tail() },
+        }
+    }
+
+    action enter(self, p: Proc) -> State {
+        require self.ack[p] == { q for q: Proc };
+        require all q: Proc { q == p || self.beats(p, q) };
+        self with { crit = self.crit | {p} }
+    }
+
+    action exit(self, p: Proc) -> State {
+        require p in self.crit;
+        self with {
+            crit = self.crit - {p},
+            network[p] = self.broadcast(p, Rel),
+            req[p][p] = 0,
+            ack[p] = {},
+        }
+    }
+
+    action next(self) -> State {
+        any p: Proc {
+            any {
+                self.request(p),
+                self.enter(p),
+                self.exit(p),
+                any q: Proc {
+                    require q != p;
+                    self.receive(p, q)
+                },
+            }
+        }
+    }
+
+    fn mutex(self) -> Bool {
+        all p in self.crit, q in self.crit { p == q }
+    }
+
+    fn bounded_network(self) -> Bool {
+        all p: Proc, q: Proc { self.network[p][q].len() <= 3 }
+    }
+
+    fn bounded_clocks(self) -> Bool {
+        all p: Proc { self.clock[p] <= MAX_CLOCK }
+    }
+}
+
+model three_procs {
+    const N = 3;
+    const MAX_CLOCK = 6;
+    init = State::init;
+    next = State::next;
+    invariants = [State::bounded_network, State::mutex];
+    constraints = [State::bounded_clocks];
+}

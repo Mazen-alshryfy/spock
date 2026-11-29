@@ -1,0 +1,153 @@
+// Lamport's bakery algorithm, checked as an inductive invariant: every state that satisfies
+// Inv is an initial state, so checking Inv on every reached state shows that each step keeps
+// it. A port of the PlusCal translation in tlaplus/Examples
+// specifications/Bakery-Boulangerie/Bakery.tla, with MCBakery's model (ISpec).
+//
+// TypeOK is the declared types, with numbers in 0..=MAX_NAT as MCBakery's Nat. Each label of
+// the PlusCal process is a constructor of Pc, and `step` takes the step at a process's label.
+
+const N: Int;
+
+const MAX_NAT: Int;
+
+type Proc = 1..=N;
+
+type Nat = 0..=MAX_NAT;
+
+type Pc = | Ncs | E1 | E2 | E3 | E4 | W1 | W2 | Cs | Exit
+
+struct State {
+    // Each process's ticket, 0 when it has none.
+    num: Map<Proc, Nat>,
+    // Whether a process is choosing its ticket.
+    flag: Map<Proc, Bool>,
+    // The processes a process still has to look at.
+    unchecked: Map<Proc, Set<Proc>>,
+    // The highest ticket a process has seen while choosing.
+    max: Map<Proc, Nat>,
+    // The process a process is waiting for.
+    nxt: Map<Proc, Proc>,
+    pc: Map<Proc, Pc>,
+}
+
+impl State {
+    action init() -> State {
+        let procs = 1..=N;
+        let nats = 0..=MAX_NAT;
+        let num = one_of(maps(procs, nats));
+        let flag = one_of(maps(procs, {true, false}));
+        let unchecked = one_of(maps(procs, procs.subsets()));
+        let max = one_of(maps(procs, nats));
+        let nxt = one_of(maps(procs, procs));
+        let pc = one_of(maps(procs, { label for label: Pc }));
+        let state = State { num, flag, unchecked, max, nxt, pc };
+        require state.iinv();
+        state
+    }
+
+    action step(self, p: Proc) -> State {
+        let others = (1..=N) - {p};
+        match self.pc[p] {
+            Ncs => self with { pc[p] = E1 },
+            E1 => any {
+                self with { flag[p] = !self.flag[p] },
+                self with { flag[p] = true, unchecked[p] = others, max[p] = 0, pc[p] = E2 },
+            },
+            E2 => if self.unchecked[p].is_empty() {
+                self with { pc[p] = E3 }
+            } else {
+                any i in self.unchecked[p] {
+                    self with {
+                        unchecked[p] = self.unchecked[p] - {i},
+                        max[p] = if self.num[i] > self.max[p] { self.num[i] } else { self.max[p] },
+                    }
+                }
+            },
+            E3 => any k in 0..=MAX_NAT {
+                any {
+                    self with { num[p] = k },
+                    {
+                        require k > self.max[p];
+                        self with { num[p] = k, pc[p] = E4 }
+                    },
+                }
+            },
+            E4 => any {
+                self with { flag[p] = !self.flag[p] },
+                self with { flag[p] = false, unchecked[p] = others, pc[p] = W1 },
+            },
+            W1 => if self.unchecked[p].is_empty() {
+                self with { pc[p] = Cs }
+            } else {
+                any i in self.unchecked[p] {
+                    require !self.flag[i];
+                    self with { nxt[p] = i, pc[p] = W2 }
+                }
+            },
+            W2 => {
+                let q = self.nxt[p];
+                require self.num[q] == 0 || ahead(self.num[p], p, self.num[q], q);
+                self with { unchecked[p] = self.unchecked[p] - {q}, pc[p] = W1 }
+            },
+            Cs => self with { pc[p] = Exit },
+            Exit => any {
+                any k in 0..=MAX_NAT { self with { num[p] = k } },
+                self with { num[p] = 0, pc[p] = Ncs },
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any p: Proc { self.step(p) }
+    }
+
+    fn mutual_exclusion(self) -> Bool {
+        all i: Proc, j: Proc { i != j ==> !(self.pc[i] == Cs && self.pc[j] == Cs) }
+    }
+
+    // i goes before j: i has a ticket, and wherever j is, it will wait for i.
+    fn before(self, i: Proc, j: Proc) -> Bool {
+        self.num[i] > 0
+            && match self.pc[j] {
+                Ncs | E1 | Exit => true,
+                E2 => i in self.unchecked[j] || self.max[j] >= self.num[i],
+                E3 => self.max[j] >= self.num[i],
+                E4 => ahead(self.num[i], i, self.num[j], j),
+                W1 | W2 => ahead(self.num[i], i, self.num[j], j) && i in self.unchecked[j],
+                Cs => false,
+            }
+    }
+
+    // The inductive invariant, without TypeOK.
+    fn iinv(self) -> Bool {
+        all i: Proc {
+            let pc = self.pc[i];
+            let q = self.nxt[i];
+            (pc in {E4, W1, W2, Cs} ==> self.num[i] != 0)
+                && (pc in {E2, E3} ==> self.flag[i])
+                && (pc == W2 ==> q != i)
+                && (pc in {W1, W2} ==> !(i in self.unchecked[i]))
+                && (pc in {W1, W2}
+                    ==> all j in (1..=N) - self.unchecked[i] - {i} { self.before(i, j) })
+                && ((pc == W2
+                    && ((self.pc[q] == E2 && !(i in self.unchecked[q])) || self.pc[q] == E3))
+                    ==> self.max[q] >= self.num[i])
+                && (pc == Cs ==> all j: Proc { j == i || self.before(i, j) })
+        }
+    }
+}
+
+// Ticket a of process i comes before ticket b of process j: lower tickets first, with ties
+// going to the lower process.
+fn ahead(a: Int, i: Proc, b: Int, j: Proc) -> Bool {
+    a < b || (a == b && i < j)
+}
+
+model two_procs {
+    const N = 2;
+    const MAX_NAT = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::mutual_exclusion, State::iinv];
+    deadlock = false;
+}

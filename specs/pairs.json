@@ -14,5 +14,9 @@
   { "spock": "specs/simple_allocator.spock", "model": "three_clients",
     "tla": "specifications/allocator/SimpleAllocator.tla", "cfg": "specifications/allocator/SimpleAllocator.cfg" },
   { "spock": "specs/paxos_commit.spock", "model": "two_rms",
-    "tla": "specifications/transaction_commit/PaxosCommit.tla", "cfg": "specifications/transaction_commit/PaxosCommit.cfg" }
+    "tla": "specifications/transaction_commit/PaxosCommit.tla", "cfg": "specifications/transaction_commit/PaxosCommit.cfg" },
+  { "spock": "specs/lamport_mutex.spock", "model": "three_procs",
+    "tla": "specifications/lamport_mutex/MCLamportMutex.tla", "cfg": "specifications/lamport_mutex/MCLamportMutex.cfg" },
+  { "spock": "specs/bakery.spock", "model": "two_procs",
+    "tla": "specifications/Bakery-Boulangerie/MCBakery.tla", "cfg": "specifications/Bakery-Boulangerie/MCBakery.cfg" }
 ]
