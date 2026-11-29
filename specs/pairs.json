@@ -68,5 +68,7 @@
   { "spock": "specs/channel.spock", "model": "three_data",
     "tla": "specifications/SpecifyingSystems/AsynchronousInterface/Channel.tla", "cfg": "specifications/SpecifyingSystems/AsynchronousInterface/Channel.cfg" },
   { "spock": "specs/fifo.spock", "model": "three_messages",
-    "tla": "specifications/SpecifyingSystems/FIFO/MCInnerFIFO.tla", "cfg": "specifications/SpecifyingSystems/FIFO/MCInnerFIFO.cfg" }
+    "tla": "specifications/SpecifyingSystems/FIFO/MCInnerFIFO.tla", "cfg": "specifications/SpecifyingSystems/FIFO/MCInnerFIFO.cfg" },
+  { "spock": "specs/alternating_bit.spock", "model": "two_data",
+    "tla": "specifications/SpecifyingSystems/TLC/MCAlternatingBit.tla", "cfg": "specifications/SpecifyingSystems/TLC/MCAlternatingBit.cfg", "unported": ["ABCSpec"] }
 ]
