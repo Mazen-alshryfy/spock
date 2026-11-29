@@ -143,5 +143,7 @@
     "tla": "specifications/glowingRaccoon/product.tla", "cfg": "specifications/glowingRaccoon/product.cfg",
     "unported": ["stagesSpec"] },
   { "spock": "specs/yo_yo.spock", "model": "five_nodes",
-    "tla": "specifications/YoYo/MCYoYoNoPruning.tla", "cfg": "specifications/YoYo/MCYoYoNoPruning.cfg" }
+    "tla": "specifications/YoYo/MCYoYoNoPruning.tla", "cfg": "specifications/YoYo/MCYoYoNoPruning.cfg" },
+  { "spock": "specs/sync_termination_detection.spock", "model": "seven",
+    "tla": "specifications/ewd840/SyncTerminationDetection.tla", "cfg": "specifications/ewd840/SyncTerminationDetection.cfg" }
 ]
