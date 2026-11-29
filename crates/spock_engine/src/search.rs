@@ -176,6 +176,19 @@ fn failing<'s>(
     Ok(None)
 }
 
+/// The name of the first check `state` fails: its types (RFD0001), then the invariants.
+fn violated<'s>(
+    vm: &mut Vm<'_, 's>,
+    heap: &mut Heap<'s>,
+    compiled: &Compiled,
+    state: &[Word],
+) -> Result<Option<String>, Error> {
+    if let Some(name) = compiled.types.failing(heap.store, state) {
+        return Ok(Some(name.to_owned()));
+    }
+    failing(vm, heap, &compiled.invariants, state, None)
+}
+
 /// Compiles `program` and checks it on `options.workers` cores.
 pub(crate) fn check(program: &Program, options: &Options) -> Report {
     let started = Instant::now();
@@ -254,7 +267,7 @@ fn run(program: &Program, options: &Options) -> Report {
             }
         }
         if (new || !in_model)
-            && let Some(name) = failing(&mut checks, heap, &compiled.invariants, state, None)?
+            && let Some(name) = violated(&mut checks, heap, &compiled, state)?
         {
             outcome = Some(Outcome::InvariantViolated { name, trace: vec![values(state)] });
             return Ok(false);
@@ -592,9 +605,7 @@ fn expand_level<'s>(
                 let in_model = failing(checks, heap, &compiled.constraints, succ, None)?.is_none()
                     && failing(checks, heap, &compiled.step_constraints, cur, Some(succ))?
                         .is_none();
-                if !in_model
-                    && let Some(name) = failing(checks, heap, &compiled.invariants, succ, None)?
-                {
+                if !in_model && let Some(name) = violated(checks, heap, compiled, succ)? {
                     event = Some((at, Problem::Invariant(name, succ.to_vec())));
                     return Ok(false);
                 }
@@ -604,7 +615,7 @@ fn expand_level<'s>(
                     match writer.insert(words, hash::words(words), pos) {
                         Inserted::New(id) => {
                             found.new.push(id);
-                            let checked = failing(checks, heap, &compiled.invariants, succ, None);
+                            let checked = violated(checks, heap, compiled, succ);
                             if !matches!(checked, Ok(None)) {
                                 found
                                     .violations

@@ -1,0 +1,121 @@
+//! Range types are checked on every state found (RFD0001), at any depth of a value, and a
+//! violation is reported like an invariant's, named after the field and its type. Each spec
+//! here breaks a range through one kind of value; the trace lengths are counted by hand.
+
+mod common;
+
+use spock_engine::{Outcome, Report};
+
+use common::{check_capped, load};
+
+/// A spec whose state is `fields`, starting at `init`, taking the step `next`.
+fn spec(types: &str, fields: &str, init: &str, next: &str) -> Report {
+    let source = format!(
+        "{types}
+        struct State {{ {fields} }}
+        impl State {{
+            action init() -> State {{ State {{ {init} }} }}
+            action next(self) -> State {{ {next} }}
+        }}
+        model m {{ init = State::init; next = State::next; }}"
+    );
+    // Most of these specs grow without bound if the check they test doesn't fire.
+    check_capped(&load(&source, "m"), 1_000)
+}
+
+/// The violated field's name and the trace's length.
+fn violation(report: &Report) -> (&str, usize) {
+    match &report.outcome {
+        Outcome::InvariantViolated { name, trace } => (name, trace.len()),
+        outcome => panic!("not a violation: {outcome:?}"),
+    }
+}
+
+#[test]
+fn a_field_outside_its_range_is_a_violation() {
+    let report = spec("", "x: 0..3", "x: 0", "self with { x = self.x + 1 }");
+    // 0, 1, 2, then 3, which isn't in 0..3.
+    assert_eq!(violation(&report), ("State.x: 0..=2", 4));
+}
+
+#[test]
+fn an_initial_state_outside_its_range_is_a_violation() {
+    let report = spec("", "x: 0..3", "x: 5", "self");
+    assert_eq!(violation(&report), ("State.x: 0..=2", 1));
+}
+
+#[test]
+fn values_within_their_ranges_are_not_violations() {
+    // x goes 0, 1, 2 and then stutters; m gains the keys 1 and 2, each mapped to 2.
+    let report = spec(
+        "",
+        "x: 0..3, m: Map<0..3, 1..=2>",
+        "x: 0, m: {0 -> 1}",
+        "if self.x < 2 { self with { x = self.x + 1, m[self.x + 1] = 2 } } else { self }",
+    );
+    assert_eq!((report.distinct, report.depth, &report.outcome), (3, 3, &Outcome::Ok));
+}
+
+#[test]
+fn ranges_are_checked_in_map_values_and_keys() {
+    let values = spec(
+        "type Q = | A | B",
+        "m: Map<Q, 0..2>",
+        "m: {A -> 0, B -> 0}",
+        "self with { m[A] = self.m[A] + 1 }",
+    );
+    assert_eq!(violation(&values).1, 3, "{{A -> 2}} is the third state");
+    let keys =
+        spec("", "m: Map<0..2, Bool>", "m: {0 -> true}", "self with { m[self.m.len()] = true }");
+    assert_eq!(violation(&keys), ("State.m: Map<0..=1, Bool>", 3));
+}
+
+#[test]
+fn ranges_are_checked_in_sets_and_sequences() {
+    let set = spec("", "s: Set<0..2>", "s: {0}", "self with { s = self.s | {self.s.len()} }");
+    assert_eq!(violation(&set), ("State.s: Set<0..=1>", 3));
+    let seq = spec("", "q: Seq<0..2>", "q: [0]", "self with { q = self.q.push(self.q.len()) }");
+    assert_eq!(violation(&seq), ("State.q: Seq<0..=1>", 3));
+}
+
+#[test]
+fn ranges_are_checked_in_structs_tuples_and_payloads() {
+    let point = spec(
+        "struct Point { x: 0..2, y: Bool }",
+        "p: Point",
+        "p: Point { x: 0, y: false }",
+        "self with { p.x = self.p.x + 1 }",
+    );
+    assert_eq!(violation(&point), ("State.p: Point", 3));
+    // Line holds a range only through Point, declared after it.
+    let line = spec(
+        "struct Line { from: Point, to: Point } struct Point { x: 0..2, y: Bool }",
+        "l: Line",
+        "l: Line { from: Point { x: 0, y: false }, to: Point { x: 0, y: false } }",
+        "self with { l.to.x = self.l.to.x + 1 }",
+    );
+    assert_eq!(violation(&line), ("State.l: Line", 3));
+    let tuple =
+        spec("", "t: (0..2, Bool)", "t: (0, false)", "self with { t = (self.t.0 + 1, true) }");
+    assert_eq!(violation(&tuple).1, 3);
+    let option = spec(
+        "",
+        "o: Option<0..2>",
+        "o: None",
+        "self with { o = match self.o { None => Some(0), Some(n) => Some(n + 1) } }",
+    );
+    // None, Some(0), Some(1), then Some(2).
+    assert_eq!(violation(&option).1, 4);
+}
+
+#[test]
+fn ranges_are_checked_in_recursive_types() {
+    let report = spec(
+        "type List = | Nil | Cons { head: 0..2, tail: List }",
+        "l: List, n: Int",
+        "l: Nil, n: 0",
+        "self with { l = Cons { head: self.n, tail: self.l }, n = self.n + 1 }",
+    );
+    // Nil, then lists with heads 0, 1 and 2.
+    assert_eq!(violation(&report), ("State.l: List", 4));
+}

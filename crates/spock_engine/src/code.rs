@@ -9,7 +9,7 @@
 
 use spock_ir::Span;
 
-use crate::word::Word;
+use crate::{types::TypeChecks, word::Word};
 
 pub(crate) type Reg = u32;
 
@@ -289,6 +289,8 @@ pub(crate) struct Compiled {
     pub vars: usize,
     pub init: Entry,
     pub next: Entry,
+    /// Checked in every state found, before the invariants.
+    pub types: TypeChecks,
     /// Checked in every state found, in this order.
     pub invariants: Vec<(String, Entry)>,
     /// Checked on every step that changes the state.

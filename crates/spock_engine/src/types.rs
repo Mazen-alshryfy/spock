@@ -1,0 +1,177 @@
+//! Range types, checked on every state found. RFD0001: "a range is checked where types are
+//! checked at run time: on every reached state, the way TLC checks `TypeOK`." A field whose
+//! type holds a range, at any depth, must hold only values within it. A field whose type
+//! holds none is never looked at.
+
+use spock_ir::{ConstId, Program, Ty, Type, TypeDef, TypeDefKind, TypeId};
+
+use crate::{
+    order::{data_of, int_of},
+    store::Store,
+    word::Word,
+};
+
+/// What to check in a value of a type: only the parts that can hold a range.
+enum Plan {
+    /// An integer within `lo..=hi`.
+    Range(i64, i64),
+    /// A value of a named type, checked by the type's plan. Types can be recursive.
+    Def(TypeId),
+    /// A tuple's components that need checking.
+    Fields(Vec<(usize, Plan)>),
+    /// Every element of a set or a sequence.
+    Elements(Box<Plan>),
+    /// Every key and every value of a map. At least one of the two needs checking.
+    Map(Option<Box<Plan>>, Option<Box<Plan>>),
+}
+
+/// What to check in a value of a named type.
+enum DefPlan {
+    /// The struct's fields that need checking.
+    Struct(Vec<(usize, Plan)>),
+    /// For each constructor, its payload's fields that need checking.
+    Variant(Vec<Vec<(usize, Plan)>>),
+}
+
+/// The checks of a model's state.
+pub(crate) struct TypeChecks {
+    /// Each state field whose type holds a range: its index, the name a violation is
+    /// reported by, and what to check.
+    fields: Vec<(usize, String, Plan)>,
+    /// The plan of each named type that holds a range, by type id.
+    defs: Vec<Option<DefPlan>>,
+}
+
+impl TypeChecks {
+    /// The checks of `program`'s state, with `bound` the value of each range bound.
+    pub(crate) fn new(program: &Program, bound: impl Fn(ConstId) -> i64) -> TypeChecks {
+        // A named type holds a range if one of its fields' types does. Types refer to each
+        // other and to themselves, so this grows until nothing changes.
+        let mut holds = vec![false; program.types.len()];
+        loop {
+            let mut changed = false;
+            for (i, def) in program.types.iter().enumerate() {
+                if !holds[i] && field_types(def).any(|ty| holds_range(program, ty, &holds)) {
+                    holds[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let planner = Planner { program, holds, bound };
+        let defs = program
+            .types
+            .iter()
+            .enumerate()
+            .map(|(i, def)| planner.holds[i].then(|| planner.def(def)))
+            .collect();
+        let state = &program.def(program.state).name;
+        let fields = program.state_fields().iter().enumerate().filter_map(|(i, field)| {
+            let name = format!("{state}.{}: {}", field.name, program.show(field.ty));
+            planner.plan(field.ty).map(|plan| (i, name, plan))
+        });
+        TypeChecks { fields: fields.collect(), defs }
+    }
+
+    /// The name of the first of `state`'s fields that holds a value outside its type.
+    pub(crate) fn failing(&self, store: &Store, state: &[Word]) -> Option<&str> {
+        let mut fields = self.fields.iter();
+        fields.find(|(i, _, plan)| !self.holds(store, state[*i], plan)).map(|(_, name, _)| &**name)
+    }
+
+    fn holds(&self, store: &Store, w: Word, plan: &Plan) -> bool {
+        match plan {
+            Plan::Range(lo, hi) => (*lo..=*hi).contains(&int_of(store, w)),
+            Plan::Def(id) => match self.defs[id.index()].as_ref().expect("a plan for the type") {
+                DefPlan::Struct(fields) => self.all(store, store.words(w), fields),
+                DefPlan::Variant(ctors) => {
+                    let (ctor, fields) = data_of(store, w);
+                    self.all(store, fields, &ctors[ctor.index() as usize])
+                }
+            },
+            Plan::Fields(fields) => self.all(store, store.words(w), fields),
+            Plan::Elements(plan) => store.words(w).iter().all(|x| self.holds(store, *x, plan)),
+            Plan::Map(keys, values) => {
+                let pairs = store.words(w).as_chunks::<2>().0;
+                let ok = |w: Word, plan: &Option<Box<Plan>>| {
+                    plan.as_ref().is_none_or(|plan| self.holds(store, w, plan))
+                };
+                pairs.iter().all(|[k, v]| ok(*k, keys) && ok(*v, values))
+            }
+        }
+    }
+
+    fn all(&self, store: &Store, words: &[Word], fields: &[(usize, Plan)]) -> bool {
+        fields.iter().all(|(i, plan)| self.holds(store, words[*i], plan))
+    }
+}
+
+/// The types of a named type's fields, over all its constructors.
+fn field_types(def: &TypeDef) -> Box<dyn Iterator<Item = Ty> + '_> {
+    match &def.kind {
+        TypeDefKind::Atoms(_) => Box::new(std::iter::empty()),
+        TypeDefKind::Struct(fields) => Box::new(fields.iter().map(|f| f.ty)),
+        TypeDefKind::Variant(ctors) => {
+            Box::new(ctors.iter().flat_map(|c| c.fields.iter().map(|f| f.ty)))
+        }
+    }
+}
+
+/// Whether a value of `ty` can hold a range, given which named types can.
+fn holds_range(program: &Program, ty: Ty, holds: &[bool]) -> bool {
+    match program.ty(ty) {
+        Type::Bool | Type::Int => false,
+        Type::Range { .. } => true,
+        Type::Def(id) => holds[id.index()],
+        Type::Set(t) | Type::Seq(t) => holds_range(program, *t, holds),
+        Type::Map(k, v) => holds_range(program, *k, holds) || holds_range(program, *v, holds),
+        Type::Tuple(items) => items.iter().any(|t| holds_range(program, *t, holds)),
+    }
+}
+
+struct Planner<'p, B> {
+    program: &'p Program,
+    /// Which named types hold a range.
+    holds: Vec<bool>,
+    bound: B,
+}
+
+impl<B: Fn(ConstId) -> i64> Planner<'_, B> {
+    /// What to check in a value of `ty`, if anything.
+    fn plan(&self, ty: Ty) -> Option<Plan> {
+        match self.program.ty(ty) {
+            Type::Bool | Type::Int => None,
+            Type::Range { lo, hi } => Some(Plan::Range((self.bound)(*lo), (self.bound)(*hi))),
+            Type::Def(id) => self.holds[id.index()].then_some(Plan::Def(*id)),
+            Type::Set(t) | Type::Seq(t) => self.plan(*t).map(|p| Plan::Elements(Box::new(p))),
+            Type::Map(k, v) => {
+                let (keys, values) = (self.plan(*k), self.plan(*v));
+                (keys.is_some() || values.is_some())
+                    .then(|| Plan::Map(keys.map(Box::new), values.map(Box::new)))
+            }
+            Type::Tuple(items) => {
+                let fields = self.fields(items.iter().copied());
+                (!fields.is_empty()).then_some(Plan::Fields(fields))
+            }
+        }
+    }
+
+    /// The fields among `tys` that need checking, with their indexes.
+    fn fields(&self, tys: impl Iterator<Item = Ty>) -> Vec<(usize, Plan)> {
+        tys.enumerate().filter_map(|(i, ty)| self.plan(ty).map(|p| (i, p))).collect()
+    }
+
+    fn def(&self, def: &TypeDef) -> DefPlan {
+        match &def.kind {
+            TypeDefKind::Struct(fields) => {
+                DefPlan::Struct(self.fields(fields.iter().map(|f| f.ty)))
+            }
+            TypeDefKind::Variant(ctors) => DefPlan::Variant(
+                ctors.iter().map(|c| self.fields(c.fields.iter().map(|f| f.ty))).collect(),
+            ),
+            TypeDefKind::Atoms(_) => unreachable!("atoms hold no range"),
+        }
+    }
+}

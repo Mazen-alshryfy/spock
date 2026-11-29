@@ -4,22 +4,10 @@
 
 mod common;
 
-use spock_engine::{Options, Outcome, Report, Value, check};
-use spock_ir::{ActionId, Program};
+use spock_engine::{Outcome, Value};
+use spock_ir::ActionId;
 
-use common::{DONE, PC, PROC, lost_update};
-
-/// Checks `program` with 1 and 4 workers, which must give the same report. A check that runs
-/// away stops with an error instead of hanging the test.
-fn check_both(program: &Program) -> Report {
-    assert_eq!(program.validate(), Ok(()));
-    let options = |workers| Options { workers, progress: false, max_distinct: Some(10_000) };
-    let one = check(program, &options(1));
-    let four = check(program, &options(4));
-    let summary = |r: &Report| (r.distinct, r.generated, r.depth, r.outcome.clone());
-    assert_eq!(summary(&one), summary(&four), "1 and 4 workers disagree");
-    one
-}
+use common::{DONE, PC, PROC, check_both, lost_update};
 
 fn proc_map(values: [Value; 2]) -> Value {
     let [a, b] = values;

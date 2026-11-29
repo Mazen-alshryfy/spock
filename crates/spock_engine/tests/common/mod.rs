@@ -1,4 +1,5 @@
-//! Programs built by hand for the engine's tests, until the front end lowers `.spock` files.
+//! Helpers for the engine's tests: checking with 1 and 4 workers, loading `.spock` sources
+//! with the front end, and programs built by hand.
 //!
 //! `lost_update` is the front end's own example (`crates/spock_ir/tests/validate.rs`):
 //!
@@ -37,6 +38,8 @@
 //! ```
 
 #![allow(dead_code)]
+
+use spock_engine::{Options, Report, check};
 
 use spock_ir::*;
 
@@ -256,4 +259,29 @@ pub fn lost_update() -> Program {
         ..Model::default()
     };
     b.program
+}
+
+/// Checks `program` with 1 and 4 workers, which must give the same report. A check that runs
+/// away stops with an error instead of hanging the test.
+pub fn check_both(program: &Program) -> Report {
+    check_capped(program, 100_000)
+}
+
+/// [`check_both`], stopping after `max_distinct` states: specs whose states grow without
+/// bound if a check doesn't fire need a small cap to fail fast.
+pub fn check_capped(program: &Program, max_distinct: u64) -> Report {
+    assert_eq!(program.validate(), Ok(()));
+    let options = |workers| Options { workers, progress: false, max_distinct: Some(max_distinct) };
+    let one = check(program, &options(1));
+    let four = check(program, &options(4));
+    let summary = |r: &Report| (r.distinct, r.generated, r.depth, r.outcome.clone());
+    assert_eq!(summary(&one), summary(&four), "1 and 4 workers disagree");
+    one
+}
+
+/// The model `model` of the spec `source`, lowered by the front end.
+#[allow(dead_code)]
+pub fn load(source: &str, model: &str) -> Program {
+    spock_types::load("test.spock", source, Some(model))
+        .unwrap_or_else(|d| panic!("{}", d.render("test.spock", source)))
 }
