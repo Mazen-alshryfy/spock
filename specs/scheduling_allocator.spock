@@ -2,12 +2,14 @@
 // any order, and a client gets resources only if no client before it in the schedule wants
 // them, which keeps every client from starving. A port of tlaplus/Examples
 // specifications/allocator/SchedulingAllocator.tla with SchedulingAllocator.cfg and
-// AllocatorRefinement.cfg. TypeOK is the declared types. AllocatorRefinement's refinement of
-// SimpleAllocator waits for refinement in spock.
+// AllocatorRefinement.cfg, which checks that it refines SimpleAllocator. TypeOK is the
+// declared types.
 
 type Client;
 
 type Resource;
+
+use simple_allocator { type Client = Client; type Resource = Resource; }
 
 struct State {
     // The resources each client still waits for, and those it holds.
@@ -127,6 +129,11 @@ impl State {
         all c: Client { always(eventually(|s: State| s.unsat[c].is_empty())) }
     }
 
+    // AllocatorRefinement's Simple: the simple allocator's state, without the schedule.
+    fn as_simple(self) -> simple_allocator::State {
+        simple_allocator::State { unsat: self.unsat, alloc: self.alloc }
+    }
+
     fn liveness() -> Fairness {
         [
             all c: Client { weakly_fair(|s: State| s.release_all(c)) },
@@ -136,25 +143,29 @@ impl State {
     }
 }
 
+// SchedulingAllocator's Allocator, which allocator_implementation.spock refines.
+spec main {
+    init = State::init;
+    next = State::next;
+    fairness = State::liveness;
+}
+
 model three_clients {
     type Client = {c1, c2, c3};
     type Resource = {r1, r2};
-    init = State::init;
-    next = State::next;
+    spec = main;
     invariants = [State::resource_mutex, State::allocator_invariant];
     properties = [
         State::clients_will_return,
         State::inf_often_satisfied,
         State::clients_will_obtain,
     ];
-    fairness = State::liveness;
 }
 
 // AllocatorRefinement.cfg checks only the refinement of SimpleAllocator.
 model refinement {
     type Client = {c1, c2, c3};
     type Resource = {r1, r2};
-    init = State::init;
-    next = State::next;
-    fairness = State::liveness;
+    spec = main;
+    refines = [simple_allocator::main via State::as_simple];
 }

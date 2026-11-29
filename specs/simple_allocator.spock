@@ -67,17 +67,22 @@ impl State {
     }
 }
 
+// SimpleAllocator, which scheduling_allocator.spock refines.
+spec main {
+    init = State::init;
+    next = State::next;
+    fairness = State::fairness;
+}
+
 // TLC: SimpleAllocator.cfg.
 model three_clients {
     type Client = {c1, c2, c3};
     type Resource = {r1, r2};
-    init = State::init;
-    next = State::next;
+    spec = main;
     invariants = [State::resource_mutex];
     properties = [
         State::clients_will_return,
         State::clients_will_obtain,
         State::inf_often_satisfied,
     ];
-    fairness = State::fairness;
 }

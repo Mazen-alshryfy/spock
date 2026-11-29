@@ -1,14 +1,16 @@
 // The scheduling allocator of scheduling_allocator.spock as a distributed system: clients
 // and the allocator exchange request, allocate and return messages over a network that may
 // deliver them in any order. A port of tlaplus/Examples
-// specifications/allocator/AllocatorImplementation.tla with AllocatorImplementation.cfg;
-// the allocator's steps repeat scheduling_allocator.spock's until spock has `use`. The
-// network is one set per kind of message. TypeOK is the declared types. SchedAllocator, that
-// it refines SchedulingAllocator, waits for refinement in spock.
+// specifications/allocator/AllocatorImplementation.tla with AllocatorImplementation.cfg,
+// which checks that it refines SchedulingAllocator (SchedAllocator). The allocator's steps
+// repeat scheduling_allocator.spock's. The network is one set per kind of message. TypeOK is
+// the declared types.
 
 type Client;
 
 type Resource;
+
+use scheduling_allocator { type Client = Client; type Resource = Resource; }
 
 // A message between client clt and the allocator, about resources rsrc.
 struct Msg {
@@ -194,6 +196,11 @@ impl State {
             }
     }
 
+    // AllocatorImplementation's Sched: the scheduling allocator's state is the allocator's.
+    fn as_scheduling(self) -> scheduling_allocator::State {
+        scheduling_allocator::State { unsat: self.unsat, alloc: self.alloc, sched: self.sched }
+    }
+
     fn liveness() -> Fairness {
         [
             all c: Client { weakly_fair(|s: State| s.release_all(c)) },
@@ -219,4 +226,5 @@ model three_clients {
     next = State::next;
     invariants = [State::resource_mutex, State::invariant];
     fairness = State::liveness;
+    refines = [scheduling_allocator::main via State::as_scheduling];
 }
