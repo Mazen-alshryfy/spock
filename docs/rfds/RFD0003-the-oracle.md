@@ -199,6 +199,11 @@ invariant, 13 a property, 150 an error.
   with more.
 - `version` changes when a field changes meaning; new fields don't change it.
 
+`spock check` may answer from its cache (RFD0002): a check of the same program, with the
+same options, by the same build prints the report it printed then, with its exit code, and
+says on stderr when it was checked. The report is the same, so the oracle reads it as any
+other, and a `--baseline` run against an unchanged build takes seconds.
+
 ### Running TLC
 
 The oracle runs `java -XX:+UseParallelGC -cp <jar and class path> tlc2.TLC -workers 1
