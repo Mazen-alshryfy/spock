@@ -1,0 +1,152 @@
+// Paxos without explicit leaders or learners: any proposer may prepare any ballot, and a
+// decision is a value a quorum accepted in one ballot. A port of tlaplus/Examples
+// specifications/SimplifiedFastPaxos/Paxos.tla with Paxos.cfg. Messages are one set per kind.
+// TypeOK is the declared types and `type_ok`. Its symmetry waits for the engine, so the
+// oracle runs TLC without it.
+
+type Replica;
+
+type Value;
+
+const BALLOTS: Set<Int>;
+
+const QUORUMS: Set<Set<Replica>>;
+
+// An acceptor's promise not to vote below its ballot, with its last vote: TLA+'s none is a
+// None value, with ballot 0.
+struct P1b {
+    ballot: Int,
+    acceptor: Replica,
+    max_v_ballot: Int,
+    max_value: Option<Value>,
+}
+
+struct P2a {
+    ballot: Int,
+    value: Value,
+}
+
+struct P2b {
+    ballot: Int,
+    acceptor: Replica,
+    value: Value,
+}
+
+struct State {
+    // The ballots of the P1a messages sent.
+    p1a: Set<Int>,
+    p1b: Set<P1b>,
+    p2a: Set<P2a>,
+    p2b: Set<P2b>,
+    // The decided value of any acceptor.
+    decision: Option<Value>,
+    max_ballot: Map<Replica, Int>,
+    max_v_ballot: Map<Replica, Int>,
+    max_value: Map<Replica, Option<Value>>,
+}
+
+// The value of the promise with the highest vote.
+fn forced_value(ms: Set<P1b>) -> Option<Value> {
+    (choose m in ms { all n in ms { n.max_v_ballot <= m.max_v_ballot } }).max_value
+}
+
+impl State {
+    action init() -> State {
+        State {
+            p1a: {},
+            p1b: {},
+            p2a: {},
+            p2b: {},
+            decision: None,
+            max_ballot: { r -> 0 for r: Replica },
+            max_v_ballot: { r -> 0 for r: Replica },
+            max_value: { r -> None for r: Replica },
+        }
+    }
+
+    action prepare(self) -> State {
+        any b in BALLOTS - {0} { self with { p1a = self.p1a | {b} } }
+    }
+
+    action promise(self) -> State {
+        any a: Replica, b in self.p1a {
+            require self.max_ballot[a] < b;
+            let m = P1b {
+                ballot: b,
+                acceptor: a,
+                max_v_ballot: self.max_v_ballot[a],
+                max_value: self.max_value[a],
+            };
+            self with { max_ballot[a] = b, p1b = self.p1b | {m} }
+        }
+    }
+
+    action accept(self) -> State {
+        any b in BALLOTS, q in QUORUMS, v: Value {
+            require all m in self.p2a { m.ballot != b };
+            let ms = { m for m in self.p1b if m.ballot == b && m.acceptor in q };
+            require all a in q { any m in ms { m.acceptor == a } };
+            require all m in ms { m.max_value == None } || Some(v) == forced_value(ms);
+            self with { p2a = self.p2a | {P2a { ballot: b, value: v }} }
+        }
+    }
+
+    action accepted(self) -> State {
+        any a: Replica, m in self.p2a {
+            require self.max_ballot[a] <= m.ballot;
+            self with {
+                max_ballot[a] = m.ballot,
+                max_v_ballot[a] = m.ballot,
+                max_value[a] = Some(m.value),
+                p2b = self.p2b | {P2b { ballot: m.ballot, acceptor: a, value: m.value }},
+            }
+        }
+    }
+
+    action decide(self) -> State {
+        any b in BALLOTS, q in QUORUMS {
+            let ms = { m for m in self.p2b if m.ballot == b && m.acceptor in q };
+            require all a in q { any m in ms { m.acceptor == a } };
+            any m in ms { self with { decision = Some(m.value) } }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.prepare(), self.promise(), self.accept(), self.accepted(), self.decide() }
+    }
+
+    fn type_ok(self) -> Bool {
+        all b in self.p1a { b in BALLOTS - {0} }
+            && all m in self.p1b { m.ballot in BALLOTS && m.max_v_ballot in BALLOTS }
+            && all m in self.p2a { m.ballot in BALLOTS }
+            && all m in self.p2b { m.ballot in BALLOTS }
+            && all r: Replica {
+                self.max_ballot[r] in BALLOTS && self.max_v_ballot[r] in BALLOTS
+            }
+    }
+
+    fn nontriviality(self) -> Bool {
+        (self.decision == None || any m in self.p2a { Some(m.value) == self.decision })
+            && all m in self.p1b {
+                (m.max_value != None || m.max_v_ballot == 0)
+                    && (m.max_value == None || 0 < m.max_v_ballot)
+            }
+    }
+
+    // Once made, the decision doesn't change.
+    fn consistency(self, next: State) -> Bool {
+        next.decision == self.decision || self.decision == None
+    }
+}
+
+model four_replicas {
+    type Replica = {r1, r2, r3, r4};
+    type Value = {v1, v2, v3};
+    const BALLOTS = {0, 1, 2};
+    const QUORUMS = {{r1, r2, r3}, {r1, r2, r4}, {r1, r3, r4}, {r2, r3, r4}};
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::nontriviality];
+    step_properties = [State::consistency];
+    fairness = [strongly_fair(State::decide)];
+}

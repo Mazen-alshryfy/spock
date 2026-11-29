@@ -1,0 +1,199 @@
+// Fast Paxos, simplified: in a fast ballot the coordinator lets acceptors vote for any value,
+// a fast quorum that agrees decides at once, and after a collision a classic ballot picks
+// the majority value of a fast quorum, or any value it voted for. A port of tlaplus/Examples
+// specifications/SimplifiedFastPaxos/FastPaxos.tla with FastPaxos.cfg; it extends Paxos.tla,
+// whose messages and steps simplified_paxos.spock has too, until spock has `use`. Messages are
+// one set per kind. TypeOK is the declared types and `type_ok`. Its symmetry waits for the
+// engine, so the oracle runs TLC without it.
+
+type Replica;
+
+type Value;
+
+const BALLOTS: Set<Int>;
+
+const QUORUMS: Set<Set<Replica>>;
+
+const FAST_BALLOTS: Set<Int>;
+
+const FAST_QUORUMS: Set<Set<Replica>>;
+
+const CLASSIC_BALLOTS: Set<Int> = BALLOTS - FAST_BALLOTS;
+
+// An acceptor's promise not to vote below its ballot, with its last vote: TLA+'s none is a
+// None value, with ballot 0.
+struct P1b {
+    ballot: Int,
+    acceptor: Replica,
+    max_v_ballot: Int,
+    max_value: Option<Value>,
+}
+
+// A value to vote for: None is TLA+'s any, a fast ballot's leave to vote for any value.
+struct P2a {
+    ballot: Int,
+    value: Option<Value>,
+}
+
+struct P2b {
+    ballot: Int,
+    acceptor: Replica,
+    value: Value,
+}
+
+struct State {
+    // The ballots of the P1a messages sent.
+    p1a: Set<Int>,
+    p1b: Set<P1b>,
+    p2a: Set<P2a>,
+    p2b: Set<P2b>,
+    // The decided value of any acceptor.
+    decision: Option<Value>,
+    max_ballot: Map<Replica, Int>,
+    max_v_ballot: Map<Replica, Int>,
+    max_value: Map<Replica, Option<Value>>,
+    // The value the coordinator chose after a collision.
+    c_value: Option<Value>,
+}
+
+// The votes of quorum q in ballot b, if every member voted in it.
+fn votes(p2b: Set<P2b>, b: Int, q: Set<Replica>) -> Set<P2b> {
+    { m for m in p2b if m.ballot == b && m.acceptor in q }
+}
+
+fn all_voted(ms: Set<P2b>, q: Set<Replica>) -> Bool {
+    all a in q { any m in ms { m.acceptor == a } }
+}
+
+fn is_majority_value(ms: Set<P2b>, v: Value) -> Bool {
+    ms.len() / 2 < { m for m in ms if m.value == v }.len()
+}
+
+impl State {
+    action init() -> State {
+        State {
+            p1a: {},
+            p1b: {},
+            p2a: {},
+            p2b: {},
+            decision: None,
+            max_ballot: { r -> 0 for r: Replica },
+            max_v_ballot: { r -> 0 for r: Replica },
+            max_value: { r -> None for r: Replica },
+            c_value: None,
+        }
+    }
+
+    action fast_any(self) -> State {
+        any f in FAST_BALLOTS { self with { p2a = self.p2a | {P2a { ballot: f, value: None }} } }
+    }
+
+    action fast_propose(self) -> State {
+        any a: Replica, m in self.p2a, v: Value {
+            require m.value == None;
+            require self.max_ballot[a] <= m.ballot;
+            require self.max_value[a] == None || self.max_value[a] == Some(v);
+            require all n in self.p2b { !(n.ballot == m.ballot && n.acceptor == a) };
+            self with {
+                max_ballot[a] = m.ballot,
+                max_v_ballot[a] = m.ballot,
+                max_value[a] = Some(v),
+                p2b = self.p2b | {P2b { ballot: m.ballot, acceptor: a, value: v }},
+            }
+        }
+    }
+
+    action fast_decide(self) -> State {
+        any b in FAST_BALLOTS, q in FAST_QUORUMS {
+            let ms = votes(self.p2b, b, q);
+            require all_voted(ms, q);
+            require { m.value for m in ms }.len() == 1;
+            any m in ms { self with { decision = Some(m.value) } }
+        }
+    }
+
+    // After a collision in fast ballot f, the coordinator picks a value for classic ballot b.
+    action classic_accept(self) -> State {
+        any b in CLASSIC_BALLOTS, f in FAST_BALLOTS, q in FAST_QUORUMS, v: Value {
+            require f < b;
+            require self.c_value == None || self.c_value == Some(v);
+            require all m in self.p2a { m.ballot != b };
+            let ms = votes(self.p2b, f, q);
+            let vs = { m.value for m in ms };
+            require all_voted(ms, q);
+            require 1 < vs.len();
+            require if any w in vs { is_majority_value(ms, w) } {
+                is_majority_value(ms, v)
+            } else {
+                v in vs
+            };
+            self with { c_value = Some(v), p2a = self.p2a | {P2a { ballot: b, value: Some(v) }} }
+        }
+    }
+
+    action classic_accepted(self) -> State {
+        any a: Replica, m in self.p2a {
+            require let Some(value) = m.value;
+            require self.max_ballot[a] <= m.ballot;
+            self with {
+                max_ballot[a] = m.ballot,
+                max_v_ballot[a] = m.ballot,
+                max_value[a] = Some(value),
+                p2b = self.p2b | {P2b { ballot: m.ballot, acceptor: a, value }},
+            }
+        }
+    }
+
+    action classic_decide(self) -> State {
+        any b in CLASSIC_BALLOTS, q in QUORUMS {
+            let ms = votes(self.p2b, b, q);
+            require all_voted(ms, q);
+            any m in ms { self with { decision = Some(m.value) } }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.fast_any(),
+            self.fast_propose(),
+            self.fast_decide(),
+            self.classic_accept(),
+            self.classic_accepted(),
+            self.classic_decide(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all b in self.p1a { b in BALLOTS - {0} }
+            && all m in self.p1b { m.ballot in BALLOTS && m.max_v_ballot in BALLOTS }
+            && all m in self.p2a { m.ballot in BALLOTS }
+            && all m in self.p2b { m.ballot in BALLOTS }
+            && all r: Replica {
+                self.max_ballot[r] in BALLOTS && self.max_v_ballot[r] in BALLOTS
+            }
+    }
+
+    fn nontriviality(self) -> Bool {
+        self.decision == None
+            || any m in self.p2b { Some(m.value) == self.decision && m.ballot in FAST_BALLOTS }
+    }
+
+    // Once made, the decision doesn't change.
+    fn consistency(self, next: State) -> Bool {
+        next.decision == self.decision || self.decision == None
+    }
+}
+
+model four_replicas {
+    type Replica = {r1, r2, r3, r4};
+    type Value = {v1, v2, v3};
+    const BALLOTS = {0, 1, 2, 3, 4};
+    const FAST_BALLOTS = {1, 3};
+    const QUORUMS = {{r1, r2, r3}, {r1, r2, r4}, {r1, r3, r4}, {r2, r3, r4}};
+    const FAST_QUORUMS = {{r1, r2, r3}, {r1, r2, r4}, {r1, r3, r4}, {r2, r3, r4}};
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::nontriviality];
+    step_properties = [State::consistency];
+    fairness = [strongly_fair(State::fast_decide), strongly_fair(State::classic_decide)];
+}

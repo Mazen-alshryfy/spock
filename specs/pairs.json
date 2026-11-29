@@ -159,5 +159,11 @@
     "symmetry": false, "unported": ["Refinement"] },
   { "spock": "specs/german_cmp_with_mutex.spock", "model": "two_nodes",
     "tla": "specifications/GermanProtocol/MCGermanCMPWithMutex.tla", "cfg": "specifications/GermanProtocol/MCGermanCMPWithMutex.cfg",
+    "symmetry": false },
+  { "spock": "specs/simplified_paxos.spock", "model": "four_replicas",
+    "tla": "specifications/SimplifiedFastPaxos/Paxos.tla", "cfg": "specifications/SimplifiedFastPaxos/Paxos.cfg",
+    "symmetry": false },
+  { "spock": "specs/fast_paxos.spock", "model": "four_replicas",
+    "tla": "specifications/SimplifiedFastPaxos/FastPaxos.tla", "cfg": "specifications/SimplifiedFastPaxos/FastPaxos.cfg",
     "symmetry": false }
 ]
