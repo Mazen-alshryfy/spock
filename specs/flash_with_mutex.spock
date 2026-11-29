@@ -1,0 +1,856 @@
+// The FLASH directory-based cache coherence protocol, translated one action per rule from
+// Sethi's flashWithMutex.m: every node caches one line, and the home node's directory
+// tracks its sharers and its exclusive owner, forwards requests to the owner, and collects
+// the invalidations an exclusive request needs. A port of tlaplus/Examples
+// specifications/FlashProtocol/FlashWithMutex.tla with MCFlashWithMutex's model, without
+// its symmetry, and MCFlashWithMutexLive's. TypeOK is the declared types, with None for
+// Undefined, and a message that is only its command is the command.
+
+type Node;
+
+type Data;
+
+type CacheState = | CacheI | CacheS | CacheE
+
+type NodeCmd = | NodeNone | NodeGet | NodeGetX
+
+type UniCmd = | UniNone | UniGet | UniGetX | UniPut | UniPutX | UniNak
+
+type InvCmd = | InvNone | InvInv | InvInvAck
+
+type RpCmd = | RpNone | RpReplace
+
+type WbCmd = | WbNone | WbWb
+
+type ShWbCmd = | ShWbNone | ShWbShWb | ShWbFAck
+
+type NakcCmd = | NakcNone | NakcNakc
+
+// A request's flavour: shared or exclusive.
+type ReqCmd = | Get | GetX
+
+struct ProcState {
+    proc_cmd: NodeCmd,
+    inv_marked: Bool,
+    cache_state: CacheState,
+    cache_data: Option<Data>,
+}
+
+struct Directory {
+    pending: Bool,
+    local: Bool,
+    dirty: Bool,
+    head_vld: Bool,
+    head_ptr: Option<Node>,
+    shr_vld: Bool,
+    shr_set: Set<Node>,
+    inv_set: Set<Node>,
+}
+
+struct UniMsg {
+    cmd: UniCmd,
+    proc: Option<Node>,
+    data: Option<Data>,
+}
+
+struct WbMsg {
+    cmd: WbCmd,
+    proc: Option<Node>,
+    data: Option<Data>,
+}
+
+struct ShWbMsg {
+    cmd: ShWbCmd,
+    proc: Option<Node>,
+    data: Option<Data>,
+}
+
+struct State {
+    home: Node,
+    proc: Map<Node, ProcState>,
+    dir: Directory,
+    mem_data: Data,
+    uni_msg: Map<Node, UniMsg>,
+    inv_msg: Map<Node, InvCmd>,
+    rp_msg: Map<Node, RpCmd>,
+    wb_msg: WbMsg,
+    sh_wb_msg: ShWbMsg,
+    nakc_msg: NakcCmd,
+    curr_data: Data,
+    prev_data: Data,
+    pend_req_src: Option<Node>,
+    pend_req_cmd: Option<UniCmd>,
+    collecting: Bool,
+    fwd_cmd: UniCmd,
+    fwd_src: Option<Node>,
+}
+
+fn no_uni() -> UniMsg {
+    UniMsg { cmd: UniNone, proc: None, data: None }
+}
+
+fn no_sh_wb() -> ShWbMsg {
+    ShWbMsg { cmd: ShWbNone, proc: None, data: None }
+}
+
+// A cache that holds the line exclusively, with this data.
+fn exclusive(data: Option<Data>) -> ProcState {
+    ProcState { proc_cmd: NodeNone, inv_marked: false, cache_state: CacheE, cache_data: data }
+}
+
+// A cache whose Get is answered with this data: shared, or invalid if an invalidation came
+// while it waited.
+fn answered_get(p: ProcState, data: Option<Data>) -> ProcState {
+    ProcState {
+        proc_cmd: NodeNone,
+        inv_marked: false,
+        cache_state: if p.inv_marked { CacheI } else { CacheS },
+        cache_data: if p.inv_marked { None } else { data },
+    }
+}
+
+fn invalidations(inv: Set<Node>) -> Map<Node, InvCmd> {
+    { p -> if p in inv { InvInv } else { InvNone } for p: Node }
+}
+
+// The data a message or cache carries where the protocol always has some. TLA+ would store
+// Undefined, which TypeOK rejects; here it is an error.
+fn defined_data(data: Option<Data>) -> Data {
+    choose d: Data { data == Some(d) }
+}
+
+fn defined_node(node: Option<Node>) -> Node {
+    choose n: Node { node == Some(n) }
+}
+
+impl State {
+    action init() -> State {
+        let idle = ProcState {
+            proc_cmd: NodeNone,
+            inv_marked: false,
+            cache_state: CacheI,
+            cache_data: None,
+        };
+        let dir = Directory {
+            pending: false,
+            local: false,
+            dirty: false,
+            head_vld: false,
+            head_ptr: None,
+            shr_vld: false,
+            shr_set: {},
+            inv_set: {},
+        };
+        any h: Node, d: Data {
+            State {
+                home: h,
+                proc: { i -> idle for i: Node },
+                dir,
+                mem_data: d,
+                uni_msg: { i -> no_uni() for i: Node },
+                inv_msg: { i -> InvNone for i: Node },
+                rp_msg: { i -> RpNone for i: Node },
+                wb_msg: WbMsg { cmd: WbNone, proc: None, data: None },
+                sh_wb_msg: no_sh_wb(),
+                nakc_msg: NakcNone,
+                curr_data: d,
+                prev_data: d,
+                pend_req_src: None,
+                pend_req_cmd: None,
+                collecting: false,
+                fwd_cmd: UniNone,
+                fwd_src: None,
+            }
+        }
+    }
+
+    // The nodes an exclusive grant must invalidate, but those excluded.
+    fn inv_nodes(self, exclude: Set<Node>) -> Set<Node> {
+        let dir = self.dir;
+        let sharers = { p for p: Node if dir.shr_vld && p in dir.shr_set };
+        let head = { p for p: Node if dir.head_vld && dir.head_ptr == Some(p) };
+        (sharers | head) - exclude
+    }
+
+    fn no_other_sharers(self, req: Node) -> Bool {
+        self.dir.head_vld ==> self.dir.head_ptr == Some(req) && self.dir.shr_set <= {req}
+    }
+
+    fn proc_home_invalid(self) -> Map<Node, ProcState> {
+        self.proc with { [self.home].cache_state = CacheI, [self.home].cache_data = None }
+    }
+
+    fn proc_home_invalid_marked(self) -> Map<Node, ProcState> {
+        let p = self.proc[self.home];
+        let marked = p.proc_cmd == NodeGet || p.inv_marked;
+        self.proc_home_invalid() with { [self.home].inv_marked = marked }
+    }
+
+    // Whether the home node must refuse src's request.
+    fn home_naks(self, src: Node) -> Bool {
+        let dir = self.dir;
+        dir.pending
+            || (dir.dirty && dir.local && self.proc[self.home].cache_state != CacheE)
+            || (dir.dirty && !dir.local && dir.head_ptr == Some(src))
+    }
+
+    // A request from src to the home node, which may answer it.
+    fn asks_home(self, src: Node, cmd: UniCmd) -> Bool {
+        src != self.home && self.uni_msg[src].cmd == cmd
+            && self.uni_msg[src].proc == Some(self.home)
+    }
+
+    // A request from src forwarded to dst, which owns the line.
+    fn asks_owner(self, src: Node, dst: Node, cmd: UniCmd) -> Bool {
+        src != dst && dst != self.home && self.uni_msg[src].cmd == cmd
+            && self.uni_msg[src].proc == Some(dst)
+    }
+
+    action store(self, src: Node, data: Data) -> State {
+        require self.proc[src].cache_state == CacheE;
+        self with { proc[src].cache_data = Some(data), curr_data = data }
+    }
+
+    action pi_remote(self, src: Node, c: ReqCmd) -> State {
+        require src != self.home;
+        require self.proc[src].proc_cmd == NodeNone && self.proc[src].cache_state == CacheI;
+        let (node_cmd, uni_cmd) = match c {
+            Get => (NodeGet, UniGet),
+            GetX => (NodeGetX, UniGetX),
+        };
+        self with {
+            proc[src].proc_cmd = node_cmd,
+            uni_msg[src] = UniMsg { cmd: uni_cmd, proc: Some(self.home), data: None },
+        }
+    }
+
+    // The home node's own request, forwarded to the owner of the dirty line.
+    action pi_local_forward(self, node_cmd: NodeCmd, uni_cmd: UniCmd) -> State {
+        let home = self.home;
+        require !self.dir.pending && self.dir.dirty;
+        self with {
+            proc[home].proc_cmd = node_cmd,
+            dir.pending = true,
+            uni_msg[home] = UniMsg { cmd: uni_cmd, proc: self.dir.head_ptr, data: None },
+            fwd_cmd = if self.dir.head_ptr != Some(home) { uni_cmd } else { self.fwd_cmd },
+            pend_req_src = Some(home),
+            pend_req_cmd = Some(uni_cmd),
+            collecting = false,
+        }
+    }
+
+    action pi_local_get_get(self) -> State {
+        let p = self.proc[self.home];
+        require p.proc_cmd == NodeNone && p.cache_state == CacheI;
+        self.pi_local_forward(NodeGet, UniGet)
+    }
+
+    action pi_local_get_put(self) -> State {
+        let home = self.home;
+        require self.proc[home].proc_cmd == NodeNone && self.proc[home].cache_state == CacheI;
+        require !self.dir.pending && !self.dir.dirty;
+        self with {
+            dir.local = true,
+            proc[home] = answered_get(self.proc[home], Some(self.mem_data)),
+        }
+    }
+
+    action pi_local_getx_getx(self) -> State {
+        let p = self.proc[self.home];
+        require p.proc_cmd == NodeNone && p.cache_state in {CacheI, CacheS};
+        self.pi_local_forward(NodeGetX, UniGetX)
+    }
+
+    action pi_local_getx_putx(self) -> State {
+        let home = self.home;
+        require self.proc[home].proc_cmd == NodeNone;
+        require self.proc[home].cache_state in {CacheI, CacheS};
+        require !self.dir.pending && !self.dir.dirty;
+        let s = self with { proc[home] = exclusive(Some(self.mem_data)) };
+        if self.dir.head_vld {
+            let inv = self.inv_nodes({home});
+            s with {
+                dir = Directory {
+                    pending: true,
+                    local: true,
+                    dirty: true,
+                    head_vld: false,
+                    head_ptr: None,
+                    shr_vld: false,
+                    shr_set: {},
+                    inv_set: inv,
+                },
+                inv_msg = invalidations(inv),
+                pend_req_src = Some(home),
+                collecting = true,
+                prev_data = self.curr_data,
+            }
+        } else {
+            s with { dir.local = true, dir.dirty = true }
+        }
+    }
+
+    action pi_remote_putx(self, dst: Node) -> State {
+        require dst != self.home;
+        require self.proc[dst].proc_cmd == NodeNone && self.proc[dst].cache_state == CacheE;
+        self with {
+            proc[dst].cache_state = CacheI,
+            proc[dst].cache_data = None,
+            wb_msg = WbMsg { cmd: WbWb, proc: Some(dst), data: self.proc[dst].cache_data },
+        }
+    }
+
+    action pi_local_putx(self) -> State {
+        let home = self.home;
+        require self.proc[home].proc_cmd == NodeNone && self.proc[home].cache_state == CacheE;
+        self with {
+            proc[home].cache_state = CacheI,
+            proc[home].cache_data = None,
+            dir.dirty = false,
+            dir.local = self.dir.pending && self.dir.local,
+            mem_data = defined_data(self.proc[home].cache_data),
+        }
+    }
+
+    action pi_remote_replace(self, src: Node) -> State {
+        require src != self.home;
+        require self.proc[src].proc_cmd == NodeNone && self.proc[src].cache_state == CacheS;
+        self with {
+            proc[src].cache_state = CacheI,
+            proc[src].cache_data = None,
+            rp_msg[src] = RpReplace,
+        }
+    }
+
+    action pi_local_replace(self) -> State {
+        let home = self.home;
+        require self.proc[home].proc_cmd == NodeNone && self.proc[home].cache_state == CacheS;
+        self with {
+            dir.local = false,
+            proc[home].cache_state = CacheI,
+            proc[home].cache_data = None,
+        }
+    }
+
+    action ni_nak(self, dst: Node) -> State {
+        require self.uni_msg[dst].cmd == UniNak;
+        self with {
+            uni_msg[dst] = no_uni(),
+            proc[dst].proc_cmd = NodeNone,
+            proc[dst].inv_marked = false,
+        }
+    }
+
+    action ni_nak_clear(self) -> State {
+        require self.nakc_msg == NakcNakc;
+        self with { nakc_msg = NakcNone, dir.pending = false }
+    }
+
+    action ni_local_get_nak(self, src: Node) -> State {
+        require self.asks_home(src, UniGet) && self.rp_msg[src] != RpReplace;
+        require self.home_naks(src);
+        self with { uni_msg[src] = UniMsg { cmd: UniNak, proc: Some(self.home), data: None } }
+    }
+
+    // A request the home node forwards to the owner of the dirty line.
+    action ni_local_forward(self, src: Node, cmd: UniCmd) -> State {
+        let dir = self.dir;
+        require !dir.pending && dir.dirty && !dir.local && dir.head_ptr != Some(src);
+        self with {
+            dir.pending = true,
+            uni_msg[src] = UniMsg { cmd, proc: dir.head_ptr, data: None },
+            fwd_cmd = if dir.head_ptr != Some(self.home) { cmd } else { self.fwd_cmd },
+            pend_req_src = Some(src),
+            pend_req_cmd = Some(cmd),
+            collecting = false,
+        }
+    }
+
+    action ni_local_get_get(self, src: Node) -> State {
+        require self.asks_home(src, UniGet) && self.rp_msg[src] != RpReplace;
+        self.ni_local_forward(src, UniGet)
+    }
+
+    action ni_local_get_put(self, src: Node) -> State {
+        let home = self.home;
+        require self.asks_home(src, UniGet) && self.rp_msg[src] != RpReplace;
+        let dir = self.dir;
+        require !dir.pending;
+        require dir.dirty ==> dir.local && self.proc[home].cache_state == CacheE;
+        if dir.dirty {
+            let data = self.proc[home].cache_data;
+            self with {
+                dir.dirty = false,
+                dir.head_vld = true,
+                dir.head_ptr = Some(src),
+                mem_data = defined_data(data),
+                proc[home].cache_state = CacheS,
+                uni_msg[src] = UniMsg { cmd: UniPut, proc: Some(home), data },
+            }
+        } else {
+            let shared = dir.shr_set | {src};
+            let new_dir = if dir.head_vld {
+                dir with { shr_vld = true, shr_set = shared, inv_set = shared }
+            } else {
+                dir with { head_vld = true, head_ptr = Some(src) }
+            };
+            self with {
+                dir = new_dir,
+                uni_msg[src] = UniMsg { cmd: UniPut, proc: Some(home), data: Some(self.mem_data) },
+            }
+        }
+    }
+
+    action ni_remote_nak(self, src: Node, dst: Node) -> State {
+        let cmd = self.uni_msg[src].cmd;
+        require cmd in {UniGet, UniGetX} && self.asks_owner(src, dst, cmd);
+        require self.proc[dst].cache_state != CacheE;
+        self with {
+            uni_msg[src] = UniMsg { cmd: UniNak, proc: Some(dst), data: None },
+            nakc_msg = NakcNakc,
+            fwd_cmd = UniNone,
+            fwd_src = Some(src),
+        }
+    }
+
+    action ni_remote_get_put(self, src: Node, dst: Node) -> State {
+        require self.asks_owner(src, dst, UniGet) && self.proc[dst].cache_state == CacheE;
+        let data = self.proc[dst].cache_data;
+        self with {
+            proc[dst].cache_state = CacheS,
+            uni_msg[src] = UniMsg { cmd: UniPut, proc: Some(dst), data },
+            fwd_cmd = UniNone,
+            fwd_src = Some(src),
+            sh_wb_msg = if src != self.home {
+                ShWbMsg { cmd: ShWbShWb, proc: Some(src), data }
+            } else {
+                self.sh_wb_msg
+            },
+        }
+    }
+
+    action ni_local_getx_nak(self, src: Node) -> State {
+        require self.asks_home(src, UniGetX) && self.home_naks(src);
+        self with { uni_msg[src] = UniMsg { cmd: UniNak, proc: Some(self.home), data: None } }
+    }
+
+    action ni_local_getx_getx(self, src: Node) -> State {
+        require self.asks_home(src, UniGetX);
+        self.ni_local_forward(src, UniGetX)
+    }
+
+    action ni_local_getx_putx(self, src: Node) -> State {
+        let home = self.home;
+        require self.asks_home(src, UniGetX);
+        let dir = self.dir;
+        require !dir.pending;
+        require dir.dirty ==> dir.local && self.proc[home].cache_state == CacheE;
+        // The directory once src holds the line alone.
+        let granted = dir with {
+            local = false,
+            dirty = true,
+            head_vld = true,
+            head_ptr = Some(src),
+            shr_vld = false,
+            shr_set = {},
+            inv_set = {},
+        };
+        let put_x = UniMsg { cmd: UniPutX, proc: Some(home), data: Some(self.mem_data) };
+        if dir.dirty {
+            self with {
+                dir = granted,
+                uni_msg[src] = put_x with { data = self.proc[home].cache_data },
+                proc = self.proc_home_invalid(),
+            }
+        } else if self.no_other_sharers(src) {
+            self with {
+                dir = granted,
+                uni_msg[src] = put_x,
+                proc = if dir.local {
+                    self.proc_home_invalid_marked()
+                } else {
+                    self.proc_home_invalid()
+                },
+            }
+        } else {
+            let inv = self.inv_nodes({home, src});
+            self with {
+                dir = granted with { pending = true, inv_set = inv },
+                uni_msg[src] = put_x,
+                proc = if dir.local { self.proc_home_invalid_marked() } else { self.proc },
+                inv_msg = invalidations(inv),
+                pend_req_src = Some(src),
+                pend_req_cmd = Some(UniGetX),
+                collecting = true,
+                prev_data = self.curr_data,
+            }
+        }
+    }
+
+    action ni_remote_getx_putx(self, src: Node, dst: Node) -> State {
+        require self.asks_owner(src, dst, UniGetX) && self.proc[dst].cache_state == CacheE;
+        let data = self.proc[dst].cache_data;
+        self with {
+            proc[dst].cache_state = CacheI,
+            proc[dst].cache_data = None,
+            uni_msg[src] = UniMsg { cmd: UniPutX, proc: Some(dst), data },
+            fwd_cmd = UniNone,
+            fwd_src = Some(src),
+            sh_wb_msg = if src != self.home {
+                ShWbMsg { cmd: ShWbFAck, proc: Some(src), data: None }
+            } else {
+                self.sh_wb_msg
+            },
+        }
+    }
+
+    action ni_local_put(self) -> State {
+        let home = self.home;
+        require self.uni_msg[home].cmd == UniPut;
+        let data = self.uni_msg[home].data;
+        self with {
+            uni_msg[home] = no_uni(),
+            dir.pending = false,
+            dir.dirty = false,
+            dir.local = true,
+            mem_data = defined_data(data),
+            proc[home] = answered_get(self.proc[home], data),
+        }
+    }
+
+    action ni_remote_put(self, dst: Node) -> State {
+        require dst != self.home && self.uni_msg[dst].cmd == UniPut;
+        self with {
+            uni_msg[dst] = no_uni(),
+            proc[dst] = answered_get(self.proc[dst], self.uni_msg[dst].data),
+        }
+    }
+
+    action ni_local_putx_acks_done(self) -> State {
+        let home = self.home;
+        require self.uni_msg[home].cmd == UniPutX;
+        self with {
+            uni_msg[home] = no_uni(),
+            dir.pending = false,
+            dir.local = true,
+            dir.head_vld = false,
+            dir.head_ptr = None,
+            proc[home] = exclusive(self.uni_msg[home].data),
+        }
+    }
+
+    action ni_remote_putx(self, dst: Node) -> State {
+        require dst != self.home && self.uni_msg[dst].cmd == UniPutX;
+        require self.proc[dst].proc_cmd == NodeGetX;
+        self with { uni_msg[dst] = no_uni(), proc[dst] = exclusive(self.uni_msg[dst].data) }
+    }
+
+    action ni_inv(self, dst: Node) -> State {
+        require dst != self.home && self.inv_msg[dst] == InvInv;
+        let p = self.proc[dst];
+        self with {
+            inv_msg[dst] = InvInvAck,
+            proc[dst].cache_state = CacheI,
+            proc[dst].cache_data = None,
+            proc[dst].inv_marked = p.proc_cmd == NodeGet || p.inv_marked,
+        }
+    }
+
+    action ni_inv_ack(self, src: Node) -> State {
+        require src != self.home && self.inv_msg[src] == InvInvAck;
+        let dir = self.dir;
+        require dir.pending && src in dir.inv_set;
+        let rest = dir.inv_set - {src};
+        let s = self with { inv_msg[src] = InvNone, dir.inv_set = rest };
+        if rest.is_empty() {
+            s with { dir.pending = false, dir.local = dir.local && dir.dirty, collecting = false }
+        } else {
+            s
+        }
+    }
+
+    action ni_wb(self) -> State {
+        require self.wb_msg.cmd == WbWb;
+        self with {
+            wb_msg = WbMsg { cmd: WbNone, proc: None, data: None },
+            dir.dirty = false,
+            dir.head_vld = false,
+            dir.head_ptr = None,
+            mem_data = defined_data(self.wb_msg.data),
+        }
+    }
+
+    action ni_fack(self) -> State {
+        require self.sh_wb_msg.cmd == ShWbFAck;
+        self with {
+            sh_wb_msg = no_sh_wb(),
+            dir.pending = false,
+            dir.head_ptr = if self.dir.dirty { self.sh_wb_msg.proc } else { self.dir.head_ptr },
+        }
+    }
+
+    action ni_sh_wb(self) -> State {
+        require self.sh_wb_msg.cmd == ShWbShWb;
+        let shared = self.dir.shr_set | {defined_node(self.sh_wb_msg.proc)};
+        self with {
+            sh_wb_msg = no_sh_wb(),
+            dir.pending = false,
+            dir.dirty = false,
+            dir.shr_vld = true,
+            dir.shr_set = shared,
+            dir.inv_set = shared,
+            mem_data = defined_data(self.sh_wb_msg.data),
+        }
+    }
+
+    action ni_replace(self, src: Node) -> State {
+        require self.rp_msg[src] == RpReplace;
+        let dir = self.dir;
+        self with {
+            rp_msg[src] = RpNone,
+            dir.shr_set = if dir.shr_vld { dir.shr_set - {src} } else { dir.shr_set },
+            dir.inv_set = if dir.shr_vld { dir.inv_set - {src} } else { dir.inv_set },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any src: Node, data: Data { self.store(src, data) },
+            any src: Node {
+                any {
+                    any c: ReqCmd { self.pi_remote(src, c) },
+                    self.pi_remote_replace(src),
+                    self.ni_local_get_nak(src),
+                    self.ni_local_get_get(src),
+                    self.ni_local_get_put(src),
+                    self.ni_local_getx_nak(src),
+                    self.ni_local_getx_getx(src),
+                    self.ni_local_getx_putx(src),
+                    self.ni_inv_ack(src),
+                    self.ni_replace(src),
+                }
+            },
+            any dst: Node {
+                any {
+                    self.pi_remote_putx(dst),
+                    self.ni_nak(dst),
+                    self.ni_remote_put(dst),
+                    self.ni_remote_putx(dst),
+                    self.ni_inv(dst),
+                }
+            },
+            any src: Node, dst: Node {
+                any {
+                    self.ni_remote_nak(src, dst),
+                    self.ni_remote_get_put(src, dst),
+                    self.ni_remote_getx_putx(src, dst),
+                }
+            },
+            self.pi_local_get_get(),
+            self.pi_local_get_put(),
+            self.pi_local_getx_getx(),
+            self.pi_local_getx_putx(),
+            self.pi_local_putx(),
+            self.pi_local_replace(),
+            self.ni_nak_clear(),
+            self.ni_local_put(),
+            self.ni_local_putx_acks_done(),
+            self.ni_wb(),
+            self.ni_fack(),
+            self.ni_sh_wb(),
+        }
+    }
+
+    // The handlers of the message in n's UniMsg slot. Which one applies depends on the
+    // directory, so fairness is per slot.
+    action handle_uni(self, n: Node) -> State {
+        any {
+            self.ni_nak(n),
+            self.ni_local_get_nak(n),
+            self.ni_local_get_get(n),
+            self.ni_local_get_put(n),
+            self.ni_local_getx_nak(n),
+            self.ni_local_getx_getx(n),
+            self.ni_local_getx_putx(n),
+            self.ni_remote_put(n),
+            self.ni_remote_putx(n),
+            self.handle_home_uni(n),
+            any d: Node {
+                any {
+                    self.ni_remote_nak(n, d),
+                    self.ni_remote_get_put(n, d),
+                    self.ni_remote_getx_putx(n, d),
+                }
+            },
+        }
+    }
+
+    action handle_home_uni(self, n: Node) -> State {
+        require n == self.home;
+        any { self.ni_local_put(), self.ni_local_putx_acks_done() }
+    }
+
+    action handle_inv(self, n: Node) -> State {
+        any { self.ni_inv(n), self.ni_inv_ack(n) }
+    }
+
+    action handle_sh_wb(self) -> State {
+        any { self.ni_fack(), self.ni_sh_wb() }
+    }
+
+    fn cache_state_prop(self) -> Bool {
+        all p: Node, q: Node {
+            p != q ==> !(self.proc[p].cache_state == CacheE && self.proc[q].cache_state == CacheE)
+        }
+    }
+
+    fn cache_data_prop(self) -> Bool {
+        all p: Node {
+            let c = self.proc[p];
+            let shared = if self.collecting { self.prev_data } else { self.curr_data };
+            (c.cache_state == CacheE ==> c.cache_data == Some(self.curr_data))
+                && (c.cache_state == CacheS ==> c.cache_data == Some(shared))
+        }
+    }
+
+    fn mem_data_prop(self) -> Bool {
+        !self.dir.dirty ==> self.mem_data == self.curr_data
+    }
+
+    fn lemma_1(self) -> Bool {
+        all dst: Node {
+            self.proc[dst].cache_state == CacheE ==>
+                self.dir.dirty
+                    && self.wb_msg.cmd != WbWb
+                    && self.sh_wb_msg.cmd != ShWbShWb
+                    && all p: Node { p != dst ==> self.proc[p].cache_state != CacheE }
+                    && self.uni_msg[self.home].cmd != UniPut
+                    && all q: Node { self.uni_msg[q].cmd != UniPutX }
+        }
+    }
+
+    // Lemma_2 and Lemma_3: a request forwarded to its owner is the pending one.
+    fn forwarded_is_pending(self, cmd: UniCmd) -> Bool {
+        all src: Node, dst: Node {
+            self.asks_owner(src, dst, cmd) ==>
+                self.dir.pending && !self.dir.local && self.pend_req_src == Some(src)
+                    && self.fwd_cmd == cmd
+        }
+    }
+
+    fn lemma_2(self) -> Bool {
+        self.forwarded_is_pending(UniGet)
+    }
+
+    fn lemma_3(self) -> Bool {
+        self.forwarded_is_pending(UniGetX)
+    }
+
+    fn lemma_4(self) -> Bool {
+        all p: Node {
+            p != self.home && self.inv_msg[p] == InvInvAck ==>
+                self.dir.pending && self.collecting
+                    && self.nakc_msg == NakcNone && self.sh_wb_msg.cmd == ShWbNone
+                    && all q: Node {
+                        let m = self.uni_msg[q];
+                        (m.cmd in {UniGet, UniGetX} ==> m.proc == Some(self.home))
+                            && (m.cmd == UniPutX ==>
+                                m.proc == Some(self.home) && self.pend_req_src == Some(q))
+                    }
+        }
+    }
+
+    fn lemma_5(self) -> Bool {
+        all p: Node {
+            self.proc[p].cache_state == CacheE ==> self.proc[p].cache_data == Some(self.curr_data)
+        }
+    }
+
+    fn req_progress() -> Temporal {
+        all n: Node {
+            leads_to(
+                |s: State| s.proc[n].proc_cmd != NodeNone,
+                |s: State| s.proc[n].proc_cmd == NodeNone,
+            )
+        }
+    }
+
+    fn dir_progress() -> Temporal {
+        leads_to(|s: State| s.dir.pending, |s: State| !s.dir.pending)
+    }
+
+    fn uni_progress() -> Temporal {
+        all n: Node {
+            leads_to(
+                |s: State| s.uni_msg[n].cmd != UniNone,
+                |s: State| s.uni_msg[n].cmd == UniNone,
+            )
+        }
+    }
+
+    fn inv_progress() -> Temporal {
+        all n: Node {
+            leads_to(|s: State| s.inv_msg[n] != InvNone, |s: State| s.inv_msg[n] == InvNone)
+        }
+    }
+
+    fn rp_progress() -> Temporal {
+        all n: Node {
+            leads_to(|s: State| s.rp_msg[n] == RpReplace, |s: State| s.rp_msg[n] == RpNone)
+        }
+    }
+
+    fn wb_progress() -> Temporal {
+        leads_to(|s: State| s.wb_msg.cmd == WbWb, |s: State| s.wb_msg.cmd == WbNone)
+    }
+
+    fn sh_wb_progress() -> Temporal {
+        leads_to(|s: State| s.sh_wb_msg.cmd != ShWbNone, |s: State| s.sh_wb_msg.cmd == ShWbNone)
+    }
+
+    fn nakc_progress() -> Temporal {
+        leads_to(|s: State| s.nakc_msg == NakcNakc, |s: State| s.nakc_msg == NakcNone)
+    }
+}
+
+model mc {
+    type Node = {n1, n2};
+    type Data = {d1, d2};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::cache_state_prop,
+        State::cache_data_prop,
+        State::mem_data_prop,
+        State::lemma_1,
+        State::lemma_2,
+        State::lemma_3,
+        State::lemma_4,
+        State::lemma_5,
+    ];
+}
+
+model live {
+    type Node = {n1, n2};
+    type Data = {d1, d2};
+    init = State::init;
+    next = State::next;
+    properties = [
+        State::req_progress,
+        State::dir_progress,
+        State::uni_progress,
+        State::inv_progress,
+        State::rp_progress,
+        State::wb_progress,
+        State::sh_wb_progress,
+        State::nakc_progress,
+    ];
+    fairness = [
+        all n: Node { weakly_fair(|s: State| s.handle_uni(n)) },
+        all n: Node { weakly_fair(|s: State| s.handle_inv(n)) },
+        all n: Node { weakly_fair(|s: State| s.ni_replace(n)) },
+        weakly_fair(|s: State| s.ni_nak_clear()),
+        weakly_fair(|s: State| s.ni_wb()),
+        weakly_fair(|s: State| s.handle_sh_wb()),
+    ];
+}
