@@ -104,5 +104,7 @@
   { "spock": "specs/lock.spock", "model": "two_procs",
     "tla": "specifications/locks_auxiliary_vars/Lock.tla", "cfg": "specifications/locks_auxiliary_vars/Lock.cfg" },
   { "spock": "specs/majority.spock", "model": "three_values",
-    "tla": "specifications/Majority/MCMajority.tla", "cfg": "specifications/Majority/MCMajority.cfg" }
+    "tla": "specifications/Majority/MCMajority.tla", "cfg": "specifications/Majority/MCMajority.cfg" },
+  { "spock": "specs/single_lane_bridge.spock", "model": "two_each_way",
+    "tla": "specifications/SingleLaneBridge/MC.tla", "cfg": "specifications/SingleLaneBridge/MC.cfg" }
 ]
