@@ -227,5 +227,7 @@
   { "spock": "specs/stale_shrink.spock", "model": "patient_waits_twice",
     "tla": "specifications/StaleViewShrink/StaleShrink.tla", "cfg": "specifications/StaleViewShrink/StaleShrinkV6Wait2x.cfg" },
   { "spock": "specs/span_tree_test.spock", "model": "four_nodes",
-    "tla": "specifications/SpanningTree/SpanTreeTest.tla", "cfg": "specifications/SpanningTree/SpanTreeTest4Nodes.cfg" }
+    "tla": "specifications/SpanningTree/SpanTreeTest.tla", "cfg": "specifications/SpanningTree/SpanTreeTest4Nodes.cfg" },
+  { "spock": "specs/sliding_puzzles.spock", "model": "klotski",
+    "tla": "specifications/SlidingPuzzles/SlidingPuzzles.tla", "cfg": "specifications/SlidingPuzzles/SlidingPuzzles.cfg" }
 ]
