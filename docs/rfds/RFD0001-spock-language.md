@@ -586,7 +586,8 @@ crate; the engine may change it after telling the front end.
 3. **Several files.** `use other;` for modules in other files, and instances of a module
    with other constants. This RFD covers one file.
 4. **Division.** `/` and `%` round toward zero, as in Rust. TLA+'s `\div` and `%` round
-   down. Ports use `div_euclid` and `rem_euclid` where it matters. Keep Rust's?
+   down. Spock has no `div_euclid` or `rem_euclid` yet, so ports keep the dividend
+   nonnegative where it matters: `(p + N - 1) % N` for TLA+'s `(p - 1) % N`. Keep Rust's?
 
 ### Out of scope
 

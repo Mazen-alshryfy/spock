@@ -1,0 +1,83 @@
+// The example of Lamport's "Teaching Concurrency" with regular registers: writing x takes two
+// steps, and a read that overlaps the write may return either value; at the end some y is
+// still 1. A port of tlaplus/Examples specifications/TeachingConcurrency/SimpleRegular.tla
+// with SimpleRegular.cfg. TypeOK is the declared types and `type_ok`.
+
+const N: Int;
+
+type Proc = 0..N;
+
+type Pc = | A1 | A2 | B | Done
+
+struct State {
+    // The values a read of each x may return.
+    x: Map<Proc, Set<0..=1>>,
+    y: Map<Proc, 0..=1>,
+    pc: Map<Proc, Pc>,
+}
+
+// The process to the left of p: TLA+'s (p - 1) % N, which is never negative.
+fn left(p: Int) -> Int {
+    (p + N - 1) % N
+}
+
+impl State {
+    action init() -> State {
+        State {
+            x: { i -> {0} for i: Proc },
+            y: { i -> 0 for i: Proc },
+            pc: { i -> A1 for i: Proc },
+        }
+    }
+
+    action a1(self, p: Proc) -> State {
+        require self.pc[p] == A1;
+        self with { x[p] = {0, 1}, pc[p] = A2 }
+    }
+
+    action a2(self, p: Proc) -> State {
+        require self.pc[p] == A2;
+        self with { x[p] = {1}, pc[p] = B }
+    }
+
+    action b(self, p: Proc) -> State {
+        require self.pc[p] == B;
+        any v in self.x[left(p)] { self with { y[p] = v, pc[p] = Done } }
+    }
+
+    action terminating(self) -> State {
+        require all i: Proc { self.pc[i] == Done };
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Proc {
+                any { self.a1(p), self.a2(p), self.b(p) }
+            },
+            self.terminating(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all i: Proc { !self.x[i].is_empty() }
+    }
+
+    fn p_correct(self) -> Bool {
+        all i: Proc { self.pc[i] == Done } ==> any i: Proc { self.y[i] == 1 }
+    }
+
+    // The inductive invariant of the proof.
+    fn inv(self) -> Bool {
+        self.type_ok()
+            && all i: Proc { self.pc[i] in {B, Done} ==> self.x[i] == {1} }
+            && (any i: Proc { self.pc[i] != Done } || any i: Proc { self.y[i] == 1 })
+    }
+}
+
+model eight {
+    const N = 8;
+    init = State::init;
+    next = State::next;
+    invariants = [State::p_correct, State::type_ok, State::inv];
+}

@@ -1,0 +1,68 @@
+// The trivial example of Lamport's "Teaching Concurrency": N processes in a circle, each
+// sets its x and then copies its left neighbour's x to its y; at the end some y is 1. A port
+// of tlaplus/Examples specifications/TeachingConcurrency/Simple.tla with Simple.cfg. TypeOK
+// is the declared types.
+
+const N: Int;
+
+type Proc = 0..N;
+
+type Pc = | A | B | Done
+
+struct State {
+    x: Map<Proc, 0..=1>,
+    y: Map<Proc, 0..=1>,
+    pc: Map<Proc, Pc>,
+}
+
+// The process to the left of p: TLA+'s (p - 1) % N, which is never negative.
+fn left(p: Int) -> Int {
+    (p + N - 1) % N
+}
+
+impl State {
+    action init() -> State {
+        State { x: { i -> 0 for i: Proc }, y: { i -> 0 for i: Proc }, pc: { i -> A for i: Proc } }
+    }
+
+    action a(self, p: Proc) -> State {
+        require self.pc[p] == A;
+        self with { x[p] = 1, pc[p] = B }
+    }
+
+    action b(self, p: Proc) -> State {
+        require self.pc[p] == B;
+        self with { y[p] = self.x[left(p)], pc[p] = Done }
+    }
+
+    action terminating(self) -> State {
+        require all i: Proc { self.pc[i] == Done };
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Proc {
+                any { self.a(p), self.b(p) }
+            },
+            self.terminating(),
+        }
+    }
+
+    fn p_correct(self) -> Bool {
+        all i: Proc { self.pc[i] == Done } ==> any i: Proc { self.y[i] == 1 }
+    }
+
+    // The inductive invariant of the proof.
+    fn inv(self) -> Bool {
+        all i: Proc { self.pc[i] in {B, Done} ==> self.x[i] == 1 }
+            && (any i: Proc { self.pc[i] != Done } || any i: Proc { self.y[i] == 1 })
+    }
+}
+
+model five {
+    const N = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::p_correct, State::inv];
+}
