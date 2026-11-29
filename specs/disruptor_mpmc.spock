@@ -1,0 +1,224 @@
+// The LMAX Disruptor with several producers and consumers: producers claim sequence numbers
+// from a shared counter, write their slots of a ring buffer, and publish them by flipping the
+// slot's flag, which tells the slot's laps apart; consumers read the published slots in
+// order. A port of tlaplus/Examples specifications/Disruptor/Disruptor_MPMC.tla, with its
+// RingBuffer, and MCDisruptor_MPMC's model and liveliness model. The ring buffer repeats
+// disruptor_spmc.spock's until spock has `use`. TypeOk is the declared types and `type_ok`.
+
+type Writer;
+
+type Reader;
+
+const SIZE: Int;
+
+const MAX_PUBLISHED: Int;
+
+type Index = 0..SIZE;
+
+// A thread accesses a slot, or advances to the next one.
+type Phase = | Access | Advance
+
+struct RingBuffer {
+    // None is TLA+'s NULL.
+    slots: Map<Index, Option<Int>>,
+    // The threads accessing each slot.
+    readers: Map<Index, Set<Reader>>,
+    writers: Map<Index, Set<Writer>>,
+}
+
+struct State {
+    ringbuffer: RingBuffer,
+    // The next sequence number to claim, and the one each producer claimed last.
+    next_sequence: Int,
+    claimed_sequence: Map<Writer, Int>,
+    // Each slot's flag: true when the slot's last write on an even lap is published, false
+    // on an odd lap.
+    published: Map<Index, Bool>,
+    read: Map<Reader, Int>,
+    // The values each consumer read, in order.
+    consumed: Map<Reader, Seq<Option<Int>>>,
+    writer_pc: Map<Writer, Phase>,
+    reader_pc: Map<Reader, Phase>,
+}
+
+// TLA+'s % and \div, which round toward negative infinity: available_published_sequence
+// asks about sequence numbers below zero.
+fn modulo(a: Int, b: Int) -> Int {
+    (a % b + b) % b
+}
+
+fn floor_div(a: Int, b: Int) -> Int {
+    (a - modulo(a, b)) / b
+}
+
+impl State {
+    action init() -> State {
+        State {
+            ringbuffer: RingBuffer {
+                slots: { i -> None for i: Index },
+                readers: { i -> {} for i: Index },
+                writers: { i -> {} for i: Index },
+            },
+            next_sequence: 0,
+            claimed_sequence: { w -> -1 for w: Writer },
+            published: { i -> false for i: Index },
+            read: { r -> -1 for r: Reader },
+            consumed: { r -> [] for r: Reader },
+            writer_pc: { w -> Advance for w: Writer },
+            reader_pc: { r -> Advance for r: Reader },
+        }
+    }
+
+    fn min_read_sequence(self) -> Int {
+        { self.read[r] for r: Reader }.min()
+    }
+
+    fn min_claimed_sequence(self) -> Int {
+        { self.claimed_sequence[w] for w: Writer }.min()
+    }
+
+    fn is_published(self, sequence: Int) -> Bool {
+        self.published[modulo(sequence, SIZE)] == (floor_div(sequence, SIZE) % 2 == 0)
+    }
+
+    // The highest sequence number below which every number is published.
+    fn available_published_sequence(self) -> Int {
+        let candidates = {self.min_claimed_sequence() - 1}
+            | { self.claimed_sequence[w] for w: Writer };
+        choose max in candidates {
+            self.is_published(max)
+                ==> !any w: Writer {
+                    self.claimed_sequence[w] == max + 1
+                        && self.is_published(self.claimed_sequence[w])
+                }
+        }
+    }
+
+    action begin_write(self, w: Writer) -> State {
+        let seq = self.next_sequence;
+        let index = seq % SIZE;
+        require self.min_read_sequence() >= seq - SIZE;
+        require self.writer_pc[w] == Advance;
+        self with {
+            claimed_sequence[w] = seq,
+            next_sequence = seq + 1,
+            writer_pc[w] = Access,
+            ringbuffer.writers[index] = self.ringbuffer.writers[index] | {w},
+            ringbuffer.slots[index] = Some(seq),
+        }
+    }
+
+    action end_write(self, w: Writer) -> State {
+        let index = self.claimed_sequence[w] % SIZE;
+        require self.writer_pc[w] == Access;
+        self with {
+            writer_pc[w] = Advance,
+            ringbuffer.writers[index] = self.ringbuffer.writers[index] - {w},
+            published[index] = !self.published[index],
+        }
+    }
+
+    action begin_read(self, r: Reader) -> State {
+        let next = self.read[r] + 1;
+        let index = next % SIZE;
+        require self.is_published(next);
+        require self.reader_pc[r] == Advance;
+        self with {
+            reader_pc[r] = Access,
+            ringbuffer.readers[index] = self.ringbuffer.readers[index] | {r},
+            consumed[r] = self.consumed[r].push(self.ringbuffer.slots[index]),
+        }
+    }
+
+    action end_read(self, r: Reader) -> State {
+        let next = self.read[r] + 1;
+        let index = next % SIZE;
+        require self.reader_pc[r] == Access;
+        self with {
+            reader_pc[r] = Advance,
+            ringbuffer.readers[index] = self.ringbuffer.readers[index] - {r},
+            read[r] = next,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any w: Writer { self.begin_write(w) },
+            any w: Writer { self.end_write(w) },
+            any r: Reader { self.begin_read(r) },
+            any r: Reader { self.end_read(r) },
+        }
+    }
+
+    // Consumers read only numbers.
+    fn type_ok(self) -> Bool {
+        self.next_sequence >= 0
+            && all r: Reader {
+                all v in self.consumed[r].elements() {
+                    match v {
+                        Some(n) => n >= 0,
+                        None => false,
+                    }
+                }
+            }
+    }
+
+    // No slot is read and written at once, or written by two producers.
+    fn no_data_races(self) -> Bool {
+        all i: Index {
+            (self.ringbuffer.readers[i].is_empty() || self.ringbuffer.writers[i].is_empty())
+                && self.ringbuffer.writers[i].len() <= 1
+        }
+    }
+
+    fn state_constraint(self) -> Bool {
+        self.next_sequence <= MAX_PUBLISHED
+    }
+
+    // Consumer r has read sequence number i, if it is available.
+    fn has_read(self, r: Reader, i: Int) -> Bool {
+        0 <= i && i <= self.available_published_sequence()
+            ==> self.consumed[r].len() >= i + 1 && self.consumed[r][i] == Some(i)
+    }
+
+    // Eventually, consumers have read every available value.
+    fn liveliness() -> Temporal {
+        all r: Reader, i in 0..MAX_PUBLISHED {
+            eventually(always(|s: State| s.has_read(r, i)))
+        }
+    }
+
+    fn fairness() -> Fairness {
+        [
+            all r: Reader { weakly_fair(|s: State| s.begin_read(r)) },
+            all r: Reader { weakly_fair(|s: State| s.end_read(r)) },
+        ]
+    }
+}
+
+model mpmc {
+    type Writer = {w1, w2};
+    type Reader = {r1, r2, r3};
+    const SIZE = 4;
+    const MAX_PUBLISHED = 10;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::no_data_races];
+    constraints = [State::state_constraint];
+    fairness = State::fairness;
+    deadlock = false;
+}
+
+model mpmc_liveliness {
+    type Writer = {w1, w2};
+    type Reader = {r1, r2};
+    const SIZE = 4;
+    const MAX_PUBLISHED = 10;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::no_data_races];
+    constraints = [State::state_constraint];
+    properties = [State::liveliness];
+    fairness = State::fairness;
+    deadlock = false;
+}
