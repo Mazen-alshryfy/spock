@@ -1,0 +1,245 @@
+# RFD0006 - Liveness under fairness
+
+- Feature Name: `liveness`
+- Status: Draft
+- Author: Leo Ostera
+- Start Date: 2026-11-29
+- Updated: 2026-11-29
+
+## Summary
+
+The engine checks the liveness parts of temporal properties under the model's fairness:
+`eventually`, `leads_to`, `always(eventually(..))` and the rest of RFD0001's formulas,
+with `weakly_fair` and `strongly_fair` actions. After the safety search completes, it
+checks each property on the graph the search found, in memory, with the standard method:
+the product of the graph and an automaton for the property's negation, then a search for a
+fair cycle. A violation is reported as a lasso, a path to a cycle that repeats forever,
+as TLC reports one.
+
+## Motivation
+
+60 of the 151 paired models have temporal properties with a liveness part, and the engine
+reports them unchecked (RFD0004, Temporal properties). The oracle (RFD0003) can only call
+those pairs partial. Their answers are what a model checker is for: termination, progress,
+starvation freedom, a refinement's fairness (RFD0005).
+
+TLC checks liveness by writing the behavior graph to disk. One run here died with "No space
+left on device", and its liveness runs are the slowest part of the oracle. everystate keeps
+the graph in memory and checks the same properties. On the paired models most graphs are
+small:
+
+| Graph | Pairs |
+|---|---|
+| Under 100,000 states | 55 |
+| coffee_can thousand_beans | 501,500 states, 2,000,002 steps |
+| ewd998_chan three | 1,524,022 states, 11,906,499 steps |
+| cf1s_folklore four_procs | 2,057,174 states, 22,438,432 steps |
+| coffee_can three_thousand_beans | 4,504,500 states, 18,000,002 steps |
+| aba_asyn_byz four | 5,843,977 states, 85,121,584 steps |
+
+The largest graph is 85 million steps. Kept as 4-byte state ids, that is 340 MB.
+
+## Goals
+
+- **TLC's answers.** Every pair with liveness passes the oracle: the same verdict, and for
+  a pass, the same distinct states and depth with nothing unchecked.
+- **Every formula RFD0001 allows**, with weak and strong fairness, and fairness of an
+  action with arguments under binders.
+- **A lasso for a violation**, which `spock check` prints with each step's action, and
+  `--json` reports as a trace and the state the cycle returns to.
+- **In memory**, with no disk.
+- **The safety search unchanged** for models without liveness: no graph is kept.
+
+## Non-goals
+
+- Symmetry or views with liveness. TLC's liveness under symmetry can miss violations.
+  Spock rejects symmetry and views today, and liveness won't change that.
+- Parallel cycle detection, in the first cut. Properties are checked one per core.
+- The shortest lasso. TLC's isn't the shortest either, and the oracle doesn't compare
+  lassos.
+
+## Guide-level explanation
+
+A model's fairness and properties are checked together:
+
+```rust
+model two_procs_live {
+    type Proc = {a, b};
+    init = State::init;
+    next = State::next;
+    fairness = [all p: Proc { weakly_fair(|s: State| s.step(p)) }];
+    properties = [State::termination];
+}
+```
+
+`spock check` first explores every state, checking the invariants, as it does today. If
+nothing is violated, it checks `State::termination` on every behavior that satisfies the
+fairness. A violation prints a behavior that loops:
+
+```console
+$ spock check specs/termination.spock
+error: temporal property State::termination is violated
+ --> specs/termination.spock:12:5
+a behavior that violates it, 3 states, then back to state 2 forever:
+  1  State::init
+       pc = {a: Start, b: Start}
+  2  State::step(a)
+       pc = {a: Waiting, b: Start}
+  3  State::step(b)
+       pc = {a: Waiting, b: Waiting}
+two_procs_live: 9 distinct states, depth 4 (21 generated in 0.01 s)
+```
+
+(The output above illustrates the format; it isn't from a run.)
+
+A behavior that ends by stuttering, staying in its last state forever, loops back to that
+state. A behavior can stutter in any state: fairness is what rules out stuttering while an
+action stays enabled.
+
+## Reference-level explanation
+
+### What is checked
+
+RFD0001: the model is `Init /\ [][Next]_state /\ Fairness`, and a property must hold on
+every behavior of it. A behavior is infinite, and may stutter at any step. The engine
+checks, for each property `P` with a liveness part, that no behavior of the model
+satisfies `Fairness /\ !P`.
+
+- **The graph.** The states the safety search reached, without those the constraints
+  exclude, and the steps between them that the step constraints allow, as TLC's liveness
+  graph. Every state also steps to itself: a stutter.
+- **Fairness.** `weakly_fair(a)`, for each combination of its binders' values, holds on a
+  behavior unless, from some point on, `a` is always enabled and never taken. Enabled
+  means `a` has a successor that changes the state, or the `changes` view. Taken means a
+  step of the behavior is a step of `a` that changes it. `strongly_fair(a)` holds unless
+  `a` is enabled infinitely often and taken finitely often.
+- **Properties.** The parts RFD0004 checks as safety are checked as they are now. Each
+  other part is checked here. A property's liveness parts are checked together, as one
+  formula, against all of the model's fairness.
+
+### The method
+
+For a property `P`:
+
+1. **An automaton for `!P`.** The part's negation, in negation normal form, becomes a
+   generalized Büchi automaton by the tableau construction (Gerth, Peled, Vardi and
+   Wolper). Its atoms are the property's state and step predicates. A state predicate
+   reads the state a transition leaves, a step predicate reads the step.
+2. **The product.** Nodes are pairs of a graph state and an automaton state, from the
+   initial states that match the automaton's initial states. It is built as it is
+   searched, from the graph and the automaton, and not stored apart from the nodes it
+   visits.
+3. **Fair cycles.** Tarjan's algorithm finds the product's strongly connected components.
+   A component violates `P` when:
+   - it has a cycle: more than one node, or a node that steps to itself;
+   - it meets each of the automaton's acceptance sets;
+   - every `weakly_fair(a)` is satisfied in it: a node where `a` isn't enabled, or a step
+     inside it that takes `a`;
+   - every `strongly_fair(a)` is satisfied in it: a step inside it that takes `a`, or no
+     node where `a` is enabled. A component that fails only this is searched again
+     without its nodes where `a` is enabled, as in Emerson and Lei's method.
+4. **The lasso.** A shortest path from an initial node to the component, then a cycle in
+   it through a node of each acceptance set and a step of each fair action it needs. The
+   trace is the graph states of the path and the cycle, each with the action and
+   arguments of its step, as traces are today.
+
+Formulas in the shapes most specs use skip the automaton. `eventually(p)` is violated by a
+fair cycle reachable through states where `p` is false, `leads_to(p, q)` by a state where
+`p` holds and `q` doesn't, then a fair cycle through states where `q` is false, and
+`always(eventually(p))` by a fair component with no `p`. These are special cases of the
+method, and the tests check that both give the same answers.
+
+### Predicates for fairness
+
+Each fairness becomes predicates the engine compiles, as RFD0004's safety parts do:
+
+- **Enabled:** `fn(self: State, args..) -> Bool`, `enabled` of a generated action that
+  binds `a(args)` and requires the successor to change the state or the view.
+- **Taken:** `fn(self: State, next: State, args..) -> Bool`, `enabled` of a generated action
+  that binds `a(args)` and requires the successor to equal `next` and to change the state or
+  the view. It is RFD0005's refinement step, for an action instead of a spec.
+
+Taken is evaluated only on steps inside a component that is otherwise a violation, so
+models whose properties hold pay for it rarely.
+
+### Recording the graph
+
+When a model has a liveness part, each worker records the steps it explores, as pairs of
+state ids, into the new states' and the seen states' ids alike. After the search, the
+states are numbered in the order of their positions (RFD0004), which doesn't depend on the
+number of workers, and the pairs become one array of successors per state in that order.
+The states' words are already in the seen set, so predicates run on them directly.
+
+### Reports
+
+- The counts don't change: the graph is the safety search's.
+- `Outcome::TemporalViolated { name, trace }` gains `back_to: Option<usize>`: the index in
+  `trace` the last state steps back to, forever. `None` is a violation by an initial state,
+  as today. A stutter is a step back to the last state.
+- `--json` (RFD0003) adds `back_to` to the report. It is the syntax session's to name.
+- A safety violation found by the search is reported, and liveness isn't checked, as TLC
+  does.
+- `--max-distinct` stops before liveness, and the properties stay unchecked.
+
+### Invariants
+
+- **The same report with any number of workers.** The graph is numbered by position, its
+  steps are sorted, Tarjan's algorithm runs in that order, and the lasso is the first found
+  in it.
+- **Every behavior counts.** A missed edge can only hide a violation, so the tests check
+  that the recorded graph has exactly the steps a brute-force enumeration finds.
+- **Fairness as RFD0001 says.** Each fairness kind has tests where the property holds only
+  because of it, and fails without it.
+
+### Rollout and validation
+
+1. Record the graph; the special cases; weak fairness; lassos in the report.
+2. Strong fairness.
+3. The tableau, for every other formula.
+4. Each slice: engine tests against hand-checked answers and everystate, mutation checks,
+   and the oracle's verdicts on the 60 pairs, run by the syntax session.
+
+## Drawbacks
+
+- Memory: a graph of 85 million steps takes about 340 MB, plus a node per product state
+  visited. TLC uses disk instead, and can check graphs larger than memory.
+- A second algorithm in the engine, with its own invariants and tests.
+
+## Rationale and alternatives
+
+- **TLC's method**: the tableau of Manna and Pnueli, with fairness split into promises, and
+  the graph on disk. It handles more formulas than RFD0001 allows, and it needs the disk.
+- **Only the special cases.** Most specs use them, but RFD0001 allows nesting such as
+  `always(p ==> always(q))`, and a checker that rejects some properties isn't TLC's
+  equivalent.
+- **Nested depth-first search** (Courcoubetis, Vardi, Wolper and Yannakakis) instead of
+  components. It finds a violation without all the components, but it doesn't handle strong
+  fairness directly, and it doesn't parallelize across components later.
+- **Labelling steps with their action while exploring**, instead of the taken predicate.
+  The action that yields a state is the innermost one, while fairness is often of an outer
+  action, such as `weakly_fair(State::next)`, so labels would need every action on the
+  call path. The predicate costs only where a violation is near.
+
+## Prior art
+
+- TLC: `tlc2.tool.liveness`, the behavior graph on disk and its "Stuttering" step.
+- everystate: liveness in memory, and the oracle's second reference (RFD0003).
+- Gerth, Peled, Vardi and Wolper, "Simple on-the-fly automatic verification of linear
+  temporal logic" (1995).
+- Emerson and Lei, "Modalities for model checking" (1987): fair components under strong
+  fairness.
+- Lamport, "Specifying Systems", chapter 14: how TLC checks liveness.
+
+## Unresolved questions
+
+- The JSON name for the cycle: `back_to`, or TLC's "Back to state".
+- Whether `--progress` reports the liveness phase.
+- When a model has several properties with liveness, whether to report every one violated,
+  or the first, as now.
+
+## Future possibilities
+
+- Parallel component search, for graphs of hundreds of millions of steps.
+- Liveness with symmetry, if it can be made sound.
+- Keeping the graph in the state-space cache (RFD0002, stage 2), so an edited property
+  rechecks without exploring.
