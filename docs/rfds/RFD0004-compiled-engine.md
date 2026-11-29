@@ -463,7 +463,9 @@ compile time, the layout of each field, and states per second for each level.
 Each slice is measured on the ports of the benchmark models against TLC on the originals,
 with 1 and 12 workers, and the raw data is committed. The benchmark models are MCBakery,
 MCLamportMutex, MultiPaxos_MC_small, VoteProof, GameOfLife, Paxos/MCPaxos, TLCSailfish1,
-cf1s_folklore, SlushMedium and MCBoulanger.
+cf1s_folklore, SlushMedium, MCBoulanger and, from 2026-11-29, SimplifiedFastPaxos's
+FastPaxos: a consensus model of 3,043,684 states that the oracle passes, checked without
+symmetry, as its port is.
 
 ## Drawbacks
 
