@@ -130,15 +130,23 @@ impl Word {
     /// How far `self` lies after `first` in their type's order, when both are immediate
     /// words of one kind: two integers, two booleans, or two atoms or two constructors of
     /// one type. A sorted, gapless run of such keys holds `self` that far after `first`.
+    #[inline]
     pub fn distance(self, first: Word) -> Option<i64> {
-        match (self.tag(), first.tag()) {
-            (Tag::Int, Tag::Int) => Some(self.as_small()? - first.as_small()?),
-            (Tag::Bool, Tag::Bool) => Some(self.0 as i64 - first.0 as i64),
-            (Tag::Atom, Tag::Atom) | (Tag::Ctor, Tag::Ctor)
-                if self.type_id() == first.type_id() =>
-            {
-                Some(i64::from(self.index()) - i64::from(first.index()))
-            }
+        const BOOL: u64 = Tag::Bool as u64;
+        const INT: u64 = Tag::Int as u64;
+        const ATOM: u64 = Tag::Atom as u64;
+        const CTOR: u64 = Tag::Ctor as u64;
+        let (a, b) = (self.0, first.0);
+        if (a ^ b) >> TAG_SHIFT != 0 {
+            return None;
+        }
+        // The payload, sign-extended from its 56 bits.
+        let int = |w: u64| ((w << (64 - TAG_SHIFT)) as i64) >> (64 - TAG_SHIFT);
+        match a >> TAG_SHIFT {
+            BOOL => Some(a as i64 - b as i64),
+            INT => Some(int(a) - int(b)),
+            // The tag and the type id are the high 32 bits, the index the low 32.
+            ATOM | CTOR if (a ^ b) >> 32 == 0 => Some(i64::from(a as u32) - i64::from(b as u32)),
             _ => None,
         }
     }
