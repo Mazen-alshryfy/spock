@@ -17,6 +17,27 @@ fn err<T>(span: Span, message: impl Into<String>) -> R<T> {
     Err(Diagnostic::new(span, message))
 }
 
+/// What encloses a part of a temporal formula: nothing, or `always`, `eventually` or
+/// `leads_to`, through any `!`, `&&`, `||`, `==>` and quantifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Around {
+    Nothing,
+    Operator,
+}
+
+/// A step predicate is TLA+'s `[A]_state` under `always` and `<<A>>_state` under `eventually`
+/// (RFD0001), so under neither it means nothing, as TLA+'s level check says too.
+fn step_predicate(span: Span, around: Around) -> R<()> {
+    match around {
+        Around::Operator => Ok(()),
+        Around::Nothing => err(
+            span,
+            "a step predicate in a temporal formula needs `always` or `eventually` around it, \
+             as TLA+'s `[][A]_v` and `<><<A>>_v`",
+        ),
+    }
+}
+
 mod make;
 mod refine;
 
@@ -3281,7 +3302,13 @@ impl<'a> Lowerer<'a> {
                     ExprKind::Path(p) => match self.callables.get(&self.qualify(p)).cloned() {
                         Some(Callable::Formula { item, fairness, unit }) => {
                             let formula = self.in_unit(unit, |this| match fairness {
-                                false => this.temporal(&mut body, &item.body.tail, ret, 0),
+                                false => this.temporal(
+                                    &mut body,
+                                    &item.body.tail,
+                                    ret,
+                                    0,
+                                    Around::Nothing,
+                                ),
                                 true => this.fair(&mut body, &item.body.tail, ret, 0),
                             })?;
                             (p.text(), formula)
@@ -3308,7 +3335,7 @@ impl<'a> Lowerer<'a> {
                     },
                     _ => (
                         format!("property {}", m.properties.len() + 1),
-                        self.temporal(&mut body, e, ret, 0)?,
+                        self.temporal(&mut body, e, ret, 0, Around::Nothing)?,
                     ),
                 };
                 m.properties.push(ir::Property {
@@ -3332,7 +3359,15 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    fn temporal(&mut self, b: &mut Body, e: &Expr, state: Ty, depth: u32) -> R<ir::Temporal> {
+    /// A temporal formula, `around` which is what encloses it.
+    fn temporal(
+        &mut self,
+        b: &mut Body,
+        e: &Expr,
+        state: Ty,
+        depth: u32,
+        around: Around,
+    ) -> R<ir::Temporal> {
         use ir::Temporal as T;
         if depth > 32 {
             return err(e.span, "this formula refers to itself");
@@ -3345,7 +3380,7 @@ impl<'a> Lowerer<'a> {
                 let name = path.text();
                 self.positional(args)?;
                 let arg = |this: &mut Self, b: &mut Body, i: usize| {
-                    this.temporal(b, &args[i].value, state, depth)
+                    this.temporal(b, &args[i].value, state, depth, Around::Operator)
                 };
                 match (name.as_str(), args.len()) {
                     ("always", 1) => Ok(T::Always(Box::new(arg(self, b, 0)?))),
@@ -3363,7 +3398,7 @@ impl<'a> Lowerer<'a> {
                             if args.is_empty() =>
                         {
                             self.in_unit(unit, |this| {
-                                this.temporal(b, &item.body.tail, state, depth + 1)
+                                this.temporal(b, &item.body.tail, state, depth + 1, around)
                             })
                         }
                         Some(Callable::Formula { item, fairness: true, unit })
@@ -3378,15 +3413,15 @@ impl<'a> Lowerer<'a> {
                 }
             }
             ExprKind::Unary { op: ast::UnaryOp::Not, operand } => {
-                Ok(T::Not(Box::new(self.temporal(b, operand, state, depth)?)))
+                Ok(T::Not(Box::new(self.temporal(b, operand, state, depth, around)?)))
             }
             ExprKind::Binary {
                 op: op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Implies),
                 lhs,
                 rhs,
             } => {
-                let l = self.temporal(b, lhs, state, depth)?;
-                let r = self.temporal(b, rhs, state, depth)?;
+                let l = self.temporal(b, lhs, state, depth, around)?;
+                let r = self.temporal(b, rhs, state, depth, around)?;
                 Ok(match op {
                     BinaryOp::And => T::And(vec![l, r]),
                     BinaryOp::Or => T::Or(vec![l, r]),
@@ -3400,7 +3435,7 @@ impl<'a> Lowerer<'a> {
                 b.enter();
                 let result = (|| {
                     let lowered = self.names(b, binders, "a formula's")?;
-                    let inner = self.temporal(b, &body.tail, state, depth)?;
+                    let inner = self.temporal(b, &body.tail, state, depth, around)?;
                     Ok(lowered.into_iter().rev().fold(
                         inner,
                         |inner, (local, domain)| match quant {
@@ -3413,9 +3448,12 @@ impl<'a> Lowerer<'a> {
                 result
             }
             ExprKind::Block(block) if block.stmts.is_empty() => {
-                self.temporal(b, &block.tail, state, depth)
+                self.temporal(b, &block.tail, state, depth, around)
             }
             ExprKind::Closure { params, body } => {
+                if params.len() == 2 {
+                    step_predicate(e.span, around)?;
+                }
                 let bool_ty = self.bool_ty();
                 let (id, args) =
                     self.lift_fn(b, params, body, state, Some(bool_ty), "predicate")?;
@@ -3428,16 +3466,20 @@ impl<'a> Lowerer<'a> {
                 {
                     match params.len() {
                         1 => Ok(T::State(id, Vec::new())),
-                        2 => Ok(T::Step(id, Vec::new())),
+                        2 => {
+                            step_predicate(e.span, around)?;
+                            Ok(T::Step(id, Vec::new()))
+                        }
                         _ => err(
                             e.span,
                             format!("{} isn't a predicate of a state or a step", path.text()),
                         ),
                     }
                 }
-                Some(Callable::Formula { item, fairness: false, unit }) => {
-                    self.in_unit(unit, |this| this.temporal(b, &item.body.tail, state, depth + 1))
-                }
+                Some(Callable::Formula { item, fairness: false, unit }) => self
+                    .in_unit(unit, |this| {
+                        this.temporal(b, &item.body.tail, state, depth + 1, around)
+                    }),
                 Some(Callable::Formula { item, fairness: true, unit }) => {
                     self.in_unit(unit, |this| this.fair(b, &item.body.tail, state, depth + 1))
                 }

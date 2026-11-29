@@ -547,6 +547,42 @@ model m {{ init = State::init; next = State::next; step_properties = [State::p];
 }
 
 #[test]
+fn a_step_predicate_needs_always_or_eventually_around_it() {
+    let source = |formula: &str| {
+        format!(
+            "impl State {{
+                fn moves(self, next: State) -> Bool {{ next.n != self.n }}
+                fn small(self) -> Bool {{ self.n < 3 }}
+                fn moving() -> Temporal {{ State::moves }}
+                fn f() -> Temporal {{ {formula} }}
+            }}"
+        )
+    };
+    let message = "a step predicate in a temporal formula needs `always` or `eventually` around \
+                   it, as TLA+'s `[][A]_v` and `<><<A>>_v`";
+    for formula in [
+        "State::moves",
+        "!State::moves",
+        "State::moves ==> always(State::small)",
+        "all p: Proc { |s: State, t: State| s.pc[p] != t.pc[p] }",
+        "State::moving() && eventually(State::small)",
+    ] {
+        assert_eq!(error(&source(formula), "properties = [State::f];"), message, "{formula}");
+    }
+    for formula in [
+        "always(State::moves)",
+        "eventually(State::moves)",
+        "!eventually(State::moves)",
+        "always(State::moves ==> eventually(State::small))",
+        "leads_to(State::moves, State::small)",
+        "always(eventually(State::moving()))",
+        "all p: Proc { always(eventually(|s: State, t: State| s.pc[p] != t.pc[p])) }",
+    ] {
+        ok(&source(formula), "properties = [State::f];");
+    }
+}
+
+#[test]
 fn a_property_may_be_a_fairness() {
     let path = format!("{}/tests/files/inline.spock", env!("CARGO_MANIFEST_DIR"));
     let source = |properties: &str| {

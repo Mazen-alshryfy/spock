@@ -316,6 +316,10 @@ fn always_tick() -> Temporal {
 }
 ```
 
+Under `eventually`, a step counts only if it changes the state, as in TLA+'s `<<A>>_state`,
+and `next.hr != s.hr` narrows that to `hr`. A step predicate needs `always` or `eventually`
+around it.
+
 Fairness says which actions must eventually happen:
 
 ```rust
@@ -510,6 +514,13 @@ where `Init` holds of the states `init` returns, `Next` holds of the steps `(s, 
   constraints, when `deadlock` is true.
 - `[][P]_state` for a step property `P`: every non-stuttering step satisfies `P`.
 - Temporal properties hold on every behavior that satisfies the fairness.
+- A step predicate in a temporal formula is TLA+'s `[P]_state` under `always`, which a
+  stutter satisfies, and `<<P>>_state` under `eventually`, which a stutter doesn't. The
+  operator that counts is the nearest once negations are pushed in, so `!eventually(p)`
+  puts `p` under `always`, and `leads_to(p, q)` puts `p` under `always` and `q` under
+  `eventually`. So every formula is insensitive to stuttering. A step predicate under
+  neither, as in `State::moves ==> always(q)`, is an error, as TLA+'s level check makes it:
+  the front end reports it, and `Program::validate` rejects such a program.
 - `enabled(a)` is true when `a` has a successor from the current state.
 - `steps_to(a, t)` is true when `t` is one of `a`'s successors from the current state. A
   step property asks it of `next` to say which action a step is: `steps_to(self.send(m),
