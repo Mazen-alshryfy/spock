@@ -282,6 +282,8 @@
     "tla": "specifications/ewd687a/MCEWD687a.tla", "cfg": "specifications/ewd687a/MCEWD687a.cfg" },
   { "spock": "specs/key_value_store.spock", "model": "small",
     "tla": "specifications/KeyValueStore/MCKVS.tla", "cfg": "specifications/KeyValueStore/MCKVSSafetySmall.cfg" },
+  { "spock": "specs/key_value_store.spock", "model": "medium",
+    "tla": "specifications/KeyValueStore/MCKVS.tla", "cfg": "specifications/KeyValueStore/MCKVSSafetyMedium.cfg" },
   { "spock": "specs/checkpoint_coordination.spock", "model": "three",
     "tla": "specifications/CheckpointCoordination/MCCheckpointCoordination.tla", "cfg": "specifications/CheckpointCoordination/MCCheckpointCoordination.cfg" },
   { "spock": "specs/checkpoint_coordination.spock", "model": "failure",
