@@ -1,7 +1,7 @@
 // A buffered random access file, as a Java class implements it: reads and writes go through
 // a buffer of BUFF_SZ cells that mirrors the file from offset `lo`, and a dirty buffer is
 // flushed before the buffer moves. A port of tlaplus/Examples
-// specifications/braf/BufferedRandomAccessFile.tla with its cfg, without its symmetry of
+// specifications/braf/BufferedRandomAccessFile.tla with its cfg, and its symmetry of
 // symbols. TypeOK is the declared types and `type_ok`. The cells, arrays and their functions
 // are the Common module's, in random_access_file.spock.
 //

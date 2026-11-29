@@ -2,8 +2,7 @@
 // carry values, a cache with exclusive access writes, and an invalidated exclusive copy goes
 // back to memory. A port of tlaplus/Examples specifications/GermanProtocol/GermanData.tla
 // with MCGermanData's model, which checks that it refines GermanControl (Refinement). TypeOK
-// is the declared types and `type_ok`. Its symmetry waits for the engine, so the oracle runs
-// TLC without it.
+// is the declared types and `type_ok`. Its symmetry is `symmetry = [Node, Data]`.
 
 type Node;
 

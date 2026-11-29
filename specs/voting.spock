@@ -3,7 +3,7 @@
 // specifications/Paxos/Voting.tla with MCVoting's model, and of
 // PaxosHowToWinATuringAward/Voting.tla, the same spec, with that directory's MCVoting. Both
 // MCVotings check that it refines Consensus (ConsensusSpecBar, C!Spec). TypeOK is the
-// declared types. MCVoting's symmetry waits for the engine, so the oracle runs TLC without it.
+// declared types. MCVoting's symmetry is `symmetry = [Acceptor, Value]`.
 
 type Acceptor;
 

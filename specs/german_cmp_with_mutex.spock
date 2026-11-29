@@ -3,8 +3,7 @@
 // rest, which may ask for access, be granted it, and give up exclusive access whenever no
 // concrete node could be holding it. A port of tlaplus/Examples
 // specifications/GermanProtocol/GermanCMPWithMutex.tla with MCGermanCMPWithMutex's model.
-// TypeOK is the declared types. Its symmetry waits for the engine, so the oracle runs TLC
-// without it.
+// TypeOK is the declared types. Its symmetry is `symmetry = [Node]`.
 
 type Node;
 

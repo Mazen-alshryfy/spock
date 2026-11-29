@@ -8,7 +8,7 @@
 // set, which determines the same state graph. Inv's conjuncts are TypeOK, the declared types,
 // and inv2 to inv4, with Voting's definitions over the votes the 2b messages record. Each
 // model checks that it refines Voting (VotingSpecBar, V!Spec). MCPaxos's symmetry permutes
-// one acceptor and one value, so the port leaves it out.
+// one acceptor and one value: the identity alone.
 
 type Acceptor;
 

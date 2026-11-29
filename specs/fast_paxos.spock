@@ -3,8 +3,8 @@
 // the majority value of a fast quorum, or any value it voted for. A port of tlaplus/Examples
 // specifications/SimplifiedFastPaxos/FastPaxos.tla with FastPaxos.cfg; it extends Paxos.tla,
 // whose messages and steps simplified_paxos.spock has too, until spock has `use`. Messages are
-// one set per kind. TypeOK is the declared types and `type_ok`. Its symmetry waits for the
-// engine, so the oracle runs TLC without it.
+// one set per kind. TypeOK is the declared types and `type_ok`. PaxosSymmetry is
+// `symmetry = [Replica, Value]`.
 
 type Replica;
 

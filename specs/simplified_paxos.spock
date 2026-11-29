@@ -1,8 +1,7 @@
 // Paxos without explicit leaders or learners: any proposer may prepare any ballot, and a
 // decision is a value a quorum accepted in one ballot. A port of tlaplus/Examples
 // specifications/SimplifiedFastPaxos/Paxos.tla with Paxos.cfg. Messages are one set per kind.
-// TypeOK is the declared types and `type_ok`. Its symmetry waits for the engine, so the
-// oracle runs TLC without it.
+// TypeOK is the declared types and `type_ok`. PaxosSymmetry is `symmetry = [Replica, Value]`.
 
 type Replica;
 

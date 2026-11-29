@@ -6,8 +6,8 @@
 //
 // TLA+ keeps one set of records with a `type` field; here each kind of message has its own
 // set, which determines the same state graph. TypeOK is the declared types and type_ok.
-// "nil" and "none" are None. MultiPaxos_MC_small's symmetry permutes the replicas, and the
-// engine doesn't reduce by symmetry yet, so the oracle runs TLC on that config without it.
+// "nil" and "none" are None. MultiPaxos_MC_small's symmetry, ConditionalPerm of each set,
+// is `symmetry = [Replica, Write, Read]`: a type of one atom adds only the identity.
 
 type Replica;
 

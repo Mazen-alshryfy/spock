@@ -2,8 +2,8 @@
 // Sethi's flashWithMutex.m: every node caches one line, and the home node's directory
 // tracks its sharers and its exclusive owner, forwards requests to the owner, and collects
 // the invalidations an exclusive request needs. A port of tlaplus/Examples
-// specifications/FlashProtocol/FlashWithMutex.tla with MCFlashWithMutex's model, without
-// its symmetry, and MCFlashWithMutexLive's. TypeOK is the declared types, with None for
+// specifications/FlashProtocol/FlashWithMutex.tla with MCFlashWithMutex's model, and its
+// symmetry, and MCFlashWithMutexLive's. TypeOK is the declared types, with None for
 // Undefined, and a message that is only its command is the command.
 
 type Node;

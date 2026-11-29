@@ -3,7 +3,7 @@
 // before it grants exclusive access. A port of tlaplus/Examples
 // specifications/GermanProtocol/GermanControl.tla with MCGermanControl's model, which checks
 // that it refines GermanCMPWithMutex (Refinement). TypeOK is the declared types. Its symmetry
-// waits for the engine, so the oracle runs TLC without it.
+// is `symmetry = [Node]`.
 
 type Node;
 

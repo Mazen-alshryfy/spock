@@ -4,8 +4,8 @@
 // CheckpointCoordination.tla with MCCheckpointCoordination's two models.
 // MCCheckpointCoordinationFailure replaces ShouldReplaceLease with a bad optimization that
 // SafetyInvariant catches. TypeInvariant is the declared types and `type_invariant`. Both
-// configs' NodeSymmetry waits for the engine's symmetry, and TemporalInvariant, which
-// neither config checks, for its liveness checking.
+// configs' NodeSymmetry is `symmetry = [Node]`. TemporalInvariant, which neither config
+// checks, isn't ported.
 
 type Node;
 

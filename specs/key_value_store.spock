@@ -2,7 +2,7 @@
 // store, and closing it merges its writes unless another transaction wrote one of the same
 // keys since the snapshot. A port of tlaplus/Examples specifications/KeyValueStore/
 // KeyValueStore.tla with MCKVSSafetySmall.cfg and MCKVSSafetyMedium.cfg, whose symmetry of
-// transactions waits for the engine's symmetry. TypeInvariant is the declared types.
+// transactions is `symmetry = [TxId]`. TypeInvariant is the declared types.
 
 type Key;
 
@@ -138,4 +138,5 @@ model medium {
     init = State::init;
     next = State::next;
     invariants = [State::tx_lifecycle];
+    symmetry = [TxId];
 }
