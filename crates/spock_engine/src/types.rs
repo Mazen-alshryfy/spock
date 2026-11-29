@@ -72,7 +72,7 @@ impl TypeChecks {
             .collect();
         let state = &program.def(program.state).name;
         let fields = program.state_fields().iter().enumerate().filter_map(|(i, field)| {
-            let name = format!("{state}.{} in {}", field.name, program.show(field.ty));
+            let name = format!("{state}.{}: {}", field.name, program.show(field.ty));
             planner.plan(field.ty).map(|plan| (i, name, plan))
         });
         let consts = program.consts.iter().enumerate();
