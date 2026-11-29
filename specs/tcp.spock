@@ -1,0 +1,319 @@
+// TCP's connection state machine, from RFC 9293 without sequence numbers: two peers open,
+// establish and close a connection over two FIFO channels, and either may reset it. A port
+// of tlaplus/Examples specifications/tcp/tcp.tla with MCtcp's model, where one peer starts
+// with an active open and the other listens. TypeOK is the declared types.
+
+type Peer;
+
+type ConnState =
+    | Listen
+    | Closed
+    | SynSent
+    | SynReceived
+    | Established
+    | FinWait1
+    | FinWait2
+    | Closing
+    | CloseWait
+    | LastAck
+    | TimeWait;
+
+type Msg =
+    | Syn
+    | SynAck
+    | Ack
+    | Rst
+    | Fin
+    | AckOfFin;
+
+struct State {
+    // Whether each peer has a transmission control block.
+    tcb: Map<Peer, Bool>,
+    connstate: Map<Peer, ConnState>,
+    // The messages on their way to each peer.
+    network: Map<Peer, Seq<Msg>>,
+}
+
+// SequencesExt's IsPrefix(prefix, s).
+fn starts_with(s: Seq<Msg>, prefix: Seq<Msg>) -> Bool {
+    prefix.len() <= s.len() && s.slice(0, prefix.len()) == prefix
+}
+
+impl State {
+    // MCInit: one peer has had an active open, and the other listens.
+    action init() -> State {
+        any node: Peer {
+            State {
+                tcb: { p -> true for p: Peer },
+                connstate: { p -> if p == node { SynSent } else { Listen } for p: Peer },
+                network: { p -> if p == node { [] } else { [Syn] } for p: Peer },
+            }
+        }
+    }
+
+    // What local sends remote.
+    fn send_to(self, remote: Peer, m: Msg) -> State {
+        self with { network[remote] = self.network[remote].push(m) }
+    }
+
+    // What local receives: the first message on its way to it, gone.
+    fn receive(self, local: Peer) -> State {
+        self with { network[local] = self.network[local].tail() }
+    }
+
+    // The user's commands, TLA+'s User. The successors of the three that MCtcp's
+    // SingleActiveOpen excludes are functions, so it can name their steps.
+
+    fn passive_opened(self, local: Peer) -> State {
+        self with { connstate[local] = Listen, tcb[local] = true }
+    }
+
+    fn active_opened(self, local: Peer, remote: Peer) -> State {
+        self.send_to(remote, Syn) with { connstate[local] = SynSent, tcb[local] = true }
+    }
+
+    fn sent(self, local: Peer, remote: Peer) -> State {
+        self.send_to(remote, Syn) with { connstate[local] = SynSent }
+    }
+
+    action passive_open(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == Closed;
+        self.passive_opened(local)
+    }
+
+    action active_open(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == Closed;
+        self.active_opened(local, remote)
+    }
+
+    action close_syn_sent(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == SynSent;
+        self with { connstate[local] = Closed, tcb[local] = false }
+    }
+
+    action close_syn_received(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == SynReceived;
+        self.send_to(remote, Fin) with { connstate[local] = FinWait1 }
+    }
+
+    action send(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == Listen;
+        self.sent(local, remote)
+    }
+
+    action close_listen(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == Listen;
+        self with { connstate[local] = Closed, tcb[local] = false }
+    }
+
+    action close_established(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == Established;
+        self.send_to(remote, Fin) with { connstate[local] = FinWait1 }
+    }
+
+    action close_close_wait(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == CloseWait;
+        self.send_to(remote, Fin) with { connstate[local] = LastAck }
+    }
+
+    action user(self) -> State {
+        any local: Peer, remote: Peer {
+            any {
+                self.active_open(local, remote),
+                self.passive_open(local, remote),
+                self.close_syn_sent(local, remote),
+                self.close_syn_received(local, remote),
+                self.close_listen(local, remote),
+                self.close_established(local, remote),
+                self.close_close_wait(local, remote),
+                self.send(local, remote),
+            }
+        }
+    }
+
+    // The protocol, TLA+'s System.
+
+    action syn_sent(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == SynSent;
+        let inbox = self.network[local];
+        any {
+            {
+                require starts_with(inbox, [Syn]);
+                self.receive(local).send_to(remote, SynAck) with { connstate[local] = SynReceived }
+            },
+            {
+                require starts_with(inbox, [SynAck]);
+                self.receive(local).send_to(remote, Ack) with { connstate[local] = Established }
+            },
+        }
+    }
+
+    action syn_received(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == SynReceived;
+        let inbox = self.network[local];
+        any {
+            {
+                require starts_with(inbox, [Rst]);
+                self.receive(local) with { connstate[local] = Listen }
+            },
+            {
+                require starts_with(inbox, [Ack]);
+                self.receive(local) with { connstate[local] = Established }
+            },
+        }
+    }
+
+    action listen(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == Listen;
+        require starts_with(self.network[local], [Syn]);
+        self.receive(local).send_to(remote, SynAck) with { connstate[local] = SynReceived }
+    }
+
+    action established(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == Established;
+        require starts_with(self.network[local], [Fin]);
+        self.receive(local).send_to(remote, AckOfFin) with { connstate[local] = CloseWait }
+    }
+
+    action fin_wait1(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == FinWait1;
+        let inbox = self.network[local];
+        any {
+            {
+                require starts_with(inbox, [Fin]);
+                self.receive(local).send_to(remote, AckOfFin) with { connstate[local] = Closing }
+            },
+            {
+                require starts_with(inbox, [AckOfFin]);
+                self.receive(local) with { connstate[local] = FinWait2 }
+            },
+        }
+    }
+
+    action fin_wait2(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == FinWait2;
+        require starts_with(self.network[local], [Fin]);
+        self.receive(local).send_to(remote, AckOfFin) with { connstate[local] = TimeWait }
+    }
+
+    action closing(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == Closing;
+        require starts_with(self.network[local], [AckOfFin]);
+        self.receive(local) with { connstate[local] = TimeWait }
+    }
+
+    action last_ack(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == LastAck;
+        require starts_with(self.network[local], [AckOfFin]);
+        self.receive(local) with { connstate[local] = Closed }
+    }
+
+    action time_wait(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == TimeWait && self.tcb[local];
+        self with { connstate[local] = Closed, tcb[local] = false }
+    }
+
+    // Note 2: from FIN-WAIT-1 to TIME-WAIT when a FIN arrives with the ACK of local's FIN.
+    action note2(self, local: Peer, remote: Peer) -> State {
+        require local != remote && self.connstate[local] == FinWait1;
+        let inbox = self.network[local];
+        require starts_with(inbox, [Fin, AckOfFin]);
+        self.send_to(remote, AckOfFin) with {
+            network[local] = inbox.slice(2, inbox.len()),
+            connstate[local] = TimeWait,
+        }
+    }
+
+    action system(self) -> State {
+        any local: Peer, remote: Peer {
+            any {
+                self.syn_sent(local, remote),
+                self.syn_received(local, remote),
+                self.listen(local, remote),
+                self.established(local, remote),
+                self.fin_wait1(local, remote),
+                self.fin_wait2(local, remote),
+                self.closing(local, remote),
+                self.last_ack(local, remote),
+                self.time_wait(local, remote),
+                self.note2(local, remote),
+            }
+        }
+    }
+
+    // Note 3: either peer may send a RST and go to TIME-WAIT, and one that receives a RST
+    // goes to LISTEN or CLOSED.
+    action note3(self, local: Peer, remote: Peer) -> State {
+        require local != remote;
+        any {
+            {
+                require self.tcb[local];
+                self.send_to(remote, Rst) with { connstate[local] = TimeWait }
+            },
+            {
+                require starts_with(self.network[local], [Rst]);
+                any c in {Listen, Closed} { self.receive(local) with { connstate[local] = c } }
+            },
+        }
+    }
+
+    action reset(self) -> State {
+        any local: Peer, remote: Peer { self.note3(local, remote) }
+    }
+
+    action next(self) -> State {
+        any { self.system(), self.reset(), self.user() }
+    }
+
+    action some_close_syn_sent(self) -> State {
+        any local: Peer, remote: Peer { self.close_syn_sent(local, remote) }
+    }
+
+    // Peers with nothing on its way to them agree on whether the connection is established.
+    fn inv(self) -> Bool {
+        let idle = { p for p: Peer if self.network[p].is_empty() };
+        all local in idle, remote in idle {
+            (self.connstate[local] == Established) == (self.connstate[remote] == Established)
+        }
+    }
+
+    // A peer that sent a SYN gets an answer.
+    fn prop() -> Temporal {
+        all p: Peer {
+            leads_to(
+                |s: State| s.connstate[p] == SynSent,
+                |s: State| s.connstate[p] in {Established, Listen, Closed},
+            )
+        }
+    }
+
+    // MCtcp's NoRetransmission: no message follows one just like it.
+    fn no_retransmission(self) -> Bool {
+        all p: Peer {
+            let q = self.network[p];
+            all i in 1..q.len() { q[i - 1] != q[i] }
+        }
+    }
+
+    // MCtcp's SingleActiveOpen: no more opens or sends, the first active open being in
+    // init. It excludes every step that is a step of one of them, whichever action took it.
+    fn single_active_open(self, next: State) -> Bool {
+        !any local: Peer, remote: Peer {
+            local != remote
+                && (self.connstate[local] == Closed && next == self.active_opened(local, remote)
+                    || self.connstate[local] == Closed && next == self.passive_opened(local)
+                    || self.connstate[local] == Listen && next == self.sent(local, remote))
+        }
+    }
+}
+
+model two_peers {
+    type Peer = {a, b};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    properties = [State::prop];
+    constraints = [State::no_retransmission];
+    step_constraints = [State::single_active_open];
+    fairness = [weakly_fair(State::system), weakly_fair(State::some_close_syn_sent)];
+}
