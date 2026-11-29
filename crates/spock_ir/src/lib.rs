@@ -200,7 +200,9 @@ pub struct Action {
 /// The body of an action: a tree of choices whose leaves yield states or stop.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Yield one successor, a value of the state type.
+    /// Yield one successor. The model's `init` and `next`, and the actions they bind, yield
+    /// values of the state type. An action of another struct, such as the one a refinement
+    /// checks `enabled` of, yields values of its `self`'s type.
     Yield(Expr),
     /// Yield nothing: the action is not enabled on this path.
     Stop,

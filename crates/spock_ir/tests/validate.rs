@@ -345,4 +345,38 @@ fn validate_rejects_wrong_shapes() {
         (*lo, *hi) = (ConstId(0), ConstId(1));
     }
     assert_eq!(early.validate(), Ok(()));
+
+    // A constant that calls a function comes after the constants the function uses, through
+    // any number of calls.
+    let mut called = lost_update();
+    let int = called.intern(Type::Int);
+    let int_expr = |kind| Expr { kind, ty: int, span: Span::default() };
+    let function = |name: &str, body| Function {
+        name: name.into(),
+        params: 0,
+        locals: vec![],
+        ret: int,
+        body,
+        recursive: false,
+        span: Span::default(),
+    };
+    let (outer, inner) = (FnId(called.fns.len() as u32), FnId(called.fns.len() as u32 + 1));
+    called.fns.push(function("outer", int_expr(ExprKind::Call(inner, vec![]))));
+    called.fns.push(function("inner", int_expr(ExprKind::Const(ConstId(1)))));
+    let konst = |name: &str, value| Const {
+        name: name.into(),
+        ty: int,
+        locals: vec![],
+        value,
+        span: Span::default(),
+    };
+    called.consts = vec![
+        konst("A", int_expr(ExprKind::Call(outer, vec![]))),
+        konst("B", int_expr(ExprKind::Int(1))),
+    ];
+    let message = called.validate().unwrap_err().message;
+    assert_eq!(message, "constant A uses B, which isn't before it, through the function outer");
+    called.consts.swap(0, 1);
+    called.fns[inner.index()].body = int_expr(ExprKind::Const(ConstId(0)));
+    assert_eq!(called.validate(), Ok(()));
 }

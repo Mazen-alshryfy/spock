@@ -2,7 +2,7 @@
 //! the shapes the engine needs. It doesn't check types beyond those shapes: the front end
 //! does, and a hand-built program in a test is trusted for the rest.
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use crate::{
     Action, ActionId, ConstId, Domain, Expr, ExprKind, FnId, Function, Local, LocalId, PathStep,
@@ -74,40 +74,16 @@ impl<'p> Validator<'p> {
         if !matches!(p.def(state).kind, TypeDefKind::Struct(_)) {
             return Err(invalid(p.def(state).span, "the state type isn't a struct"));
         }
-        for (i, c) in p.consts.iter().enumerate() {
+        for c in &p.consts {
             self.ty(c.ty, c.span)?;
             self.locals(&c.locals)?;
             let scope = Scope { locals: &c.locals, what: &c.name };
             self.expr(&c.value, &scope)?;
-            // A value uses the constants it names and the bounds of the types it lists.
-            let mut later = None;
-            let mut check = |id: ConstId| {
-                if id.index() >= i {
-                    later.get_or_insert(id);
-                }
-            };
-            p.ty_consts(c.ty, &mut check);
-            c.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut check));
-            c.value.visit(&mut |e| {
-                if let ExprKind::Const(id) = e.kind {
-                    check(id);
-                }
-                p.ty_consts(e.ty, &mut check);
-            });
-            if let Some(id) = later {
-                return Err(invalid(
-                    c.span,
-                    format!(
-                        "constant {} uses {}, which isn't before it",
-                        c.name,
-                        p.consts[id.index()].name
-                    ),
-                ));
-            }
         }
         for f in &p.fns {
             self.function(f)?;
         }
+        self.const_order()?;
         for a in &p.actions {
             self.action(a)?;
         }
@@ -157,6 +133,48 @@ impl<'p> Validator<'p> {
         } else {
             Err(invalid(span, format!("type definition {} is out of range", id.0)))
         }
+    }
+
+    /// Every constant uses only earlier ones, as the engine evaluates them in order: the
+    /// constants its value names, the bounds of the types it lists, and the constants of the
+    /// functions it calls, through any number of calls.
+    fn const_order(&self) -> Result {
+        let p = self.program;
+        let fn_consts = fn_consts(p);
+        for (i, c) in p.consts.iter().enumerate() {
+            let mut later: Option<(ConstId, Option<FnId>)> = None;
+            let mut check = |id: ConstId, via: Option<FnId>| {
+                if id.index() >= i {
+                    later.get_or_insert((id, via));
+                }
+            };
+            p.ty_consts(c.ty, &mut |id| check(id, None));
+            c.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut |id| check(id, None)));
+            let mut calls = Vec::new();
+            c.value.visit(&mut |e| {
+                match e.kind {
+                    ExprKind::Const(id) => check(id, None),
+                    ExprKind::Call(f, _) => calls.push(f),
+                    _ => {}
+                }
+                p.ty_consts(e.ty, &mut |id| check(id, None));
+            });
+            for f in calls {
+                fn_consts[f.index()].iter().for_each(|&id| check(id, Some(f)));
+            }
+            if let Some((id, via)) = later {
+                let through = match via {
+                    Some(f) => format!(", through the function {}", p.fns[f.index()].name),
+                    None => String::new(),
+                };
+                let used = &p.consts[id.index()].name;
+                return Err(invalid(
+                    c.span,
+                    format!("constant {} uses {used}, which isn't before it{through}", c.name),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn const_id(&self, id: ConstId, span: Span) -> Result {
@@ -583,4 +601,51 @@ impl<'p> Validator<'p> {
             }
         }
     }
+}
+
+/// The constants each function uses: those it names and the bounds of its types, and those of
+/// the functions it calls, through any number of calls.
+fn fn_consts(p: &Program) -> Vec<BTreeSet<ConstId>> {
+    let mut callees: Vec<Vec<FnId>> = Vec::with_capacity(p.fns.len());
+    let mut consts: Vec<BTreeSet<ConstId>> = Vec::with_capacity(p.fns.len());
+    for f in &p.fns {
+        let mut named = BTreeSet::new();
+        let mut calls = Vec::new();
+        p.ty_consts(f.ret, &mut |id| {
+            named.insert(id);
+        });
+        for local in &f.locals {
+            p.ty_consts(local.ty, &mut |id| {
+                named.insert(id);
+            });
+        }
+        f.body.visit(&mut |e| {
+            match e.kind {
+                ExprKind::Const(id) => {
+                    named.insert(id);
+                }
+                ExprKind::Call(g, _) => calls.push(g),
+                _ => {}
+            }
+            p.ty_consts(e.ty, &mut |id| {
+                named.insert(id);
+            });
+        });
+        consts.push(named);
+        callees.push(calls);
+    }
+    // Functions may be recursive, so this repeats until no function gains a constant.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f in 0..consts.len() {
+            for g in &callees[f] {
+                let gained: Vec<ConstId> =
+                    consts[g.index()].difference(&consts[f]).copied().collect();
+                changed |= !gained.is_empty();
+                consts[f].extend(gained);
+            }
+        }
+    }
+    consts
 }
