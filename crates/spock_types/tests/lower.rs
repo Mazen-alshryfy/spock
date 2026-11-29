@@ -464,7 +464,7 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(
         error("", "colour = 3;"),
-        "a model has no setting colour; it has init, next, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, spec and refines"
+        "a model has no setting colour; it has init, next, assumptions, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, spec and refines"
     );
 }
 
@@ -580,6 +580,57 @@ fn a_step_predicate_needs_always_or_eventually_around_it() {
     ] {
         ok(&source(formula), "properties = [State::f];");
     }
+}
+
+#[test]
+fn assumptions_are_functions_of_the_constants_and_may_be_all_a_model_checks() {
+    let extra = "fn two() -> Int { 2 }
+                 fn procs() -> Bool { { p for p: Proc }.len() == two() }
+                 impl State { fn small() -> Bool { two() < 3 } fn ok(self) -> Bool { true } }";
+    let source =
+        |model: &str| format!("{BASE}\n{extra}\nmodel m {{ type Proc = {{a, b}}; {model} }}");
+    let lowered = |model: &str| load("t.spock", &source(model), None);
+    // Beside a behavior, in order.
+    let behavior = "init = State::init; next = State::next;";
+    let program = lowered(&format!("{behavior} assumptions = [State::small, procs];")).unwrap();
+    let names: Vec<&str> =
+        program.model.assumptions.iter().map(|f| program.fns[f.index()].name.as_str()).collect();
+    assert_eq!(names, ["State::small", "procs"]);
+    assert_eq!(program.actions[program.model.init.index()].name, "State::init");
+    // Alone: init yields nothing, so there are no states, of the file's State.
+    let program = lowered("assumptions = [procs];").unwrap();
+    assert_eq!(program.model.assumptions.len(), 1);
+    let init = &program.actions[program.model.init.index()];
+    assert_eq!((init.name.as_str(), &init.body), ("init (no states)", &Step::Stop));
+    let next = &program.actions[program.model.next.index()];
+    assert_eq!((next.name.as_str(), next.params, &next.body), ("next (no states)", 1, &Step::Stop));
+    assert_eq!(program.def(program.state).name, "State");
+    assert_eq!(program.state_fields().len(), 2);
+    // A file without a State gets an empty one.
+    let alone = "const N: Int;\nfn positive() -> Bool { N > 0 }\n\
+                 model m { const N = 1; assumptions = [positive]; }";
+    let program = load("t.spock", alone, None).unwrap();
+    assert_eq!(program.def(program.state).name, "State");
+    assert!(program.state_fields().is_empty());
+    assert_eq!(program.validate(), Ok(()));
+    let message = |model: &str| lowered(model).map(|_| ()).unwrap_err().message;
+    assert_eq!(
+        message("assumptions = [two];"),
+        "two must be fn() -> Bool to be one of the assumptions"
+    );
+    assert_eq!(
+        message("assumptions = [State::ok];"),
+        "State::ok must be fn() -> Bool to be one of the assumptions"
+    );
+    assert_eq!(
+        message("assumptions = [procs]; invariants = [State::ok];"),
+        "model m has no states without init and next, so its invariants would check nothing"
+    );
+    assert_eq!(
+        message("assumptions = [procs]; init = State::init;"),
+        "model m needs `next = State::next;`"
+    );
+    assert_eq!(message("assumptions = [];"), "model m needs `init = State::init;`");
 }
 
 #[test]

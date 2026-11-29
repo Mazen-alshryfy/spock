@@ -216,6 +216,29 @@ fn a_liveness_violation_is_a_behavior_that_ends_in_a_loop() {
 }
 
 #[test]
+fn a_false_assumption_stops_the_check_before_any_state() {
+    let fixture = "crates/spock/tests/fixtures/assumptions.spock";
+    let run = spock(&["check", fixture, "--model", "two"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.starts_with("two: ok, 0 distinct states, depth 0 ("), "{}", run.stdout);
+    let run = spock(&["check", fixture, "--model", "three"]);
+    assert_eq!(run.code, 10);
+    let expected = "\
+error: assumption even is false
+ --> crates/spock/tests/fixtures/assumptions.spock:9:4
+  |
+9 | fn even() -> Bool {
+  |    ^^^^
+three: 0 distinct states, depth 0 (";
+    assert!(run.stdout.starts_with(expected), "{}", run.stdout);
+    let (code, report) = json(&["check", fixture, "--model", "three"]);
+    assert_eq!(code, 10);
+    assert_eq!(report["outcome"], json!({ "kind": "assumption", "name": "even" }));
+    assert_eq!((&report["distinct"], &report["depth"]), (&json!(0), &json!(0)));
+    assert_eq!(report["trace"], json!([]));
+}
+
+#[test]
 fn the_json_report_has_the_counts_of_a_complete_run() {
     let (code, report) = json(&["check", "specs/ewd840.spock", "--model", "ring_of_3"]);
     assert_eq!(code, 0);

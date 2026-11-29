@@ -1,0 +1,21 @@
+// Assumptions about the constants, TLA+'s ASSUME: a model of them alone has no states, and a
+// false one stops the check before any state.
+const N: Int;
+
+fn positive() -> Bool {
+    N > 0
+}
+
+fn even() -> Bool {
+    N % 2 == 0
+}
+
+model two {
+    const N = 2;
+    assumptions = [positive, even];
+}
+
+model three {
+    const N = 3;
+    assumptions = [positive, even];
+}

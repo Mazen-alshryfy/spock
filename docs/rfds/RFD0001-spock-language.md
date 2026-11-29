@@ -46,10 +46,10 @@ write a spec the same way, and checks it as TLA+ would.
 ## Goals
 
 - **The logic of actions.** Everything a TLA+ spec checked by TLC expresses can be written
-  in spock: nondeterministic initial states and steps, invariants, deadlock, step
-  properties (`[][P]_vars`), state and step constraints, temporal properties
-  (`[]`, `<>`, `~>`) under weak and strong fairness, symmetry and views. Refinement
-  follows (Future possibilities).
+  in spock: assumptions about the constants (`ASSUME`), nondeterministic initial states and
+  steps, invariants, deadlock, step properties (`[][P]_vars`), state and step constraints,
+  temporal properties (`[]`, `<>`, `~>`) under weak and strong fairness, symmetry and
+  views. Refinement follows (Future possibilities).
 - **Equivalent to TLC.** On a spec ported from TLA+, spock's answers equal TLC's by
   RFD0003's parity rule: the same verdict, the same distinct states and depth on a
   complete run, and the same length of the shortest counterexample.
@@ -351,6 +351,7 @@ model name {
     const N = 3;                   // a value for each constant without one
     init = State::init;
     next = State::next;
+    assumptions = [enough_procs];  // fn() -> Bool of the constants, checked first
     invariants = [State::safe, State::no_overflow];
     step_properties = [State::x_grows];
     constraints = [State::bounded];          // states outside it are checked, not explored
@@ -363,11 +364,17 @@ model name {
 }
 ```
 
+Assumptions are TLA+'s `ASSUME`: functions of the constants alone, each of which must be
+true, checked in order before any state. A model with assumptions may leave out `init` and
+`next`. It then has no states, and checks only its assumptions, as a TLA+ model of ASSUMEs
+alone does, so it can't list invariants or properties either.
+
 `spock check spec.spock --model name` checks one model; a file with one model needs no
 `--model`. `--workers N` sets how many cores the engine uses (all of them by default), and
 `--max-distinct N` stops it with an error after `N` distinct states. `--json` prints the
-report as JSON (RFD0003). The exit codes are TLC's: 0 when nothing is violated, 11 a
-deadlock, 12 an invariant, 13 a property, and 150 an error in the spec or while checking it.
+report as JSON (RFD0003). The exit codes are TLC's: 0 when nothing is violated, 10 a false
+assumption, 11 a deadlock, 12 an invariant, 13 a property, and 150 an error in the spec or
+while checking it.
 
 ## Reference-level explanation
 
@@ -499,8 +506,11 @@ Init /\ [][Next]_state /\ Fairness
 ```
 
 where `Init` holds of the states `init` returns, `Next` holds of the steps `(s, t)` with
-`t` a successor of `next(s)`, and `state` is the whole state. So:
+`t` a successor of `next(s)`, and `state` is the whole state, under its assumptions, which
+are formulas of the constants alone, as TLA+'s `ASSUME`s are. So:
 
+- The assumptions must be true: the first false one, in order, stops the check before any
+  state, and one whose evaluation fails is an error.
 - Behaviors can stutter, as in TLA. A step that returns the same state is a stuttering
   step, and fairness counts only steps that change the state (or the `changes` view).
 - An invariant must hold on every reachable state. A constraint bounds the search, as
@@ -662,7 +672,4 @@ decision, 2026-11-29).
   every step maps to a step or a stutter of the higher spec, and that its fairness holds.
 - **The cache (RFD0002)**, keyed on the IR instead of files.
 - **Unit tests in specs.** Actions and invariants are functions, so `test` blocks can call
-  them on literal states. Ten tlaplus/Examples models only check ASSUMEs about their
-  constants, such as CarTalkPuzzle, Stones, TransitiveClosure and sums_even; a model of
-  tests, checked before any state, would port them, for the oracle to pair with TLC's
-  assumptions.
+  them on literal states, as assumptions call functions on the constants.

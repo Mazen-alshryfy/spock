@@ -361,6 +361,7 @@ impl Body {
 const SETTINGS: &[&str] = &[
     "init",
     "next",
+    "assumptions",
     "invariants",
     "step_properties",
     "constraints",
@@ -3152,6 +3153,69 @@ impl<'a> Lowerer<'a> {
         Ok((init_id, next_id, ret))
     }
 
+    /// The behavior of a model that checks only its assumptions: `init` yields nothing, so it
+    /// has no states. They are the file's `State`s, or those of an empty struct if it has
+    /// none. Any other setting would check nothing, so it is an error.
+    fn no_states(
+        &mut self,
+        settings: &HashMap<&str, &'a Expr>,
+        refinements: &[ast::Refinement],
+    ) -> R<(ActionId, ActionId, Ty)> {
+        let model = &self.model.name;
+        for key in SETTINGS.iter().filter(|key| **key != "assumptions") {
+            if let Some(e) = settings.get(key) {
+                return err(
+                    e.span,
+                    format!(
+                        "model {} has no states without init and next, so its {key} would check \
+                         nothing",
+                        model.text
+                    ),
+                );
+            }
+        }
+        if let Some(r) = refinements.first() {
+            return err(
+                r.span,
+                format!(
+                    "model {} has no states without init and next, so refines would check nothing",
+                    model.text
+                ),
+            );
+        }
+        let span = self.sp(self.model.span);
+        let state = match self.types.get("State") {
+            Some(TypeName::Def(id))
+                if matches!(self.program.def(*id).kind, TypeDefKind::Struct(_)) =>
+            {
+                *id
+            }
+            _ => {
+                let id = TypeId(self.program.types.len() as u32);
+                let kind = TypeDefKind::Struct(Vec::new());
+                self.program.types.push(ir::TypeDef { name: "State".into(), kind, span });
+                id
+            }
+        };
+        let ret = self.program.intern(Type::Def(state));
+        let mut action = |name: &str, locals: Vec<ir::Local>| {
+            let id = ActionId(self.program.actions.len() as u32);
+            let params = locals.len() as u32;
+            let name = format!("{name} (no states)");
+            self.program.actions.push(ir::Action {
+                name,
+                params,
+                locals,
+                body: ir::Step::Stop,
+                span,
+            });
+            id
+        };
+        let init = action("init", Vec::new());
+        let next = action("next", vec![ir::Local { name: "self".into(), ty: ret, span }]);
+        Ok((init, next, ret))
+    }
+
     /// The fairness `settings` give, in the current unit, of behaviors of `state`s.
     fn behavior_fairness(
         &mut self,
@@ -3225,14 +3289,39 @@ impl<'a> Lowerer<'a> {
             }
             None => None,
         };
+        // A model with assumptions and neither init nor next checks only the assumptions, as
+        // a TLA+ model of ASSUMEs alone does.
+        let assumes = settings.get("assumptions").is_some_and(|e| !self.list(e).is_empty());
+        let no_states = spec.is_none()
+            && assumes
+            && !settings.contains_key("init")
+            && !settings.contains_key("next");
         let (init, next, ret) = match &behavior {
             Some((settings, unit, spec)) => {
                 self.in_unit(*unit, |this| this.behavior(settings, "spec", &spec.name))?
             }
+            None if no_states => self.no_states(&settings, refinements)?,
             None => self.behavior(&settings, "model", &model.name)?,
         };
         m.init = init;
         m.next = next;
+        if let Some(value) = settings.get("assumptions") {
+            let bool_ty = self.program.intern(Type::Bool);
+            for e in self.list(value) {
+                let (name, callable) = self.callable(e, "assumptions")?;
+                match callable {
+                    Callable::Fn { id, params, ret } if params.is_empty() && ret == bool_ty => {
+                        m.assumptions.push(id)
+                    }
+                    _ => {
+                        return err(
+                            e.span,
+                            format!("{name} must be fn() -> Bool to be one of the assumptions"),
+                        );
+                    }
+                }
+            }
+        }
         let Type::Def(state) = *self.program.ty(ret) else {
             unreachable!("actions return structs")
         };
