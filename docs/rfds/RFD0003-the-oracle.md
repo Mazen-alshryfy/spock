@@ -25,7 +25,10 @@ corpus manifests. It went with the interpreter. Its lessons stay:
   EWD840's manifest says 10, and one-worker TLC says 9. The oracle runs TLC itself, with one
   worker.
 - A run without a bound can take minutes and gigabytes. The ports are small models.
-- Generated-state counts depend on the order of exploration, which spock doesn't share.
+- Generated-state counts aren't comparable. TLC continues an action once for each witness of
+  an `\E`, even a guard's: ACP's makeDecision generates its abort state once for each
+  participant that voted no. And a run that stops at a problem has generated whatever its
+  order of exploration reached.
 
 ## Guide-level explanation
 
@@ -41,7 +44,7 @@ PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock did
        spock: no error, 302 distinct, 1817 generated, depth 9
        TLC:   no error, 302 distinct, 2001 generated, depth 9
 ...
-16 pairs: 10 pass, 6 partial, 0 fail, 0 skipped
+49 pairs: 29 pass, 20 partial, 0 fail, 0 skipped
 ```
 
 - `--pairs` names the pairs file, `specs/pairs.json` by default.
