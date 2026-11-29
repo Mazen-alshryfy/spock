@@ -165,5 +165,11 @@
     "symmetry": false },
   { "spock": "specs/fast_paxos.spock", "model": "four_replicas",
     "tla": "specifications/SimplifiedFastPaxos/FastPaxos.tla", "cfg": "specifications/SimplifiedFastPaxos/FastPaxos.cfg",
-    "symmetry": false }
+    "symmetry": false },
+  { "spock": "specs/consensus.spock", "model": "inductive",
+    "tla": "specifications/Paxos/MCConsensus.tla", "cfg": "specifications/Paxos/MCConsensus.cfg" },
+  { "spock": "specs/consensus.spock", "model": "three_values",
+    "tla": "specifications/PaxosHowToWinATuringAward/MCConsensus.tla", "cfg": "specifications/PaxosHowToWinATuringAward/MCConsensus.cfg" },
+  { "spock": "specs/consensus.spock", "model": "live",
+    "tla": "specifications/byzpaxos/Consensus.tla", "cfg": "specifications/byzpaxos/Consensus.cfg" }
 ]

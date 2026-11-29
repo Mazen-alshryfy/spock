@@ -1,0 +1,65 @@
+// Consensus at its most abstract: at most one value is ever chosen. A port of the
+// Consensus.tla of tlaplus/Examples specifications/Paxos, PaxosHowToWinATuringAward and
+// byzpaxos, which are the same specification, with their models. TypeOK is the declared
+// types.
+
+type Value;
+
+struct State {
+    chosen: Set<Value>,
+}
+
+impl State {
+    action init() -> State {
+        State { chosen: {} }
+    }
+
+    // Paxos/MCConsensus's ISpec starts in every state where the invariant holds, so TLC
+    // checks that it is inductive.
+    action init_inv() -> State {
+        any chosen in { v for v: Value }.subsets() {
+            let s = State { chosen };
+            require s.inv();
+            s
+        }
+    }
+
+    action next(self) -> State {
+        require self.chosen.is_empty();
+        any v: Value { State { chosen: {v} } }
+    }
+
+    fn inv(self) -> Bool {
+        self.chosen.len() <= 1
+    }
+
+    fn success() -> Temporal {
+        eventually(|s: State| !s.chosen.is_empty())
+    }
+}
+
+model inductive {
+    type Value = {a, b, c};
+    init = State::init_inv;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+
+model three_values {
+    type Value = {a, b, c};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+
+model live {
+    type Value = {v1, v2, v3};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    properties = [State::success];
+    fairness = [weakly_fair(State::next)];
+    deadlock = false;
+}
