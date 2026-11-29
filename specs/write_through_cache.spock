@@ -5,8 +5,8 @@
 // processor and the value on the interface, and of Liveness/LiveWriteThroughCache.tla with
 // MCLiveWriteThroughCache's, which check that it refines InternalMemory (LM_Inner_ISpec,
 // LM_Inner_LISpec). TypeInvariant and LM_Inner_TypeInvariant are the declared types.
-// LM_Inner_Liveness, which says that Do and Rsp steps keep happening, waits for temporal
-// properties about steps.
+// LM_Inner_Liveness, InternalMemory's Liveness read through the mapping, is the fairness of
+// another spec of internal_memory.spock that live refines.
 
 type Proc;
 
@@ -236,5 +236,8 @@ model live {
         all p: Proc { strongly_fair(|s: State| s.rd_miss_or_do_wr(p)) },
         weakly_fair(State::serve_mem_q),
     ];
-    refines = [internal_memory::live via State::as_internal];
+    refines = [
+        internal_memory::live via State::as_internal,
+        internal_memory::live_each via State::as_internal,
+    ];
 }

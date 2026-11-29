@@ -6,9 +6,9 @@ config it was ported from.
 
 `pairs.json` lists the ports for the oracle (RFD0003): each entry is a spec and model here, and
 the TLA+ spec and config it was ported from, relative to a checkout of tlaplus/Examples.
-`unported` names the properties of the config the port doesn't say yet, such as fairness
-checked as a property. `"symmetry": false` marks a port that leaves out the config's
-`SYMMETRY`, which the engine doesn't apply yet; the oracle then runs TLC without it too.
+`unported` names the properties of the config the port doesn't say yet; no pair has any now.
+`"symmetry": false` marks a port that leaves out the config's `SYMMETRY`, which the engine
+doesn't apply yet; the oracle then runs TLC without it too.
 A port that refines another, as its config's `PROPERTY H!Spec` checks, uses the other's file
 and names its `spec` in `refines` (RFD0005).
 `"action_composition": true` turns on TLC's experimental `\cdot`, which the config's spec

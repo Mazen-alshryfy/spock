@@ -85,6 +85,15 @@ impl State {
     fn liveness_property() -> Temporal {
         all p: Proc { leads_to(|s: State| s.ctl[p] == Busy, |s: State| s.ctl[p] == Rdy) }
     }
+
+    // Liveness: each processor's Do and Rsp are weakly fair, where LISpec's Liveness2 is the
+    // weak fairness of the two together.
+    fn liveness() -> Fairness {
+        [
+            all p: Proc { weakly_fair(|s: State| s.do(p)) },
+            all p: Proc { weakly_fair(|s: State| s.rsp(p)) },
+        ]
+    }
 }
 
 // ISpec, which write_through_cache.spock's two_procs refines.
@@ -101,6 +110,15 @@ spec live {
     fairness = [all p: Proc { weakly_fair(|s: State| s.do_or_rsp(p)) }];
 }
 
+// ISpec with Liveness as its fairness. write_through_cache.spock's live refines it too, to
+// check MCLiveWriteThroughCache's LM_Inner_Liveness, which is Liveness read through the
+// refinement mapping.
+spec live_each {
+    init = State::init;
+    next = State::next;
+    fairness = State::liveness;
+}
+
 model two_procs {
     type Proc = {p1, p2};
     type Adr = {a1, a2, a3};
@@ -108,12 +126,11 @@ model two_procs {
     spec = main;
 }
 
-// LiveInternalMemory's LISpec. Its property Liveness, the fairness of each processor's Do and
-// Rsp, waits for spock to check fairness as a property.
+// LiveInternalMemory's LISpec, with its properties LivenessProperty and Liveness.
 model live {
     type Proc = {p1, p2};
     type Adr = {a1, a2, a3};
     type Val = {v1, v2};
     spec = live;
-    properties = [State::liveness_property];
+    properties = [State::liveness_property, State::liveness];
 }
