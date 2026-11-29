@@ -16,6 +16,20 @@ const MAX_BALLOT: Int;
 
 type Ballot = 0..=MAX_BALLOT;
 
+// QA: every two quorums share an acceptor. That each quorum is a set of acceptors is
+// QUORUMS's type, and that there are finitely many acceptors is the model's atoms.
+fn qa() -> Bool {
+    all q1 in QUORUMS, q2 in QUORUMS { !(q1 & q2).is_empty() }
+}
+
+fn acceptor_nonempty() -> Bool {
+    !{ a for a: Acceptor }.is_empty()
+}
+
+fn value_nonempty() -> Bool {
+    !{ v for v: Value }.is_empty()
+}
+
 struct State {
     // The ballots and values of each acceptor's votes.
     votes: Map<Acceptor, Set<(Ballot, Value)>>,
@@ -113,6 +127,7 @@ model three_acceptors {
     const MAX_BALLOT = 2;
     init = State::init;
     next = State::next;
+    assumptions = [qa, acceptor_nonempty, value_nonempty];
     invariants = [State::vinv1, State::vinv2, State::vinv3, State::vinv4];
     refines = [consensus::main via State::as_consensus];
     deadlock = false;

@@ -93,6 +93,21 @@ type Pc =
     | Loop
     | Done;
 
+// ReplicasAssumption, WritesAssumption and MaxBallotAssumption: at least one replica and one
+// write, and at least two ballots. ReadsAssumption and that "nil" isn't a write hold by
+// their types.
+fn replicas_assumption() -> Bool {
+    { r for r: Replica }.len() >= 1
+}
+
+fn writes_assumption() -> Bool {
+    { w for w: Write }.len() >= 1
+}
+
+fn max_ballot_assumption() -> Bool {
+    MAX_BALLOT >= 2
+}
+
 struct State {
     // The messages ever sent; a commit notice is the slot it commits.
     prepares: Set<Prepare>,
@@ -475,6 +490,7 @@ model small {
     const MAX_BALLOT = 2;
     init = State::init;
     next = State::next;
+    assumptions = [replicas_assumption, writes_assumption, max_ballot_assumption];
     invariants = [State::type_ok, State::linearizable];
     symmetry = [Replica, Write, Read];
 }

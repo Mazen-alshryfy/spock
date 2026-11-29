@@ -10,6 +10,8 @@ the TLA+ spec and config it was ported from, relative to a checkout of tlaplus/E
 A config's `SYMMETRY` is the port's `symmetry = [..]`, of the atom types it permutes.
 `"symmetry": false` would mark a port that leaves it out, for the oracle to run TLC without it
 too; no pair has it now.
+A spec's ASSUMEs are the port's `assumptions = [..]`, but for what its types make true, such as
+that a set of atoms is finite or a constant is a set of acceptors.
 A config that checks only ASSUMEs pairs with a model of assumptions alone, which has no states;
 an ASSUME that prints a value is the assumption that the value is the one TLC prints.
 A port that refines another, as its config's `PROPERTY H!Spec` checks, uses the other's file

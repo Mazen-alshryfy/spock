@@ -31,6 +31,17 @@ struct P2b {
     value: Value,
 }
 
+// PaxosAssume: ballots are natural and start at 0, every quorum is a majority of the
+// replicas, and every two quorums share one. Replicas are finite and any and none aren't
+// values by their types.
+fn paxos_assume() -> Bool {
+    let replicas: Int = { r for r: Replica }.len();
+    (all b in BALLOTS { b >= 0 })
+        && 0 in BALLOTS
+        && (all q in QUORUMS { replicas / 2 < q.len() })
+        && (all q in QUORUMS, r in QUORUMS { !(q & r).is_empty() })
+}
+
 struct State {
     // The ballots of the P1a messages sent.
     p1a: Set<Int>,
@@ -145,6 +156,7 @@ model four_replicas {
     const QUORUMS = {{r1, r2, r3}, {r1, r2, r4}, {r1, r3, r4}, {r2, r3, r4}};
     init = State::init;
     next = State::next;
+    assumptions = [paxos_assume];
     invariants = [State::type_ok, State::nontriviality];
     step_properties = [State::consistency];
     fairness = [strongly_fair(State::decide)];

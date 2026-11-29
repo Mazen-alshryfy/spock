@@ -38,6 +38,12 @@ struct Phase2a { bal: Ballot, val: Value }
 
 struct Phase2b { acc: Acceptor, bal: Ballot, val: Value }
 
+// QuorumAssumption: every two quorums share an acceptor. That each quorum is a set of
+// acceptors is QUORUMS's type.
+fn quorum_assumption() -> Bool {
+    all q1 in QUORUMS, q2 in QUORUMS { !(q1 & q2).is_empty() }
+}
+
 struct State {
     max_bal: Map<Acceptor, Voted>,
     // max_vbal[a] and max_val[a] are a's vote in its highest ballot, or -1 and None.
@@ -202,6 +208,7 @@ model one_acceptor {
     const MAX_BALLOT = 1;
     init = State::init;
     next = State::next;
+    assumptions = [quorum_assumption];
     invariants = [State::inv2, State::inv3, State::inv4];
     refines = [voting::main via State::as_voting];
     symmetry = [Acceptor, Value];
@@ -215,6 +222,7 @@ model three_acceptors {
     const MAX_BALLOT = 1;
     init = State::init;
     next = State::next;
+    assumptions = [quorum_assumption];
     invariants = [State::inv1, State::inv2, State::inv3, State::inv5];
     refines = [voting::main via State::as_voting];
 }
@@ -227,6 +235,7 @@ model three_ballots {
     const MAX_BALLOT = 2;
     init = State::init;
     next = State::next;
+    assumptions = [quorum_assumption];
     invariants = [State::inv1, State::inv2, State::inv3, State::inv5];
     refines = [voting::main via State::as_voting];
 }

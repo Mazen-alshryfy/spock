@@ -43,6 +43,12 @@ struct Phase2b { acc: Acceptor, ins: RM, bal: Ballot, val: Value }
 
 type Decision = | Commit | Abort
 
+// PaxosCommitAssumptions: any two majorities share an acceptor. Ballots are 0..=MAX_BALLOT
+// and majorities sets of acceptors by their types.
+fn paxos_commit_assumptions() -> Bool {
+    MAX_BALLOT >= 0 && (all ms1 in MAJORITIES, ms2 in MAJORITIES { !(ms1 & ms2).is_empty() })
+}
+
 struct State {
     rm_state: Map<RM, RMState>,
     // a_state[ins][acc] is acceptor acc's state in the instance of resource manager ins.
@@ -200,5 +206,6 @@ model two_rms {
     const MAJORITIES = {{a1, a2}, {a1, a3}, {a2, a3}};
     init = State::init;
     next = State::next;
+    assumptions = [paxos_commit_assumptions];
     invariants = [State::consistent];
 }

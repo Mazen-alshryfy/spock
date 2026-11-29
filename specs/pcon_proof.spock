@@ -24,6 +24,12 @@ struct OneB {
     mval: Option<Value>,
 }
 
+// QA: every two quorums share an acceptor. That each quorum is a set of acceptors is
+// QUORUMS's type.
+fn qa() -> Bool {
+    all q1 in QUORUMS, q2 in QUORUMS { !(q1 & q2).is_empty() }
+}
+
 struct State {
     // The highest ballot each acceptor has joined, or -1.
     max_bal: Map<Acceptor, -1..=MAX_BALLOT>,
@@ -166,5 +172,6 @@ model mc {
     const MAX_BALLOT = 2;
     init = State::init;
     next = State::next;
+    assumptions = [qa];
     invariants = [State::p_acc_inv, State::p1b_inv, State::p1c_inv, State::p2a_inv];
 }
