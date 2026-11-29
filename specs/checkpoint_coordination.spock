@@ -1,0 +1,340 @@
+// Checkpoint coordination over a replicated log: the leader gives one node at a time a
+// lease to take a checkpoint, through the log, and leases time out as the log grows. A
+// port of tlaplus/Examples specifications/CheckpointCoordination/
+// CheckpointCoordination.tla with MCCheckpointCoordination's two models.
+// MCCheckpointCoordinationFailure replaces ShouldReplaceLease with a bad optimization that
+// SafetyInvariant catches. TypeInvariant is the declared types and `type_invariant`. Both
+// configs' NodeSymmetry waits for the engine's symmetry, and TemporalInvariant, which
+// neither config checks, for its liveness checking.
+
+type Node;
+
+const MAJORITY: Int;
+
+// MCLogIndex: the log's indices are 1..=MAX_LOG.
+const MAX_LOG: Int;
+
+type LeaseRule = | Correct | IncorrectlyOptimized
+
+const LEASE_RULE: LeaseRule;
+
+// A checkpoint lease for a node, issued at a log index. None is TLA+'s NoCheckpointLease.
+struct Lease {
+    node: Node,
+    counter: Int,
+}
+
+// The log up to, and not including, the counter.
+struct Checkpoint {
+    log: Map<Int, Option<Node>>,
+    counter: Int,
+}
+
+// A log maps each index to the node it gives a lease, or None for TLA+'s NoNode.
+struct State {
+    is_node_up: Map<Node, Bool>,
+    network_path: Map<(Node, Node), Bool>,
+    leader: Option<Node>,
+    replicated_log: Map<Node, Map<Int, Option<Node>>>,
+    // The index each node executes next.
+    execution_counter: Map<Node, Int>,
+    // What each node's votes carry: the index of its last checkpoint.
+    last_vote_payload: Map<Node, Int>,
+    current_lease: Map<Node, Option<Lease>>,
+    can_take_checkpoint: Map<Node, Bool>,
+    is_taking_checkpoint: Map<Node, Bool>,
+    // The oldest lease that hasn't timed out.
+    timeout_counter: Int,
+    latest_checkpoint: Checkpoint,
+}
+
+fn blank_log() -> Map<Int, Option<Node>> {
+    { i -> None for i in 1..=MAX_LOG }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            is_node_up: { n -> true for n: Node },
+            network_path: { (src, dst) -> true for src: Node, dst: Node },
+            leader: None,
+            replicated_log: { n -> blank_log() for n: Node },
+            execution_counter: { n -> 1 for n: Node },
+            last_vote_payload: { n -> 1 for n: Node },
+            current_lease: { n -> None for n: Node },
+            can_take_checkpoint: { n -> false for n: Node },
+            is_taking_checkpoint: { n -> false for n: Node },
+            timeout_counter: 1,
+            latest_checkpoint: Checkpoint { log: blank_log(), counter: 1 },
+        }
+    }
+
+    fn read_log(self, n: Node, i: Int) -> Option<Node> {
+        if self.replicated_log[n].contains_key(i) { self.replicated_log[n][i] } else { None }
+    }
+
+    // The destination's log, with the source's entries where it has none.
+    fn merge_logs(self, src: Node, dst: Node) -> Map<Int, Option<Node>> {
+        { i -> self.merged_entry(src, dst, i) for i in 1..=MAX_LOG }
+    }
+
+    fn merged_entry(self, src: Node, dst: Node, i: Int) -> Option<Node> {
+        if self.read_log(dst, i) != None { self.read_log(dst, i) } else { self.read_log(src, i) }
+    }
+
+    // The indices no node has written.
+    fn open_indices(self) -> Set<Int> {
+        { i for i in 1..=MAX_LOG if all n: Node { self.read_log(n, i) == None } }
+    }
+
+    fn first_open_index(self) -> Int {
+        self.open_indices().min()
+    }
+
+    fn connected_one_way(self, src: Node, dst: Node) -> Bool {
+        self.is_node_up[src] && self.is_node_up[dst] && self.network_path[(src, dst)]
+    }
+
+    fn connected(self, src: Node, dst: Node) -> Bool {
+        self.connected_one_way(src, dst) && self.connected_one_way(dst, src)
+    }
+
+    fn have_quorum_from(self, leader: Node) -> Bool {
+        self.is_node_up[leader]
+            && { n for n: Node if self.connected(leader, n) }.len() >= MAJORITY
+    }
+
+    // A node forgets everything but its log.
+    action node_failure(self, n: Node) -> State {
+        self with {
+            is_node_up[n] = false,
+            leader = if self.leader == Some(n) { None } else { self.leader },
+            execution_counter[n] = 1,
+            last_vote_payload[n] = 1,
+            current_lease[n] = None,
+            can_take_checkpoint[n] = false,
+            is_taking_checkpoint[n] = false,
+        }
+    }
+
+    // A node comes back with the latest checkpoint's log over its own.
+    action node_recovery(self, n: Node) -> State {
+        require !self.is_node_up[n];
+        let checkpoint = self.latest_checkpoint;
+        let log = {
+            i -> if i < checkpoint.counter { checkpoint.log[i] } else { self.replicated_log[n][i] }
+            for i in 1..=MAX_LOG
+        };
+        self with {
+            is_node_up[n] = true,
+            replicated_log[n] = log,
+            execution_counter[n] = checkpoint.counter,
+            last_vote_payload[n] = 1,
+            current_lease[n] = None,
+            can_take_checkpoint[n] = false,
+            is_taking_checkpoint[n] = false,
+        }
+    }
+
+    action network_failure(self, src: Node, dst: Node) -> State {
+        require src != dst;
+        self with { network_path[(src, dst)] = false }
+    }
+
+    action network_recovery(self, src: Node, dst: Node) -> State {
+        self with { network_path[(src, dst)] = true }
+    }
+
+    action elect_leader(self, n: Node) -> State {
+        require self.leader == None;
+        require self.is_node_up[n] && !self.is_taking_checkpoint[n];
+        require self.have_quorum_from(n);
+        require self.execution_counter[n] == self.first_open_index();
+        self with { leader = Some(n), can_take_checkpoint[n] = false }
+    }
+
+    fn should_replace_lease(self, leader: Node, lease: Lease) -> Bool {
+        let correct = lease.counter < self.timeout_counter
+            || (self.connected(leader, lease.node)
+                && lease.counter < self.last_vote_payload[lease.node]);
+        match LEASE_RULE {
+            Correct => correct,
+            // The bad optimization: the lease is the leader's own.
+            IncorrectlyOptimized => correct || lease.node == leader,
+        }
+    }
+
+    // The leader writes a lease for the prospect at the first open index.
+    action send_replicated_request(self, prospect: Node) -> State {
+        require let Some(leader) = self.leader;
+        require self.have_quorum_from(leader);
+        require leader != prospect && self.connected(leader, prospect);
+        require match self.current_lease[leader] {
+            None => true,
+            Some(lease) => self.should_replace_lease(leader, lease),
+        };
+        let index = self.first_open_index();
+        self with {
+            replicated_log = {
+                n -> if self.connected_one_way(leader, n) {
+                    self.replicated_log[n] with { [index] = Some(prospect) }
+                } else {
+                    self.replicated_log[n]
+                }
+                for n: Node
+            },
+            current_lease[leader] = Some(Lease { node: prospect, counter: index }),
+        }
+    }
+
+    action propagate_replicated_request(self, src: Node, dst: Node) -> State {
+        require self.connected_one_way(src, dst);
+        self with { replicated_log[dst] = self.merge_logs(src, dst) }
+    }
+
+    // A node executes the next entry of its log: a lease, which it may take if it's for it.
+    action process_replicated_request(self, n: Node) -> State {
+        require self.is_node_up[n] && !self.is_taking_checkpoint[n];
+        let counter = self.execution_counter[n];
+        require let Some(request) = self.read_log(n, counter);
+        let is_timed_out = counter < self.timeout_counter;
+        let lease = if is_timed_out { None } else { Some(Lease { node: request, counter }) };
+        self with {
+            can_take_checkpoint[n] = self.leader != Some(n) && n == request && !is_timed_out,
+            current_lease = if self.leader == Some(n) {
+                self.current_lease
+            } else {
+                self.current_lease with { [n] = lease }
+            },
+            execution_counter[n] = counter + 1,
+        }
+    }
+
+    action start_checkpoint(self, n: Node) -> State {
+        require self.can_take_checkpoint[n];
+        self with { is_taking_checkpoint[n] = true }
+    }
+
+    action finish_checkpoint(self, n: Node) -> State {
+        require self.is_taking_checkpoint[n];
+        let counter = self.execution_counter[n];
+        self with {
+            last_vote_payload[n] = counter,
+            current_lease[n] = None,
+            can_take_checkpoint[n] = false,
+            is_taking_checkpoint[n] = false,
+            latest_checkpoint = Checkpoint {
+                log: { i -> self.replicated_log[n][i] for i in 1..counter },
+                counter,
+            },
+        }
+    }
+
+    // Whether a node's lease is still ahead of the timeout. SafetyInvariant gives every node
+    // that can take a checkpoint a lease, so None is false.
+    fn lease_ahead(self, n: Node) -> Bool {
+        match self.current_lease[n] {
+            None => false,
+            Some(lease) => lease.counter > self.timeout_counter,
+        }
+    }
+
+    action trigger_timeout(self) -> State {
+        require any n: Node { self.read_log(n, self.timeout_counter) != None };
+        self with {
+            timeout_counter = self.timeout_counter + 1,
+            can_take_checkpoint = {
+                n -> self.can_take_checkpoint[n] && self.lease_ahead(n) for n: Node
+            },
+            is_taking_checkpoint = {
+                n -> self.is_taking_checkpoint[n] && self.lease_ahead(n) for n: Node
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any n: Node { self.node_failure(n) },
+            any n: Node { self.node_recovery(n) },
+            any src: Node, dst: Node { self.network_failure(src, dst) },
+            any src: Node, dst: Node { self.network_recovery(src, dst) },
+            any n: Node { self.elect_leader(n) },
+            any n: Node { self.send_replicated_request(n) },
+            any src: Node, dst: Node { self.propagate_replicated_request(src, dst) },
+            any n: Node { self.process_replicated_request(n) },
+            any n: Node { self.start_checkpoint(n) },
+            any n: Node { self.finish_checkpoint(n) },
+            self.trigger_timeout(),
+        }
+    }
+
+    fn type_invariant(self) -> Bool {
+        let indices = { i for i in 1..=MAX_LOG };
+        all n: Node {
+            self.execution_counter[n] in indices
+                && self.last_vote_payload[n] in indices
+                && match self.current_lease[n] {
+                    None => true,
+                    Some(lease) => lease.counter in indices,
+                }
+        } && self.timeout_counter in indices && self.latest_checkpoint.counter in indices
+    }
+
+    fn safety_invariant(self) -> Bool {
+        let busy = { n for n: Node if self.can_take_checkpoint[n] || self.is_taking_checkpoint[n] };
+        // The leader doesn't checkpoint, and only the node it leased to does.
+        let leader_ok = match self.leader {
+            None => true,
+            Some(leader) => !self.can_take_checkpoint[leader]
+                && !self.is_taking_checkpoint[leader]
+                && match self.current_lease[leader] {
+                    None => busy.is_empty(),
+                    Some(lease) => all n in busy { lease.node == n },
+                },
+        };
+        leader_ok
+            && all n1: Node, n2: Node {
+                (self.can_take_checkpoint[n1] && self.can_take_checkpoint[n2] ==> n1 == n2)
+                    && (self.is_taking_checkpoint[n1] && self.is_taking_checkpoint[n2] ==> n1 == n2)
+            }
+            && all n: Node {
+                (self.is_taking_checkpoint[n] ==> self.can_take_checkpoint[n])
+                    && (self.can_take_checkpoint[n] ==> match self.current_lease[n] {
+                        None => false,
+                        Some(lease) => lease.node == n && lease.counter >= self.timeout_counter,
+                    })
+            }
+            // The logs agree where both have an entry.
+            && all i in 1..=MAX_LOG, n1: Node, n2: Node {
+                self.read_log(n1, i) == None
+                    || self.read_log(n2, i) == None
+                    || self.read_log(n1, i) == self.read_log(n2, i)
+            }
+    }
+
+    fn state_constraint(self) -> Bool {
+        !self.open_indices().is_empty()
+    }
+}
+
+model three {
+    type Node = {n1, n2, n3};
+    const MAJORITY = 2;
+    const MAX_LOG = 3;
+    const LEASE_RULE = Correct;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_invariant, State::safety_invariant];
+    constraints = [State::state_constraint];
+}
+
+model failure {
+    type Node = {n1, n2, n3};
+    const MAJORITY = 2;
+    const MAX_LOG = 3;
+    const LEASE_RULE = IncorrectlyOptimized;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_invariant, State::safety_invariant];
+    constraints = [State::state_constraint];
+}
