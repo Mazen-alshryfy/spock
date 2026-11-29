@@ -606,10 +606,16 @@ crate; the engine may change it after telling the front end.
 2. **Strings.** Spock has no `String`, because variants and atoms replace every use the
    corpus has. Should it have one?
 3. **Several files.** `use other;` for modules in other files, and instances of a module
-   with other constants. This RFD covers one file.
+   with other constants. This RFD covers one file; RFD0005 proposes `use`, with refinement.
 4. **Division.** `/` and `%` round toward zero, as in Rust. TLA+'s `\div` and `%` round
    down. Spock has no `div_euclid` or `rem_euclid` yet, so ports keep the dividend
-   nonnegative where it matters: `(p + N - 1) % N` for TLA+'s `(p - 1) % N`. Keep Rust's?
+   nonnegative where it matters: `(p + N - 1) % N` for TLA+'s `(p - 1) % N`. Where they
+   can't, they define TLA+'s: Disruptor_MPMC asks whether sequence numbers below zero are
+   published, so `disruptor_mpmc.spock` has `modulo` and `floor_div`. Keep Rust's?
+5. **Sums.** Spock has no sum or fold, so ports sum with recursive functions: `ewd998.spock`
+   sums a range of nodes, and `huang.spock` a set of processes, taking one with `choose`.
+   A sum can't go through a set comprehension, which would drop equal values. Add
+   `sum x in s { e }`, a binder like `all` and `any`?
 
 ### Out of scope
 
@@ -617,10 +623,9 @@ crate; the engine may change it after telling the front end.
 
 ## Future possibilities
 
-- **Refinement.** `fn abs(self) -> high::State` maps a state to a higher-level spec's,
-  and `refines = high::two_phase via State::abs;` checks that every step maps to a step or
-  a stutter of the higher spec, and that its fairness holds.
-- **Several files and instances.** `use`, and a module's constants given at use.
+- **Refinement, several files and instances**, which RFD0005 proposes: a function maps a
+  state to a higher-level spec's, and `refines = [high::main via State::abs];` checks that
+  every step maps to a step or a stutter of the higher spec, and that its fairness holds.
 - **The cache (RFD0002)**, keyed on the IR instead of files.
 - **Unit tests in specs.** Actions and invariants are functions, so `test` blocks can call
   them on literal states. Ten tlaplus/Examples models only check ASSUMEs about their
