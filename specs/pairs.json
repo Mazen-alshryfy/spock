@@ -128,5 +128,10 @@
   { "spock": "specs/cat.spock", "model": "odd_boxes",
     "tla": "specifications/Moving_Cat_Puzzle/Cat.tla", "cfg": "specifications/Moving_Cat_Puzzle/CatOddBoxes.cfg" },
   { "spock": "specs/cat.spock", "model": "even_boxes",
-    "tla": "specifications/Moving_Cat_Puzzle/Cat.tla", "cfg": "specifications/Moving_Cat_Puzzle/CatEvenBoxes.cfg" }
+    "tla": "specifications/Moving_Cat_Puzzle/Cat.tla", "cfg": "specifications/Moving_Cat_Puzzle/CatEvenBoxes.cfg" },
+  { "spock": "specs/barrier.spock", "model": "six",
+    "tla": "specifications/barriers/Barrier.tla", "cfg": "specifications/barriers/Barrier.cfg" },
+  { "spock": "specs/barriers.spock", "model": "six",
+    "tla": "specifications/barriers/Barriers.tla", "cfg": "specifications/barriers/Barriers.cfg",
+    "unported": ["BSpec"] }
 ]

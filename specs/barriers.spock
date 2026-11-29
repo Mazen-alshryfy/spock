@@ -1,0 +1,119 @@
+// A reusable barrier from a lock and two semaphores, as taught in ULiège's parallel
+// programming course: a process counts itself in under the lock, the last one in opens the
+// first gate for all, and the same again on the way out with the second gate. A port of
+// tlaplus/Examples specifications/barriers/Barriers.tla with Barriers.cfg. TypeOK is the
+// declared types. BSpec, that it refines Barrier.tla, isn't ported: Spock can't say
+// refinement yet.
+
+const N: Int;
+
+type Proc = 1..=N;
+
+type Pc = | A0 | A1 | A2 | A3 | A4 | A5 | A6 | A7 | A8 | A9 | A10 | A11 | A12
+
+struct State {
+    pc: Map<Proc, Pc>,
+    lock: 0..=1,
+    gate_1: Int,
+    gate_2: Int,
+    // The processes between counting themselves in and out.
+    rdv: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { pc: { p -> A0 for p: Proc }, lock: 1, gate_1: 0, gate_2: 0, rdv: 0 }
+    }
+
+    action step(self, p: Proc) -> State {
+        match self.pc[p] {
+            A0 => self with { pc[p] = A1 },
+            A1 => {
+                require self.lock == 1;
+                self with { lock = 0, pc[p] = A2 }
+            }
+            A2 => self with { rdv = self.rdv + 1, pc[p] = A3 },
+            A3 => self with { pc[p] = if self.rdv == N { A4 } else { A5 } },
+            A4 => self with { gate_1 = self.gate_1 + N, pc[p] = A5 },
+            A5 => self with { lock = 1, pc[p] = A6 },
+            A6 => {
+                require self.gate_1 > 0;
+                self with { gate_1 = self.gate_1 - 1, pc[p] = A7 }
+            }
+            A7 => {
+                require self.lock == 1;
+                self with { lock = 0, pc[p] = A8 }
+            }
+            A8 => self with { rdv = self.rdv - 1, pc[p] = A9 },
+            A9 => self with { pc[p] = if self.rdv == 0 { A10 } else { A11 } },
+            A10 => self with { gate_2 = self.gate_2 + N, pc[p] = A11 },
+            A11 => self with { lock = 1, pc[p] = A12 },
+            A12 => {
+                require self.gate_2 > 0;
+                self with { gate_2 = self.gate_2 - 1, pc[p] = A0 }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any p: Proc { self.step(p) }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.gate_1 >= 0 && self.gate_2 >= 0
+    }
+
+    fn lockcs(self, p: Proc) -> Bool {
+        self.pc[p] in {A2, A3, A4, A5, A8, A9, A10, A11}
+    }
+
+    fn lock_inv(self) -> Bool {
+        all i: Proc, j: Proc { i != j ==> !(self.lockcs(i) && self.lockcs(j)) }
+            && (any p: Proc { self.lockcs(p) } ==> self.lock == 0)
+    }
+
+    fn some_in(self, pcs: Set<Pc>) -> Bool {
+        any p: Proc { self.pc[p] in pcs }
+    }
+
+    fn count_in(self, pcs: Set<Pc>) -> Int {
+        { p for p: Proc if self.pc[p] in pcs }.len()
+    }
+
+    fn inv(self) -> Bool {
+        let entering = {A0, A1, A2, A3, A4};
+        let leaving = {A7, A8, A9, A10};
+        self.gate_1 in 0..=N
+            && self.gate_2 in 0..=N
+            && self.rdv == self.count_in({A3, A4, A5, A6, A7, A8})
+            && (self.gate_1 > 0 ==> self.some_in({A5, A6}))
+            && (self.gate_2 > 0 ==> self.some_in({A11, A12}))
+            && (self.gate_1 == 0 || self.gate_2 == 0)
+            && (self.some_in(entering) ==> !self.some_in(leaving))
+            && (self.some_in(leaving) ==> !self.some_in(entering))
+            && self.gate_1 <= self.count_in({A0, A1, A2, A3, A4, A5, A6})
+            && (self.some_in(entering) ==> self.gate_1 == 0)
+            && all p: Proc {
+                self.pc[p] == A4
+                    ==> self.rdv == N && all q: Proc { p != q ==> self.pc[q] == A6 }
+            }
+            && self.gate_2 <= self.count_in({A7, A8, A9, A10, A11, A12})
+            && (self.some_in(leaving) ==> self.gate_2 == 0)
+            && all p: Proc {
+                self.pc[p] == A10
+                    ==> self.rdv == 0 && all q: Proc { p != q ==> self.pc[q] == A12 }
+            }
+    }
+
+    fn flush_inv(self) -> Bool {
+        (self.gate_1 > 0 ==> self.gate_1 == self.count_in({A0, A1, A2, A3, A4, A5, A6}))
+            && (self.gate_2 > 0 ==> self.gate_2 == self.count_in({A7, A8, A9, A10, A11, A12}))
+    }
+}
+
+model six {
+    const N = 6;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::lock_inv, State::inv, State::flush_inv];
+}

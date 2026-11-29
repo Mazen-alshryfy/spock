@@ -1,0 +1,48 @@
+// An abstract barrier: each process arrives at the barrier, and when all have arrived, all
+// leave it at once. A port of tlaplus/Examples specifications/barriers/Barrier.tla with
+// Barrier.cfg. TypeOK is the declared types.
+
+const N: Int;
+
+type Proc = 1..=N;
+
+type Pc = | B0 | B1
+
+struct State {
+    pc: Map<Proc, Pc>,
+}
+
+impl State {
+    action init() -> State {
+        State { pc: { p -> B0 for p: Proc } }
+    }
+
+    action b0(self, p: Proc) -> State {
+        require self.pc[p] == B0;
+        self with { pc[p] = B1 }
+    }
+
+    action b1(self) -> State {
+        require all p: Proc { self.pc[p] == B1 };
+        State { pc: { p -> B0 for p: Proc } }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Proc { self.b0(p) },
+            self.b1(),
+        }
+    }
+
+    // No process leaves the barrier while another is still on its way to it.
+    fn barrier_property(self, next: State) -> Bool {
+        all p: Proc, q: Proc { self.pc[p] == B0 && self.pc[q] == B1 ==> next.pc[q] == B1 }
+    }
+}
+
+model six {
+    const N = 6;
+    init = State::init;
+    next = State::next;
+    step_properties = [State::barrier_property];
+}
