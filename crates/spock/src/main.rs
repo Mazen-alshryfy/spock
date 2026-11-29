@@ -5,6 +5,9 @@
 //! - `spock check X.spock [--model NAME] [--workers N]` checks a model of a `.spock` file, and
 //!   exits with TLC's codes (RFD0001). `spock check Spec.tla [--config Spec.cfg]` checks a TLA+
 //!   spec directly, during development.
+//!
+//! The compiled engine (RFD0004) checks the models it supports, and the interpreter the rest;
+//! `--engine compiled` or `--engine interp` picks one.
 
 use std::{
     path::{Path, PathBuf},
@@ -16,11 +19,20 @@ use spock_eval::{LoadError, Model, import::import};
 
 const USAGE: &str = "usage:
   spock import Spec.tla [--config Spec.cfg]... [--output Spec.spock]
-  spock check X.spock [--model NAME] [--workers N]
-  spock check Spec.tla [--config Spec.cfg] [--workers N]";
+  spock check X.spock [--model NAME] [--workers N] [--engine auto|compiled|interp]
+  spock check Spec.tla [--config Spec.cfg] [--workers N] [--engine auto|compiled|interp]";
 
 /// TLC's exit code for an error in the spec or its config.
 const SPEC_ERROR: u8 = 150;
+
+/// Which engine checks a model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    /// The compiled engine if it supports the model, else the interpreter.
+    Auto,
+    Compiled,
+    Interp,
+}
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -40,11 +52,18 @@ fn check_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let mut config = None;
     let mut model = None;
     let mut options = Options { progress: true, ..Options::default() };
+    let mut engine = Engine::Auto;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => match args.next() {
                 Some(path) => config = Some(PathBuf::from(path)),
                 None => return usage(),
+            },
+            "--engine" => match args.next().as_deref() {
+                Some("auto") => engine = Engine::Auto,
+                Some("compiled") => engine = Engine::Compiled,
+                Some("interp") => engine = Engine::Interp,
+                _ => return usage(),
             },
             "--model" => match args.next() {
                 Some(name) => model = Some(name),
@@ -78,7 +97,22 @@ fn check_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         Ok(model) => model,
         Err(err) => return load_error(&err),
     };
-    let report = check(&model, &options);
+    let report = match engine {
+        Engine::Interp => check(&model, &options),
+        Engine::Auto | Engine::Compiled => match spock_engine::check(&model, &options) {
+            Ok(report) => report,
+            Err(why) if engine == Engine::Auto => {
+                eprintln!(
+                    "The interpreter checks this model: the compiled engine doesn't support {why}."
+                );
+                check(&model, &options)
+            }
+            Err(why) => {
+                eprintln!("The compiled engine doesn't support {why}.");
+                return ExitCode::from(SPEC_ERROR);
+            }
+        },
+    };
     print!("{}", render(&model, &report));
     ExitCode::from(report.outcome.exit_code() as u8)
 }

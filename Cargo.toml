@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 spock_cache = { path = "crates/spock_cache" }
 spock_check = { path = "crates/spock_check" }
+spock_engine = { path = "crates/spock_engine" }
 spock_eval = { path = "crates/spock_eval" }
 spock_syntax = { path = "crates/spock_syntax" }
 

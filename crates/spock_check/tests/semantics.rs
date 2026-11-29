@@ -1,5 +1,6 @@
 //! TLC's semantics, one rule per test. Every expected number is what TLC 2.19 reports for
-//! the same spec with one worker.
+//! the same spec with one worker. The compiled engine (RFD0004) checks every model too, and
+//! must agree with the interpreter.
 
 use spock_check::{Options, Outcome, Report, check};
 use spock_eval::Model;
@@ -13,7 +14,7 @@ fn run(module: &str, config: &str, workers: usize) -> Report {
     std::fs::write(&spec, module).expect("the spec is written");
     std::fs::write(&cfg, config).expect("the config is written");
     let model = Model::load_files(&spec, Some(&cfg)).unwrap_or_else(|err| panic!("{err}"));
-    check(&model, &Options { workers, ..Options::default() })
+    check_both(&model, &Options { workers, ..Options::default() })
 }
 
 /// Checks the first of `modules` with `config`, all written to a fresh directory.
@@ -30,7 +31,31 @@ fn run_modules(modules: &[&str], config: &str) -> Report {
     let cfg = spec.with_extension("cfg");
     std::fs::write(&cfg, config).expect("the config is written");
     let model = Model::load_files(&spec, Some(&cfg)).unwrap_or_else(|err| panic!("{err}"));
-    check(&model, &Options { workers: 1, ..Options::default() })
+    check_both(&model, &Options { workers: 1, ..Options::default() })
+}
+
+/// Checks `model` with the interpreter, and with the compiled engine if it supports the
+/// model. They must agree on what TLC parity asks of spock: the verdict, the distinct states,
+/// the depth and the length of the behavior reported. Returns the interpreter's report.
+fn check_both(model: &Model, options: &Options) -> Report {
+    let report = check(model, options);
+    if let Ok(compiled) = spock_engine::check(model, options) {
+        assert_eq!(parity(&compiled), parity(&report), "the compiled engine disagrees");
+    }
+    report
+}
+
+/// The verdict, the distinct states, the depth, and the length of the behavior reported.
+fn parity(report: &Report) -> (String, u64, u32, usize) {
+    let (verdict, trace) = match &report.outcome {
+        Outcome::Ok => ("ok".to_string(), &[][..]),
+        Outcome::AssumptionFalse { name } => (format!("assumption {name}"), &[][..]),
+        Outcome::InvariantViolated { name, trace } => (format!("invariant {name}"), &trace[..]),
+        Outcome::PropertyViolated { name, trace } => (format!("property {name}"), &trace[..]),
+        Outcome::Deadlock { trace } => ("deadlock".to_string(), &trace[..]),
+        Outcome::Error { message, trace } => (format!("error: {message}"), &trace[..]),
+    };
+    (verdict, report.distinct, report.depth, trace.len())
 }
 
 fn counts(report: &Report) -> (u64, u64, u32) {

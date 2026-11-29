@@ -409,6 +409,7 @@ name = "spock"
 version = "0.0.1"
 dependencies = [
  "spock_check",
+ "spock_engine",
  "spock_eval",
  "spock_syntax",
 ]
@@ -436,6 +437,7 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "serde_json",
+ "spock_engine",
  "spock_eval",
  "spock_syntax",
  "tempfile",
