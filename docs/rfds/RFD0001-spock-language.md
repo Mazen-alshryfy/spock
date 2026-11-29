@@ -470,6 +470,11 @@ where `Init` holds of the states `init` returns, `Next` holds of the steps `(s, 
 - Temporal properties hold on every behavior that satisfies the fairness.
 - `enabled(a)` is true when `a` has a successor from the current state.
 
+`a && b`, `a || b` and `a ==> b` evaluate `b` only when `a` doesn't decide them, as TLC
+does, so `i < s.len() && s[i] == x` never indexes out of range. A binder over a type
+(`any x: T`) ranges over all its values, which for `Map<K, V>` are the maps with any set of
+keys; `maps(s, t)` are those with exactly the keys `s`, TLA+'s `[S -> T]`.
+
 Updates, slices and ranges at their edges:
 
 - `e with { m[k] = v }` adds `k` to `m` or replaces its value. Only a path's last step may
