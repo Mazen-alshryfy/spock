@@ -1,0 +1,47 @@
+// Conway's game of life on an N by N grid, started from every grid at once. A port of
+// tlaplus/Examples specifications/GameOfLife/GameOfLife.tla. TypeOK is the declared types.
+
+const N: Int;
+
+type Coord = 1..=N;
+
+struct State {
+    // Whether the cell at each position is alive.
+    grid: Map<(Coord, Coord), Bool>,
+}
+
+impl State {
+    action init() -> State {
+        let cells = { (x, y) for x: Coord, y: Coord };
+        let grid = one_of(maps(cells, {true, false}));
+        State { grid }
+    }
+
+    // Cells off the grid are dead.
+    fn alive(self, x: Int, y: Int) -> Bool {
+        1 <= x && x <= N && 1 <= y && y <= N && self.grid[(x, y)]
+    }
+
+    // The live neighbours of the cell at (x, y).
+    fn score(self, x: Int, y: Int) -> Int {
+        let neighbours = { (dx, dy) for dx in -1..=1, dy in -1..=1 if dx != 0 || dy != 0 };
+        { d for d in neighbours if self.alive(x + d.0, y + d.1) }.len()
+    }
+
+    // A live cell stays alive with two or three live neighbours, and a dead one comes alive
+    // with three.
+    fn lives(self, cell: (Coord, Coord)) -> Bool {
+        let score = self.score(cell.0, cell.1);
+        (self.grid[cell] && (score == 2 || score == 3)) || (!self.grid[cell] && score == 3)
+    }
+
+    action next(self) -> State {
+        State { grid: { cell -> self.lives(cell) for cell in self.grid.keys() } }
+    }
+}
+
+model four_by_four {
+    const N = 4;
+    init = State::init;
+    next = State::next;
+}

@@ -28,5 +28,7 @@
   { "spock": "specs/hanoi.spock", "model": "five_disks",
     "tla": "specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.tla", "cfg": "specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.cfg" },
   { "spock": "specs/queens.spock", "model": "four",
-    "tla": "specifications/N-Queens/Queens.toolbox/FourQueens/MC.tla", "cfg": "specifications/N-Queens/Queens.toolbox/FourQueens/MC.cfg" }
+    "tla": "specifications/N-Queens/Queens.toolbox/FourQueens/MC.tla", "cfg": "specifications/N-Queens/Queens.toolbox/FourQueens/MC.cfg" },
+  { "spock": "specs/game_of_life.spock", "model": "four_by_four",
+    "tla": "specifications/GameOfLife/GameOfLife.tla", "cfg": "specifications/GameOfLife/GameOfLife.cfg" }
 ]
