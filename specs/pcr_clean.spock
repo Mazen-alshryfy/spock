@@ -1,0 +1,100 @@
+// The polymerase chain reaction, counting molecules: heat denatures double strands into
+// single-strand templates, primers anneal to templates as hybrids when it cools, and
+// extension turns hybrids into double strands. A port of tlaplus/Examples
+// specifications/glowingRaccoon/clean.tla with clean.cfg. TypeOK is the declared types and
+// `type_ok`.
+
+const DNA: Int;
+
+const PRIMER: Int;
+
+type Tee = | Warm | Hot | TooHot
+
+struct State {
+    tee: Tee,
+    // The primers left.
+    primer: Int,
+    // The double strands.
+    dna: Int,
+    // The single strands.
+    template: Int,
+    // The templates with a primer on.
+    hybrid: Int,
+}
+
+fn min(i: Int, j: Int) -> Int {
+    if i < j { i } else { j }
+}
+
+impl State {
+    action init() -> State {
+        State { tee: Hot, primer: PRIMER, dna: DNA, template: 0, hybrid: 0 }
+    }
+
+    action heat(self) -> State {
+        require self.tee == Hot;
+        State {
+            tee: TooHot,
+            primer: self.primer + self.hybrid,
+            dna: 0,
+            template: self.template + self.hybrid + 2 * self.dna,
+            hybrid: 0,
+        }
+    }
+
+    action cool(self) -> State {
+        require self.tee == TooHot;
+        self with { tee = Hot }
+    }
+
+    action anneal(self) -> State {
+        require self.tee == Hot;
+        any k in 1..=min(self.primer, self.template) {
+            self with {
+                tee = Warm,
+                primer = self.primer - k,
+                template = self.template - k,
+                hybrid = self.hybrid + k,
+            }
+        }
+    }
+
+    action extend(self) -> State {
+        require self.tee == Warm;
+        self with { tee = Hot, dna = self.dna + self.hybrid, hybrid = 0 }
+    }
+
+    action next(self) -> State {
+        any { self.heat(), self.cool(), self.anneal(), self.extend() }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.primer >= 0 && self.dna >= 0 && self.template >= 0 && self.hybrid >= 0
+    }
+
+    fn primer_positive(self) -> Bool {
+        self.primer >= 0
+    }
+
+    // Each primer and strand is somewhere.
+    fn count(self) -> Int {
+        self.template + self.primer + 2 * (self.dna + self.hybrid)
+    }
+
+    fn preservation_invariant(self) -> Bool {
+        self.count() == PRIMER + 2 * DNA
+    }
+
+    fn preservation_property(self, next: State) -> Bool {
+        next.count() == self.count()
+    }
+}
+
+model five {
+    const DNA = 5;
+    const PRIMER = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::primer_positive, State::preservation_invariant];
+    step_properties = [State::preservation_property];
+}

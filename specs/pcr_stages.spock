@@ -1,0 +1,122 @@
+// The polymerase chain reaction of pcr_clean.spock in its stages, in order, counting cycles:
+// once the primers run out, nothing anneals and the reaction stops. A port of
+// tlaplus/Examples specifications/glowingRaccoon/stages.tla with stages.cfg. TypeOK is the
+// declared types and `type_ok`. cleanSpec, that it refines clean.tla, isn't ported: Spock
+// can't say refinement yet.
+
+const DNA: Int;
+
+const PRIMER: Int;
+
+type Tee = | Warm | Hot | TooHot
+
+type Stage = | Init | Ready | Annealed | Extended | Denatured
+
+struct State {
+    tee: Tee,
+    // The primers left.
+    primer: Int,
+    // The double strands.
+    dna: Int,
+    // The single strands.
+    template: Int,
+    // The templates with a primer on.
+    hybrid: Int,
+    stage: Stage,
+    cycle: Int,
+}
+
+fn min(i: Int, j: Int) -> Int {
+    if i < j { i } else { j }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            tee: Hot,
+            primer: PRIMER,
+            dna: DNA,
+            template: 0,
+            hybrid: 0,
+            stage: Init,
+            cycle: 0,
+        }
+    }
+
+    action heat(self) -> State {
+        require self.tee == Hot;
+        require self.stage == Init || self.stage == Extended;
+        self with {
+            tee = TooHot,
+            primer = self.primer + self.hybrid,
+            dna = 0,
+            template = self.template + self.hybrid + 2 * self.dna,
+            hybrid = 0,
+            stage = Denatured,
+        }
+    }
+
+    action cool(self) -> State {
+        require self.tee == TooHot;
+        require self.stage == Denatured;
+        self with { tee = Hot, stage = Ready }
+    }
+
+    action anneal(self) -> State {
+        require self.tee == Hot;
+        require self.stage == Ready;
+        any k in 1..=min(self.primer, self.template) {
+            self with {
+                tee = Warm,
+                primer = self.primer - k,
+                template = self.template - k,
+                hybrid = self.hybrid + k,
+                stage = Annealed,
+            }
+        }
+    }
+
+    action extend(self) -> State {
+        require self.tee == Warm;
+        require self.stage == Annealed;
+        self with {
+            tee = Hot,
+            dna = self.dna + self.hybrid,
+            hybrid = 0,
+            stage = Extended,
+            cycle = self.cycle + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any { self.heat(), self.cool(), self.anneal(), self.extend() }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.primer >= 0
+            && self.dna >= 0
+            && self.template >= 0
+            && self.hybrid >= 0
+            && self.cycle >= 0
+    }
+
+    fn primer_depleted() -> Temporal {
+        eventually(|s: State| s.primer == 0)
+    }
+}
+
+model five {
+    const DNA = 5;
+    const PRIMER = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok];
+    properties = [State::primer_depleted];
+    fairness = [
+        weakly_fair(State::anneal),
+        weakly_fair(State::heat),
+        weakly_fair(State::cool),
+        weakly_fair(State::extend),
+    ];
+    deadlock = false;
+}

@@ -1,0 +1,187 @@
+// The polymerase chain reaction of pcr_stages.spock, telling strands apart by length: copies
+// of a long strand are short, copies of a short one tiny, and a double tiny strand, the
+// product, first appears in the third cycle. A port of tlaplus/Examples
+// specifications/glowingRaccoon/product.tla with product.cfg. TypeOK is the declared types and
+// `type_ok`. stagesSpec, that it refines stages.tla, isn't ported: Spock can't say refinement
+// yet.
+
+const DNA: Int;
+
+const PRIMER: Int;
+
+type Tee = | Warm | Hot | TooHot
+
+type Stage = | Init | Ready | Annealed | Extended | Denatured
+
+struct State {
+    tee: Tee,
+    stage: Stage,
+    cycle: Int,
+    // The primers left.
+    primer: Int,
+    // Single strands.
+    long_template: Int,
+    short_template: Int,
+    tiny_template: Int,
+    // Single strands with a primer on.
+    long_hybrid: Int,
+    short_hybrid: Int,
+    tiny_hybrid: Int,
+    // Double strands, by the lengths of their two strands.
+    long_long_double: Int,
+    short_long_double: Int,
+    tiny_short_double: Int,
+    // Double tiny strands.
+    product: Int,
+}
+
+fn min(i: Int, j: Int) -> Int {
+    if i < j { i } else { j }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            tee: Hot,
+            stage: Init,
+            cycle: 0,
+            primer: PRIMER,
+            long_template: 0,
+            short_template: 0,
+            tiny_template: 0,
+            long_hybrid: 0,
+            short_hybrid: 0,
+            tiny_hybrid: 0,
+            long_long_double: DNA,
+            short_long_double: 0,
+            tiny_short_double: 0,
+            product: 0,
+        }
+    }
+
+    fn templates(self) -> Int {
+        self.long_template + self.short_template + self.tiny_template
+    }
+
+    fn hybrids(self) -> Int {
+        self.long_hybrid + self.short_hybrid + self.tiny_hybrid
+    }
+
+    action heat(self) -> State {
+        require self.tee == Hot;
+        require self.stage == Init || self.stage == Extended;
+        self with {
+            tee = TooHot,
+            primer = self.primer + self.hybrids(),
+            long_long_double = 0,
+            short_long_double = 0,
+            tiny_short_double = 0,
+            product = 0,
+            long_hybrid = 0,
+            short_hybrid = 0,
+            tiny_hybrid = 0,
+            long_template = self.long_template
+                + self.long_hybrid
+                + self.short_long_double
+                + 2 * self.long_long_double,
+            short_template = self.short_template
+                + self.short_hybrid
+                + self.short_long_double
+                + self.tiny_short_double,
+            tiny_template = self.tiny_template
+                + self.tiny_hybrid
+                + self.tiny_short_double
+                + 2 * self.product,
+            stage = Denatured,
+        }
+    }
+
+    action cool(self) -> State {
+        require self.tee == TooHot;
+        require self.stage == Denatured;
+        self with { tee = Hot, stage = Ready }
+    }
+
+    // k primers anneal, to l long, s short and t tiny templates.
+    action anneal(self) -> State {
+        require self.tee == Hot;
+        require self.stage == Ready;
+        any k in 1..=min(self.primer, self.templates()),
+            l in 0..=self.long_template,
+            s in 0..=self.short_template,
+            t in 0..=self.tiny_template
+        {
+            require l + s + t == k;
+            self with {
+                tee = Warm,
+                primer = self.primer - k,
+                long_template = self.long_template - l,
+                long_hybrid = self.long_hybrid + l,
+                short_template = self.short_template - s,
+                short_hybrid = self.short_hybrid + s,
+                tiny_template = self.tiny_template - t,
+                tiny_hybrid = self.tiny_hybrid + t,
+                stage = Annealed,
+            }
+        }
+    }
+
+    action extend(self) -> State {
+        require self.tee == Warm;
+        require self.stage == Annealed;
+        self with {
+            tee = Hot,
+            short_long_double = self.short_long_double + self.long_hybrid,
+            tiny_short_double = self.tiny_short_double + self.short_hybrid,
+            product = self.product + self.tiny_hybrid,
+            long_hybrid = 0,
+            short_hybrid = 0,
+            tiny_hybrid = 0,
+            stage = Extended,
+            cycle = self.cycle + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any { self.heat(), self.cool(), self.anneal(), self.extend() }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.primer >= 0
+            && self.cycle >= 0
+            && self.long_template >= 0
+            && self.short_template >= 0
+            && self.tiny_template >= 0
+            && self.long_hybrid >= 0
+            && self.short_hybrid >= 0
+            && self.tiny_hybrid >= 0
+            && self.long_long_double >= 0
+            && self.short_long_double >= 0
+            && self.tiny_short_double >= 0
+            && self.product >= 0
+    }
+
+    fn third_cycle_product(self) -> Bool {
+        self.cycle < 3 ==> self.product == 0
+    }
+
+    fn primer_depleted() -> Temporal {
+        eventually(|s: State| s.primer == 0)
+    }
+}
+
+model five {
+    const DNA = 5;
+    const PRIMER = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::third_cycle_product];
+    properties = [State::primer_depleted];
+    fairness = [
+        weakly_fair(State::anneal),
+        weakly_fair(State::heat),
+        weakly_fair(State::cool),
+        weakly_fair(State::extend),
+    ];
+    deadlock = false;
+}

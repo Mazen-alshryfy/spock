@@ -133,5 +133,13 @@
     "tla": "specifications/barriers/Barrier.tla", "cfg": "specifications/barriers/Barrier.cfg" },
   { "spock": "specs/barriers.spock", "model": "six",
     "tla": "specifications/barriers/Barriers.tla", "cfg": "specifications/barriers/Barriers.cfg",
-    "unported": ["BSpec"] }
+    "unported": ["BSpec"] },
+  { "spock": "specs/pcr_clean.spock", "model": "five",
+    "tla": "specifications/glowingRaccoon/clean.tla", "cfg": "specifications/glowingRaccoon/clean.cfg" },
+  { "spock": "specs/pcr_stages.spock", "model": "five",
+    "tla": "specifications/glowingRaccoon/stages.tla", "cfg": "specifications/glowingRaccoon/stages.cfg",
+    "unported": ["cleanSpec"] },
+  { "spock": "specs/pcr_product.spock", "model": "five",
+    "tla": "specifications/glowingRaccoon/product.tla", "cfg": "specifications/glowingRaccoon/product.cfg",
+    "unported": ["stagesSpec"] }
 ]
