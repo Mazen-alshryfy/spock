@@ -1,0 +1,49 @@
+// The hour clock, the first spec of Lamport's Specifying Systems: an hour hand going round the
+// dial. A port of tlaplus/Examples specifications/SpecifyingSystems/HourClock with HourClock.cfg
+// and HourClock2.cfg, and of Liveness/LiveHourClock.tla with LiveHourClock.cfg. HCini, and
+// LiveHourClock's TypeInvariance, are the declared range of hr.
+
+struct State {
+    hr: 1..=12,
+}
+
+impl State {
+    action init() -> State {
+        any hr in 1..=12 { State { hr } }
+    }
+
+    action next(self) -> State {
+        State { hr: if self.hr != 12 { self.hr + 1 } else { 1 } }
+    }
+
+    // HourClock2's next-state relation, which every step of the clock takes.
+    fn hc_nxt2(self, next: State) -> Bool {
+        next.hr == self.hr % 12 + 1
+    }
+
+    // LiveHourClock's AllTimes: the clock shows every hour infinitely often.
+    fn all_times() -> Temporal {
+        all n in 1..=12 { always(eventually(|s: State| s.hr == n)) }
+    }
+}
+
+model hc {
+    init = State::init;
+    next = State::next;
+}
+
+// HC2 is HCini, the range of hr, and the steps of HCnxt2.
+model hc2 {
+    init = State::init;
+    next = State::next;
+    step_properties = [State::hc_nxt2];
+}
+
+// LSpec is HC with weak fairness of its steps. AlwaysTick, that it ticks infinitely often,
+// needs temporal formulas about steps.
+model live {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::next)];
+    properties = [State::all_times];
+}
