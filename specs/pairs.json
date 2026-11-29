@@ -370,5 +370,7 @@
   { "spock": "specs/sums_even.spock", "model": "mc",
     "tla": "specifications/sums_even/MC_sums_even.tla", "cfg": "specifications/sums_even/MC_sums_even.cfg" },
   { "spock": "specs/simple_math.spock", "model": "seven_values",
-    "tla": "specifications/SpecifyingSystems/SimpleMath/SimpleMath.tla", "cfg": "specifications/SpecifyingSystems/SimpleMath/SimpleMath.cfg" }
+    "tla": "specifications/SpecifyingSystems/SimpleMath/SimpleMath.tla", "cfg": "specifications/SpecifyingSystems/SimpleMath/SimpleMath.cfg" },
+  { "spock": "specs/transitive_closure.spock", "model": "up_to_three",
+    "tla": "specifications/TransitiveClosure/TransitiveClosure.tla", "cfg": "specifications/TransitiveClosure/TransitiveClosure.cfg" }
 ]

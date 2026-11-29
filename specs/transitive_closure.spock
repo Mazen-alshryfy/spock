@@ -1,0 +1,113 @@
+// Five ways to compute the transitive closure of a relation, which TLC checks agree on every
+// relation over up to three numbers. A port of tlaplus/Examples
+// specifications/TransitiveClosure/TransitiveClosure.tla with TransitiveClosure.cfg, which
+// checks only the module's two ASSUMEs. TC, the definition with unbounded sequences that
+// TLC can't compute, isn't ported. TC5 takes the relation as an operator, `R(_, _)`, and here
+// takes the relation. The model has no behavior: it checks only its assumptions.
+
+type Relation = Set<(Int, Int)>;
+
+fn support(r: Relation) -> Set<Int> {
+    { p.0 for p in r } | { p.1 for p in r }
+}
+
+// The sequences over s of at most n elements: BoundedSeq(S, n).
+fn bounded_seqs(s: Set<Int>, n: Int) -> Set<Seq<Int>> {
+    if n == 0 {
+        {[]}
+    } else {
+        let shorter = bounded_seqs(s, n - 1);
+        shorter | { p ++ [x] for p in shorter, x in s }
+    }
+}
+
+// The pairs joined by a path of r, with paths of at most one more element than r's support.
+fn tc1(r: Relation) -> Relation {
+    let s = support(r);
+    let paths = bounded_seqs(s, s.len() + 1);
+    {
+        (a, b) for a in s, b in s if any p in paths {
+            p.len() > 1
+                && p[0] == a
+                && p[p.len() - 1] == b
+                && all i in 0..p.len() - 1 { (p[i], p[i + 1]) in r }
+        }
+    }
+}
+
+// R ** T: the composition of r and t.
+fn compose(r: Relation, t: Relation) -> Relation {
+    let (sr, st) = (support(r), support(t));
+    { (a, c) for a in sr, c in st if any b in sr & st { (a, b) in r && (b, c) in t } }
+}
+
+// C[n]: the pairs joined by paths of at most n + 1 steps.
+fn steps(r: Relation, n: Int) -> Relation {
+    if n == 0 {
+        r
+    } else {
+        let fewer = steps(r, n - 1);
+        fewer | compose(fewer, r)
+    }
+}
+
+fn tc2(r: Relation) -> Relation {
+    if r.is_empty() { {} } else { steps(r, support(r).len() - 1) }
+}
+
+fn tc3(r: Relation) -> Relation {
+    let rr = compose(r, r);
+    if rr <= r { r } else { tc3(r | rr) }
+}
+
+// TCR(T): r closed through the elements of s outside t.
+fn through(r: Relation, s: Set<Int>, t: Set<Int>) -> Relation {
+    if t.is_empty() {
+        r
+    } else {
+        let x = choose x in t { true };
+        let rr = through(r, s, t - {x});
+        rr | { (a, b) for a in s, b in s if (a, x) in rr && (x, b) in rr }
+    }
+}
+
+fn tc4(r: Relation) -> Relation {
+    through(r, support(r), support(r))
+}
+
+// CR[n, v]: whether a path of r of at most n + 1 steps within s joins from to v.
+fn reaches(r: Relation, s: Set<Int>, from: Int, n: Int, v: Int) -> Bool {
+    if n == 0 {
+        (from, v) in r
+    } else {
+        reaches(r, s, from, n - 1, v) || any u in s { reaches(r, s, from, n - 1, u) && (u, v) in r }
+    }
+}
+
+fn tc5(r: Relation, s: Set<Int>, from: Int, to: Int) -> Bool {
+    from in s && to in s && reaches(r, s, from, s.len() - 1, to)
+}
+
+// SUBSET ((1..n) \X (1..n)).
+fn relations(n: Int) -> Set<Relation> {
+    { (a, b) for a in 1..=n, b in 1..=n }.subsets()
+}
+
+fn tc1_to_tc4_agree() -> Bool {
+    all n in 0..=3 {
+        all r in relations(n) { tc1(r) == tc2(r) && tc2(r) == tc3(r) && tc3(r) == tc4(r) }
+    }
+}
+
+fn tc5_agrees() -> Bool {
+    all n in 0..=3 {
+        all r in relations(n) {
+            let (s, closure) = (support(r), tc1(r));
+            all from in s, to in s { tc5(r, s, from, to) == ((from, to) in closure) }
+        }
+    }
+}
+
+model up_to_three {
+    assumptions = [tc1_to_tc4_agree, tc5_agrees];
+}
