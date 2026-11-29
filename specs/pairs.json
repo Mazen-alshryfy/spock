@@ -18,5 +18,9 @@
   { "spock": "specs/lamport_mutex.spock", "model": "three_procs",
     "tla": "specifications/lamport_mutex/MCLamportMutex.tla", "cfg": "specifications/lamport_mutex/MCLamportMutex.cfg" },
   { "spock": "specs/bakery.spock", "model": "two_procs",
-    "tla": "specifications/Bakery-Boulangerie/MCBakery.tla", "cfg": "specifications/Bakery-Boulangerie/MCBakery.cfg" }
+    "tla": "specifications/Bakery-Boulangerie/MCBakery.tla", "cfg": "specifications/Bakery-Boulangerie/MCBakery.cfg" },
+  { "spock": "specs/dining_philosophers.spock", "model": "five",
+    "tla": "specifications/DiningPhilosophers/DiningPhilosophers.tla", "cfg": "specifications/DiningPhilosophers/DiningPhilosophers.cfg" },
+  { "spock": "specs/chang_roberts.spock", "model": "three",
+    "tla": "specifications/chang_roberts/MCChangRoberts.tla", "cfg": "specifications/chang_roberts/MCChangRoberts.cfg" }
 ]

@@ -1,0 +1,106 @@
+// Chang and Roberts's leader election on a ring: each initiator sends its id around the ring,
+// and a node passes on only ids smaller than its own, so only the smallest comes back. A port
+// of the PlusCal translation in tlaplus/Examples specifications/chang_roberts/ChangRoberts.tla,
+// with MCChangRoberts's model, where node n's id is n.
+//
+// TLA+'s "Done" label is never reached, since a node loops at n1 forever, so Pc and Next leave
+// it out. TypeOK is the declared types.
+
+const N: Int;
+
+type Node = 1..=N;
+
+type Pc = | N0 | N1
+
+type Status = | Cand | Lost | Won
+
+fn succ(n: Node) -> Node {
+    if n == N { 1 } else { n + 1 }
+}
+
+fn id(n: Node) -> Int {
+    n
+}
+
+struct State {
+    // msgs[n] are the ids waiting for node n.
+    msgs: Map<Node, Set<Int>>,
+    pc: Map<Node, Pc>,
+    initiator: Map<Node, Bool>,
+    state: Map<Node, Status>,
+}
+
+impl State {
+    action init() -> State {
+        let initiator = one_of(maps(1..=N, {true, false}));
+        State {
+            msgs: { n -> {} for n: Node },
+            pc: { n -> N0 for n: Node },
+            initiator,
+            state: { n -> if initiator[n] { Cand } else { Lost } for n: Node },
+        }
+    }
+
+    // An initiator sends its id to its successor.
+    action n0(self, n: Node) -> State {
+        require self.pc[n] == N0;
+        if self.initiator[n] {
+            self with { msgs[succ(n)] = self.msgs[succ(n)] | {id(n)}, pc[n] = N1 }
+        } else {
+            self with { pc[n] = N1 }
+        }
+    }
+
+    // A node receives an id: it passes it on if the id is smaller than its own or it has
+    // lost already, drops it if larger, and wins if it is its own.
+    action n1(self, n: Node) -> State {
+        require self.pc[n] == N1;
+        any m in self.msgs[n] {
+            let rest = self with { msgs[n] = self.msgs[n] - {m} };
+            let next = succ(n);
+            if self.state[n] == Lost {
+                rest with { msgs[next] = rest.msgs[next] | {m} }
+            } else if m < id(n) {
+                rest with { state[n] = Lost, msgs[next] = rest.msgs[next] | {m} }
+            } else if m == id(n) {
+                rest with { state[n] = Won }
+            } else {
+                rest
+            }
+        }
+    }
+
+    action node(self, n: Node) -> State {
+        any { self.n0(n), self.n1(n) }
+    }
+
+    action next(self) -> State {
+        any n: Node { self.node(n) }
+    }
+
+    // A winner is the initiator with the smallest id, and every other node knows it lost.
+    fn correctness(self) -> Bool {
+        all n: Node {
+            self.state[n] == Won
+                ==> (self.initiator[n]
+                    && all m: Node {
+                        m == n || (self.state[m] == Lost && (self.initiator[m] ==> id(m) > id(n)))
+                    })
+        }
+    }
+
+    fn liveness() -> Temporal {
+        (|s: State| any n: Node { s.state[n] == Cand })
+            ==> eventually(|s: State| any n: Node { s.state[n] == Won })
+    }
+}
+
+model three {
+    const N = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [State::correctness];
+    properties = [State::liveness];
+    fairness = [all n: Node { weakly_fair(|s: State| s.node(n)) }];
+    deadlock = false;
+}

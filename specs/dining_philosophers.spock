@@ -1,0 +1,89 @@
+// The dining philosophers, free of deadlock because even philosophers take their right fork
+// first and odd ones their left. A port of tlaplus/Examples
+// specifications/DiningPhilosophers/DiningPhilosophers.tla. TypeOK is the declared types.
+
+const N: Int;
+
+type P = 1..=N;
+
+fn left_fork(p: P) -> P {
+    p
+}
+
+fn right_fork(p: P) -> P {
+    p % N + 1
+}
+
+struct State {
+    // The forks each philosopher holds.
+    philosophers: Map<P, Set<P>>,
+    // The forks on the table.
+    forks: Set<P>,
+}
+
+impl State {
+    action init() -> State {
+        State { philosophers: { p -> {} for p: P }, forks: { f for f: P } }
+    }
+
+    action take_left(self, p: P) -> State {
+        require p % 2 == 0 ==> self.philosophers[p] == {right_fork(p)};
+        require left_fork(p) in self.forks;
+        self with {
+            forks = self.forks - {left_fork(p)},
+            philosophers[p] = self.philosophers[p] | {left_fork(p)},
+        }
+    }
+
+    action take_right(self, p: P) -> State {
+        require p % 2 == 1 ==> self.philosophers[p] == {left_fork(p)};
+        require right_fork(p) in self.forks;
+        self with {
+            forks = self.forks - {right_fork(p)},
+            philosophers[p] = self.philosophers[p] | {right_fork(p)},
+        }
+    }
+
+    action release(self, p: P) -> State {
+        require self.philosophers[p] == {left_fork(p), right_fork(p)};
+        self with {
+            forks = self.forks | {left_fork(p), right_fork(p)},
+            philosophers[p] = {},
+        }
+    }
+
+    action next(self) -> State {
+        any p: P {
+            any { self.take_left(p), self.take_right(p), self.release(p) }
+        }
+    }
+
+    fn eating(self, p: P) -> Bool {
+        self.philosophers[p].len() == 2
+    }
+
+    fn no_deadlock(self) -> Bool {
+        enabled(self.next())
+    }
+
+    fn no_livelock() -> Temporal {
+        always(eventually(|s: State| any p: P { s.eating(p) }))
+    }
+
+    fn no_starvation() -> Temporal {
+        all p: P { always(eventually(|s: State| s.eating(p))) }
+    }
+
+    fn fairness() -> Fairness {
+        [all p: P { strongly_fair(|s: State| any { s.take_left(p), s.take_right(p), s.release(p) }) }]
+    }
+}
+
+model five {
+    const N = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_deadlock];
+    properties = [State::no_livelock, State::no_starvation];
+    fairness = State::fairness;
+}
