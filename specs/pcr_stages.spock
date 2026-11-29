@@ -1,14 +1,15 @@
 // The polymerase chain reaction of pcr_clean.spock in its stages, in order, counting cycles:
 // once the primers run out, nothing anneals and the reaction stops. A port of
-// tlaplus/Examples specifications/glowingRaccoon/stages.tla with stages.cfg. TypeOK is the
-// declared types and `type_ok`. cleanSpec, that it refines clean.tla, isn't ported: Spock
-// can't say refinement yet.
+// tlaplus/Examples specifications/glowingRaccoon/stages.tla with stages.cfg, which checks
+// that it refines clean.tla (cleanSpec). TypeOK is the declared types and `type_ok`.
 
 const DNA: Int;
 
 const PRIMER: Int;
 
-type Tee = | Warm | Hot | TooHot
+use pcr_clean { const DNA = DNA; const PRIMER = PRIMER; }
+
+type Tee = pcr_clean::Tee;
 
 type Stage = | Init | Ready | Annealed | Extended | Denatured
 
@@ -103,20 +104,37 @@ impl State {
     fn primer_depleted() -> Temporal {
         eventually(|s: State| s.primer == 0)
     }
+
+    // cleanInstance: clean.tla's variables of the same names, without the stage and cycle.
+    fn as_clean(self) -> pcr_clean::State {
+        pcr_clean::State {
+            tee: self.tee,
+            primer: self.primer,
+            dna: self.dna,
+            template: self.template,
+            hybrid: self.hybrid,
+        }
+    }
 }
 
-model five {
-    const DNA = 5;
-    const PRIMER = 5;
+// Spec, which pcr_product.spock refines.
+spec main {
     init = State::init;
     next = State::next;
-    invariants = [State::type_ok];
-    properties = [State::primer_depleted];
     fairness = [
         weakly_fair(State::anneal),
         weakly_fair(State::heat),
         weakly_fair(State::cool),
         weakly_fair(State::extend),
     ];
+}
+
+model five {
+    const DNA = 5;
+    const PRIMER = 5;
+    spec = main;
+    invariants = [State::type_ok];
+    properties = [State::primer_depleted];
+    refines = [pcr_clean::main via State::as_clean];
     deadlock = false;
 }

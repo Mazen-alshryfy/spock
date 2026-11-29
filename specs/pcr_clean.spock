@@ -90,11 +90,16 @@ impl State {
     }
 }
 
+// Spec, which pcr_stages.spock refines.
+spec main {
+    init = State::init;
+    next = State::next;
+}
+
 model five {
     const DNA = 5;
     const PRIMER = 5;
-    init = State::init;
-    next = State::next;
+    spec = main;
     invariants = [State::type_ok, State::primer_positive, State::preservation_invariant];
     step_properties = [State::preservation_property];
 }

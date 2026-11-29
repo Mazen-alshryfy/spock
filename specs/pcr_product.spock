@@ -1,17 +1,18 @@
 // The polymerase chain reaction of pcr_stages.spock, telling strands apart by length: copies
 // of a long strand are short, copies of a short one tiny, and a double tiny strand, the
 // product, first appears in the third cycle. A port of tlaplus/Examples
-// specifications/glowingRaccoon/product.tla with product.cfg. TypeOK is the declared types and
-// `type_ok`. stagesSpec, that it refines stages.tla, isn't ported: Spock can't say refinement
-// yet.
+// specifications/glowingRaccoon/product.tla with product.cfg, which checks that it refines
+// stages.tla (stagesSpec). TypeOK is the declared types and `type_ok`.
 
 const DNA: Int;
 
 const PRIMER: Int;
 
-type Tee = | Warm | Hot | TooHot
+use pcr_stages { const DNA = DNA; const PRIMER = PRIMER; }
 
-type Stage = | Init | Ready | Annealed | Extended | Denatured
+type Tee = pcr_stages::Tee;
+
+type Stage = pcr_stages::Stage;
 
 struct State {
     tee: Tee,
@@ -168,6 +169,22 @@ impl State {
     fn primer_depleted() -> Temporal {
         eventually(|s: State| s.primer == 0)
     }
+
+    // stagesInstance: stages.tla counts strands of every length together.
+    fn as_stages(self) -> pcr_stages::State {
+        pcr_stages::State {
+            tee: self.tee,
+            primer: self.primer,
+            dna: self.long_long_double
+                + self.short_long_double
+                + self.tiny_short_double
+                + self.product,
+            template: self.templates(),
+            hybrid: self.hybrids(),
+            stage: self.stage,
+            cycle: self.cycle,
+        }
+    }
 }
 
 model five {
@@ -183,5 +200,6 @@ model five {
         weakly_fair(State::cool),
         weakly_fair(State::extend),
     ];
+    refines = [pcr_stages::main via State::as_stages];
     deadlock = false;
 }
