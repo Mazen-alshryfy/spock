@@ -10,6 +10,7 @@
 //! counts are the ones a one-worker search reports when it stops there.
 
 use std::{
+    panic::AssertUnwindSafe,
     sync::{
         Arc, Barrier, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -177,14 +178,31 @@ fn failing<'s>(
 
 /// Compiles `program` and checks it on `options.workers` cores.
 pub(crate) fn check(program: &Program, options: &Options) -> Report {
-    std::thread::scope(|s| {
+    let started = Instant::now();
+    let joined = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(256 << 20)
             .spawn_scoped(s, || run(program, options))
             .expect("a thread")
             .join()
-            .expect("the search")
+    });
+    joined.unwrap_or_else(|panic| Report {
+        distinct: 0,
+        generated: 0,
+        depth: 0,
+        elapsed: started.elapsed(),
+        outcome: failed(&*panic),
     })
+}
+
+/// The report of a bug in the engine: a panic, caught so a check ends instead of hanging.
+fn failed(panic: &(dyn std::any::Any + Send)) -> Outcome {
+    let why = panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic".to_string());
+    Outcome::Error { message: format!("the engine failed: {why}"), span: None, trace: Vec::new() }
 }
 
 fn run(program: &Program, options: &Options) -> Report {
@@ -296,10 +314,15 @@ fn run(program: &Program, options: &Options) -> Report {
             options,
         };
         search.distinct = search.frontiers[0].len();
-        let (outcome, depth) = search.levels();
+        // The workers wait at the start of a level whenever this thread runs, so if it panics
+        // they are released, and the check reports the bug.
+        let levels = std::panic::catch_unwind(AssertUnwindSafe(|| search.levels()));
         shared.done.store(true, Ordering::Release);
         shared.start.wait();
-        report(search.distinct, search.generated, depth, outcome)
+        match levels {
+            Ok((outcome, depth)) => report(search.distinct, search.generated, depth, outcome),
+            Err(panic) => report(search.distinct, search.generated, 0, failed(&*panic)),
+        }
     })
 }
 
@@ -483,7 +506,16 @@ fn worker(shared: &Shared, w: usize) {
         }
         let level = shared.level.lock().expect("the level").clone().expect("a level");
         let mut found = Found::default();
-        expand_level(shared, &level, &mut heap, &mut writer, &mut walk, &mut checks, &mut found);
+        // A worker that panics still finishes the level with the others, and its panic is
+        // the level's first problem.
+        let expanded = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            expand_level(shared, &level, &mut heap, &mut writer, &mut walk, &mut checks, &mut found)
+        }));
+        if let Err(panic) = expanded {
+            let Outcome::Error { message, .. } = failed(&*panic) else { unreachable!() };
+            found.event = Some((0, Problem::Error(Error::new(message))));
+            level.cut.fetch_min(0, Ordering::Relaxed);
+        }
         shared.found.lock().expect("found").push(found);
         shared.leave();
         shared.end.wait();
