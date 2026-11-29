@@ -1,0 +1,54 @@
+// What the alternating bit protocol implements, from Lamport's Specifying Systems: the
+// protocol without its queues, where values and acknowledgements arrive at once. A port of
+// tlaplus/Examples specifications/SpecifyingSystems/TLC/ABCorrectness.tla with
+// ABCorrectness.cfg. TypeInv is the declared types.
+
+type Data;
+
+type Bit = 0..=1;
+
+struct State {
+    s_bit: Bit,
+    s_ack: Bit,
+    r_bit: Bit,
+    sent: Data,
+    rcvd: Data,
+}
+
+impl State {
+    action init() -> State {
+        any s_bit in 0..=1, sent: Data, rcvd: Data {
+            State { s_bit, s_ack: s_bit, r_bit: s_bit, sent, rcvd }
+        }
+    }
+
+    action c_snd_new_value(self, d: Data) -> State {
+        require self.s_ack == self.s_bit;
+        self with { sent = d, s_bit = 1 - self.s_bit }
+    }
+
+    action c_rcv_msg(self) -> State {
+        require self.r_bit != self.s_bit;
+        self with { r_bit = self.s_bit, rcvd = self.sent }
+    }
+
+    action c_rcv_ack(self) -> State {
+        require self.r_bit != self.s_ack;
+        self with { s_ack = self.r_bit }
+    }
+
+    action next(self) -> State {
+        any {
+            any d: Data { self.c_snd_new_value(d) },
+            self.c_rcv_msg(),
+            self.c_rcv_ack(),
+        }
+    }
+}
+
+model two_data {
+    type Data = {d1, d2};
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::c_rcv_msg), weakly_fair(State::c_rcv_ack)];
+}

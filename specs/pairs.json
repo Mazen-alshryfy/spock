@@ -70,5 +70,7 @@
   { "spock": "specs/fifo.spock", "model": "three_messages",
     "tla": "specifications/SpecifyingSystems/FIFO/MCInnerFIFO.tla", "cfg": "specifications/SpecifyingSystems/FIFO/MCInnerFIFO.cfg" },
   { "spock": "specs/alternating_bit.spock", "model": "two_data",
-    "tla": "specifications/SpecifyingSystems/TLC/MCAlternatingBit.tla", "cfg": "specifications/SpecifyingSystems/TLC/MCAlternatingBit.cfg", "unported": ["ABCSpec"] }
+    "tla": "specifications/SpecifyingSystems/TLC/MCAlternatingBit.tla", "cfg": "specifications/SpecifyingSystems/TLC/MCAlternatingBit.cfg", "unported": ["ABCSpec"] },
+  { "spock": "specs/ab_correctness.spock", "model": "two_data",
+    "tla": "specifications/SpecifyingSystems/TLC/ABCorrectness.tla", "cfg": "specifications/SpecifyingSystems/TLC/ABCorrectness.cfg" }
 ]
