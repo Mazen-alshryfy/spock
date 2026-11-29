@@ -112,5 +112,13 @@
   { "spock": "specs/quicksort.spock", "model": "three_values",
     "tla": "specifications/LoopInvariance/MCQuicksort.tla", "cfg": "specifications/LoopInvariance/MCQuicksort.cfg" },
   { "spock": "specs/prisoners.spock", "model": "four",
-    "tla": "specifications/Prisoners/Prisoners.tla", "cfg": "specifications/Prisoners/Prisoners.cfg" }
+    "tla": "specifications/Prisoners/Prisoners.tla", "cfg": "specifications/Prisoners/Prisoners.cfg" },
+  { "spock": "specs/prisoner.spock", "model": "three",
+    "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla", "cfg": "specifications/Prisoners_Single_Switch/Prisoner.cfg" },
+  { "spock": "specs/prisoner.spock", "model": "three_light_unknown",
+    "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla", "cfg": "specifications/Prisoners_Single_Switch/PrisonerLightUnknown.cfg" },
+  { "spock": "specs/prisoner.spock", "model": "solo",
+    "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla", "cfg": "specifications/Prisoners_Single_Switch/PrisonerSolo.cfg" },
+  { "spock": "specs/prisoner.spock", "model": "solo_light_unknown",
+    "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla", "cfg": "specifications/Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg" }
 ]

@@ -1,0 +1,125 @@
+// The prisoners and one light: a warden takes prisoners to a room with a light, one at a time;
+// the counter turns the light off and counts, the others each turn it on once, or twice when
+// its first state is unknown, and the counter announces when the count says everyone has been
+// in. A port of tlaplus/Examples specifications/Prisoners_Single_Switch/Prisoner.tla with its
+// four models. TypeOK is the declared types.
+
+type Prisoner;
+
+// Whether the light's first state is unknown.
+const LIGHT_UNKNOWN: Bool;
+
+const PRISONERS: Int = { p for p: Prisoner }.len();
+
+const SIGNAL_LIMIT: Int = if LIGHT_UNKNOWN { 2 } else { 1 };
+
+const VICTORY_THRESHOLD: Int = if LIGHT_UNKNOWN { PRISONERS * 2 - 1 } else { PRISONERS };
+
+const DESIGNATED_COUNTER: Prisoner = choose p: Prisoner { true };
+
+const NORMAL_PRISONERS: Set<Prisoner> = { p for p: Prisoner } - {DESIGNATED_COUNTER};
+
+type Light = | Off | On
+
+struct State {
+    count: 1..=VICTORY_THRESHOLD + 1,
+    announced: Bool,
+    signalled: Map<Prisoner, 0..=2>,
+    light: Light,
+    has_visited: Set<Prisoner>,
+}
+
+impl State {
+    action init() -> State {
+        let lights = if LIGHT_UNKNOWN { {Off, On} } else { {Off} };
+        any light in lights {
+            State {
+                count: 1,
+                announced: false,
+                signalled: { p -> 0 for p in NORMAL_PRISONERS },
+                light,
+                has_visited: {},
+            }
+        }
+    }
+
+    action counter_action(self, p: Prisoner) -> State {
+        require p == DESIGNATED_COUNTER;
+        let s = if self.light == On {
+            self with { light = Off, count = self.count + 1 }
+        } else {
+            self
+        };
+        s with { announced = s.count >= VICTORY_THRESHOLD }
+    }
+
+    action standard_action(self, p: Prisoner) -> State {
+        require p in NORMAL_PRISONERS;
+        if self.light == Off && self.signalled[p] < SIGNAL_LIMIT {
+            self with { light = On, signalled[p] = self.signalled[p] + 1 }
+        } else {
+            self
+        }
+    }
+
+    action turn(self, p: Prisoner) -> State {
+        any { self.counter_action(p), self.standard_action(p) }
+    }
+
+    action warden_action(self, p: Prisoner) -> State {
+        let s = self.turn(p);
+        s with { has_visited = s.has_visited | {p} }
+    }
+
+    action next(self) -> State {
+        any p: Prisoner { self.warden_action(p) }
+    }
+
+    fn terminating() -> Temporal {
+        eventually(|s: State| s.announced)
+    }
+
+    fn victory_ok(self) -> Bool {
+        self.announced ==> self.has_visited == { p for p: Prisoner }
+    }
+}
+
+model three {
+    type Prisoner = {alice, bob, eve};
+    const LIGHT_UNKNOWN = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::victory_ok];
+    properties = [State::terminating];
+    fairness = [all p: Prisoner { weakly_fair(|s: State| s.warden_action(p)) }];
+}
+
+model three_light_unknown {
+    type Prisoner = {alice, bob, eve};
+    const LIGHT_UNKNOWN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::victory_ok];
+    properties = [State::terminating];
+    fairness = [all p: Prisoner { weakly_fair(|s: State| s.warden_action(p)) }];
+}
+
+model solo {
+    type Prisoner = {alice};
+    const LIGHT_UNKNOWN = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::victory_ok];
+    properties = [State::terminating];
+    fairness = [all p: Prisoner { weakly_fair(|s: State| s.warden_action(p)) }];
+}
+
+model solo_light_unknown {
+    type Prisoner = {alice};
+    const LIGHT_UNKNOWN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::victory_ok];
+    properties = [State::terminating];
+    fairness = [all p: Prisoner { weakly_fair(|s: State| s.warden_action(p)) }];
+}
