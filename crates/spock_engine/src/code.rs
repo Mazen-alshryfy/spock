@@ -131,10 +131,10 @@ pub(crate) enum Inst {
     },
     Ret,
     /// Hands the state being built to the search, copying the variables in `masks[mask]`
-    /// from the current state. `action` is the action of `next` that made it.
+    /// from the current state. `sites[site]` says which action made it.
     Emit {
         mask: u32,
-        action: u32,
+        site: u32,
     },
     Fail {
         message: u32,
@@ -250,6 +250,25 @@ pub(crate) struct FnCode {
     pub builders: (u32, u32),
 }
 
+/// Where a state is emitted: the action whose body yields it, and where that action's
+/// arguments are when it does, for naming the steps of a trace.
+#[derive(Debug)]
+pub(crate) struct Site {
+    pub action: u32,
+    /// The arguments after `self`.
+    pub args: Vec<Arg>,
+}
+
+/// Where an argument is at an emit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Arg {
+    Reg(Reg),
+    /// The current state, never built as a value.
+    Cur,
+    /// The state being built.
+    Next,
+}
+
 #[derive(Default)]
 pub(crate) struct Code {
     pub insts: Vec<Inst>,
@@ -257,6 +276,7 @@ pub(crate) struct Code {
     pub spans: Vec<Span>,
     pub labels: Vec<u32>,
     pub masks: Vec<Vec<u32>>,
+    pub sites: Vec<Site>,
     pub messages: Vec<String>,
     pub args: Vec<Reg>,
     pub functions: Vec<FnCode>,

@@ -155,11 +155,11 @@ impl<'c, 's> Vm<'c, 's> {
                     }
                     pc = self.stack.pop().expect("a return address") as usize;
                 }
-                Inst::Emit { mask, action } => {
+                Inst::Emit { mask, site } => {
                     for &v in &code.masks[mask as usize] {
                         self.next[v as usize] = cur[v as usize];
                     }
-                    if !tri!(emit(heap, &self.next, action)) {
+                    if !tri!(emit(heap, &self.next, site)) {
                         return Ok(false);
                     }
                 }

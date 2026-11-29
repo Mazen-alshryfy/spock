@@ -31,9 +31,6 @@ const MAX_INSTS: usize = 1 << 23;
 const MAX_INLINED: usize = 256;
 /// The most elements of a finite type whose sets `Domain::Type` enumerates.
 const MAX_SET_ELEMENTS: usize = 20;
-/// No action: an emit outside any action `next` calls.
-const NO_ACTION: u32 = u32::MAX;
-
 /// Which state a state-typed local reads its fields from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Src {
@@ -68,7 +65,7 @@ impl Scope {
 #[derive(Clone, Copy)]
 enum Yield {
     /// To the search, as the action `action` made it.
-    Emit { action: u32 },
+    Emit,
     /// Into `reg`, then into the rest of the calling action, the subroutine at `at`.
     Cont { reg: Reg, at: Label },
     /// For `enabled`: set `reg` to true, unwind to `mark` and jump to `done`.
@@ -133,10 +130,9 @@ struct Compiler<'p, 'h, 's> {
     masks: HashMap<Vec<u32>, u32>,
     /// Where an error in the code emitted now is reported.
     span: Span,
-    /// The actions being compiled, inside one another, to catch an action calling itself.
-    actions: Vec<ActionId>,
-    /// The action whose entry is being compiled: what an emit outside any call is tagged.
-    entry: u32,
+    /// The actions being compiled, inside one another, with their arguments after `self`:
+    /// to catch an action calling itself, and to name the action that emits each state.
+    actions: Vec<(ActionId, Vec<Bind>)>,
     inlined: usize,
 }
 
@@ -153,7 +149,6 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             masks: HashMap::new(),
             span: p.model.span,
             actions: Vec::new(),
-            entry: NO_ACTION,
             inlined: 0,
         }
     }
@@ -258,15 +253,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let p = self.p;
         let a = &p.actions[id.index()];
         self.span = a.span;
-        self.entry = id.0;
         let at = self.label();
         self.place(at);
         let mut scope = Scope::new(a.locals.len());
         if has_self {
             scope.set(LocalId(0), Bind::State(Src::Cur));
         }
-        self.actions.push(id);
-        self.step(&a.body, &mut scope, Yield::Emit { action: NO_ACTION })?;
+        self.actions.push((id, Vec::new()));
+        self.step(&a.body, &mut scope, Yield::Emit)?;
         self.actions.pop();
         self.emit(Inst::Ret);
         self.check_size()?;
@@ -393,23 +387,24 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     ) -> R<()> {
         let p = self.p;
         let a = &p.actions[action.index()];
-        if self.actions.contains(&action) {
+        if self.actions.iter().any(|(b, _)| *b == action) {
             return Err(Error::new(format!("the action {} calls itself", a.name)).at(a.span));
         }
         let mut inner = Scope::new(a.locals.len());
+        let mut binds = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             let bind = self.bind_value(arg, scope)?;
             inner.set(LocalId(i as u32), bind);
+            binds.push(bind);
         }
-        // The first action called on the way to an emit is the one a trace names.
-        let y = match y {
-            Yield::Emit { action: NO_ACTION } => Yield::Emit { action: action.0 },
-            y => y,
-        };
+        // A trace names the action whose body yields a state, with its arguments after `self`.
+        if a.locals.first().is_some_and(|l| l.name == "self") {
+            binds.remove(0);
+        }
         let tail =
             matches!(then, Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == local);
         if tail {
-            self.actions.push(action);
+            self.actions.push((action, binds));
             self.step(&a.body, &mut inner, y)?;
             self.actions.pop();
             return Ok(());
@@ -422,7 +417,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.step(then, scope, y)?;
         self.emit(Inst::Ret);
         self.place(over);
-        self.actions.push(action);
+        self.actions.push((action, binds));
         self.step(&a.body, &mut inner, Yield::Cont { reg, at: rest })?;
         self.actions.pop();
         Ok(())
@@ -431,7 +426,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn yield_state(&mut self, e: &Expr, scope: &mut Scope, y: Yield) -> R<()> {
         let saved = std::mem::replace(&mut self.span, e.span);
         match y {
-            Yield::Emit { action } => {
+            Yield::Emit => {
                 let fields = self.next_fields(e, scope)?;
                 let mut copied = Vec::new();
                 for (var, field) in fields.iter().enumerate() {
@@ -441,8 +436,16 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     }
                 }
                 let mask = self.mask(copied);
-                let action = if action == NO_ACTION { self.entry } else { action };
-                self.emit(Inst::Emit { mask, action });
+                let (action, binds) = self.actions.last().expect("an action being compiled");
+                let args = binds.iter().map(|bind| match bind {
+                    Bind::Reg(reg) => Arg::Reg(*reg),
+                    Bind::State(Src::Cur) => Arg::Cur,
+                    Bind::State(Src::Next) => Arg::Next,
+                });
+                let site = Site { action: action.0, args: args.collect() };
+                self.code.sites.push(site);
+                let site = self.code.sites.len() as u32 - 1;
+                self.emit(Inst::Emit { mask, site });
             }
             Yield::Cont { reg, at } => {
                 let v = self.expr(e, scope)?;
@@ -918,7 +921,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn enabled(&mut self, action: ActionId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         let a = &p.actions[action.index()];
-        if self.actions.contains(&action) {
+        if self.actions.iter().any(|(b, _)| *b == action) {
             return Err(Error::new(format!("the action {} calls itself", a.name)).at(a.span));
         }
         let mut inner = Scope::new(a.locals.len());
@@ -930,7 +933,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let mark = self.reg();
         let done = self.label();
         self.emit(Inst::StackMark { dst: mark });
-        self.actions.push(action);
+        self.actions.push((action, Vec::new()));
         self.step(&a.body, &mut inner, Yield::Flag { reg, mark, done })?;
         self.actions.pop();
         self.place(done);

@@ -21,10 +21,10 @@ use std::{
 use spock_ir::{ActionId, Program};
 
 use crate::{
-    code::{Compiled, Entry},
+    code::{Arg, Compiled, Entry},
     compile::compile,
     hash,
-    report::{Options, Outcome, Report, State, decode_state},
+    report::{Options, Outcome, Report, State, Value, decode, decode_fields, decode_state},
     rt::{Error, Heap},
     seen::{Inserted, SeenSet, StateId},
     store::Store,
@@ -242,7 +242,7 @@ fn run(program: &Program, options: &Options) -> Report {
     };
     let vars = compiled.vars;
     let seen = SeenSet::new(2 * vars.max(1), 20, workers + 1);
-    let values = |words: &[Word]| -> State { decode_state(program, &store, words, None) };
+    let values = |words: &[Word]| -> State { decode_state(program, &store, words) };
 
     // Initial states, in the order TLC finds them.
     let mut walk = Vm::new(&compiled.code, vars);
@@ -425,31 +425,48 @@ impl Search<'_, '_> {
         let shared = self.shared;
         // SAFETY: every id here came from this set.
         let words = &as_words(unsafe { shared.seen.get(id) })[..shared.compiled.vars];
-        decode_state(shared.program, shared.store, words, None)
+        decode_state(shared.program, shared.store, words)
     }
 
-    /// The action of `next` whose `k`th successor of `parent` is.
-    fn action_of(&mut self, parent: StateId, k: u64) -> Option<ActionId> {
+    /// The `k`th successor of `parent` as a trace step: the action that made it, with its
+    /// arguments, found by running `next` on `parent` again up to that successor.
+    fn step_of(&mut self, parent: StateId, k: u64, words: &[Word]) -> State {
         let shared = self.shared;
+        let (program, store) = (shared.program, shared.store);
         // SAFETY: every id here came from this set.
         let cur = as_words(unsafe { shared.seen.get(parent) })[..shared.compiled.vars].to_vec();
-        let (mut i, mut action) = (0, None);
-        let _ = self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, _, a| {
+        let fields = decode_fields(program, store, words);
+        let (mut i, mut site) = (0, None);
+        let _ = self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, _, s| {
             if i == k {
-                action = Some(ActionId(a));
+                site = Some(s);
                 return Ok(false);
             }
             i += 1;
             Ok(true)
         });
-        action
+        let Some(site) = site else {
+            return State { action: None, args: Vec::new(), fields };
+        };
+        // The emit stopped the run, so the registers still hold the action's arguments.
+        let site = &shared.compiled.code.sites[site as usize];
+        let action = &program.actions[site.action as usize];
+        let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
+        let params = &action.locals[skip..action.params as usize];
+        let state =
+            |words: &[Word]| Value::Struct(program.state, decode_fields(program, store, words));
+        let args = site.args.iter().zip(params).map(|(arg, param)| match arg {
+            Arg::Reg(reg) => decode(program, store, self.walk.regs[*reg as usize], param.ty),
+            Arg::Cur => state(&cur),
+            Arg::Next => state(words),
+        });
+        State { action: Some(ActionId(site.action)), args: args.collect(), fields }
     }
 
     /// The state found at `pos` in the frontier `level`, as a trace step.
     fn step_at(&mut self, frontier: &[StateId], pos: u64, words: &[Word]) -> State {
         let parent = frontier[(pos >> SUCC_BITS) as usize];
-        let action = self.action_of(parent, pos & ((1 << SUCC_BITS) - 1));
-        decode_state(self.shared.program, self.shared.store, words, action)
+        self.step_of(parent, pos & ((1 << SUCC_BITS) - 1), words)
     }
 
     /// The states from an initial state to `id`, a state of level `level`, each with the

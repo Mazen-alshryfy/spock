@@ -75,11 +75,13 @@ impl Outcome {
     }
 }
 
-/// A state in a trace, and the action of `next` that reached it: none for an initial state,
-/// or when the engine doesn't know.
+/// A state in a trace, and the action that reached it: the action whose body yielded it,
+/// with its arguments after `self`. None for an initial state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
     pub action: Option<ActionId>,
+    /// The action's arguments after `self`, in order.
+    pub args: Vec<Value>,
     /// The fields of the state struct, in declared order.
     pub fields: Vec<Value>,
 }
@@ -145,13 +147,13 @@ pub(crate) fn decode(program: &Program, store: &Store, w: Word, ty: Ty) -> Value
     }
 }
 
-/// The state whose words are `words`.
-pub(crate) fn decode_state(
-    program: &Program,
-    store: &Store,
-    words: &[Word],
-    action: Option<ActionId>,
-) -> State {
+/// The fields of the state whose words are `words`.
+pub(crate) fn decode_fields(program: &Program, store: &Store, words: &[Word]) -> Vec<Value> {
     let fields = program.state_fields().iter().zip(words);
-    State { action, fields: fields.map(|(f, w)| decode(program, store, *w, f.ty)).collect() }
+    fields.map(|(f, w)| decode(program, store, *w, f.ty)).collect()
+}
+
+/// The initial state whose words are `words`.
+pub(crate) fn decode_state(program: &Program, store: &Store, words: &[Word]) -> State {
+    State { action: None, args: Vec::new(), fields: decode_fields(program, store, words) }
 }

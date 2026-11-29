@@ -32,6 +32,12 @@ fn the_lost_update_breaks_its_invariant() {
     let actions: Vec<Option<ActionId>> = trace.iter().map(|s| s.action).collect();
     let (read, write) = (Some(ActionId(1)), Some(ActionId(2)));
     assert_eq!(actions, [None, read, read, write, write]);
+    // Each process reads once and writes once: the steps' arguments say which.
+    let mut moves: Vec<(Option<ActionId>, Vec<Value>)> =
+        trace[1..].iter().map(|s| (s.action, s.args.clone())).collect();
+    moves.sort_by_key(|(a, args)| (a.map(|a| a.0), format!("{args:?}")));
+    let (a, b) = (vec![Value::Atom(PROC, 0)], vec![Value::Atom(PROC, 1)]);
+    assert_eq!(moves, [(read, a.clone()), (read, b.clone()), (write, a), (write, b)]);
 }
 
 #[test]
