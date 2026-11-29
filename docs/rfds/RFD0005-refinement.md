@@ -149,9 +149,8 @@ model three_acceptors {
 
 A violation of the steps is reported as a step property's, with the behavior up to the
 step that breaks it: `step property refines consensus::main via State::as_consensus is
-violated`, after 7 states. The initial states and the fairness are a temporal property,
-reported unchecked until the engine checks temporal properties; the initial states need
-no liveness, so they can come first.
+violated`, after 7 states. The initial states and the fairness are temporal properties:
+a violation of the first is a behavior of one state, and of the second a lasso (RFD0006).
 
 The mapping is an ordinary function, so it computes what TLA+'s substitutions compute.
 WriteThroughCache refines InternalMemory with the memory as the queued writes will leave
@@ -293,9 +292,8 @@ A refinement `refines = [s via f]` then lowers to:
 
 They are named by the refinement: the step property `refines consensus::main via
 State::as_consensus`, and the temporal properties `.. : initial states` and `.. :
-fairness`. The engine checks the steps and the initial states, which need no liveness,
-only the predicate on each initial state, and reports the fairness unchecked until it
-checks liveness (RFD0006).
+fairness`. The engine checks the steps on every step, the initial states on every initial
+state, and the fairness as liveness (RFD0006).
 
 The front end implements this RFD. 27 models of 23 ports refine another port's spec, as
 their TLC configs check: SpecificationRefinement, the allocators, the vouchers, Misra's
@@ -306,8 +304,9 @@ for it and not paired, and braf, which refines RandomAccessFile, a module of its
 ported as `random_access_file.spock`. braf also checks that each of its steps is
 RandomAccessFile's step of the same kind, with `steps_to`:
 `steps_to(self.seek(o), next) ==> steps_to(self.as_raf().seek(o), next.as_raf())`. Each
-refinement's steps hold, but for `increment_racy.spock`'s, which gives TLC's answer for
-bad.cfg: 12 distinct states, and a step that loses an increment after 5 states.
+refinement holds, its fairness included, but for `increment_racy.spock`'s, which gives
+TLC's answer for bad.cfg: 12 distinct states, and a step that loses an increment after 5
+states.
 
 ## Drawbacks
 
@@ -363,6 +362,5 @@ bad.cfg: 12 distinct states, and a step that loses an increment after 5 states.
 
 ## Future possibilities
 
-- **Refinement of liveness**, once the engine checks temporal properties.
 - **Proof obligations:** `refines` states what TLAPS would prove, `Spec => H!Spec`, and a
   future prover could take it from the model.
