@@ -61,6 +61,11 @@ impl Interp {
         self.constant[op]
     }
 
+    /// Whether `op` reads the next state.
+    pub fn is_action(&self, op: OpId) -> bool {
+        self.action[op]
+    }
+
     fn read(&self, state: StateRef, i: usize, primed: bool) -> Result<Value> {
         let name = &self.program.vars[i];
         let tick = if primed { "'" } else { "" };

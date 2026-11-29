@@ -50,6 +50,17 @@ impl Env {
         }
     }
 
+    /// Every binding, innermost first, shadowed ones included.
+    pub fn bindings(&self) -> Vec<(LocalId, &Slot)> {
+        let mut out = Vec::new();
+        let mut node = self.0.as_deref();
+        while let Some(n) = node {
+            out.push((n.id, &n.slot));
+            node = n.next.0.as_deref();
+        }
+        out
+    }
+
     pub fn get(&self, id: LocalId) -> Option<&Slot> {
         let mut node = self.0.as_deref();
         while let Some(n) = node {
@@ -256,7 +267,7 @@ pub struct Cx<'s> {
 
 impl StatesKey {
     /// A key for states no other key names.
-    pub(crate) fn fresh() -> StatesKey {
+    pub fn fresh() -> StatesKey {
         StatesKey { epoch: fresh_epoch(), primed: false }
     }
 }
@@ -284,11 +295,7 @@ impl<'s> Cx<'s> {
 
     /// While a state is built: its unassigned variables change between uses, so only what
     /// reads the current state alone is remembered, under `cur_key`.
-    pub(crate) fn building(
-        cur: StateRef<'s>,
-        next: StateRef<'s>,
-        cur_key: Option<StatesKey>,
-    ) -> Cx<'s> {
+    pub fn building(cur: StateRef<'s>, next: StateRef<'s>, cur_key: Option<StatesKey>) -> Cx<'s> {
         Cx { cur, next, key: None, cur_key }
     }
 

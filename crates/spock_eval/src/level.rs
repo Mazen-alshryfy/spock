@@ -162,7 +162,8 @@ pub fn uses_op(e: &Expr, op: OpId) -> bool {
     }
 }
 
-fn any_child(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+/// Whether `f` holds for one of `e`'s direct subexpressions.
+pub fn any_child(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
     let binders = |binders: &[Binder], f: &mut dyn FnMut(&Expr) -> bool| {
         binders.iter().any(|b| b.set.as_ref().is_some_and(&mut *f))
     };
