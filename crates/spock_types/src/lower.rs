@@ -1499,7 +1499,7 @@ impl<'a> Lowerer<'a> {
                 let operand = self.expr(b, operand, Some(ty))?;
                 Ok(self.mk(K::Unary(op, Box::new(operand)), ty, span))
             }
-            ExprKind::Binary { op, lhs, rhs } => self.binary(b, *op, lhs, rhs, span),
+            ExprKind::Binary { op, lhs, rhs } => self.binary(b, *op, lhs, rhs, want, span),
             ExprKind::Range { lo, hi, inclusive } => {
                 let int = self.int_ty();
                 let lo = self.expr(b, lo, Some(int))?;
@@ -1534,7 +1534,10 @@ impl<'a> Lowerer<'a> {
                     return err(span, "an `if` that has a value needs an `else`");
                 };
                 // `if c { None } else { Some(x) }` takes its type from the `else`.
-                let (then, otherwise) = if want.is_none() && needs_context(&then.tail) {
+                let (then, otherwise) = if want.is_none()
+                    && self.needs_context(b, &then.tail)
+                    && !self.needs_context(b, otherwise)
+                {
                     let otherwise = self.expr(b, otherwise, None)?;
                     (self.block(b, then, Some(otherwise.ty))?, otherwise)
                 } else {
@@ -1557,11 +1560,12 @@ impl<'a> Lowerer<'a> {
                 let scrutinee = self.expr(b, scrutinee, None)?;
                 let mut lowered = Vec::new();
                 let mut ty = want;
-                // An arm that is `None`, `{}` or `[]` takes its type from a later arm, so the
-                // first arm that has a type of its own goes first.
+                // An arm that needs its type from where it is, such as `None`, takes it from a
+                // later arm, so the first arm that has a type of its own goes first.
                 let mut order: Vec<usize> = (0..arms.len()).collect();
                 if want.is_none()
-                    && let Some(first) = arms.iter().position(|arm| !needs_context(&arm.body))
+                    && let Some(first) =
+                        arms.iter().position(|arm| !self.needs_context(b, &arm.body))
                 {
                     order.remove(first);
                     order.insert(0, first);
@@ -1641,7 +1645,7 @@ impl<'a> Lowerer<'a> {
     ) -> R<(Vec<ir::Expr>, Ty)> {
         let mut ty = want;
         if ty.is_none()
-            && let Some(first) = items.iter().find(|i| !needs_type(i))
+            && let Some(first) = items.iter().find(|i| !self.needs_context(b, i))
         {
             ty = Some(self.expr(b, first, None)?.ty);
         }
@@ -1705,6 +1709,23 @@ impl<'a> Lowerer<'a> {
         if path.segments.len() == 1 && self.atoms.contains_key(&text) {
             return err(span, format!("{text} is an atom of the model; a spec can't name atoms"));
         }
+        if path.segments.len() == 1 && self.used_ctor(b, &text) {
+            let mut paths = Vec::new();
+            for unit in &self.units {
+                for (id, _) in
+                    self.ctors.get(&format!("{}{text}", unit.prefix)).into_iter().flatten()
+                {
+                    paths.push(format!("{}::{text}", self.program.def(*id).name));
+                }
+            }
+            return err(
+                span,
+                format!(
+                    "{text} needs a type here, such as a field's or a parameter's: it's {}",
+                    paths.join(" or ")
+                ),
+            );
+        }
         err(span, format!("there's no {text} here"))
     }
 
@@ -1750,10 +1771,18 @@ impl<'a> Lowerer<'a> {
                 }
             }
             [ty, name] => {
-                let Some(TypeName::Def(id)) =
-                    self.types.get(&format!("{prefix}{}", ty.text)).copied()
-                else {
-                    return Ok(None);
+                let key = format!("{prefix}{}", ty.text);
+                let id = match self.types.get(&key).copied() {
+                    Some(TypeName::Def(id)) => id,
+                    // `Color::Black`, where `type Color = lib::Color;`.
+                    Some(TypeName::Alias(..)) => {
+                        let aliased = self.type_named(&key, ty)?;
+                        match *self.program.ty(aliased) {
+                            Type::Def(id) => id,
+                            _ => return Ok(None),
+                        }
+                    }
+                    None => return Ok(None),
                 };
                 let TypeDefKind::Variant(ctors) = &self.program.def(id).kind else {
                     return Ok(None);
@@ -2069,6 +2098,7 @@ impl<'a> Lowerer<'a> {
         op: BinaryOp,
         lhs: &Expr,
         rhs: &Expr,
+        want: Option<Ty>,
         span: Span,
     ) -> R<ir::Expr> {
         use ir::{BinOp as O, ExprKind as K};
@@ -2089,7 +2119,7 @@ impl<'a> Lowerer<'a> {
                 Ok(mk(self, op, l, r, bool_ty))
             }
             BinaryOp::In => {
-                let (l, r) = if needs_type(rhs) {
+                let (l, r) = if self.needs_context(b, rhs) {
                     let l = self.expr(b, lhs, None)?;
                     let set = self.intern(Type::Set(l.ty));
                     (l, self.expr(b, rhs, Some(set))?)
@@ -2106,7 +2136,20 @@ impl<'a> Lowerer<'a> {
                 Ok(mk(self, O::In, l, r, bool_ty))
             }
             _ => {
-                let (l, r) = self.pair(b, lhs, rhs)?;
+                // `|`, `&`, `-` and `++` on sets and sequences give their operands' type, so
+                // the expected type is the operands'.
+                let keeps = matches!(
+                    op,
+                    BinaryOp::Union | BinaryOp::Intersect | BinaryOp::Sub | BinaryOp::Concat
+                ) && want
+                    .is_some_and(|w| matches!(self.program.ty(w), Type::Set(_) | Type::Seq(_)));
+                let (l, r) = if keeps {
+                    let l = self.expr(b, lhs, want)?;
+                    let r = self.expr(b, rhs, Some(l.ty))?;
+                    (l, r)
+                } else {
+                    self.pair(b, lhs, rhs)?
+                };
                 let lt = self.program.ty(l.ty).clone();
                 let set = matches!(lt, Type::Set(_));
                 let numeric = self.is_int(l.ty);
@@ -2157,9 +2200,48 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether an expression's type comes only from where it is, alone or in a block: `None`,
+    /// `{}`, `[]`, a constructor of a used file's type, which the expected type names, and
+    /// `Some(..)`, sets, sequences and `if`s of those.
+    fn needs_context(&self, b: &Body, e: &Expr) -> bool {
+        let used_ctor = |p: &ast::Path| matches!(p.segments.as_slice(), [name] if self.used_ctor(b, &name.text));
+        match &e.kind {
+            ExprKind::Path(p) => p.text() == "None" || used_ctor(p),
+            ExprKind::Struct { path, .. } => used_ctor(path),
+            ExprKind::Set(items) | ExprKind::Seq(items) => {
+                items.iter().all(|item| self.needs_context(b, item))
+            }
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Path(p) if p.text() == "Some" => {
+                    matches!(args.as_slice(), [arg] if self.needs_context(b, &arg.value))
+                }
+                ExprKind::Path(p) => used_ctor(p),
+                _ => false,
+            },
+            ExprKind::If { then, otherwise: Some(otherwise), .. } => {
+                self.needs_context(b, &then.tail) && self.needs_context(b, otherwise)
+            }
+            ExprKind::Block(block) => block.stmts.is_empty() && self.needs_context(b, &block.tail),
+            _ => false,
+        }
+    }
+
+    /// Whether `name` can only be a constructor of a used file's type: here it's no local,
+    /// constant or constructor, and a used file has a constructor of that name.
+    fn used_ctor(&self, b: &Body, name: &str) -> bool {
+        let prefix = &self.unit().prefix;
+        let here = format!("{prefix}{name}");
+        b.lookup(name).is_none()
+            && !self.consts.contains_key(&here)
+            && !self.ctors.contains_key(&here)
+            && self.units.iter().any(|u| {
+                u.prefix != *prefix && self.ctors.contains_key(&format!("{}{name}", u.prefix))
+            })
+    }
+
     /// Two operands of one type: the one that says its type is lowered first.
     fn pair(&mut self, b: &mut Body, lhs: &Expr, rhs: &Expr) -> R<(ir::Expr, ir::Expr)> {
-        if needs_type(lhs) && !needs_type(rhs) {
+        if self.needs_context(b, lhs) && !self.needs_context(b, rhs) {
             let r = self.expr(b, rhs, None)?;
             let l = self.expr(b, lhs, Some(r.ty))?;
             return Ok((l, r));
@@ -3563,17 +3645,6 @@ fn const_items(file: &ast::File) -> impl Iterator<Item = &ast::ConstItem> {
     })
 }
 
-/// Whether an expression's type comes only from where it is: `None`, `{}` and `[]`, alone or
-/// in a block.
-fn needs_context(e: &ast::Expr) -> bool {
-    match &e.kind {
-        ExprKind::Path(p) => p.segments.len() == 1 && p.text() == "None",
-        ExprKind::Set(items) | ExprKind::Seq(items) => items.is_empty(),
-        ExprKind::Block(block) => block.stmts.is_empty() && needs_context(&block.tail),
-        _ => false,
-    }
-}
-
 /// The names a binder's pattern binds, in order.
 fn pattern_names(p: &ast::Pattern) -> Vec<String> {
     match &p.kind {
@@ -3667,15 +3738,6 @@ impl Head {
                 format!("{} {{ {} }}", self.name, named.join(", "))
             }
         }
-    }
-}
-
-/// Whether an expression's type comes only from where it is: `{}`, `[]`, `None`.
-fn needs_type(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Set(items) | ExprKind::Seq(items) => items.is_empty(),
-        ExprKind::Path(p) => p.text() == "None",
-        _ => false,
     }
 }
 

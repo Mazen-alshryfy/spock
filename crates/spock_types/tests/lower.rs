@@ -376,7 +376,7 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(error("impl State { fn f(self) -> Int { self.m } }", ""), "`State` has no field m");
     assert_eq!(
-        error("impl State { fn f(self) -> Set<Int> { {} | {} } }", ""),
+        error("impl State { fn f(self) -> Bool { ({} | {}).is_empty() } }", ""),
         "an empty set needs a type here, such as a field's"
     );
     assert_eq!(
@@ -591,4 +591,39 @@ model n {
          counter::main's"
     );
     assert_eq!(message("n"), "there's no spec counter::other");
+}
+
+#[test]
+fn a_used_file_s_constructor_takes_its_type_from_where_it_is() {
+    let dir = format!("{}/tests/files", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{dir}/inline.spock");
+    let source = |phase: &str| {
+        format!(
+            "type Node;
+use counter {{ type Proc = Node; const N = 1; }}
+type Phase = counter::Phase;
+struct State {{ phase: Phase }}
+impl State {{
+    action init() -> State {{ State {{ phase: Counting }} }}
+    action next(self) -> State {{
+        let phase = {phase};
+        self with {{ phase = phase }}
+    }}
+}}
+model m {{ type Node = {{a}}; init = State::init; next = State::next; }}"
+        )
+    };
+    // Another branch's type, or the alias's, names the constructor.
+    for phase in [
+        "if self.phase == Counting { Counted } else { self.phase }",
+        "match self.phase { Counting => Counted, Counted => self.phase }",
+        "if self.phase == Phase::Counting { Phase::Counted } else { Phase::Counting }",
+    ] {
+        load(&path, &source(phase), None).unwrap_or_else(|d| panic!("{phase}: {d}"));
+    }
+    let error = load(&path, &source("if true { Counted } else { Counting }"), None).unwrap_err();
+    assert_eq!(
+        error.message,
+        "Counted needs a type here, such as a field's or a parameter's: it's counter::Phase::Counted"
+    );
 }
