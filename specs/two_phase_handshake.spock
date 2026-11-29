@@ -1,0 +1,42 @@
+// Two-phase handshaking, a very simple hardware protocol: a producer and a consumer take
+// turns, each flipping its bit. A port of tlaplus/Examples
+// specifications/TwoPhase/TwoPhase.tla with MCTwoPhase's model. TwoPhase leaves what the
+// steps do to x to the operator constants XInit and XAct; spock has no operator constants,
+// so this port has MCTwoPhase's: x starts at 0 and no step changes it. Its refinement of
+// Alternate.tla is a theorem, which the model doesn't check.
+
+struct State {
+    p: Int,
+    c: Int,
+    x: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { p: 0, c: 0, x: 0 }
+    }
+
+    action producer_step(self) -> State {
+        require self.p == self.c;
+        self with { p = (self.p + 1) % 2 }
+    }
+
+    action consumer_step(self) -> State {
+        require self.p != self.c;
+        self with { c = (self.c + 1) % 2 }
+    }
+
+    action next(self) -> State {
+        any { self.producer_step(), self.consumer_step() }
+    }
+
+    fn inv(self) -> Bool {
+        self.p in {0, 1} && self.c in {0, 1}
+    }
+}
+
+model mc {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+}

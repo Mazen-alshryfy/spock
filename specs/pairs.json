@@ -171,5 +171,7 @@
   { "spock": "specs/consensus.spock", "model": "three_values",
     "tla": "specifications/PaxosHowToWinATuringAward/MCConsensus.tla", "cfg": "specifications/PaxosHowToWinATuringAward/MCConsensus.cfg" },
   { "spock": "specs/consensus.spock", "model": "live",
-    "tla": "specifications/byzpaxos/Consensus.tla", "cfg": "specifications/byzpaxos/Consensus.cfg" }
+    "tla": "specifications/byzpaxos/Consensus.tla", "cfg": "specifications/byzpaxos/Consensus.cfg" },
+  { "spock": "specs/two_phase_handshake.spock", "model": "mc",
+    "tla": "specifications/TwoPhase/MCTwoPhase.tla", "cfg": "specifications/TwoPhase/MCTwoPhase.cfg" }
 ]
