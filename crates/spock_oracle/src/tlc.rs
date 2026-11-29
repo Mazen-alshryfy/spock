@@ -158,11 +158,15 @@ impl Cache {
             .unwrap_or_default()
     }
 
+    /// Writes the answers, with those another run saved since this one loaded, so that runs
+    /// side by side keep each other's answers.
     pub fn save(&self, path: &Path) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
+        let mut all = Cache::load(path);
+        all.answers.extend(self.answers.iter().map(|(k, a)| (k.clone(), a.clone())));
+        if let Ok(text) = serde_json::to_string_pretty(&all) {
             let _ = std::fs::write(path, text);
         }
     }
