@@ -369,6 +369,12 @@ true, checked in order before any state. A model with assumptions may leave out 
 `next`. It then has no states, and checks only its assumptions, as a TLA+ model of ASSUMEs
 alone does, so it can't list invariants or properties either.
 
+`symmetry` lists types of atoms that the model may rename: two states that differ by a
+renaming count as one (RFD0007). Spock refuses a constant that a renaming changes, but,
+as TLC, doesn't check that the spec treats the atoms alike. `choose` among several atoms
+of such a type is one place it may not: `choose` answers the least atom, which a renaming
+changes, so the model can check fewer states than it should, unnoticed, as in TLC.
+
 `spock check spec.spock --model name` checks one model; a file with one model needs no
 `--model`. `--workers N` sets how many cores the engine uses (all of them by default), and
 `--max-distinct N` stops it with an error after `N` distinct states. `--json` prints the
