@@ -1,0 +1,101 @@
+// The N-queens search of queens.spock, in PlusCal: the label nxtQ extends a partial
+// solution, and the search ends once nothing is left to extend. A port of tlaplus/Examples
+// specifications/N-Queens/QueensPluscal.tla with its FourQueens model, which also checks that
+// the search ends. The invariant that no solution is found breaks with the first one. It
+// repeats queens.spock's functions until spock has `use`; sequences count rows from 0.
+
+const N: Int;
+
+type Col = 1..=N;
+
+// The queens in rows i and j attack each other: the same column, or the same diagonal.
+fn attacks(queens: Seq<Col>, i: Int, j: Int) -> Bool {
+    queens[i] == queens[j] || queens[i] - queens[j] == i - j || queens[j] - queens[i] == i - j
+}
+
+fn is_solution(queens: Seq<Col>) -> Bool {
+    all i in 0..queens.len() - 1 {
+        all j in i + 1..queens.len() { !attacks(queens, i, j) }
+    }
+}
+
+// Every placement of n queens, one per row.
+fn placements(n: Int) -> Set<Seq<Col>> {
+    if n == 0 { {[]} } else { { q.push(c) for q in placements(n - 1), c: Col } }
+}
+
+fn solutions() -> Set<Seq<Col>> {
+    { q for q in placements(N) if is_solution(q) }
+}
+
+type Pc = | NxtQ | Done
+
+struct State {
+    // The partial solutions still to extend.
+    todo: Set<Seq<Col>>,
+    // The solutions found.
+    sols: Set<Seq<Col>>,
+    pc: Pc,
+}
+
+impl State {
+    action init() -> State {
+        State { todo: {[]}, sols: {}, pc: NxtQ }
+    }
+
+    // Extend a partial solution by a queen in each column where nothing attacks it.
+    action nxt_q(self) -> State {
+        require self.pc == NxtQ;
+        if self.todo.is_empty() {
+            self with { pc = Done }
+        } else {
+            any queens in self.todo {
+                let row = queens.len();
+                let cols = {
+                    c for c: Col if !any i in 0..row { attacks(queens.push(c), i, row) }
+                };
+                let exts = { queens.push(c) for c in cols };
+                if row == N - 1 {
+                    self with { todo = self.todo - {queens}, sols = self.sols | exts }
+                } else {
+                    self with { todo = (self.todo - {queens}) | exts }
+                }
+            }
+        }
+    }
+
+    action terminating(self) -> State {
+        require self.pc == Done;
+        self
+    }
+
+    action next(self) -> State {
+        any { self.nxt_q(), self.terminating() }
+    }
+
+    fn type_invariant(self) -> Bool {
+        all s in self.todo { s.len() < N } && all s in self.sols { s.len() == N }
+    }
+
+    // The solutions found are solutions, and all of them once nothing is left to do.
+    fn invariant(self) -> Bool {
+        self.sols <= solutions() && (self.todo.is_empty() ==> solutions() <= self.sols)
+    }
+
+    fn no_solutions(self) -> Bool {
+        self.sols.is_empty()
+    }
+
+    fn termination() -> Temporal {
+        eventually(|s: State| s.pc == Done)
+    }
+}
+
+model four {
+    const N = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_invariant, State::invariant, State::no_solutions];
+    properties = [State::termination];
+    fairness = [weakly_fair(State::nxt_q)];
+}
