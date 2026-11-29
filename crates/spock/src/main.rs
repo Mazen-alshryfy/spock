@@ -1,145 +1,30 @@
 //! The `spock` command.
 //!
-//! - `spock import Spec.tla [--config Spec.cfg]... [--output Spec.spock]` translates a TLA+ spec
-//!   and its TLC configs into one `.spock` file (RFD0003).
-//! - `spock check X.spock [--model NAME] [--workers N]` checks a model of a `.spock` file, and
-//!   exits with TLC's codes (RFD0001). `spock check Spec.tla [--config Spec.cfg]` checks a TLA+
-//!   spec directly, during development.
+//! `spock check X.spock [--model NAME] [--workers N] [--json]` will check a model of a `.spock`
+//! file with the compiled engine (RFD0001, RFD0004). Spock reads no TLA+: the language front end
+//! and the engine are being rebuilt on `spock_ir`, so for now the command only says so.
 
-use std::{
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
-
-use spock_check::{Options, check, render};
-use spock_eval::{LoadError, Model, import::import};
+use std::process::ExitCode;
 
 const USAGE: &str = "usage:
-  spock import Spec.tla [--config Spec.cfg]... [--output Spec.spock]
-  spock check X.spock [--model NAME] [--workers N]
-  spock check Spec.tla [--config Spec.cfg] [--workers N]";
-
-/// TLC's exit code for an error in the spec or its config.
-const SPEC_ERROR: u8 = 150;
+  spock check X.spock [--model NAME] [--workers N] [--json]";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("check") => check_command(args),
-        Some("import") => import_command(args),
+        Some("check") => {
+            eprintln!(
+                "spock can't check models yet: the .spock front end and the engine are being rebuilt (RFD0001)"
+            );
+            ExitCode::from(2)
+        }
         Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        _ => usage(),
-    }
-}
-
-fn check_command(mut args: impl Iterator<Item = String>) -> ExitCode {
-    let mut spec = None;
-    let mut config = None;
-    let mut model = None;
-    let mut options = Options { progress: true, ..Options::default() };
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--config" => match args.next() {
-                Some(path) => config = Some(PathBuf::from(path)),
-                None => return usage(),
-            },
-            "--model" => match args.next() {
-                Some(name) => model = Some(name),
-                None => return usage(),
-            },
-            "--workers" => match args.next().and_then(|n| n.parse().ok()) {
-                Some(n) => options.workers = n,
-                None => return usage(),
-            },
-            _ if spec.is_none() && !arg.starts_with("--") => spec = Some(PathBuf::from(arg)),
-            _ => return usage(),
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
         }
     }
-    let Some(spec) = spec else {
-        return usage();
-    };
-    let loaded = if spec.extension().is_some_and(|e| e == "spock") {
-        if config.is_some() {
-            eprintln!("a .spock file declares its models; choose one with --model");
-            return usage();
-        }
-        Model::load_spock(&spec, model.as_deref())
-    } else {
-        if model.is_some() {
-            eprintln!("--model chooses a model of a .spock file; a .tla spec takes --config");
-            return usage();
-        }
-        Model::load_files(&spec, config.as_deref())
-    };
-    let model = match loaded {
-        Ok(model) => model,
-        Err(err) => return load_error(&err),
-    };
-    let report = check(&model, &options);
-    print!("{}", render(&model, &report));
-    ExitCode::from(report.outcome.exit_code() as u8)
-}
-
-fn import_command(mut args: impl Iterator<Item = String>) -> ExitCode {
-    let mut spec = None;
-    let mut configs = Vec::new();
-    let mut output = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--config" => match args.next() {
-                Some(path) => configs.push(PathBuf::from(path)),
-                None => return usage(),
-            },
-            "--output" | "-o" => match args.next() {
-                Some(path) => output = Some(PathBuf::from(path)),
-                None => return usage(),
-            },
-            _ if spec.is_none() && !arg.starts_with("--") => spec = Some(PathBuf::from(arg)),
-            _ => return usage(),
-        }
-    }
-    let Some(spec) = spec else {
-        return usage();
-    };
-    if configs.is_empty() && spec.with_extension("cfg").exists() {
-        configs.push(spec.with_extension("cfg"));
-    }
-    let modules = match import(&spec, &configs) {
-        Ok(modules) => modules,
-        Err(err) => return load_error(&err),
-    };
-    let output = output.unwrap_or_else(|| spec.with_extension("spock"));
-    if let Err(err) = std::fs::write(&output, spock_syntax::print_spock(&modules)) {
-        eprintln!("{}: {err}", output.display());
-        return ExitCode::from(SPEC_ERROR);
-    }
-    let from: Vec<String> = std::iter::once(&spec).chain(&configs).map(|p| file_name(p)).collect();
-    println!("Wrote {}, from {}.", file_name(&output), list(&from));
-    ExitCode::SUCCESS
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into())
-}
-
-/// `a`, `a and b`, `a, b and c`.
-fn list(items: &[String]) -> String {
-    match items {
-        [] => String::new(),
-        [one] => one.clone(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
-    }
-}
-
-fn load_error(err: &LoadError) -> ExitCode {
-    eprintln!("{err}");
-    ExitCode::from(SPEC_ERROR)
-}
-
-fn usage() -> ExitCode {
-    eprintln!("{USAGE}");
-    ExitCode::from(2)
 }

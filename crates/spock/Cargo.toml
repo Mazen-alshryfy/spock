@@ -9,8 +9,3 @@ publish.workspace = true
 [[bin]]
 name = "spock"
 path = "src/main.rs"
-
-[dependencies]
-spock_check = { workspace = true }
-spock_eval = { workspace = true }
-spock_syntax = { workspace = true }
