@@ -118,10 +118,10 @@ The oracle exits with 1 if a pair fails.
 
 ### The parity rule
 
-An answer is a kind (no error, an invariant, a step property, a temporal property, a
-deadlock, or an error; TLC also has false assumptions), with the distinct and generated
-states, the depth, and the counterexample's length when there is one. Spock's answer is
-equivalent to TLC's when:
+An answer is a kind (no error, a false assumption, an invariant, a step property, a
+temporal property, a deadlock, or an error), with the distinct and generated states, the
+depth, and the counterexample's length when there is one. Spock's answer is equivalent to
+TLC's when:
 
 - **Both explore everything:** the same distinct states and the same depth.
 - **Both stop at a safety problem** (an invariant, a step property or a deadlock): the
@@ -129,6 +129,8 @@ equivalent to TLC's when:
   are equally shallow, which one a checker reports depends on its order (RFD0004).
 - **Both find a temporal property violated.** The lassos aren't compared, since neither
   checker promises a shortest one.
+- **Both find an assumption false**, before any state. Which one isn't compared: TLC names
+  an assumption by its place in the module, and spock by its function.
 
 Generated states are never compared, and nor are the counts of a run that stops early:
 both depend on the order of exploration. The oracle skips a pair, without failing it, when

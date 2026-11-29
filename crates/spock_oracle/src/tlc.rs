@@ -180,6 +180,27 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_model_of_assumptions() {
+        // A model without a behavior spec: TLC checks the assumptions and finds no states.
+        let ok = parse(
+            "Finished computing initial states: 0 distinct states generated at 2026-11-29.\n\
+             Model checking completed. No error has been found.\n\
+             0 states generated, 0 distinct states found, 0 states left on queue.\n\
+             The depth of the complete state graph search is 0.\n",
+        );
+        assert_eq!((ok.kind, ok.distinct, ok.depth), (Kind::Ok, Some(0), Some(0)));
+        let assumption =
+            parse("Error: Assumption line 5, col 8 to line 5, col 16 of module F is false.\n");
+        assert_eq!((assumption.kind, assumption.trace), (Kind::Assumption, None));
+        // An assumption whose evaluation fails is an error, as spock's is.
+        let failed = parse(
+            "Error: Evaluating assumption line 6, col 8 to line 6, col 26 of module G failed.\n\
+             The second argument of \\div is 0.\n",
+        );
+        assert_eq!(failed.kind, Kind::Error);
+    }
+
+    #[test]
     fn reads_a_property_violated_where_tlc_names_it_by_its_place() {
         let step = parse(
             "Error: Action property line 33, col 5 to line 33, col 24 of module abstract is \

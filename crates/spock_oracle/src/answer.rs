@@ -13,7 +13,7 @@ pub enum Kind {
     /// A temporal property.
     Temporal,
     Deadlock,
-    /// TLA+'s `ASSUME`: spock has no assumptions.
+    /// A false assumption, TLA+'s `ASSUME`: the checker stops before any state.
     Assumption,
     /// The checker stopped with an error in the spec.
     Error,
@@ -120,6 +120,7 @@ pub fn from_spock_json(text: &str) -> Result<Answer, String> {
     }
     let kind = match report.outcome.kind.as_str() {
         "ok" => Kind::Ok,
+        "assumption" => Kind::Assumption,
         "invariant" => Kind::Invariant,
         "step_property" => Kind::StepProperty,
         "property" => Kind::Temporal,
@@ -160,5 +161,16 @@ mod tests {
             "invariant State::safe violated, after 3 states, 14 distinct, 73 generated, depth 7"
         );
         assert!(from_spock_json(r#"{"version": 2}"#).is_err());
+        let assumption = from_spock_json(
+            r#"{"version": 1, "spec": "s.spock", "model": "m",
+                "outcome": {"kind": "assumption", "name": "even"},
+                "distinct": 0, "generated": 0, "depth": 0, "seconds": 0.01, "trace": []}"#,
+        )
+        .unwrap();
+        assert_eq!((assumption.kind, assumption.trace), (Kind::Assumption, None));
+        assert_eq!(
+            assumption.describe(),
+            "assumption even false, 0 distinct, 0 generated, depth 0"
+        );
     }
 }

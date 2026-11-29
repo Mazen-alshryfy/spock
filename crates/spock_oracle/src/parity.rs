@@ -48,7 +48,8 @@ fn safety(kind: Kind) -> bool {
 /// Whether `checked`'s answer is equivalent to `reference`'s, as spock's to TLC's:
 /// - a complete run explores the same distinct states to the same depth;
 /// - a run that stops at a safety problem finds one with a counterexample as short;
-/// - a temporal violation is found by both, without comparing the lassos.
+/// - a temporal violation is found by both, without comparing the lassos;
+/// - a false assumption is found by both, without comparing which: TLC names one by its place.
 ///
 /// Generated states aren't compared: that count depends on the order of exploration.
 pub fn compare(checked: Named, reference: Named, unported: &[String]) -> Verdict {
@@ -124,6 +125,9 @@ pub fn compare(checked: Named, reference: Named, unported: &[String]) -> Verdict
         }
         (Kind::Temporal, Kind::Temporal) => {
             Verdict::Pass("both find a temporal property violated".to_owned())
+        }
+        (Kind::Assumption, Kind::Assumption) => {
+            Verdict::Pass("both find an assumption false".to_owned())
         }
         _ => Verdict::Fail(format!("{who}: {}; {by}: {}", answer.describe(), expected.describe())),
     }
@@ -218,6 +222,19 @@ mod tests {
             Verdict::Fail(_)
         ));
         assert!(matches!(compare(&answer(Kind::Ok, 20, 8, None), &tlc, &[]), Verdict::Fail(_)));
+    }
+
+    #[test]
+    fn false_assumptions_compare_by_kind() {
+        let tlc = Answer {
+            name: Some("Assumption line 5, col 8 to line 5, col 16 of module F is false.".into()),
+            distinct: None,
+            depth: None,
+            ..answer(Kind::Assumption, 0, 0, None)
+        };
+        let spock = Answer { name: Some("even".into()), ..answer(Kind::Assumption, 0, 0, None) };
+        assert!(matches!(compare(&spock, &tlc, &[]), Verdict::Pass(_)));
+        assert!(matches!(compare(&answer(Kind::Ok, 0, 0, None), &tlc, &[]), Verdict::Fail(_)));
     }
 
     #[test]
