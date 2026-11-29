@@ -41,5 +41,7 @@
     "tla": "specifications/byzpaxos/VoteProof.tla", "cfg": "specifications/byzpaxos/VoteProof.cfg",
     "unported": ["Refines"] },
   { "spock": "specs/sailfish.spock", "model": "three_nodes",
-    "tla": "specifications/dag-consensus/TLCSailfish1.tla", "cfg": "specifications/dag-consensus/TLCSailfish1.cfg" }
+    "tla": "specifications/dag-consensus/TLCSailfish1.tla", "cfg": "specifications/dag-consensus/TLCSailfish1.cfg" },
+  { "spock": "specs/cf1s_folklore.spock", "model": "four_procs",
+    "tla": "specifications/cf1s-folklore/cf1s_folklore.tla", "cfg": "specifications/cf1s-folklore/cf1s_folklore.cfg" }
 ]

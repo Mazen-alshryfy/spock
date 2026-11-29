@@ -1,0 +1,171 @@
+// The first step of one-step consensus with Byzantine faults (Dobre and Suri): each process
+// proposes 0 or 1, counts the proposals it receives, and decides once N - T of them agree.
+// Konnov, Tran and Widder's encoding with counters. A port of tlaplus/Examples
+// specifications/cf1s-folklore/cf1s_folklore.tla with cf1s_folklore.cfg. TypeOK is the
+// declared types.
+
+const N: Int;
+
+// At most T processes are faulty, and F of them actually are.
+const T: Int;
+
+const F: Int;
+
+type Proc = 1..=N;
+
+// V proposes, S has sent its proposal, D decided, U undecided after the step.
+type Status =
+    | V0
+    | V1
+    | S0
+    | S1
+    | D0
+    | D1
+    | U0
+    | U1
+    | Byz;
+
+struct State {
+    // The proposals of 0 and 1 that correct processes sent, and that faulty ones did.
+    n_snt0: 0..=N,
+    n_snt1: 0..=N,
+    n_snt0f: 0..=N,
+    n_snt1f: 0..=N,
+    n_faulty: 0..=F,
+    pc: Map<Proc, Status>,
+    // The proposals of 0 and 1 each process received.
+    n_rcvd0: Map<Proc, 0..=N>,
+    n_rcvd1: Map<Proc, 0..=N>,
+}
+
+impl State {
+    action init() -> State {
+        let pc = one_of(maps(1..=N, {V0, V1}));
+        State {
+            n_snt0: 0,
+            n_snt1: 0,
+            n_snt0f: 0,
+            n_snt1f: 0,
+            n_faulty: 0,
+            pc,
+            n_rcvd0: { i -> 0 for i: Proc },
+            n_rcvd1: { i -> 0 for i: Proc },
+        }
+    }
+
+    // A process turns Byzantine, and the proposal it was about to make counts as a faulty
+    // one. For a V1 process TLA+ sets nSnt0F' to nSnt1F + 1 where it means nSnt1F', so the
+    // step needs nSnt0F = nSnt1F + 1 and leaves nSnt1F free. The port keeps that guard and
+    // nSnt1F. With F = 1 the guard never holds.
+    action faulty(self, i: Proc) -> State {
+        require self.n_faulty < F && self.pc[i] != Byz;
+        let next = self with { pc[i] = Byz, n_faulty = self.n_faulty + 1 };
+        match self.pc[i] {
+            V0 => next with { n_snt0f = self.n_snt0f + 1 },
+            V1 => {
+                require self.n_snt0f == self.n_snt1f + 1;
+                next
+            },
+            _ => next,
+        }
+    }
+
+    action propose(self, i: Proc) -> State {
+        any {
+            {
+                require self.pc[i] == V0;
+                self with { pc[i] = S0, n_snt0 = self.n_snt0 + 1 }
+            },
+            {
+                require self.pc[i] == V1;
+                self with { pc[i] = S1, n_snt1 = self.n_snt1 + 1 }
+            },
+        }
+    }
+
+    action receive(self, i: Proc) -> State {
+        any {
+            {
+                require self.n_rcvd0[i] < self.n_snt0 + self.n_snt0f;
+                self with { n_rcvd0[i] = self.n_rcvd0[i] + 1 }
+            },
+            {
+                require self.n_rcvd1[i] < self.n_snt1 + self.n_snt1f;
+                self with { n_rcvd1[i] = self.n_rcvd1[i] + 1 }
+            },
+            {
+                require self.n_rcvd0[i] == self.n_snt0 && self.n_rcvd1[i] == self.n_snt1;
+                self
+            },
+        }
+    }
+
+    action decide(self, i: Proc) -> State {
+        let r0 = self.n_rcvd0[i];
+        let r1 = self.n_rcvd1[i];
+        require (self.pc[i] == S0 || self.pc[i] == S1) && r0 + r1 >= N - T;
+        any {
+            {
+                require r0 >= N - T;
+                self with { pc[i] = D0 }
+            },
+            {
+                require r1 >= N - T;
+                self with { pc[i] = D1 }
+            },
+            {
+                require r0 < N - T && r1 < N - T && self.pc[i] == S0;
+                self with { pc[i] = U0 }
+            },
+            {
+                require r0 < N - T && r1 < N - T && self.pc[i] == S1;
+                self with { pc[i] = U1 }
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any i: Proc {
+            any { self.receive(i), self.propose(i), self.decide(i), self.faulty(i), self }
+        }
+    }
+
+    // The steps the fairness is about: any but turning faulty.
+    action progress(self) -> State {
+        any i: Proc {
+            any { self.receive(i), self.propose(i), self.decide(i) }
+        }
+    }
+
+    fn all_propose0(self) -> Bool {
+        all i: Proc { self.pc[i] == V0 }
+    }
+
+    fn all_propose1(self) -> Bool {
+        all i: Proc { self.pc[i] == V1 }
+    }
+
+    // If all processes propose 0, every process crashes or decides 0.
+    fn one_step0() -> Temporal {
+        State::all_propose0
+            ==> always(|s: State| all i: Proc { s.pc[i] != U0 && s.pc[i] != U1 && s.pc[i] != D1 })
+    }
+
+    // If all processes propose 1, every process crashes or decides 1.
+    fn one_step1() -> Temporal {
+        State::all_propose1
+            ==> eventually(
+                |s: State| all i: Proc { s.pc[i] != U0 && s.pc[i] != U1 && s.pc[i] != D0 },
+            )
+    }
+}
+
+model four_procs {
+    const N = 4;
+    const T = 1;
+    const F = 1;
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::progress)];
+    properties = [State::one_step0, State::one_step1];
+}
