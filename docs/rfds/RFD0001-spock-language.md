@@ -138,19 +138,19 @@ a shortest behavior to a state that violates it, 5 states:
        x = 0
        pc = {a -> Read, b -> Read}
        reg = {a -> 0, b -> 0}
-  2  State::read
+  2  State::read(a)
        pc[a] = Write
-  3  State::read
+  3  State::read(b)
        pc[b] = Write
-  4  State::write
+  4  State::write(a)
        x = 1
        pc[a] = Done
-  5  State::write
+  5  State::write(b)
        pc[b] = Done
 two_procs: 12 distinct states, depth 5 (13 generated in 0.04 s)
 ```
 
-Each state is under the action that reached it. The first is printed whole, and each later
+Each state is under the action that reached it, with its arguments. The first is printed whole, and each later
 one as the updates that reached it, in `with`'s syntax. Values print as spock writes them.
 
 What to notice:

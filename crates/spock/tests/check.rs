@@ -60,11 +60,18 @@ a shortest behavior to a state that violates it, 5 states:
        reg = {a -> 0, b -> 0}
 ";
     assert!(run.stdout.starts_with(expected), "{}", run.stdout);
-    assert!(
-        run.stdout.contains("\n  4  State::write\n       x = 1\n       pc[a] = Done\n"),
-        "{}",
-        run.stdout
-    );
+    let rest = "\
+  2  State::read(a)
+       pc[a] = Write
+  3  State::read(b)
+       pc[b] = Write
+  4  State::write(a)
+       x = 1
+       pc[a] = Done
+  5  State::write(b)
+       pc[b] = Done
+";
+    assert!(run.stdout.contains(rest), "{}", run.stdout);
 }
 
 #[test]
@@ -112,7 +119,9 @@ fn the_json_report_writes_values_as_serde_does() {
     assert_eq!(report["model"], "m");
     assert_eq!(report["outcome"], json!({ "kind": "invariant", "name": "State::small" }));
     let state = &report["trace"][1]["state"];
-    assert_eq!(report["trace"][0]["action"], Value::Null);
+    let first = &report["trace"][0];
+    assert_eq!((&first["action"], &first["args"]), (&Value::Null, &json!([])));
+    assert_eq!(report["trace"][1]["action"], "State::next");
     assert_eq!(state["o"], json!({ "Some": 3 }));
     assert_eq!(state["t"], json!([1, true]));
     assert_eq!(

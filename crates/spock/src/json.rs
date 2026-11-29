@@ -109,9 +109,12 @@ struct Step<'a> {
 
 impl Serialize for Step<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let action = self.state.action.map(|id| self.program.actions[id.index()].name.as_str());
-        let mut map = s.serialize_map(Some(2))?;
+        let program = self.program;
+        let action = self.state.action.map(|id| program.actions[id.index()].name.as_str());
+        let args: Vec<JsonValue> = each(program, &self.state.args).collect();
+        let mut map = s.serialize_map(Some(3))?;
         map.serialize_entry("action", &action)?;
+        map.serialize_entry("args", &args)?;
         let fields = Fields {
             program: self.program,
             fields: self.program.state_fields(),

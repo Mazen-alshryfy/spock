@@ -147,8 +147,8 @@ pub fn trace(program: &Program, trace: &[State]) -> String {
     let blank = " ".repeat(width);
     for (i, state) in trace.iter().enumerate() {
         let action = match state.action {
-            Some(id) => Some(&program.actions[id.index()].name),
-            None if i == 0 => Some(&program.actions[program.model.init.index()].name),
+            Some(id) => Some(call(program, &program.actions[id.index()].name, &state.args)),
+            None if i == 0 => Some(program.actions[program.model.init.index()].name.clone()),
             None => None,
         };
         let mut updates = Vec::new();
@@ -176,6 +176,15 @@ pub fn trace(program: &Program, trace: &[State]) -> String {
         }
     }
     out
+}
+
+/// An action with its arguments after `self`: `State::read(a)`, or `State::next` without any.
+fn call(program: &Program, name: &str, args: &[Value]) -> String {
+    if args.is_empty() {
+        return name.to_owned();
+    }
+    let args: Vec<String> = args.iter().map(|a| value(program, a)).collect();
+    format!("{name}({})", args.join(", "))
 }
 
 /// `n` with its thousands separated: 1,146.

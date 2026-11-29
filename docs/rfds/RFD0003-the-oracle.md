@@ -112,8 +112,8 @@ invariant, 13 a property, 150 an error.
   "seconds": 0.04,
   "unchecked": [],
   "trace": [
-    { "action": null, "state": { "x": 0, "pc": [["a", "Read"], ["b", "Read"]], "reg": [["a", 0], ["b", 0]] } },
-    { "action": "State::read", "state": { "x": 0, "pc": [["a", "Write"], ["b", "Read"]], "reg": [["a", 0], ["b", 0]] } }
+    { "action": null, "args": [], "state": { "x": 0, "pc": [["a", "Read"], ["b", "Read"]], "reg": [["a", 0], ["b", 0]] } },
+    { "action": "State::read", "args": ["a"], "state": { "x": 0, "pc": [["a", "Write"], ["b", "Read"]], "reg": [["a", 0], ["b", 0]] } }
   ]
 }
 ```
@@ -125,8 +125,9 @@ invariant, 13 a property, 150 an error.
 - `unchecked` names the model's properties the engine didn't check, such as temporal
   properties before the engine checks them. The outcome is about the rest of the model.
 - `trace` is the counterexample, a shortest one for a safety problem, from an initial state.
-  Each entry has the state, its fields in declared order, and the action that reached it,
-  `null` for an initial state or when the engine doesn't say.
+  Each entry has the state, its fields in declared order, the action that reached it
+  (`null` for an initial state or when the engine doesn't say), and the action's arguments
+  after `self`.
 - Values follow serde's conventions for the Rust types they would be: a `Bool` or an `Int` is
   a JSON boolean or number, a struct an object of its fields, a tuple, sequence or set an
   array (a set's in spock's value order), a map an array of `[key, value]` pairs, an atom its
