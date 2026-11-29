@@ -40,9 +40,14 @@ impl State {
     }
 }
 
-model six {
-    const N = 6;
+// Spec, which barriers.spock refines.
+spec main {
     init = State::init;
     next = State::next;
+}
+
+model six {
+    const N = 6;
+    spec = main;
     step_properties = [State::barrier_property];
 }
