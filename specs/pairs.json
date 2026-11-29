@@ -66,5 +66,7 @@
   { "spock": "specs/asynch_interface.spock", "model": "three_data",
     "tla": "specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.tla", "cfg": "specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg" },
   { "spock": "specs/channel.spock", "model": "three_data",
-    "tla": "specifications/SpecifyingSystems/AsynchronousInterface/Channel.tla", "cfg": "specifications/SpecifyingSystems/AsynchronousInterface/Channel.cfg" }
+    "tla": "specifications/SpecifyingSystems/AsynchronousInterface/Channel.tla", "cfg": "specifications/SpecifyingSystems/AsynchronousInterface/Channel.cfg" },
+  { "spock": "specs/fifo.spock", "model": "three_messages",
+    "tla": "specifications/SpecifyingSystems/FIFO/MCInnerFIFO.tla", "cfg": "specifications/SpecifyingSystems/FIFO/MCInnerFIFO.cfg" }
 ]
