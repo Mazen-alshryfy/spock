@@ -1,9 +1,9 @@
 // Misra's reachability algorithm, run by several processes at once: each takes a node from
 // vroot, marks it if no process has, and moves its successors to vroot, until vroot is
 // empty and the marked nodes are those reachable from the root. A port of tlaplus/Examples
-// specifications/MisraReachability/ParReach.tla, in PlusCal, with MCParReach's model. Each
-// PlusCal label is an action of the same name. The refinement of Reachable, Refines, waits
-// for refinement in spock; Spec's fairness matters only to it.
+// specifications/MisraReachability/ParReach.tla, in PlusCal, with MCParReach's model, which
+// checks that it refines Reachable (Refines). Each PlusCal label is an action of the same
+// name.
 
 type Node;
 
@@ -12,6 +12,8 @@ type Proc;
 const ROOT: Node;
 
 const SUCC: Map<Node, Set<Node>>;
+
+use reachable { type Node = Node; const ROOT = ROOT; const SUCC = SUCC; }
 
 type Pc = | A | B | C | Done
 
@@ -87,6 +89,20 @@ impl State {
         }
     }
 
+    // R: Misra's vroot has the successors a process has yet to move to vroot, and Misra's
+    // algorithm is done when every process is.
+    fn as_reachable(self) -> reachable::State {
+        reachable::State {
+            marked: self.marked,
+            vroot: self.vroot | { self.to_vroot[p] for p: Proc }.flatten(),
+            pc: if all q: Proc { self.pc[q] == Done } {
+                reachable::Pc::Done
+            } else {
+                reachable::Pc::A
+            },
+        }
+    }
+
     fn inv(self) -> Bool {
         all q: Proc {
             (self.pc[q] in {A, B, Done} ==> self.to_vroot[q].is_empty())
@@ -105,4 +121,6 @@ model mc {
     init = State::init;
     next = State::next;
     invariants = [State::inv];
+    fairness = [all p: Proc { weakly_fair(|s: State| s.process(p)) }];
+    refines = [reachable::main via State::as_reachable];
 }

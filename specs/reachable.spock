@@ -85,14 +85,20 @@ impl State {
     }
 }
 
+// Spec, which par_reach.spock refines.
+spec main {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::next)];
+}
+
 model mc {
     type Node = {n1, n2, n3, n4};
     const ROOT = n1;
     // ConnectedToSomeButNotAll: the first function with two successors each that TLC's
     // CHOOSE finds.
     const SUCC = { n1 -> {n1, n2}, n2 -> {n1, n2}, n3 -> {n1, n2}, n4 -> {n1, n2} };
-    init = State::init;
-    next = State::next;
+    spec = main;
     invariants = [
         State::type_ok,
         State::inv1,
@@ -101,5 +107,4 @@ model mc {
         State::partial_correctness,
     ];
     properties = [State::termination];
-    fairness = [weakly_fair(State::next)];
 }
