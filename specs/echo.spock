@@ -27,6 +27,22 @@ type Pc =
     | N2
     | Done;
 
+// Echo's assumption: R is irreflexive, symmetric and connected. That the initiator is a node
+// and R a relation over nodes are their types.
+fn irreflexive() -> Bool {
+    all n: Node { !R[(n, n)] }
+}
+
+fn symmetric() -> Bool {
+    all m: Node, n: Node { R[(m, n)] == R[(n, m)] }
+}
+
+fn connected() -> Bool {
+    let edges: Set<(Node, Node)> = { (m, n) for m: Node, n: Node if R[(m, n)] };
+    let reach: Set<(Node, Node)> = closure(edges, { n for n: Node }.len());
+    all m: Node, n: Node { m == n || (m, n) in reach }
+}
+
 struct State {
     inbox: Map<Node, Set<Msg>>,
     pc: Map<Node, Pc>,
@@ -179,6 +195,7 @@ model three_nodes {
     const R = { e -> e.0 != e.1 for e in { (m, n) for m: Node, n: Node } };
     init = State::init;
     next = State::next;
+    assumptions = [irreflexive, symmetric, connected];
     invariants = [
         State::type_ok,
         State::first_message_is_m,

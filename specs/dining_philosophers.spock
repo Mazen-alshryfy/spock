@@ -14,6 +14,20 @@ fn right_fork(p: P) -> P {
     p % N + 1
 }
 
+// NIsPosNat, ForksDistinct and ForksCovered: at least one philosopher, whose right and left
+// forks differ, and every fork is some philosopher's right fork.
+fn n_is_pos_nat() -> Bool {
+    N >= 1
+}
+
+fn forks_distinct() -> Bool {
+    all p: P { right_fork(p) != left_fork(p) }
+}
+
+fn forks_covered() -> Bool {
+    { right_fork(p) for p: P } == { p for p: P }
+}
+
 struct State {
     // The forks each philosopher holds.
     philosophers: Map<P, Set<P>>,
@@ -85,6 +99,7 @@ model five {
     const N = 5;
     init = State::init;
     next = State::next;
+    assumptions = [n_is_pos_nat, forks_distinct, forks_covered];
     invariants = [State::no_deadlock];
     properties = [State::no_livelock, State::no_starvation];
     fairness = State::fairness;
@@ -95,4 +110,5 @@ model anim {
     const N = 5;
     init = State::init;
     next = State::next;
+    assumptions = [n_is_pos_nat, forks_distinct, forks_covered];
 }

@@ -26,6 +26,11 @@ type Msg =
     | Fin
     | AckOfFin;
 
+// PeersAssumption: two peers.
+fn peers_assumption() -> Bool {
+    { p for p: Peer }.len() == 2
+}
+
 struct State {
     // Whether each peer has a transmission control block.
     tcb: Map<Peer, Bool>,
@@ -311,6 +316,7 @@ model two_peers {
     type Peer = {a, b};
     init = State::init;
     next = State::next;
+    assumptions = [peers_assumption];
     invariants = [State::inv];
     properties = [State::prop];
     constraints = [State::no_retransmission];

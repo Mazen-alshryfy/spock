@@ -9,6 +9,20 @@ const M: Int;
 
 type Node = 0..N;
 
+// NAssumption, MAssumption and NMAssumption: at least one node, at least one counter value,
+// and no more nodes than values plus one.
+fn n_assumption() -> Bool {
+    N >= 1
+}
+
+fn m_assumption() -> Bool {
+    M >= 1
+}
+
+fn nm_assumption() -> Bool {
+    N <= M + 1
+}
+
 struct State {
     // Node i > 0 holds a token when c[i] differs from c[i - 1], and node 0 when c[0] equals
     // c[N - 1].
@@ -59,6 +73,7 @@ model six {
     const M = 6;
     init = State::init;
     next = State::next;
+    assumptions = [n_assumption, m_assumption, nm_assumption];
     fairness = [weakly_fair(State::next)];
     properties = [State::stab];
     deadlock = false;

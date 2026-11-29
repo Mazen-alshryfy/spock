@@ -13,6 +13,16 @@ const ROOT: Node;
 // At least the number of nodes; it stands for infinity.
 const MAX_CARDINALITY: Int;
 
+// SpanTree's assumption: every edge joins two nodes, and MAX_CARDINALITY is at least the
+// number of nodes. That the root is a node is its type.
+fn edges_join_two_nodes() -> Bool {
+    all e in EDGES { e.len() == 2 }
+}
+
+fn max_cardinality_bounds_nodes() -> Bool {
+    MAX_CARDINALITY >= 0 && MAX_CARDINALITY >= { n for n: Node }.len()
+}
+
 struct State {
     mom: Map<Node, Node>,
     dist: Map<Node, Int>,
@@ -71,6 +81,7 @@ model five_nodes {
     const ROOT = n1;
     init = State::init;
     next = State::next;
+    assumptions = [edges_join_two_nodes, max_cardinality_bounds_nodes];
     invariants = [State::type_ok, State::safety];
     properties = [State::liveness];
     fairness = [weakly_fair(State::next)];

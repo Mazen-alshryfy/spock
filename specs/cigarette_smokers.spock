@@ -12,6 +12,11 @@ struct Smoker {
     smoking: Bool,
 }
 
+// OffersAssumption: each offer lacks exactly one ingredient.
+fn offers_assumption() -> Bool {
+    all o in OFFERS { o.len() == { i for i: Ingredient }.len() - 1 }
+}
+
 struct State {
     // Each smoker, by the ingredient it has an infinite supply of.
     smokers: Map<Ingredient, Smoker>,
@@ -66,5 +71,6 @@ model three_ingredients {
     const OFFERS = {{matches, paper}, {matches, tobacco}, {paper, tobacco}};
     init = State::init;
     next = State::next;
+    assumptions = [offers_assumption];
     invariants = [State::type_ok, State::at_most_one];
 }

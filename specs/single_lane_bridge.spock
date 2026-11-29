@@ -21,6 +21,20 @@ const START_BRIDGE: Int = BRIDGE.min();
 
 const END_BRIDGE: Int = BRIDGE.max();
 
+// The three ASSUMEs: no car goes both ways, there is a car, and the bridge lies strictly
+// inside the positions.
+fn one_way_each() -> Bool {
+    (CARS_RIGHT & CARS_LEFT).is_empty()
+}
+
+fn some_car() -> Bool {
+    !(CARS_RIGHT | CARS_LEFT).is_empty()
+}
+
+fn bridge_inside() -> Bool {
+    START_POS < START_BRIDGE && END_POS > END_BRIDGE && BRIDGE.len() < POSITIONS.len()
+}
+
 struct State {
     location: Map<Car, Int>,
     waiting_before_bridge: Seq<Car>,
@@ -154,6 +168,7 @@ model two_each_way {
     const POSITIONS = 1..=8;
     init = State::init;
     next = State::next;
+    assumptions = [one_way_each, some_car, bridge_inside];
     invariants = [State::invariants];
     properties = [State::cars_in_bridge_exit_bridge, State::cars_enter_bridge];
     fairness = [

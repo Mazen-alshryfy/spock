@@ -58,6 +58,22 @@ type ClientPc =
     | AssignColorToNode
     | Done;
 
+// The first ASSUME: as many loop and query processes as nodes, and natural parameters.
+fn processes_and_parameters() -> Bool {
+    let nodes: Int = { n for n: Node }.len();
+    nodes == { l for l: Loop }.len()
+        && nodes == { q for q: Query }.len()
+        && ITERATIONS >= 0
+        && SAMPLE_SIZE >= 0
+        && FLIP_THRESHOLD >= 0
+}
+
+// HostMappingType: one host per node. That each is a node, a loop and a query process is
+// HOSTS's type.
+fn host_mapping_type() -> Bool {
+    HOSTS.len() == { n for n: Node }.len()
+}
+
 struct State {
     pick: Map<Node, Option<Color>>,
     // The messages in flight; a termination message is the loop process that sent it.
@@ -270,6 +286,7 @@ model small {
     const FLIP_THRESHOLD = 2;
     init = State::init;
     next = State::next;
+    assumptions = [processes_and_parameters, host_mapping_type];
     invariants = [State::type_invariant];
 }
 
@@ -283,5 +300,6 @@ model medium {
     const FLIP_THRESHOLD = 1;
     init = State::init;
     next = State::next;
+    assumptions = [processes_and_parameters, host_mapping_type];
     invariants = [State::type_invariant];
 }

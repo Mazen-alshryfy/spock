@@ -11,6 +11,12 @@ const ROOT: Node;
 // At least the number of nodes; it stands for infinity.
 const MAX_CARDINALITY: Int;
 
+// SpanTreeTest's assumption: MAX_CARDINALITY is at least the number of nodes. That the root
+// is a node is its type.
+fn max_cardinality_bounds_nodes() -> Bool {
+    MAX_CARDINALITY >= 0 && MAX_CARDINALITY >= { n for n: Node }.len()
+}
+
 struct State {
     mom: Map<Node, Node>,
     dist: Map<Node, Int>,
@@ -80,6 +86,7 @@ model four_nodes {
     const MAX_CARDINALITY = 5;
     init = State::init;
     next = State::next;
+    assumptions = [max_cardinality_bounds_nodes];
     invariants = [State::type_ok, State::safety];
     properties = [State::liveness];
     fairness = [weakly_fair(State::next)];
