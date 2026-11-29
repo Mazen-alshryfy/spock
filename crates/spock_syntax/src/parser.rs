@@ -483,6 +483,14 @@ impl Parser {
                 stmts.push(Stmt::Let { pattern, ty, value, span: let_start.to(end) });
             } else if self.at_kw(Keyword::Require) {
                 let req_start = self.bump().span;
+                if self.eat_kw(Keyword::Let) {
+                    let pattern = self.pattern()?;
+                    self.expect(Punct::Eq)?;
+                    let value = self.expr()?;
+                    let end = self.expect(Punct::Semi)?;
+                    stmts.push(Stmt::RequireLet { pattern, value, span: req_start.to(end) });
+                    continue;
+                }
                 let cond = self.expr()?;
                 let end = self.expect(Punct::Semi)?;
                 stmts.push(Stmt::Require { cond, span: req_start.to(end) });

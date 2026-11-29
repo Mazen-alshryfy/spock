@@ -176,6 +176,7 @@ fn steps_updates_closures_and_calls() {
         shape("any { self.a(), { require ok; self } }"),
         "(any-of (.a self ) {1 stmts; self})"
     );
+    assert_eq!(shape("{ require let Some(x) = m; let y = x; y }"), "{2 stmts; y}");
     assert_eq!(shape("self with { x = 1, procs[p].pc = Done }"), "(with self 2)");
     assert_eq!(shape("m with { [k] = 1, [j].pc = Done }"), "(with m 2)");
     assert_eq!(shape("|s: State| s.x > 0"), "(closure 1 (> (. s x) 0))");

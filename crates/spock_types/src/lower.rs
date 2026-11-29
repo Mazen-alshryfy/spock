@@ -1802,7 +1802,7 @@ impl<'a> Lowerer<'a> {
     ) -> R<ir::Expr> {
         let Some((first, rest)) = stmts.split_first() else { return self.expr(b, tail, want) };
         match first {
-            Stmt::Require { span, .. } => {
+            Stmt::Require { span, .. } | Stmt::RequireLet { span, .. } => {
                 err(*span, "`require` is a guard of an action; a function has no guards")
             }
             Stmt::Let { pattern, ty, value, span } => {
@@ -2185,6 +2185,21 @@ impl<'a> Lowerer<'a> {
                 let cond = self.expr(b, cond, Some(bool_ty))?;
                 let then = self.step_stmts(b, rest, tail, state)?;
                 Ok(ir::Step::If { cond, then: Box::new(then), otherwise: Box::new(ir::Step::Stop) })
+            }
+            Stmt::RequireLet { pattern, value, .. } => {
+                let scrutinee = self.expr(b, value, None)?;
+                let pattern = self.pattern(b, pattern, scrutinee.ty, &mut None)?;
+                if self.missing(scrutinee.ty, &[&pattern]).is_none() {
+                    return err(
+                        value.span,
+                        "this pattern matches every value, so it guards nothing; write `let`",
+                    );
+                }
+                let then = self.step_stmts(b, rest, tail, state)?;
+                Ok(ir::Step::Match {
+                    scrutinee,
+                    arms: vec![(pattern, then), (ir::Pattern::Wild, ir::Step::Stop)],
+                })
             }
             Stmt::Let { pattern, ty, value, span } => {
                 let want = match ty {
@@ -3039,6 +3054,7 @@ fn block_names<'e>(b: &'e ast::Block, out: &mut HashSet<&'e str>) {
         match stmt {
             Stmt::Let { value, .. } => names_in(value, out),
             Stmt::Require { cond, .. } => names_in(cond, out),
+            Stmt::RequireLet { value, .. } => names_in(value, out),
         }
     }
     names_in(&b.tail, out);

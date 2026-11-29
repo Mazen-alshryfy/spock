@@ -171,6 +171,20 @@ fn recursion_is_marked_on_functions_and_rejected_on_actions() {
 }
 
 #[test]
+fn require_let_is_a_match_that_stops_otherwise() {
+    let source = format!(
+        "{BASE}\nimpl State {{\n action work(self, p: Proc) -> State {{\n require let Busy {{ job }} = self.pc[p];\n self with {{ n = job }}\n }}\n}}\nmodel m {{\n type Proc = {{a, b}};\n init = State::init;\n next = State::next;\n}}"
+    );
+    let program = load("t.spock", &source, None)
+        .unwrap_or_else(|e| panic!("{}", e.render("t.spock", &source)));
+    let work = program.actions.iter().find(|a| a.name == "State::work").unwrap();
+    let Step::Match { arms, .. } = &work.body else { panic!("{:?}", work.body) };
+    assert_eq!(arms.len(), 2);
+    assert!(matches!(arms[0].1, Step::Yield(_)));
+    assert_eq!(arms[1], (spock_ir::Pattern::Wild, Step::Stop));
+}
+
+#[test]
 fn errors_say_what_is_wrong() {
     assert_eq!(
         error(
@@ -223,6 +237,17 @@ fn errors_say_what_is_wrong() {
     assert_eq!(
         error("impl State { fn f(self) -> Bool { require true; true } }", ""),
         "`require` is a guard of an action; a function has no guards"
+    );
+    assert_eq!(
+        error(
+            "impl State { fn f(self, p: Proc) -> Bool { require let Idle = self.pc[p]; true } }",
+            ""
+        ),
+        "`require` is a guard of an action; a function has no guards"
+    );
+    assert_eq!(
+        error("impl State { action a(self) -> State { require let n = self.n; self } }", ""),
+        "this pattern matches every value, so it guards nothing; write `let`"
     );
     assert_eq!(
         error("", "colour = 3;"),

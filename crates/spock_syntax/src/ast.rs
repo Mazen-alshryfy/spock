@@ -192,6 +192,9 @@ pub enum Stmt {
     Let { pattern: Pattern, ty: Option<TypeExpr>, value: Expr, span: Span },
     /// `require cond;`.
     Require { cond: Expr, span: Span },
+    /// `require let pattern = value;`: a guard that `value` matches `pattern`, binding its
+    /// names for the rest of the block.
+    RequireLet { pattern: Pattern, value: Expr, span: Span },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

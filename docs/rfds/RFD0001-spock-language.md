@@ -260,6 +260,9 @@ action receive(self) -> State {
 
 - `let x = one_of(s);` branches once for each element of `s`; on an empty set the action
   has no successor.
+- `require let Some(x) = e;` is a guard that `e` matches the pattern, and binds the
+  pattern's names for the rest of the action: `require let Req(Rd { adr }) = self.buf[p];`.
+  A pattern that matches every value guards nothing, so it is an error; write `let`.
 - `let t = self.other(..);` with `other` an action branches once for each of its
   successors.
 - A step is a state expression, an action call, `any`, `if c { .. } else { .. }` or
@@ -373,7 +376,8 @@ type_expr   = path [ "<" type_expr { "," type_expr } ">" ]
 range       = sum ( ".." | "..=" ) sum ;                         (* constant bounds *)
 block       = "{" { "let" pattern "=" expr ";" } expr "}" ;
 step_block  = "{" { statement } step "}" ;
-statement   = "require" expr ";" | "let" pattern "=" expr ";" ;
+statement   = "require" expr ";" | "require" "let" pattern "=" expr ";"
+            | "let" pattern "=" expr ";" ;
 step        = expr                                (* a state, or an action call *)
             | "any" "{" step_or_block { "," step_or_block } [ "," ] "}"
             | "any" binders step_block
