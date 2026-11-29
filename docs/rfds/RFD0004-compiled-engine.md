@@ -454,9 +454,15 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
   - copying such a field
   - a tuple's fields, a constructor's payload and its `Ctor` word, read from the store's
     chunk tables, which never move
+  - membership in a constant set: a bit mask when its elements are atoms or
+    constructors of one type, or small integers, within 64 of each other, and otherwise
+    a compare with each of up to 8 elements
+  - membership in a set of up to 32 elements, and a lookup or key test in a map of up to
+    32 pairs, by a scan for the word: equal values have equal words
 - **The slow paths.** A slot is read in machine code only if the state doesn't hold the
   field whole and the key is one of the field's keys. Otherwise a helper does it, and
-  reports a missing key.
+  reports a missing key. A larger set or map is searched by a helper too, which compares
+  immediates inline.
 - **Helpers.** Everything else calls an `extern "C"` helper that does what the VM's loop
   does, with the VM's own state and the runtime.
 - **Profiles.** With `SPOCK_PERF_MAP=1`, the engine writes where each instruction's machine

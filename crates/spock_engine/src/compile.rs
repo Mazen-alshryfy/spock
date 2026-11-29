@@ -212,7 +212,7 @@ pub(crate) fn compile(
             .chain(params.values().map(|p| p.entry))
             .map(|e| c.code.pos(e.at))
             .collect::<Vec<_>>();
-        let native = Native::compile(&c.code, &entries)
+        let native = Native::compile(&c.code, &entries, c.heap.store)
             .map_err(|e| Error::new(format!("the engine couldn't make machine code: {e}")))?;
         c.code.native = Some(native);
     }

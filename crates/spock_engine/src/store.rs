@@ -64,7 +64,8 @@ const CHUNKS: usize = 1 << CHUNK_BITS;
 pub(crate) const WRITER_SHIFT: u32 = OFFSET_BITS + CHUNK_BITS;
 const ID_BITS: u32 = 48;
 const ID_MASK: u64 = (1 << ID_BITS) - 1;
-const LEN_MASK: u64 = (1 << 32) - 1;
+/// An entry's header holds its length in these bits, under its kind.
+pub(crate) const LEN_MASK: u64 = (1 << 32) - 1;
 
 #[repr(align(128))]
 struct Arena {

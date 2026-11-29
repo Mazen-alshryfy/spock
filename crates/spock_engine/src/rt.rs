@@ -91,6 +91,52 @@ fn guess<T>(items: &[T], key: Word, key_of: impl Fn(&T) -> Word) -> Option<usize
 /// The most items [`search_compound`] scans.
 const SCAN_MAX: usize = 128;
 
+/// The most items an immediate key is scanned for, before a binary search.
+const SCAN_IMMEDIATE: usize = 32;
+
+/// The first of `items` whose key is `key`, comparing words eight items at a time: with no
+/// branch inside a block of eight, the compiler makes it vector compares.
+#[inline]
+fn scan<T>(items: &[T], key: Word, key_of: impl Fn(&T) -> Word) -> Option<usize> {
+    let (blocks, rest) = items.as_chunks::<8>();
+    for (b, block) in blocks.iter().enumerate() {
+        let mut hits = 0u32;
+        for (j, item) in block.iter().enumerate() {
+            hits |= u32::from(key_of(item) == key) << j;
+        }
+        if hits != 0 {
+            return Some(b * 8 + hits.trailing_zeros() as usize);
+        }
+    }
+    let base = blocks.len() * 8;
+    rest.iter().position(|item| key_of(item) == key).map(|i| base + i)
+}
+
+/// Where the immediate `key` is among `items`, sorted by key, or where it would go: by its
+/// word among a few, and otherwise by a binary search that compares immediates inline.
+#[inline]
+fn search_immediate<T>(
+    store: &Store,
+    items: &[T],
+    key: Word,
+    key_of: impl Fn(&T) -> Word,
+    position: Position,
+) -> std::result::Result<usize, usize> {
+    if items.len() <= SCAN_IMMEDIATE && position == Position::Found {
+        return scan(items, key, key_of).ok_or(0);
+    }
+    items.binary_search_by(|item| {
+        let item = key_of(item);
+        match (item.as_small(), key.as_small()) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            _ if item.tag() == key.tag() && !item.is_compound() && item.tag() != Tag::Int => {
+                item.raw().cmp(&key.raw())
+            }
+            _ => cmp(store, item, key),
+        }
+    })
+}
+
 /// Where the compound `key` is among `items`, sorted by key, or where it would go. Among a
 /// few items it is found by its word: equal values have equal words, and comparing words is
 /// cheaper than comparing compound values in order, which reads them from the store. Kept
@@ -104,7 +150,7 @@ fn search_compound<T>(
     position: Position,
 ) -> std::result::Result<usize, usize> {
     if items.len() <= SCAN_MAX {
-        match items.iter().position(|item| key_of(item) == key) {
+        match scan(items, key, &key_of) {
             Some(i) => return Ok(i),
             // Only an insertion needs to know where the key would go.
             None if position == Position::Found => return Err(0),
@@ -215,7 +261,7 @@ impl<'s> Heap<'s> {
         if x.is_compound() {
             return search_compound(store, elements, x, |e| *e, Position::Found).is_ok();
         }
-        elements.binary_search_by(|e| cmp(store, *e, x)).is_ok()
+        search_immediate(store, elements, x, |e| *e, Position::Found).is_ok()
     }
 
     /// Whether every element of `a` is in `b`.
@@ -257,7 +303,7 @@ impl<'s> Heap<'s> {
         if x.is_compound() {
             return search_compound(store, elements, x, |e| *e, Position::Insert);
         }
-        elements.binary_search_by(|e| cmp(store, *e, x))
+        search_immediate(store, elements, x, |e| *e, Position::Insert)
     }
 
     /// The set `s` with the element `x`, `s | {x}`, without building `{x}` or merging.
@@ -460,7 +506,7 @@ impl<'s> Heap<'s> {
         if k.is_compound() {
             return search_compound(store, pairs, k, |p| p[0], position);
         }
-        pairs.binary_search_by(|p| cmp(store, p[0], k))
+        search_immediate(store, pairs, k, |p| p[0], position)
     }
 
     /// Where the key `k` is among the map `m`'s pairs, or where it would go.

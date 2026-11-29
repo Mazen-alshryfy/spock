@@ -39,8 +39,46 @@ use crate::{
     layout::Immediate,
     rt::{Error, Heap, Result},
     split::Enter,
+    store::Store,
     word::{Tag, Word},
 };
+
+/// The most elements a set, or pairs a map, has for machine code to scan it for a word.
+const SCAN: usize = 32;
+
+/// A constant set as a bit mask, when its elements allow one.
+enum Bits {
+    /// Atoms or constructors of one type, whose words' high 32 bits are `high`, with
+    /// indexes below 64.
+    Named { high: u64, mask: u64 },
+    /// Small integers from `lo`, below `lo + 64`.
+    Small { lo: i64, mask: u64 },
+}
+
+/// The set of `elements`, sorted, as a bit mask, if it can be one.
+fn bits(elements: &[Word]) -> Option<Bits> {
+    let first = *elements.first()?;
+    if let Some(lo) = first.as_small() {
+        let mut mask = 0u64;
+        for e in elements {
+            let i = e.as_small()?.checked_sub(lo)?;
+            mask |= 1u64.checked_shl(u32::try_from(i).ok()?)?;
+        }
+        return Some(Bits::Small { lo, mask });
+    }
+    if !matches!(first.tag(), Tag::Atom | Tag::Ctor) {
+        return None;
+    }
+    let high = first.raw() >> 32;
+    let mut mask = 0u64;
+    for e in elements {
+        if e.raw() >> 32 != high {
+            return None;
+        }
+        mask |= 1u64.checked_shl(e.index())?;
+    }
+    Some(Bits::Named { high, mask })
+}
 
 /// `Word::ABSENT`'s bits, as machine code compares them.
 const ABSENT: i64 = Word::ABSENT.raw() as i64;
@@ -129,7 +167,12 @@ impl Drop for Native {
 
 impl Native {
     /// Machine code for `code`, which runs start at `entries`, instruction indexes.
-    pub(crate) fn compile(code: &Code, entries: &[usize]) -> std::result::Result<Native, String> {
+    /// `store` holds the constants' values, which the code may be specialized to.
+    pub(crate) fn compile(
+        code: &Code,
+        entries: &[usize],
+        store: &Store,
+    ) -> std::result::Result<Native, String> {
         let mut flags = settings::builder();
         flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
         let isa = cranelift_native::builder()
@@ -161,7 +204,7 @@ impl Native {
             .map_err(|e| e.to_string())?;
         let mut ctx = module.make_context();
         ctx.func.signature = sig;
-        let ids = translate(&mut module, &mut ctx, code, entries, &helpers);
+        let ids = translate(&mut module, &mut ctx, code, entries, &helpers, store);
         module.define_function(id, &mut ctx).map_err(|e| format!("{e:?}"))?;
         module.finalize_definitions().map_err(|e| e.to_string())?;
         let code_ptr = module.get_finalized_function(id);
@@ -330,6 +373,10 @@ struct Gen<'f, 'c> {
     dispatch: Block,
     /// Each instruction's dispatch number, or `u32::MAX`.
     ids: Vec<u32>,
+    /// The registers that hold constants, which no instruction writes, and their words.
+    consts: std::collections::HashMap<Reg, Word>,
+    /// Where the constants' values are, for code specialized to them.
+    store: &'c Store,
 }
 
 fn translate(
@@ -338,6 +385,7 @@ fn translate(
     code: &Code,
     entries: &[usize],
     helper_ids: &[FuncId],
+    store: &Store,
 ) -> Vec<u32> {
     let ids = dispatched(code, entries);
     let lead = leaders(code, &ids);
@@ -381,6 +429,8 @@ fn translate(
         exit,
         dispatch,
         ids: ids.clone(),
+        consts: code.consts.iter().copied().collect(),
+        store,
     };
     g.exit_block();
     g.dispatch_block(&ids);
@@ -762,6 +812,10 @@ impl Gen<'_, '_> {
                 a,
                 b,
             } => self.small_op(op, dst, a, b, at),
+            Inst::Op2 { op: Op2::In, dst, a, b } => self.member(dst, a, b, at),
+            Inst::Op2 { op: op @ (Op2::Get | Op2::HasKey), dst, a, b } => {
+                self.lookup(op, dst, a, b, at)
+            }
             Inst::Op2 { op, dst, a, b } => {
                 self.fallible(H::Op2, &[op as i64, r(dst), r(a), r(b), at]);
             }
@@ -814,6 +868,161 @@ impl Gen<'_, '_> {
             }
         }
         true
+    }
+
+    /// `a in b`. Equal values have equal words, so `a` is in the set `b` exactly when one of
+    /// its elements' words is `a`'s. A constant set's elements are known: atoms or
+    /// constructors of one type, or small integers, within 64 of each other, are a bit mask,
+    /// and a few others are compared one by one. Any other set of a few elements is scanned,
+    /// and a larger one is searched by the helper.
+    fn member(&mut self, dst: Reg, a: Reg, b: Reg, at: i64) {
+        let x = self.reg(a);
+        if let Some(&set) = self.consts.get(&b) {
+            let elements = self.store.words(set);
+            let found = match bits(elements) {
+                Some(Bits::Named { high, mask }) => {
+                    let top = self.b.ins().ushr_imm_u(x, 32);
+                    let named = self.b.ins().icmp_imm_u(IntCC::Equal, top, high as i64);
+                    let index = self.b.ins().band_imm_u(x, 0xffff_ffff);
+                    self.in_mask(named, index, mask)
+                }
+                Some(Bits::Small { lo, mask }) => {
+                    let int = self.is_small(x);
+                    let n = self.small(x);
+                    let index = self.b.ins().iadd_imm_s(n, -lo);
+                    self.in_mask(int, index, mask)
+                }
+                None if elements.len() <= 8 => {
+                    let mut found = self.b.ins().iconst(cranelift_codegen::ir::types::I8, 0);
+                    for e in elements {
+                        let eq = self.b.ins().icmp_imm_s(IntCC::Equal, x, e.raw() as i64);
+                        found = self.b.ins().bor(found, eq);
+                    }
+                    found
+                }
+                None => {
+                    let r = |reg: Reg| i64::from(reg);
+                    self.fallible(H::Op2, &[Op2::In as i64, r(dst), r(a), r(b), at]);
+                    return;
+                }
+            };
+            let w = self.bool_word(found);
+            self.set(dst, w);
+            return;
+        }
+        let set = self.reg(b);
+        let (scan, slow, done) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (entry, len) = self.entry(set);
+        let few = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, SCAN as i64);
+        self.b.ins().brif(few, scan, &[], slow, &[]);
+        self.b.switch_to_block(scan);
+        let found = self.scan(entry, len, 1, x);
+        let found = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, found, 0);
+        let w = self.bool_word(found);
+        self.set(dst, w);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(slow);
+        let r = |reg: Reg| i64::from(reg);
+        self.fallible(H::Op2, &[Op2::In as i64, r(dst), r(a), r(b), at]);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+
+    /// Whether `index` is set in `mask`, given that `valid` says the word has an index.
+    fn in_mask(&mut self, valid: Value, index: Value, mask: u64) -> Value {
+        let within = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, index, 64);
+        let ok = self.b.ins().band(valid, within);
+        // A shift by 64 or more is masked, so an index out of range reads some bit: `ok`
+        // rules it out.
+        let m = self.b.ins().iconst(I64, mask as i64);
+        let bit = self.b.ins().ushr(m, index);
+        let bit = self.b.ins().band_imm_u(bit, 1);
+        let bit = self.b.ins().icmp_imm_u(IntCC::NotEqual, bit, 0);
+        self.b.ins().band(ok, bit)
+    }
+
+    /// `a[b]` of a map, or whether `b` is one of its keys: a map of a few pairs is scanned
+    /// for the key's word, and the helper does the rest, a missing key's error included.
+    fn lookup(&mut self, op: Op2, dst: Reg, a: Reg, b: Reg, at: i64) {
+        let (map, key) = (self.reg(a), self.reg(b));
+        let (scan, slow, done) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (entry, len) = self.entry(map);
+        let few = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, 2 * SCAN as i64);
+        self.b.ins().brif(few, scan, &[], slow, &[]);
+        self.b.switch_to_block(scan);
+        let found = self.scan(entry, len, 2, key);
+        let missing = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, found, 0);
+        if op == Op2::HasKey {
+            let has = self.b.ins().bxor_imm_u(missing, 1);
+            let w = self.bool_word(has);
+            self.set(dst, w);
+            self.b.ins().jump(done, &[]);
+        } else {
+            let hit = self.b.create_block();
+            self.b.ins().brif(missing, slow, &[], hit, &[]);
+            self.b.switch_to_block(hit);
+            // The value is the word after the key, the key's word index plus one.
+            let at_value = self.b.ins().ishl_imm_u(found, 3);
+            let at_value = self.b.ins().iadd(entry, at_value);
+            let v = self.b.ins().load(I64, MemFlagsData::trusted(), at_value, 16);
+            self.set(dst, v);
+            self.b.ins().jump(done, &[]);
+        }
+        self.b.switch_to_block(slow);
+        let r = |reg: Reg| i64::from(reg);
+        self.fallible(H::Op2, &[op as i64, r(dst), r(a), r(b), at]);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+
+    /// The address of the store entry of the compound word `w`, its header, and its length
+    /// in words.
+    fn entry(&mut self, w: Value) -> (Value, Value) {
+        use crate::store::{CHUNK_BITS, LEN_MASK, OFFSET_BITS, WRITER_SHIFT};
+        let flags = MemFlagsData::trusted();
+        let id = self.b.ins().band_imm_u(w, ((1u64 << 56) - 1) as i64);
+        let writer = self.b.ins().ushr_imm_u(id, i64::from(WRITER_SHIFT));
+        let chunk = self.b.ins().ushr_imm_u(id, i64::from(OFFSET_BITS));
+        let chunk = self.b.ins().band_imm_u(chunk, (1i64 << CHUNK_BITS) - 1);
+        let offset = self.b.ins().band_imm_u(id, (1i64 << OFFSET_BITS) - 1);
+        let table = self.b.ins().ishl_imm_u(writer, 3);
+        let table = self.b.ins().iadd(self.tables, table);
+        let table = self.b.ins().load(I64, flags, table, 0);
+        let base = self.b.ins().ishl_imm_u(chunk, 3);
+        let base = self.b.ins().iadd(table, base);
+        let base = self.b.ins().load(I64, flags, base, 0);
+        let at = self.b.ins().ishl_imm_u(offset, 3);
+        let entry = self.b.ins().iadd(base, at);
+        let header = self.b.ins().load(I64, flags, entry, 0);
+        let len = self.b.ins().band_imm_u(header, LEN_MASK as i64);
+        (entry, len)
+    }
+
+    /// The index of the first of the entry's `len` words, every `stride`th from the first,
+    /// that is `x`, or -1.
+    fn scan(&mut self, entry: Value, len: Value, stride: i64, x: Value) -> Value {
+        let (head, body, done) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(head, I64);
+        self.b.append_block_param(done, I64);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.ins().jump(head, &[BlockArg::Value(zero)]);
+        self.b.switch_to_block(head);
+        let i = self.b.block_params(head)[0];
+        let end = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, i, len);
+        let none = self.b.ins().iconst(I64, -1);
+        self.b.ins().brif(end, done, &[BlockArg::Value(none)], body, &[]);
+        self.b.switch_to_block(body);
+        let at = self.b.ins().ishl_imm_u(i, 3);
+        let at = self.b.ins().iadd(entry, at);
+        let w = self.b.ins().load(I64, MemFlagsData::trusted(), at, 8);
+        let hit = self.b.ins().icmp(IntCC::Equal, w, x);
+        let next = self.b.ins().iadd_imm_s(i, stride);
+        self.b.ins().brif(hit, done, &[BlockArg::Value(i)], head, &[BlockArg::Value(next)]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
     }
 
     /// The small integer word of `v`, an integer that fits a payload.
