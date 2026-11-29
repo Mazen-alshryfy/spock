@@ -34,6 +34,12 @@ pub fn compare(spock: &Answer, tlc: &Answer, unported: &[String]) -> Verdict {
     if matches!(spock.kind, Kind::NotRun | Kind::Error) {
         return Verdict::Fail(format!("spock: {}", spock.describe()));
     }
+    if !spock.unchecked.is_empty() && spock.kind == Kind::Ok && tlc.kind == Kind::Temporal {
+        return Verdict::Skip(format!(
+            "TLC finds a temporal property violated, and spock didn't check {}",
+            spock.unchecked.join(", ")
+        ));
+    }
     if !unported.is_empty()
         && spock.kind == Kind::Ok
         && matches!(tlc.kind, Kind::Temporal | Kind::StepProperty)
@@ -48,8 +54,16 @@ pub fn compare(spock: &Answer, tlc: &Answer, unported: &[String]) -> Verdict {
     }
     match (spock.kind, tlc.kind) {
         (Kind::Ok, Kind::Ok) => {
-            if spock.distinct == tlc.distinct && spock.depth == tlc.depth {
+            if spock.distinct == tlc.distinct
+                && spock.depth == tlc.depth
+                && spock.unchecked.is_empty()
+            {
                 Verdict::Pass("the same distinct states and depth".to_owned())
+            } else if spock.distinct == tlc.distinct && spock.depth == tlc.depth {
+                Verdict::Pass(format!(
+                    "the same distinct states and depth; spock didn't check {}",
+                    spock.unchecked.join(", ")
+                ))
             } else {
                 Verdict::Fail(format!(
                     "distinct {} and depth {}, TLC's {} and {}",
@@ -79,9 +93,6 @@ pub fn compare(spock: &Answer, tlc: &Answer, unported: &[String]) -> Verdict {
         (Kind::Temporal, Kind::Temporal) => {
             Verdict::Pass("both find a temporal property violated".to_owned())
         }
-        (Kind::Assumption, Kind::Assumption) => {
-            Verdict::Pass("both find an assumption false".to_owned())
-        }
         _ => Verdict::Fail(format!("spock: {}; TLC: {}", spock.describe(), tlc.describe())),
     }
 }
@@ -103,6 +114,7 @@ mod tests {
             generated: Some(0),
             depth: Some(depth),
             trace,
+            unchecked: Vec::new(),
         }
     }
 
@@ -143,6 +155,13 @@ mod tests {
             compare(&answer(Kind::Ok, 302, 10, None), &temporal, &[]),
             Verdict::Fail(_)
         ));
+        let unchecked =
+            Answer { unchecked: vec!["State::liveness".into()], ..answer(Kind::Ok, 302, 10, None) };
+        assert!(matches!(compare(&unchecked, &temporal, &[]), Verdict::Skip(_)));
+        let ok = answer(Kind::Ok, 302, 10, None);
+        assert!(
+            matches!(compare(&unchecked, &ok, &[]), Verdict::Pass(why) if why.contains("didn't check"))
+        );
         let error = Answer::not_run("no java".into());
         assert!(matches!(compare(&answer(Kind::Ok, 1, 1, None), &error, &[]), Verdict::Skip(_)));
     }

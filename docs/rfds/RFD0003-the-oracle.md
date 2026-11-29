@@ -33,10 +33,13 @@ corpus manifests. It went with the interpreter. Its lessons stay:
 $ cargo gc build --release -p spock -p spock_oracle
 $ target/release/spock_oracle --examples ~/src/tlaplus/Examples \
     --class-path ~/src/tlaplus/tlapm/library
-PASS specs/two_phase.spock three_rms: the same distinct states and depth
-       spock: no error, 288 distinct, 1146 generated, depth 11
-       TLC:   no error, 288 distinct, 1146 generated, depth 11
 PASS specs/die_hard.spock die_hard: the same problem, after 7 states
+       spock: invariant State::not_solved violated, after 7 states, 14 distinct, 73 generated, depth 7
+       TLC:   invariant NotSolved violated, after 7 states, 14 distinct, 73 generated, depth 7
+...
+PASS specs/ewd840.spock ring_of_3: the same distinct states and depth; spock didn't check State::liveness
+       spock: no error, 302 distinct, 1817 generated, depth 9
+       TLC:   no error, 302 distinct, 2001 generated, depth 9
 ...
 6 pairs: 6 pass, 0 fail, 0 skipped
 ```
@@ -73,9 +76,9 @@ The oracle exits with 1 if a pair fails.
 ### The parity rule
 
 An answer is a kind (no error, an invariant, a step property, a temporal property, a
-deadlock, an assumption, or an error), with the distinct and generated states, the depth,
-and the counterexample's length when there is one. Spock's answer is equivalent to TLC's
-when:
+deadlock, or an error; TLC also has false assumptions), with the distinct and generated
+states, the depth, and the counterexample's length when there is one. Spock's answer is
+equivalent to TLC's when:
 
 - **Both explore everything:** the same distinct states and the same depth.
 - **Both stop at a safety problem** (an invariant, a step property or a deadlock): the
@@ -83,46 +86,53 @@ when:
   are equally shallow, which one a checker reports depends on its order (RFD0004).
 - **Both find a temporal property violated.** The lassos aren't compared, since neither
   checker promises a shortest one.
-- **Both find an assumption false.**
 
 Generated states are never compared, and nor are the counts of a run that stops early:
 both depend on the order of exploration. The oracle skips a pair, without failing it, when
-TLC gives no answer, or when TLC finds a temporal or step-property violation that may be of
-an `unported` property while spock finds none. A spock error, or no report, fails the pair.
+TLC gives no answer, when TLC finds a temporal or step-property violation that may be of an
+`unported` property while spock finds none, or when TLC finds a temporal property violated
+and spock's report lists properties it didn't check. A pass says which properties spock
+didn't check. A spock error, or no report, fails the pair.
 
 ### The report
 
-`spock check --json` prints one JSON object, and keeps TLC's exit codes (0 no error, 10 an
-assumption, 11 a deadlock, 12 an invariant, 13 a property, 150 an error):
+`spock check --json` prints one JSON object, on one line, or indented when stdout is a
+terminal. It keeps TLC's exit codes: 0 when nothing is violated, 11 a deadlock, 12 an
+invariant, 13 a property, 150 an error.
 
 ```json
 {
   "version": 1,
-  "spec": "specs/die_hard.spock",
-  "model": "die_hard",
-  "outcome": { "kind": "invariant", "name": "State::not_solved" },
-  "distinct": 14,
-  "generated": 73,
-  "depth": 7,
-  "seconds": 0.01,
+  "spec": "specs/lost_update.spock",
+  "model": "two_procs",
+  "outcome": { "kind": "invariant", "name": "State::no_lost_update" },
+  "distinct": 12,
+  "generated": 13,
+  "depth": 5,
+  "seconds": 0.04,
+  "unchecked": [],
   "trace": [
-    { "action": null, "state": { "big": 0, "small": 0 } },
-    { "action": "State::next", "state": { "big": 5, "small": 0 } }
+    { "action": null, "state": { "x": 0, "pc": [["a", "Read"], ["b", "Read"]], "reg": [["a", 0], ["b", 0]] } },
+    { "action": "State::read", "state": { "x": 0, "pc": [["a", "Write"], ["b", "Read"]], "reg": [["a", 0], ["b", 0]] } }
   ]
 }
 ```
 
-- `outcome.kind` is `ok`, `invariant`, `step_property`, `property` (temporal), `deadlock`,
-  `assumption` or `error`. A violation has a `name`: the function's, such as
-  `State::not_solved`. An error has a `message` and a `location`
-  (`{ "file", "line", "column" }`).
+- `outcome.kind` is `ok`, `invariant`, `step_property`, `property` (temporal), `deadlock` or
+  `error`. A violation has a `name`: the function's, such as `State::no_lost_update`. An
+  error has a `message` and a `location`, `{ "file", "line", "column" }` or `null`.
+- A spec that doesn't parse or type-check still gets a report: an `error` with no states.
+- `unchecked` names the model's properties the engine didn't check, such as temporal
+  properties before the engine checks them. The outcome is about the rest of the model.
 - `trace` is the counterexample, a shortest one for a safety problem, from an initial state.
-  Each entry has the state and the action that reached it (`null` for the first).
-- Values follow serde's conventions for Rust types: a `Bool` or an `Int` is a JSON boolean or
-  number, a struct an object of its fields, a tuple, sequence or set an array (a set's in
-  spock's value order), a map an array of `[key, value]` pairs, an atom its name, and a
-  constructor its name without fields, `{ "Name": { fields } }` with named fields, or
-  `{ "Name": [values] }` with positional ones.
+  Each entry has the state, its fields in declared order, and the action that reached it,
+  `null` for an initial state or when the engine doesn't say.
+- Values follow serde's conventions for the Rust types they would be: a `Bool` or an `Int` is
+  a JSON boolean or number, a struct an object of its fields, a tuple, sequence or set an
+  array (a set's in spock's value order), a map an array of `[key, value]` pairs, an atom its
+  name, and a constructor its name without fields, `{ "Name": { fields } }` with named fields,
+  `{ "Name": value }` with one positional field (`{ "Some": 3 }`), and `{ "Name": [values] }`
+  with more.
 - `version` changes when a field changes meaning; new fields don't change it.
 
 ### Running TLC

@@ -13,6 +13,7 @@ pub enum Kind {
     /// A temporal property.
     Temporal,
     Deadlock,
+    /// TLC's `ASSUME`: spock has no assumptions.
     Assumption,
     /// The checker stopped with an error in the spec.
     Error,
@@ -31,6 +32,9 @@ pub struct Answer {
     pub depth: Option<u64>,
     /// The number of states in the counterexample.
     pub trace: Option<u64>,
+    /// The properties spock didn't check.
+    #[serde(default)]
+    pub unchecked: Vec<String>,
 }
 
 impl Answer {
@@ -43,6 +47,7 @@ impl Answer {
             generated: None,
             depth: None,
             trace: None,
+            unchecked: Vec::new(),
         }
     }
 
@@ -90,6 +95,8 @@ struct Report {
     generated: u64,
     depth: u64,
     #[serde(default)]
+    unchecked: Vec<String>,
+    #[serde(default)]
     trace: Vec<serde_json::Value>,
 }
 
@@ -111,7 +118,6 @@ pub fn from_spock_json(text: &str) -> Result<Answer, String> {
         "step_property" => Kind::StepProperty,
         "property" => Kind::Temporal,
         "deadlock" => Kind::Deadlock,
-        "assumption" => Kind::Assumption,
         "error" => Kind::Error,
         other => return Err(format!("outcome {other} is unknown")),
     };
@@ -124,6 +130,7 @@ pub fn from_spock_json(text: &str) -> Result<Answer, String> {
         generated: Some(report.generated),
         depth: Some(report.depth),
         trace,
+        unchecked: report.unchecked,
     })
 }
 
