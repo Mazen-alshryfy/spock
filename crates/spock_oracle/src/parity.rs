@@ -102,6 +102,26 @@ pub fn compare(spock: &Answer, tlc: &Answer, unported: &[String]) -> Verdict {
     }
 }
 
+/// Whether two builds of spock give one answer: the same outcome and unchecked properties,
+/// the same distinct states and depth for a complete run, and a counterexample as long for a
+/// violation. Counts at a violation aren't compared, since with several workers they depend on
+/// the order of exploration.
+pub fn same(new: &Answer, old: &Answer) -> bool {
+    let answer = |a: &Answer| {
+        let complete = a.kind == Kind::Ok;
+        let failed = matches!(a.kind, Kind::Error | Kind::NotRun);
+        (
+            a.kind,
+            a.name.clone(),
+            complete.then_some((a.distinct, a.depth)),
+            a.trace,
+            a.unchecked.clone(),
+            failed.then(|| a.message.clone()),
+        )
+    };
+    answer(new) == answer(old)
+}
+
 fn show(n: Option<u64>) -> String {
     n.map_or_else(|| "?".to_owned(), |n| n.to_string())
 }
@@ -147,6 +167,18 @@ mod tests {
             Verdict::Fail(_)
         ));
         assert!(matches!(compare(&answer(Kind::Ok, 20, 8, None), &tlc, &[]), Verdict::Fail(_)));
+    }
+
+    #[test]
+    fn two_builds_agree_on_answers_not_on_counts_at_a_violation() {
+        let ok = answer(Kind::Ok, 288, 11, None);
+        assert!(same(&ok, &answer(Kind::Ok, 288, 11, None)));
+        assert!(!same(&ok, &answer(Kind::Ok, 289, 11, None)));
+        let checked_more = Answer { unchecked: vec!["State::live".into()], ..ok.clone() };
+        assert!(!same(&ok, &checked_more));
+        let violation = answer(Kind::Invariant, 14, 7, Some(7));
+        assert!(same(&violation, &answer(Kind::Invariant, 20, 7, Some(7))));
+        assert!(!same(&violation, &answer(Kind::Invariant, 14, 8, Some(8))));
     }
 
     #[test]

@@ -60,6 +60,11 @@ PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock did
   `TLAPS`, which EWD840, Peterson and Paxos use. It says how to fetch whichever is missing.
 - `--filter TEXT` checks the pairs whose paths contain `TEXT`.
 - `--tlc-only` prints TLC's answers, filling the cache, and checks nothing.
+- `--baseline SPOCK` checks spock against another build of spock instead of TLC, on each
+  pair's model once: the same outcome and unchecked properties, the same distinct states and
+  depth for a complete run, and a counterexample as long for a violation. It runs no TLC and
+  needs no Examples checkout, so a change to the front end or the engine can show in a few
+  minutes that it changes no answer, against main's build, before it merges.
 
 The oracle exits with 1 if a pair fails.
 

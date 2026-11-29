@@ -5,7 +5,11 @@
 //! spock_oracle --examples <tlaplus/Examples checkout> [--pairs specs/pairs.json]
 //!     [--spock target/release/spock] [--tlc tla2tools.jar] [--java java]
 //!     [--class-path DIR_OR_JAR]... [--workers N] [--filter TEXT] [--tlc-only] [--no-cache]
+//! spock_oracle --baseline <another spock> [--pairs ..] [--spock ..] [--workers N] [--filter ..]
 //! ```
+//!
+//! With `--baseline`, it checks spock against another build of spock instead of TLC, on every
+//! pair's model, so that a change shows it changes no answer before it merges.
 //!
 //! TLC's jar and class path default to where tlaplus/Examples' CI puts them, under
 //! `~/.cache/spock/tlc-deps`, so the oracle checks the ports against the TLC that checks the
@@ -51,19 +55,31 @@ fn keep() -> bool {
 }
 
 struct Options {
-    examples: PathBuf,
     pairs: PathBuf,
     spock: PathBuf,
-    tlc: tlc::Tlc,
     workers: usize,
     filter: Option<String>,
-    tlc_only: bool,
-    cache: Option<PathBuf>,
+    against: Against,
+}
+
+/// What the oracle checks spock's answers against.
+enum Against {
+    /// TLC, on the TLA+ spec each port was ported from.
+    Tlc {
+        examples: PathBuf,
+        tlc: tlc::Tlc,
+        cache: Option<PathBuf>,
+        /// Print TLC's answers, filling the cache, and check nothing.
+        only: bool,
+    },
+    /// Another build of spock, on the same port.
+    Baseline(PathBuf),
 }
 
 const USAGE: &str = "usage: spock_oracle --examples <tlaplus/Examples checkout> [--pairs specs/pairs.json] \
 [--spock target/release/spock] [--tlc tla2tools.jar] [--java java] [--class-path PATH]... [--workers N] \
-[--filter TEXT] [--tlc-only] [--no-cache]";
+[--filter TEXT] [--tlc-only] [--no-cache]
+       spock_oracle --baseline <another spock> [--pairs ..] [--spock ..] [--workers N] [--filter TEXT]";
 
 fn main() -> ExitCode {
     let options = match parse_args(std::env::args().skip(1)) {
@@ -83,8 +99,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut cache = options.cache.as_deref().map(tlc::Cache::load).unwrap_or_default();
-    let mut tally = [0usize; 4];
     let selected: Vec<&Pair> = pairs
         .iter()
         .filter(|p| {
@@ -94,24 +108,42 @@ fn main() -> ExitCode {
                 .is_none_or(|f| p.spock.contains(f.as_str()) || p.tla.contains(f.as_str()))
         })
         .collect();
-    for pair in &selected {
+    match &options.against {
+        Against::Tlc { examples, tlc, cache, only } => {
+            against_tlc(&options, &selected, examples, tlc, cache.as_deref(), *only)
+        }
+        Against::Baseline(baseline) => against_baseline(&options, &selected, baseline),
+    }
+}
+
+fn against_tlc(
+    options: &Options,
+    selected: &[&Pair],
+    examples: &Path,
+    tlc: &tlc::Tlc,
+    cache_path: Option<&Path>,
+    only: bool,
+) -> ExitCode {
+    let mut cache = cache_path.map(tlc::Cache::load).unwrap_or_default();
+    let mut tally = [0usize; 4];
+    for pair in selected {
         let label = format!("{} {}", pair.spock, pair.model);
         let model = tlc::Model {
-            tla: options.examples.join(&pair.tla),
-            cfg: options.examples.join(&pair.cfg),
+            tla: examples.join(&pair.tla),
+            cfg: examples.join(&pair.cfg),
             symmetry: pair.symmetry,
             action_composition: pair.action_composition,
         };
-        let tlc = cache.answer(&options.tlc, &model);
+        let tlc = cache.answer(tlc, &model);
         let how = if pair.symmetry { "" } else { ", without SYMMETRY" };
-        if let Some(path) = &options.cache {
+        if let Some(path) = cache_path {
             cache.save(path);
         }
-        if options.tlc_only {
+        if only {
             println!("TLC  {label}: {}{how}", tlc.describe());
             continue;
         }
-        let spock = run_spock(&options, pair);
+        let spock = run_spock(&options.spock, options.workers, pair);
         let verdict = parity::compare(&spock, &tlc, &pair.unported);
         let (index, word) = match verdict {
             Verdict::Pass(_) => (0, "PASS"),
@@ -124,7 +156,7 @@ fn main() -> ExitCode {
         println!("       spock: {}", spock.describe());
         println!("       TLC:   {}{how}", tlc.describe());
     }
-    if !options.tlc_only {
+    if !only {
         println!(
             "{} pairs: {} pass, {} partial, {} fail, {} skipped",
             selected.len(),
@@ -135,6 +167,30 @@ fn main() -> ExitCode {
         );
     }
     if tally[2] > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// Checks each model of the pairs, once, with spock and the baseline.
+fn against_baseline(options: &Options, selected: &[&Pair], baseline: &Path) -> ExitCode {
+    let mut seen = std::collections::HashSet::new();
+    let mut different = 0;
+    for pair in selected {
+        if !seen.insert((&pair.spock, &pair.model)) {
+            continue;
+        }
+        let label = format!("{} {}", pair.spock, pair.model);
+        let new = run_spock(&options.spock, options.workers, pair);
+        let old = run_spock(baseline, options.workers, pair);
+        if parity::same(&new, &old) {
+            println!("SAME {label}: {}", new.describe());
+        } else {
+            different += 1;
+            println!("DIFF {label}");
+            println!("       spock:    {}", new.describe());
+            println!("       baseline: {}", old.describe());
+        }
+    }
+    println!("{} models: {} the same, {different} different", seen.len(), seen.len() - different);
+    if different > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -148,6 +204,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
     let mut filter = None;
     let mut tlc_only = false;
     let mut cache = Some(PathBuf::from("target/spock-oracle/tlc.json"));
+    let mut baseline = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} takes a value"));
         match arg.as_str() {
@@ -163,8 +220,19 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             "--filter" => filter = Some(value()?),
             "--tlc-only" => tlc_only = true,
             "--no-cache" => cache = None,
+            "--baseline" => baseline = Some(PathBuf::from(value()?)),
             _ => return Err(format!("unknown argument {arg}")),
         }
+    }
+    if let Some(baseline) = baseline {
+        if examples.is_some() || jar.is_some() || java.is_some() || !class_path.is_empty() {
+            return Err("--baseline checks spock against spock, without TLC".into());
+        }
+        if tlc_only {
+            return Err("--tlc-only runs TLC, and --baseline doesn't".into());
+        }
+        let against = Against::Baseline(baseline);
+        return Ok(Options { pairs, spock, workers, filter, against });
     }
     let examples = examples.ok_or("--examples names a checkout of tlaplus/Examples")?;
     let jar = jar.or_else(|| home(TLC_JAR)).ok_or(format!(
@@ -172,16 +240,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
          wget -P ~/.cache/spock/tlc-deps/tools {TLC_ROLLING}"
     ))?;
     let class_path = if class_path.is_empty() { default_class_path()? } else { class_path };
-    Ok(Options {
-        examples,
-        pairs,
-        spock,
-        tlc: tlc::Tlc { jar, java: java.unwrap_or_else(find_java), class_path },
-        workers,
-        filter,
-        tlc_only,
-        cache,
-    })
+    let tlc = tlc::Tlc { jar, java: java.unwrap_or_else(find_java), class_path };
+    let against = Against::Tlc { examples, tlc, cache, only: tlc_only };
+    Ok(Options { pairs, spock, workers, filter, against })
 }
 
 /// TLC's default jar, relative to the home directory: the rolling build that tlaplus/Examples'
@@ -232,15 +293,15 @@ fn find_java() -> PathBuf {
     if brew.exists() { brew.to_path_buf() } else { PathBuf::from("java") }
 }
 
-fn run_spock(options: &Options, pair: &Pair) -> Answer {
-    let output = std::process::Command::new(&options.spock)
+fn run_spock(spock: &Path, workers: usize, pair: &Pair) -> Answer {
+    let output = std::process::Command::new(spock)
         .arg("check")
         .arg(&pair.spock)
         .args(["--model", &pair.model, "--json", "--workers"])
-        .arg(options.workers.to_string())
+        .arg(workers.to_string())
         .output();
     match output {
-        Err(err) => Answer::not_run(format!("running {} failed: {err}", options.spock.display())),
+        Err(err) => Answer::not_run(format!("running {} failed: {err}", spock.display())),
         Ok(output) => answer::from_spock_json(&String::from_utf8_lossy(&output.stdout))
             .unwrap_or_else(|why| {
                 let stderr = String::from_utf8_lossy(&output.stderr);
