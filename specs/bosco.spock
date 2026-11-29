@@ -1,0 +1,155 @@
+// Bosco, one-step Byzantine consensus (Song and van Renesse): a correct process echoes its
+// value, decides at once when nearly all the echoes agree, and otherwise falls back to an
+// underlying consensus with the value most echoes carry. The last F processes are faulty
+// and may send any echo. A port of tlaplus/Examples specifications/bosco/bosco.tla with
+// bosco.cfg. TypeOK is the declared types.
+
+const N: Int;
+
+const T: Int;
+
+const F: Int;
+
+type Proc = 1..=N;
+
+const CORR: Set<Proc> = { p for p: Proc if p <= N - F };
+
+type Echo = | Echo0 | Echo1
+
+// What the faulty processes may send.
+const BYZ_MSGS: Set<(Proc, Echo)> = { (p, e) for p: Proc, e in {Echo0, Echo1} if p > N - F };
+
+const MORE_N_PLUS_3T_DIV_2: Int = (N + 3 * T) / 2 + 1;
+
+const MORE_N_MINUS_T_DIV_2: Int = (N - T) / 2 + 1;
+
+type Pc = | V0 | V1 | S0 | S1 | D0 | D1 | U0 | U1
+
+struct State {
+    pc: Map<Proc, Pc>,
+    // The echoes each correct process received, and those the correct processes sent.
+    rcvd: Map<Proc, Set<(Proc, Echo)>>,
+    sent: Set<(Proc, Echo)>,
+}
+
+impl State {
+    action init() -> State {
+        any pc in maps(CORR, {V0, V1}) {
+            State { pc, rcvd: { p -> {} for p in CORR }, sent: {} }
+        }
+    }
+
+    fn rcvd0(self, p: Proc) -> Int {
+        { (q, e) for (q, e) in self.rcvd[p] if e == Echo0 }.len()
+    }
+
+    fn rcvd1(self, p: Proc) -> Int {
+        { (q, e) for (q, e) in self.rcvd[p] if e == Echo1 }.len()
+    }
+
+    // How many processes p received an echo from.
+    fn rcvd01(self, p: Proc) -> Int {
+        { q for (q, e) in self.rcvd[p] }.len()
+    }
+
+    action upon_v0(self, p: Proc) -> State {
+        require self.pc[p] == V0;
+        self with { sent = self.sent | {(p, Echo0)}, pc[p] = S0 }
+    }
+
+    action upon_v1(self, p: Proc) -> State {
+        require self.pc[p] == V1;
+        self with { pc[p] = S1, sent = self.sent | {(p, Echo1)} }
+    }
+
+    // Whether p has echoed and heard from N - T processes.
+    fn heard_enough(self, p: Proc) -> Bool {
+        self.pc[p] in {S0, S1} && self.rcvd01(p) >= N - T
+    }
+
+    action upon_one_step0(self, p: Proc) -> State {
+        require self.heard_enough(p) && self.rcvd0(p) >= MORE_N_PLUS_3T_DIV_2;
+        self with { pc[p] = D0 }
+    }
+
+    action upon_one_step1(self, p: Proc) -> State {
+        require self.heard_enough(p) && self.rcvd1(p) >= MORE_N_PLUS_3T_DIV_2;
+        self with { pc[p] = D1 }
+    }
+
+    // Neither value has enough echoes to decide at once.
+    fn undecided(self, p: Proc) -> Bool {
+        self.rcvd0(p) < MORE_N_PLUS_3T_DIV_2 && self.rcvd1(p) < MORE_N_PLUS_3T_DIV_2
+    }
+
+    action upon_underlying0(self, p: Proc) -> State {
+        require self.heard_enough(p) && self.undecided(p);
+        require self.rcvd0(p) >= MORE_N_MINUS_T_DIV_2 && self.rcvd1(p) < MORE_N_MINUS_T_DIV_2;
+        self with { pc[p] = U0 }
+    }
+
+    action upon_underlying1(self, p: Proc) -> State {
+        require self.heard_enough(p) && self.undecided(p);
+        require self.rcvd1(p) >= MORE_N_MINUS_T_DIV_2 && self.rcvd0(p) < MORE_N_MINUS_T_DIV_2;
+        self with { pc[p] = U1 }
+    }
+
+    // Both values have many echoes: p keeps its own.
+    action upon_underlying_undecided(self, p: Proc) -> State {
+        require self.heard_enough(p) && self.undecided(p);
+        require self.rcvd0(p) >= MORE_N_MINUS_T_DIV_2 && self.rcvd1(p) >= MORE_N_MINUS_T_DIV_2;
+        self with { pc[p] = if self.pc[p] == S0 { U0 } else { U1 } }
+    }
+
+    // A correct process receives some echoes, from correct or faulty senders, and then acts on
+    // what it has received, or doesn't.
+    action step(self, p: Proc) -> State {
+        let unreceived = (self.sent | BYZ_MSGS) - self.rcvd[p];
+        any new in unreceived.subsets() {
+            let s = self with { rcvd[p] = self.rcvd[p] | new };
+            any {
+                s.upon_v0(p),
+                s.upon_v1(p),
+                s.upon_one_step0(p),
+                s.upon_one_step1(p),
+                s.upon_underlying0(p),
+                s.upon_underlying1(p),
+                s.upon_underlying_undecided(p),
+                s,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any p in CORR { self.step(p) }
+    }
+
+    fn decided(self, v: Pc) -> Bool {
+        any p in CORR { self.pc[p] == v }
+    }
+
+    fn lemma3_0(self) -> Bool {
+        self.decided(D0) ==> all p in CORR { self.pc[p] != D1 }
+    }
+
+    fn lemma3_1(self) -> Bool {
+        self.decided(D1) ==> all p in CORR { self.pc[p] != D0 }
+    }
+
+    fn lemma4_0(self) -> Bool {
+        self.decided(D0) ==> all p in CORR { self.pc[p] != U1 }
+    }
+
+    fn lemma4_1(self) -> Bool {
+        self.decided(D1) ==> all p in CORR { self.pc[p] != U0 }
+    }
+}
+
+model four {
+    const N = 4;
+    const T = 1;
+    const F = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::lemma3_0, State::lemma3_1, State::lemma4_0, State::lemma4_1];
+}

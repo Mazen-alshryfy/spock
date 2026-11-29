@@ -293,6 +293,8 @@
   { "spock": "specs/replicated_log.spock", "model": "mc",
     "tla": "specifications/FiniteMonotonic/MCReplicatedLog.tla", "cfg": "specifications/FiniteMonotonic/MCReplicatedLog.cfg",
     "unported": ["Convergence"], "action_composition": true },
+  { "spock": "specs/bosco.spock", "model": "four",
+    "tla": "specifications/bosco/bosco.tla", "cfg": "specifications/bosco/bosco.cfg" },
   { "spock": "specs/dining_philosophers.spock", "model": "anim",
     "tla": "specifications/DiningPhilosophers/DiningPhilosophers_anim.tla", "cfg": "specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg" }
 ]
