@@ -1,0 +1,108 @@
+// Misra's reachability algorithm, run by several processes at once: each takes a node from
+// vroot, marks it if no process has, and moves its successors to vroot, until vroot is
+// empty and the marked nodes are those reachable from the root. A port of tlaplus/Examples
+// specifications/MisraReachability/ParReach.tla, in PlusCal, with MCParReach's model. Each
+// PlusCal label is an action of the same name. The refinement of Reachable, Refines, waits
+// for refinement in spock; Spec's fairness matters only to it.
+
+type Node;
+
+type Proc;
+
+const ROOT: Node;
+
+const SUCC: Map<Node, Set<Node>>;
+
+type Pc = | A | B | C | Done
+
+struct State {
+    marked: Set<Node>,
+    // The nodes still to visit.
+    vroot: Set<Node>,
+    pc: Map<Proc, Pc>,
+    u: Map<Proc, Node>,
+    // The successors a process has yet to move to vroot.
+    to_vroot: Map<Proc, Set<Node>>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            marked: {},
+            vroot: {ROOT},
+            pc: { p -> A for p: Proc },
+            u: { p -> ROOT for p: Proc },
+            to_vroot: { p -> {} for p: Proc },
+        }
+    }
+
+    action a(self, p: Proc) -> State {
+        require self.pc[p] == A;
+        if !self.vroot.is_empty() {
+            any v in self.vroot { self with { u[p] = v, pc[p] = B } }
+        } else {
+            self with { pc[p] = Done }
+        }
+    }
+
+    action b(self, p: Proc) -> State {
+        require self.pc[p] == B;
+        let v = self.u[p];
+        if !(v in self.marked) {
+            self with { marked = self.marked | {v}, to_vroot[p] = SUCC[v], pc[p] = C }
+        } else {
+            self with { vroot = self.vroot - {v}, pc[p] = A }
+        }
+    }
+
+    action c(self, p: Proc) -> State {
+        require self.pc[p] == C;
+        if !self.to_vroot[p].is_empty() {
+            any w in self.to_vroot[p] {
+                self with { vroot = self.vroot | {w}, to_vroot[p] = self.to_vroot[p] - {w} }
+            }
+        } else {
+            self with { pc[p] = A }
+        }
+    }
+
+    action process(self, p: Proc) -> State {
+        any {
+            self.a(p),
+            self.b(p),
+            self.c(p),
+        }
+    }
+
+    // Every process is done: PlusCal's stuttering step, so that the end isn't a deadlock.
+    action terminating(self) -> State {
+        require all p: Proc { self.pc[p] == Done };
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Proc { self.process(p) },
+            self.terminating(),
+        }
+    }
+
+    fn inv(self) -> Bool {
+        all q: Proc {
+            (self.pc[q] in {A, B, Done} ==> self.to_vroot[q].is_empty())
+                && (self.pc[q] == B ==> self.u[q] in self.vroot | self.marked)
+        }
+    }
+}
+
+model mc {
+    type Node = {n1, n2, n3, n4};
+    type Proc = {p1, p2};
+    const ROOT = n1;
+    // ConnectedToSomeButNotAll: the first function with two successors each that TLC's
+    // CHOOSE finds.
+    const SUCC = { n1 -> {n1, n2}, n2 -> {n1, n2}, n3 -> {n1, n2}, n4 -> {n1, n2} };
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+}

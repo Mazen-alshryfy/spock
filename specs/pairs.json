@@ -284,6 +284,9 @@
     "tla": "specifications/ewd998/EWD998.tla", "cfg": "specifications/ewd998/EWD998Small.cfg" },
   { "spock": "specs/btree.spock", "model": "mc",
     "tla": "specifications/btree/MCbtree.tla", "cfg": "specifications/btree/MCbtree.cfg" },
+  { "spock": "specs/par_reach.spock", "model": "mc",
+    "tla": "specifications/MisraReachability/MCParReach.tla", "cfg": "specifications/MisraReachability/MCParReach.cfg",
+    "unported": ["Refines"] },
   { "spock": "specs/ewd998_chan.spock", "model": "three",
     "tla": "specifications/ewd998/EWD998Chan.tla", "cfg": "specifications/ewd998/EWD998Chan.cfg",
     "unported": ["EWD998Spec"] },
@@ -300,5 +303,7 @@
   { "spock": "specs/coffee_can.spock", "model": "three_thousand_beans",
     "tla": "specifications/CoffeeCan/CoffeeCan.tla", "cfg": "specifications/CoffeeCan/CoffeeCan3000Beans.cfg" },
   { "spock": "specs/dining_philosophers.spock", "model": "anim",
-    "tla": "specifications/DiningPhilosophers/DiningPhilosophers_anim.tla", "cfg": "specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg" }
+    "tla": "specifications/DiningPhilosophers/DiningPhilosophers_anim.tla", "cfg": "specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg" },
+  { "spock": "specs/reachable.spock", "model": "mc",
+    "tla": "specifications/MisraReachability/MCReachable.tla", "cfg": "specifications/MisraReachability/MCReachable.cfg" }
 ]

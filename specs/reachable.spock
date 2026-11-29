@@ -1,0 +1,105 @@
+// Misra's sequential algorithm for the nodes reachable from a root, in PlusCal: take a node
+// from vroot; if it isn't marked, mark it and add its successors to vroot, and otherwise
+// drop it, until vroot is empty. A port of tlaplus/Examples specifications/
+// MisraReachability/Reachable.tla with MCReachable's model. The label is the action `a`.
+// MCReachable bounds the paths of ReachableFrom by the number of nodes, so they reach as
+// far as all paths do: `reachable_from` follows successors until nothing changes. TypeOK
+// is the declared types and `type_ok`.
+
+type Node;
+
+const ROOT: Node;
+
+const SUCC: Map<Node, Set<Node>>;
+
+type Pc = | A | Done
+
+struct State {
+    marked: Set<Node>,
+    // The nodes still to visit.
+    vroot: Set<Node>,
+    pc: Pc,
+}
+
+// The nodes reachable from s, s included.
+fn reachable_from(s: Set<Node>) -> Set<Node> {
+    let next = s | { SUCC[n] for n in s }.flatten();
+    if next == s { s } else { reachable_from(next) }
+}
+
+impl State {
+    action init() -> State {
+        State { marked: {}, vroot: {ROOT}, pc: A }
+    }
+
+    action a(self) -> State {
+        require self.pc == A;
+        if !self.vroot.is_empty() {
+            any v in self.vroot {
+                if !(v in self.marked) {
+                    self with { marked = self.marked | {v}, vroot = self.vroot | SUCC[v] }
+                } else {
+                    self with { vroot = self.vroot - {v} }
+                }
+            }
+        } else {
+            self with { pc = Done }
+        }
+    }
+
+    // PlusCal's stuttering step at the end, so that it isn't a deadlock.
+    action terminating(self) -> State {
+        require self.pc == Done;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.a(),
+            self.terminating(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.pc == Done ==> self.vroot.is_empty()
+    }
+
+    fn inv1(self) -> Bool {
+        self.type_ok() && all n in self.marked { SUCC[n] <= self.marked | self.vroot }
+    }
+
+    fn inv2(self) -> Bool {
+        self.marked | reachable_from(self.vroot) == reachable_from(self.marked | self.vroot)
+    }
+
+    fn inv3(self) -> Bool {
+        reachable_from({ROOT}) == self.marked | reachable_from(self.vroot)
+    }
+
+    fn partial_correctness(self) -> Bool {
+        self.pc == Done ==> self.marked == reachable_from({ROOT})
+    }
+
+    fn termination() -> Temporal {
+        eventually(|s: State| s.pc == Done)
+    }
+}
+
+model mc {
+    type Node = {n1, n2, n3, n4};
+    const ROOT = n1;
+    // ConnectedToSomeButNotAll: the first function with two successors each that TLC's
+    // CHOOSE finds.
+    const SUCC = { n1 -> {n1, n2}, n2 -> {n1, n2}, n3 -> {n1, n2}, n4 -> {n1, n2} };
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::inv1,
+        State::inv2,
+        State::inv3,
+        State::partial_correctness,
+    ];
+    properties = [State::termination];
+    fairness = [weakly_fair(State::next)];
+}
