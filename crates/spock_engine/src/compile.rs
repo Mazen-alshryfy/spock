@@ -132,9 +132,15 @@ enum Yield {
     Flag { reg: Reg, mark: Reg, done: Label },
 }
 
-/// Compiles `program` for the search, with `initial` checked on every initial state. Its
-/// constants are run, and interned in `heap`.
-pub(crate) fn compile(program: &Program, initial: &[FnId], heap: &mut Heap) -> R<Compiled> {
+/// Compiles `program` for the search, with `initial` checked on every initial state, and
+/// `live`, each with how many states it takes and how many arguments after them, for the
+/// liveness check. Its constants are run, and interned in `heap`.
+pub(crate) fn compile(
+    program: &Program,
+    initial: &[FnId],
+    live: &[(FnId, usize, usize)],
+    heap: &mut Heap,
+) -> R<Compiled> {
     let model = &program.model;
     let unsupported = |what: &str| -> R<Compiled> {
         Err(Error::new(format!("the engine doesn't check {what} yet")).at(model.span))
@@ -173,6 +179,11 @@ pub(crate) fn compile(program: &Program, initial: &[FnId], heap: &mut Heap) -> R
     let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
     let constraints = checks(&model.constraints, &[Src::Cur])?;
     let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next])?;
+    let mut params = HashMap::new();
+    for &(f, states, extra) in live {
+        let param = c.parametric(f, &[Src::Cur, Src::Next][..states], extra)?;
+        params.insert(f, param);
+    }
     c.functions()?;
     c.code.resolve();
     let vars = c.code.layout.slots;
@@ -187,6 +198,7 @@ pub(crate) fn compile(program: &Program, initial: &[FnId], heap: &mut Heap) -> R
         step_properties,
         constraints,
         step_constraints,
+        params,
         deadlock: model.deadlock,
     })
 }
@@ -393,6 +405,32 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::Ret);
         self.check_size()?;
         Ok((Entry { at, result }, reads))
+    }
+
+    /// Compiles `f`, whose first locals are the states `srcs` and whose next `extra` are
+    /// arguments, for the liveness check to run with any arguments (RFD0006).
+    fn parametric(&mut self, f: FnId, srcs: &[Src], extra: usize) -> R<Param> {
+        let p = self.p;
+        let func = &p.fns[f.index()];
+        self.span = func.span;
+        let at = self.label();
+        self.place(at);
+        let mut scope = Scope::new(func.locals.len());
+        for (i, src) in srcs.iter().enumerate() {
+            scope.set(LocalId(i as u32), Bind::State(*src));
+        }
+        let params: Vec<Reg> = (0..extra)
+            .map(|i| {
+                let r = self.reg();
+                scope.set(LocalId((srcs.len() + i) as u32), Bind::Reg(r));
+                r
+            })
+            .collect();
+        self.reads = None;
+        let result = self.expr(&func.body, &mut scope)?;
+        self.emit(Inst::Ret);
+        self.check_size()?;
+        Ok(Param { entry: Entry { at, result }, params })
     }
 
     /// Notes that the code reads field `i` of the state `src`, for the predicate being
@@ -1680,7 +1718,7 @@ mod tests {
         let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
         let store = Store::new(12, 1);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = compile(&program, &[], &mut heap).expect("the spec compiles");
+        let compiled = compile(&program, &[], &[], &mut heap).expect("the spec compiles");
         compiled
             .code
             .insts

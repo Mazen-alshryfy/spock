@@ -182,6 +182,26 @@ impl<'c, 's> Vm<'c, 's> {
         Ok(heap.as_bool(self.regs[entry.result as usize]))
     }
 
+    /// The value of `param` with `args` in its parameters: in `cur`, or on the step from `cur`
+    /// to `next`. A domain reads no state; `cur` is then any state.
+    pub fn value_with(
+        &mut self,
+        heap: &mut Heap<'s>,
+        param: &Param,
+        args: &[Word],
+        cur: &[Word],
+        next: Option<&[Word]>,
+    ) -> Result<Word> {
+        if let Some(next) = next {
+            self.next.copy_from_slice(next);
+        }
+        for (reg, arg) in param.params.iter().zip(args) {
+            self.regs[*reg as usize] = *arg;
+        }
+        self.run(heap, &param.entry, cur, &mut |_, _, _| Ok(true))?;
+        Ok(self.regs[param.entry.result as usize])
+    }
+
     /// The slots of the map field `field`, and its keys.
     #[inline]
     fn map_field(&self, field: u32) -> (std::ops::Range<usize>, &'c Domain) {

@@ -247,9 +247,22 @@ fn text(files: &Files, report: &Report) -> String {
             files.error(format!("step property {name} is violated"), files.function(name))
                 + &behavior("a shortest behavior whose last step violates it", trace)
         }
-        Outcome::TemporalViolated { name, trace } => {
+        Outcome::TemporalViolated { name, trace, back_to } => {
+            let then = match back_to {
+                None => String::new(),
+                Some(k) if k + 1 == trace.len() => ", then stutters forever".to_owned(),
+                Some(k) => format!(", then back to state {} forever", k + 1),
+            };
+            let states = if trace.len() == 1 {
+                "1 state".to_owned()
+            } else {
+                format!("{} states", trace.len())
+            };
             files.error(format!("temporal property {name} is violated"), files.function(name))
-                + &behavior("a behavior that violates it", trace)
+                + &format!(
+                    "a behavior that violates it, {states}{then}:\n{}",
+                    show::trace(program, trace)
+                )
         }
         Outcome::Deadlock { trace } => {
             files.error("deadlock".to_owned(), None)
@@ -266,7 +279,7 @@ fn text(files: &Files, report: &Report) -> String {
     out += &format!("{model}: {}\n", show::summary(report));
     if !report.unchecked.is_empty() {
         out += &format!(
-            "warning: the engine doesn't check liveness yet, so it didn't check all of {}\n",
+            "warning: the check stopped before liveness, so it didn't check all of {}\n",
             report.unchecked.join(", ")
         );
     }

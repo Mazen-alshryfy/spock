@@ -12,6 +12,7 @@ pub(crate) mod code;
 pub(crate) mod compile;
 pub(crate) mod hoist;
 pub(crate) mod layout;
+pub(crate) mod live;
 pub(crate) mod order;
 pub(crate) mod properties;
 pub(crate) mod rt;

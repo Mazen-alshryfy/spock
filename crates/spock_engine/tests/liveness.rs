@@ -1,0 +1,349 @@
+//! Liveness under fairness (RFD0006): a property is violated when some behavior, a path
+//! through the states found where every state may also stutter, satisfies the fairness and
+//! not the property. The report is the shortest way to a loop that does, as a trace whose
+//! last state steps back to `trace[back_to]` forever. Every verdict and lasso here is by hand.
+
+mod common;
+
+use spock_engine::{Outcome, Report, Value};
+use spock_ir::ActionId;
+
+use common::{check_both, load};
+
+/// A clock of three hours, from 1, checking `model`.
+fn clock(model: &str) -> Report {
+    let source = format!(
+        "struct State {{ hr: Int }}
+        impl State {{
+            action init() -> State {{ State {{ hr: 1 }} }}
+            action next(self) -> State {{
+                State {{ hr: if self.hr != 3 {{ self.hr + 1 }} else {{ 1 }} }}
+            }}
+            fn ticks() -> Temporal {{
+                always(eventually(|s: State, next: State| next.hr != s.hr))
+            }}
+            fn sees_three() -> Temporal {{ eventually(|s: State| s.hr == 3) }}
+            fn every_hour() -> Temporal {{ all h in 1..=3 {{ always(eventually(|s: State| s.hr == h)) }} }}
+            fn two_then_one() -> Temporal {{ leads_to(|s: State| s.hr == 2, |s: State| s.hr == 1) }}
+            fn stops_at_three() -> Temporal {{ eventually(always(|s: State| s.hr == 3)) }}
+            fn stops_somewhere() -> Temporal {{
+                any h in 1..=3 {{ eventually(always(|s: State| s.hr == h)) }}
+            }}
+            fn divides() -> Temporal {{ eventually(|s: State| 6 / (s.hr - 2) == 6) }}
+            fn stays() -> Temporal {{ eventually(|s: State, next: State| next.hr == s.hr) }}
+            fn moves(self, next: State) -> Bool {{ next.hr != self.hr }}
+            fn only_stutters() -> Temporal {{
+                !(always(State::moves) && !eventually(State::moves))
+            }}
+            fn first_moves() -> Temporal {{ State::moves ==> always(State::moves) }}
+            fn never_stops_at_three() -> Temporal {{ !eventually(always(|s: State| s.hr == 3)) }}
+            fn three_or_stuck() -> Temporal {{
+                eventually(|s: State| s.hr == 3) || always(|s: State| s.hr == 1)
+            }}
+            fn sees_some() -> Temporal {{ any h in 1..=3 {{ eventually(|s: State| s.hr == h) }} }}
+            fn two_then_never_one() -> Temporal {{
+                leads_to(|s: State| s.hr == 2, always(|s: State| s.hr != 1))
+            }}
+            fn keeps_moving() -> Temporal {{
+                eventually(always(|s: State, next: State| next.hr != s.hr))
+            }}
+        }}
+        model m {{ init = State::init; next = State::next; {model} }}"
+    );
+    check_both(&load(&source, "m"))
+}
+
+/// The hours of a report's trace, and the index the last steps back to.
+fn lasso(report: &Report) -> (Vec<i64>, usize) {
+    let Outcome::TemporalViolated { trace, back_to: Some(back_to), .. } = &report.outcome else {
+        panic!("not a lasso: {:?}", report.outcome);
+    };
+    let hour = |fields: &[Value]| match fields {
+        [Value::Int(x)] => *x,
+        fields => panic!("not a clock: {fields:?}"),
+    };
+    (trace.iter().map(|s| hour(&s.fields)).collect(), *back_to)
+}
+
+const FAIR: &str = "fairness = [weakly_fair(State::next)];";
+
+#[test]
+fn without_fairness_a_behavior_may_stop() {
+    for property in ["ticks", "sees_three"] {
+        let report = clock(&format!("properties = [State::{property}];"));
+        assert_eq!(lasso(&report), (vec![1], 0), "{property}");
+    }
+    // It may stop at 2, which never leads to 1, nor comes back to it.
+    for property in ["two_then_one", "every_hour"] {
+        let report = clock(&format!("properties = [State::{property}];"));
+        assert_eq!(lasso(&report), (vec![1, 2], 1), "{property}");
+    }
+}
+
+#[test]
+fn with_weak_fairness_the_clock_goes_round() {
+    let properties = "properties = [State::ticks, State::sees_three, State::every_hour, \
+                      State::two_then_one];";
+    let report = clock(&format!("{FAIR} {properties}"));
+    assert_eq!(report.outcome, Outcome::Ok);
+    assert_eq!((report.distinct, report.generated, report.depth), (3, 4, 3));
+    assert!(report.unchecked.is_empty());
+}
+
+#[test]
+fn a_loop_that_goes_round_violates_eventually_always() {
+    let report = clock(&format!("{FAIR} properties = [State::stops_at_three];"));
+    assert_eq!(lasso(&report), (vec![1, 2, 3], 0));
+    // The steps of the loop are the clock's.
+    let trace = report.outcome.trace();
+    assert_eq!(trace[0].action, None);
+    assert!(trace[1..].iter().all(|s| s.action == Some(ActionId(1))), "{trace:?}");
+    // Going round never stops at any hour, with fairness or without.
+    let report = clock(&format!("{FAIR} properties = [State::stops_somewhere];"));
+    assert_eq!(lasso(&report), (vec![1, 2, 3], 0));
+    assert_eq!(lasso(&clock("properties = [State::stops_somewhere];")), (vec![1, 2, 3], 0));
+}
+
+#[test]
+fn a_stutter_is_no_step_under_eventually_and_any_step_under_always() {
+    // TLA's `<>(<<P>>_hr)`: every step of the clock changes the hour, and a stutter doesn't
+    // count, so no behavior has such a step, and the shortest stops at once.
+    assert_eq!(lasso(&clock("properties = [State::stays];")), (vec![1], 0));
+    // TLA's `<>[][P]_hr`: a stutter satisfies `[P]_hr`, so whether the clock goes round or
+    // stops, it holds.
+    assert_eq!(clock("properties = [State::keeps_moving];").outcome, Outcome::Ok);
+}
+
+#[test]
+fn negation_disjunction_and_any_work_on_behaviors() {
+    assert_eq!(
+        clock(&format!("{FAIR} properties = [State::never_stops_at_three];")).outcome,
+        Outcome::Ok
+    );
+    assert_eq!(lasso(&clock("properties = [State::never_stops_at_three];")), (vec![1, 2, 3], 2));
+    // Stopping at 2 neither reaches 3 nor stays at 1.
+    assert_eq!(lasso(&clock("properties = [State::three_or_stuck];")), (vec![1, 2], 1));
+    // Every behavior starts at 1.
+    assert_eq!(clock("properties = [State::sees_some];").outcome, Outcome::Ok);
+    // `always(moves) && !eventually(moves)`, TLA's `[][M]_hr /\ ~<><<M>>_hr`, holds only of a
+    // behavior that never changes the hour.
+    assert_eq!(lasso(&clock("properties = [State::only_stutters];")), (vec![1], 0));
+}
+
+#[test]
+fn a_loop_may_start_in_the_way_to_it() {
+    // The loop is where 2 has been seen, but it starts at 1, which the way to 2 goes through.
+    let report = clock(&format!("{FAIR} properties = [State::two_then_never_one];"));
+    assert_eq!(lasso(&report), (vec![1, 2, 3], 0));
+}
+
+#[test]
+fn a_step_to_the_same_state_is_a_stutter() {
+    // `<>[][P]_x`, and every step that changes `x` changes it.
+    let source = "struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action tick(self) -> State {
+                require self.x < 2;
+                self with { x = self.x + 1 }
+            }
+            action next(self) -> State { any { self.tick(), self } }
+            fn keeps_changing() -> Temporal {
+                eventually(always(|s: State, next: State| next.x != s.x))
+            }
+        }
+        model m { init = State::init; next = State::next; properties = [State::keeps_changing]; }";
+    let report = check_both(&load(source, "m"));
+    assert_eq!((report.distinct, report.generated), (3, 6));
+    assert_eq!(report.outcome, Outcome::Ok);
+}
+
+#[test]
+fn an_error_in_a_liveness_formula_is_the_report() {
+    let report = clock(&format!("{FAIR} properties = [State::divides];"));
+    let Outcome::Error { message, .. } = &report.outcome else {
+        panic!("not an error: {:?}", report.outcome);
+    };
+    assert!(message.starts_with("evaluating State::divides: "), "{message}");
+}
+
+#[test]
+fn a_step_predicate_outside_always_and_eventually_is_an_error() {
+    // Whether the first step moves depends on whether it stutters, which a TLA formula can't
+    // tell.
+    let report = clock("properties = [State::first_moves];");
+    let Outcome::Error { message, .. } = &report.outcome else {
+        panic!("not an error: {:?}", report.outcome);
+    };
+    assert!(message.contains("needs `always` or `eventually` around it"), "{message}");
+}
+
+/// A switch that flips between 0 and 1 until it is done, which it can be only at 1.
+fn switch(fairness: &str) -> Report {
+    let source = format!(
+        "struct State {{ x: Int, done: Bool }}
+        impl State {{
+            action init() -> State {{ State {{ x: 0, done: false }} }}
+            action flip(self) -> State {{
+                require !self.done;
+                self with {{ x = 1 - self.x }}
+            }}
+            action finish(self) -> State {{
+                require self.x == 1 && !self.done;
+                self with {{ done = true }}
+            }}
+            action next(self) -> State {{ any {{ self.flip(), self.finish() }} }}
+            fn finishes() -> Temporal {{ eventually(|s: State| s.done) }}
+        }}
+        model m {{
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            fairness = [{fairness}];
+            properties = [State::finishes];
+        }}"
+    );
+    check_both(&load(&source, "m"))
+}
+
+fn xs(report: &Report) -> (Vec<(i64, bool)>, Option<usize>) {
+    let Outcome::TemporalViolated { trace, back_to, .. } = &report.outcome else {
+        panic!("not a violation: {:?}", report.outcome);
+    };
+    let state = |fields: &[Value]| match fields {
+        [Value::Int(x), Value::Bool(done)] => (*x, *done),
+        fields => panic!("not a switch: {fields:?}"),
+    };
+    (trace.iter().map(|s| state(&s.fields)).collect(), *back_to)
+}
+
+#[test]
+fn weak_fairness_allows_an_action_enabled_only_now_and_then_to_wait_forever() {
+    // Flipping forever is fair to `finish`, which isn't enabled at 0.
+    let report = switch("weakly_fair(State::flip), weakly_fair(State::finish)");
+    assert_eq!((report.distinct, report.depth), (3, 3));
+    assert_eq!(xs(&report), (vec![(0, false), (1, false)], Some(0)));
+}
+
+#[test]
+fn strong_fairness_takes_an_action_enabled_infinitely_often() {
+    let report = switch("weakly_fair(State::flip), strongly_fair(State::finish)");
+    assert_eq!(report.outcome, Outcome::Ok);
+    // Stopping at 1, where only `finish` is enabled, isn't fair to it, but without fairness for
+    // `flip` the switch may stop at 0.
+    let report = switch("strongly_fair(State::finish)");
+    assert_eq!(xs(&report), (vec![(0, false)], Some(0)));
+    let report = switch("weakly_fair(State::finish)");
+    assert_eq!(xs(&report), (vec![(0, false)], Some(0)));
+}
+
+#[test]
+fn fairness_of_next_is_fair_to_any_of_its_steps() {
+    // Flipping forever takes `next`, so it is fair to `next`.
+    let report = switch("weakly_fair(State::next)");
+    assert_eq!(xs(&report), (vec![(0, false), (1, false)], Some(0)));
+}
+
+/// Two processes that may each finish, and a tick that may go on forever.
+fn procs(fairness: &str) -> Report {
+    let source = format!(
+        "type Proc;
+        struct State {{ t: Int, done: Map<Proc, Bool> }}
+        impl State {{
+            action init() -> State {{ State {{ t: 0, done: {{ p -> false for p: Proc }} }} }}
+            action tick(self) -> State {{ self with {{ t = 1 - self.t }} }}
+            action finish(self, p: Proc) -> State {{
+                require !self.done[p];
+                self with {{ done[p] = true }}
+            }}
+            action next(self) -> State {{ any {{ self.tick(), any p: Proc {{ self.finish(p) }} }} }}
+            fn all_finish() -> Temporal {{ all p: Proc {{ eventually(|s: State| s.done[p]) }} }}
+        }}
+        model m {{
+            type Proc = {{a, b}};
+            init = State::init;
+            next = State::next;
+            fairness = [{fairness}];
+            properties = [State::all_finish];
+        }}"
+    );
+    check_both(&load(&source, "m"))
+}
+
+#[test]
+fn fairness_for_each_process_makes_each_finish() {
+    let report =
+        procs("weakly_fair(State::tick), all p: Proc { weakly_fair(|s: State| s.finish(p)) }");
+    assert_eq!((report.distinct, report.depth), (8, 4));
+    assert_eq!(report.outcome, Outcome::Ok);
+    // Ticking forever is fair to `next`.
+    let report = procs("weakly_fair(State::next)");
+    let Outcome::TemporalViolated { trace, back_to, .. } = &report.outcome else {
+        panic!("not a violation: {:?}", report.outcome);
+    };
+    assert_eq!((trace.len(), *back_to), (2, Some(0)));
+}
+
+/// A token that moves from 0 to 1 or 2 and back, unless it's taken at 1, `detour` with the way
+/// to 2.
+fn token(detour: bool, fairness: &str) -> Report {
+    let source = format!(
+        "struct State {{ at: Int, taken: Bool }}
+        impl State {{
+            action init() -> State {{ State {{ at: 0, taken: false }} }}
+            action out(self) -> State {{
+                require !self.taken && self.at == 0;
+                let to = one_of(if {detour} {{ {{1, 2}} }} else {{ {{1}} }});
+                self with {{ at = to }}
+            }}
+            action back(self) -> State {{
+                require !self.taken && self.at != 0;
+                self with {{ at = 0 }}
+            }}
+            action take(self) -> State {{
+                require !self.taken && self.at == 1;
+                self with {{ taken = true }}
+            }}
+            action moves(self) -> State {{ any {{ self.out(), self.back() }} }}
+            action next(self) -> State {{ any {{ self.moves(), self.take() }} }}
+            fn is_taken() -> Temporal {{ eventually(|s: State| s.taken) }}
+        }}
+        model m {{
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            fairness = [{fairness}];
+            properties = [State::is_taken];
+        }}"
+    );
+    check_both(&load(&source, "m"))
+}
+
+fn ats(report: &Report) -> (Vec<i64>, Option<usize>) {
+    let Outcome::TemporalViolated { trace, back_to, .. } = &report.outcome else {
+        panic!("not a violation: {:?}", report.outcome);
+    };
+    let at = |fields: &[Value]| match fields {
+        [Value::Int(at), Value::Bool(false)] => *at,
+        fields => panic!("not a token: {fields:?}"),
+    };
+    (trace.iter().map(|s| at(&s.fields)).collect(), *back_to)
+}
+
+#[test]
+fn a_strongly_fair_action_may_wait_on_a_loop_where_it_is_never_enabled() {
+    let fairness = "weakly_fair(State::moves), strongly_fair(State::take)";
+    // Going between 0 and 1 forever passes 1, where `take` is enabled, infinitely often.
+    let report = token(false, fairness);
+    assert_eq!((report.distinct, report.depth), (3, 3));
+    assert_eq!(report.outcome, Outcome::Ok);
+    // The loop through 0, 1 and 2 isn't fair to `take`, but the loop through 0 and 2 is.
+    let report = token(true, fairness);
+    assert_eq!((report.distinct, report.depth), (4, 3));
+    assert_eq!(ats(&report), (vec![0, 2], Some(0)));
+    // Weak fairness allows going between 0 and 1 forever.
+    assert_eq!(
+        ats(&token(false, "weakly_fair(State::moves), weakly_fair(State::take)")),
+        (vec![0, 1], Some(0))
+    );
+}

@@ -10,6 +10,7 @@
 //! counts are the ones a one-worker search reports when it stops there.
 
 use std::{
+    collections::HashMap,
     panic::AssertUnwindSafe,
     sync::{
         Arc, Barrier, Condvar, Mutex,
@@ -23,7 +24,8 @@ use spock_ir::{ActionId, FnId, Program};
 use crate::{
     code::{Arg, Compiled, Fields, Predicate, Src},
     compile::compile,
-    hash, properties,
+    hash, live,
+    properties::{self, Live},
     report::{
         ENGINE_FAILED, Options, Outcome, Report, State, Value, decode, decode_fields,
         decode_overflowing, decode_state,
@@ -90,6 +92,8 @@ struct Found {
     event: Option<(u64, Problem)>,
     /// When finding initial states: each unit of `init` run, with the states it found.
     units: Vec<(u64, u64)>,
+    /// The steps explored, if recorded: from a frontier state to a state found.
+    steps: Vec<(StateId, StateId)>,
 }
 
 /// What the workers do between the barriers.
@@ -98,6 +102,16 @@ enum Task {
     /// Find the initial states, splitting `init` among them.
     Init,
     Level(Arc<Level>),
+    /// Evaluate the liveness check's predicates on the graph (RFD0006).
+    Live(Arc<LiveTask>),
+}
+
+/// Some of the liveness check's predicates to evaluate, on the graph whose states' ids are
+/// `ids`.
+struct LiveTask {
+    eval: Arc<live::Eval>,
+    job: live::Job,
+    ids: Arc<[StateId]>,
 }
 
 /// The units of `init` handed out, and the first with a problem.
@@ -127,6 +141,8 @@ struct Shared<'a> {
     found: Mutex<Vec<Found>>,
     grow: Grow,
     done: AtomicBool,
+    /// Whether to record the steps explored, for the liveness check (RFD0006).
+    record: bool,
 }
 
 impl Shared<'_> {
@@ -240,7 +256,9 @@ impl Violation {
     fn outcome(&self, trace: Vec<State>) -> Outcome {
         match self {
             Violation::Invariant(name) => Outcome::InvariantViolated { name: name.clone(), trace },
-            Violation::Initial(name) => Outcome::TemporalViolated { name: name.clone(), trace },
+            Violation::Initial(name) => {
+                Outcome::TemporalViolated { name: name.clone(), trace, back_to: None }
+            }
         }
     }
 }
@@ -316,19 +334,24 @@ pub(crate) fn check(program: &Program, options: &Options) -> Report {
     let joined = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(256 << 20)
-            .spawn_scoped(s, || run(program, initial, options))
+            .spawn_scoped(s, || run(program, initial, &lowered.live, options))
             .expect("a thread")
             .join()
     });
-    let mut report = joined.unwrap_or_else(|panic| Report {
-        distinct: 0,
-        generated: 0,
-        depth: 0,
-        elapsed: started.elapsed(),
-        outcome: failed(&*panic),
-        unchecked: Vec::new(),
+    let (mut report, live) = joined.unwrap_or_else(|panic| {
+        let report = Report {
+            distinct: 0,
+            generated: 0,
+            depth: 0,
+            elapsed: started.elapsed(),
+            outcome: failed(&*panic),
+            unchecked: Vec::new(),
+        };
+        (report, false)
     });
-    report.unchecked = lowered.unchecked;
+    if !live {
+        report.unchecked = lowered.unchecked;
+    }
     report
 }
 
@@ -342,7 +365,8 @@ fn failed(panic: &(dyn std::any::Any + Send)) -> Outcome {
     Outcome::Error { message: format!("{ENGINE_FAILED}: {why}"), span: None, trace: Vec::new() }
 }
 
-fn run(program: &Program, initial: &[FnId], options: &Options) -> Report {
+/// The report, and whether the liveness parts of the properties were checked.
+fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (Report, bool) {
     let started = Instant::now();
     let workers = options.workers.clamp(1, 255);
     let store = Store::new(20, workers + 1);
@@ -355,12 +379,12 @@ fn run(program: &Program, initial: &[FnId], options: &Options) -> Report {
         elapsed: started.elapsed(),
         unchecked: Vec::new(),
     };
-    let compiled = match compile(program, initial, &mut heap) {
+    let compiled = match compile(program, initial, &live.fns, &mut heap) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome =
                 Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
-            return report(0, 0, 0, outcome);
+            return (report(0, 0, 0, outcome), false);
         }
     };
     let vars = compiled.vars;
@@ -382,6 +406,7 @@ fn run(program: &Program, initial: &[FnId], options: &Options) -> Report {
             cv: Condvar::new(),
         },
         done: AtomicBool::new(false),
+        record: !live.properties.is_empty(),
     };
     std::thread::scope(|s| {
         for w in 0..workers {
@@ -396,6 +421,7 @@ fn run(program: &Program, initial: &[FnId], options: &Options) -> Report {
             heap,
             walk: Vm::new(&compiled.code, vars),
             frontiers: Vec::new(),
+            steps: Vec::new(),
             distinct: 0,
             generated: 0,
             started,
@@ -404,15 +430,24 @@ fn run(program: &Program, initial: &[FnId], options: &Options) -> Report {
         };
         // The workers wait at the start of a task whenever this thread runs, so if it panics
         // they are released, and the check reports the bug.
-        let levels = std::panic::catch_unwind(AssertUnwindSafe(|| match search.initial() {
-            Some(stopped) => stopped,
-            None => search.levels(),
+        let levels = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let (outcome, depth) = match search.initial() {
+                Some(stopped) => stopped,
+                None => search.levels(),
+            };
+            // Liveness is checked once the safety search finds nothing (RFD0006).
+            if outcome == Outcome::Ok && !live.properties.is_empty() {
+                return (search.liveness(live), depth, true);
+            }
+            (outcome, depth, false)
         }));
         shared.done.store(true, Ordering::Release);
         shared.start.wait();
         match levels {
-            Ok((outcome, depth)) => report(search.distinct, search.generated, depth, outcome),
-            Err(panic) => report(search.distinct, search.generated, 0, failed(&*panic)),
+            Ok((outcome, depth, live)) => {
+                (report(search.distinct, search.generated, depth, outcome), live)
+            }
+            Err(panic) => (report(search.distinct, search.generated, 0, failed(&*panic)), false),
         }
     })
 }
@@ -424,6 +459,8 @@ struct Search<'a, 'm> {
     walk: Vm<'m, 'm>,
     /// Every level's states, in TLC's order.
     frontiers: Vec<Arc<[StateId]>>,
+    /// The steps explored, when recorded for the liveness check.
+    steps: Vec<(StateId, StateId)>,
     distinct: usize,
     generated: u64,
     started: Instant,
@@ -557,6 +594,9 @@ impl Search<'_, '_> {
             if let Some((outcome, deeper)) = self.problem(&level, &found) {
                 return (outcome, depth + u32::from(deeper));
             }
+            for f in &found {
+                self.steps.extend_from_slice(&f.steps);
+            }
             let mut new: Vec<(u64, StateId)> = found
                 .iter()
                 .flat_map(|f| f.new.iter().map(|id| (shared.seen.mark(*id), *id)))
@@ -577,6 +617,63 @@ impl Search<'_, '_> {
             }
             self.progress(depth);
         }
+    }
+
+    /// Checks the liveness parts of the properties on the graph the search found: plans the
+    /// check here, has the workers evaluate its predicates, and searches what they found.
+    fn liveness(&mut self, live: &Live) -> Outcome {
+        let shared = self.shared;
+        let vars = shared.compiled.vars;
+        let ids: Arc<[StateId]> = self.frontiers.iter().flat_map(|f| f.iter().copied()).collect();
+        let graph = {
+            let number: HashMap<StateId, u32> =
+                ids.iter().enumerate().map(|(n, id)| (*id, n as u32)).collect();
+            let steps = std::mem::take(&mut self.steps);
+            live::Graph::new(ids.len(), steps.iter().map(|(s, t)| (number[s], number[t])).collect())
+        };
+        // SAFETY: every id here came from this set, and the workers wait.
+        let any = as_words(unsafe { shared.seen.get(ids[0]) })[..vars].to_vec();
+        let mut env = live::Env {
+            params: &shared.compiled.params,
+            store: shared.store,
+            heap: &mut self.heap,
+            vm: &mut self.walk,
+            any: &any,
+        };
+        let error =
+            |err: Error| Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
+        let plan = match live::plan(live, &mut env) {
+            Ok(plan) => plan,
+            Err(err) => return error(err),
+        };
+        let eval = Arc::new(live::Eval::new(&plan, graph));
+        if let Some(err) = run_live(shared, &eval, &ids, live::Job::formulas(&plan)) {
+            return error(err);
+        }
+        let values = eval.values();
+        let initial: Vec<u32> = (0..self.frontiers[0].len() as u32).collect();
+        let mut found = None;
+        for k in 0..plan.parts() {
+            let part = live::PartSearch::new(&plan, k, &values, &initial);
+            if let Some(job) = part.fairness()
+                && let Some(err) = run_live(shared, &eval, &ids, job)
+            {
+                return error(err);
+            }
+            found = part.finish();
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some(lasso) = found else {
+            return Outcome::Ok;
+        };
+        let states: Vec<StateId> = lasso.states.iter().map(|n| ids[*n as usize]).collect();
+        let mut trace = vec![self.values(states[0])];
+        for step in states.windows(2) {
+            trace.push(self.step_into(step[0], step[1]));
+        }
+        Outcome::TemporalViolated { name: lasso.name, trace, back_to: Some(lasso.back_to) }
     }
 
     fn progress(&mut self, depth: u32) {
@@ -609,19 +706,41 @@ impl Search<'_, '_> {
     /// that made it, with its arguments, found by running `next` on `parent` again up to that
     /// successor.
     fn step_of(&mut self, parent: StateId, k: u64, fields: Vec<Value>) -> State {
+        self.step_where(parent, |i, _| i == k, fields)
+    }
+
+    /// The step from `parent` to `child`, as a trace step: the first successor of `parent`
+    /// that is `child`.
+    fn step_into(&mut self, parent: StateId, child: StateId) -> State {
+        let shared = self.shared;
+        // SAFETY: every id here came from this set.
+        let child = as_words(unsafe { shared.seen.get(child) })[..shared.compiled.vars].to_vec();
+        let fields = self.fields(&child);
+        self.step_where(parent, |_, succ| succ == child, fields)
+    }
+
+    /// The first successor of `parent` that `is_it` accepts, given its place and slots, whose
+    /// fields are `fields`, as a trace step.
+    fn step_where(
+        &mut self,
+        parent: StateId,
+        mut is_it: impl FnMut(u64, &[Word]) -> bool,
+        fields: Vec<Value>,
+    ) -> State {
         let shared = self.shared;
         let (program, store) = (shared.program, shared.store);
         // SAFETY: every id here came from this set.
         let cur = as_words(unsafe { shared.seen.get(parent) })[..shared.compiled.vars].to_vec();
         let (mut i, mut site) = (0, None);
-        let _ = self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, _, emitted| {
-            if i == k {
-                site = Some(emitted.site);
-                return Ok(false);
-            }
-            i += 1;
-            Ok(true)
-        });
+        let _ =
+            self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, succ, emitted| {
+                if is_it(i, succ) {
+                    site = Some(emitted.site);
+                    return Ok(false);
+                }
+                i += 1;
+                Ok(true)
+            });
         let Some(site) = site else {
             return State { action: None, args: Vec::new(), fields };
         };
@@ -775,6 +894,7 @@ fn worker(shared: &Shared, w: usize) {
                 &mut checks,
                 &mut found,
             ),
+            Task::Live(task) => evaluate_live(shared, task, &mut heap, &mut checks),
         }));
         if let Err(panic) = done {
             let Outcome::Error { message, .. } = failed(&*panic) else { unreachable!() };
@@ -782,6 +902,7 @@ fn worker(shared: &Shared, w: usize) {
             match &task {
                 Task::Init => shared.init.cut.store(0, Ordering::Relaxed),
                 Task::Level(level) => level.cut.store(0, Ordering::Relaxed),
+                Task::Live(task) => task.job.stop(),
             }
         }
         shared.found.lock().expect("found").push(found);
@@ -857,6 +978,56 @@ fn find_initial<'c, 's>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Has the workers run `job`, and returns the first error.
+fn run_live(
+    shared: &Shared,
+    eval: &Arc<live::Eval>,
+    ids: &Arc<[StateId]>,
+    job: live::Job,
+) -> Option<Error> {
+    let task = Arc::new(LiveTask { eval: eval.clone(), job, ids: ids.clone() });
+    *shared.task.lock().expect("the task") = Task::Live(task.clone());
+    *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
+    shared.start.wait();
+    shared.end.wait();
+    if shared.needs_growth() {
+        // SAFETY: the workers wait at the start barrier.
+        unsafe { shared.grow_tables() };
+    }
+    shared.grow.requested.store(false, Ordering::Release);
+    let found = std::mem::take(&mut *shared.found.lock().expect("found"));
+    // A worker that panicked.
+    if let Some((_, Problem::Error(err))) = found.into_iter().find_map(|f| f.event) {
+        return Some(err);
+    }
+    task.job.error()
+}
+
+/// Evaluates the liveness check's predicates on the units this worker claims.
+fn evaluate_live<'s>(
+    shared: &Shared<'s>,
+    task: &LiveTask,
+    heap: &mut Heap<'s>,
+    vm: &mut Vm<'_, 's>,
+) {
+    let (seen, vars) = (shared.seen, shared.compiled.vars);
+    let ids = &task.ids;
+    while let Some(units) = task.job.claim(&task.eval) {
+        for i in units {
+            if shared.grow.requested.load(Ordering::Acquire) {
+                shared.park();
+            }
+            // SAFETY: every id here came from this set, and no one grows it until this worker
+            // parks, after the unit.
+            let words = |n: u32| &as_words(unsafe { seen.get(ids[n as usize]) })[..vars];
+            task.job.run(i, &task.eval, &shared.compiled.params, vm, heap, &words);
+            if i % 16 == 0 && shared.needs_growth() {
+                shared.grow.requested.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
 fn expand_level<'s>(
     shared: &Shared<'s>,
     level: &Level,
@@ -932,6 +1103,9 @@ fn expand_level<'s>(
                     match writer.insert(words, hash::words(words), pos) {
                         Inserted::New(id) => {
                             found.new.push(id);
+                            if shared.record {
+                                found.steps.push((level.frontier[p], id));
+                            }
                             let checked = violated(checks, heap, compiled, succ, Some(cur));
                             if !matches!(checked, Ok(None)) {
                                 found
@@ -945,6 +1119,9 @@ fn expand_level<'s>(
                         Inserted::Seen(id) => {
                             if id.index() >= level.watermarks[id.worker()] {
                                 seen.lower_mark(id, pos);
+                            }
+                            if shared.record {
+                                found.steps.push((level.frontier[p], id));
                             }
                         }
                     }

@@ -8,18 +8,24 @@
 //! - `always(p)` of a state formula `p` is an invariant;
 //! - `always(p)` of a step formula `p` is a step property, checked on every step that changes
 //!   the state: TLA+'s `[][p]_state`;
-//! - any other part is liveness, which the engine doesn't check yet. Its property is reported
-//!   unchecked; its other parts are still checked.
+//! - any other part is liveness, checked after the search under the model's fairness
+//!   (RFD0006). Its maximal parts without temporal operators become predicates that take the
+//!   property's binders as arguments, and each binder's domain a function of the binders
+//!   before it.
 //!
-//! Each checked part becomes a function of the program, `fn(self: State) -> Bool` or
+//! Each safety part becomes a function of the program, `fn(self: State) -> Bool` or
 //! `fn(self: State, next: State) -> Bool`, named after its property, so the compiler and the
 //! search treat it as they treat the model's own predicates.
+//!
+//! Each fairness becomes two predicates, of a generated action that binds the fair action and
+//! requires a step that changes the state, or its `changes` view: whether it is enabled, and
+//! whether a step is one of its steps, as RFD0005 builds a refinement's steps.
 
 use std::borrow::Cow;
 
 use spock_ir::{
-    BinOp, Domain, Expr, ExprKind, FnId, Function, Local, LocalId, PathStep, Pattern, Program,
-    Property, Span, Temporal, Ty, Type, UnOp,
+    Action, ActionId, BinOp, Domain, Expr, ExprKind, Fairness, FnId, Function, Local, LocalId,
+    PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
 };
 
 /// A program whose model checks the safety parts of its properties.
@@ -28,8 +34,68 @@ pub(crate) struct Lowered<'p> {
     pub program: Cow<'p, Program>,
     /// The parts about the first state, checked on every initial state.
     pub initial: Vec<FnId>,
-    /// The properties with a part the engine doesn't check.
+    /// The properties with a liveness part.
     pub unchecked: Vec<String>,
+    pub live: Live,
+}
+
+/// What the liveness check runs (RFD0006).
+#[derive(Default)]
+pub(crate) struct Live {
+    pub properties: Vec<Liveness>,
+    pub fairness: Vec<Fair>,
+    /// The functions it runs with arguments: each with how many states it takes, and how many
+    /// arguments after them.
+    pub fns: Vec<(FnId, usize, usize)>,
+}
+
+/// The liveness parts of a property.
+#[derive(Debug)]
+pub(crate) struct Liveness {
+    pub name: String,
+    /// How many arguments its predicates and domains take after their states: its binders.
+    pub locals: usize,
+    /// Its parts, each a formula that must hold.
+    pub parts: Vec<Formula>,
+}
+
+/// A liveness formula over predicates that take the property's binders as arguments.
+#[derive(Debug)]
+pub(crate) enum Formula {
+    /// `fn(self[, next], binders..) -> Bool`: of a step if `step`.
+    Atom {
+        f: FnId,
+        step: bool,
+    },
+    Not(Box<Formula>),
+    And(Vec<Formula>),
+    Or(Vec<Formula>),
+    Implies(Box<Formula>, Box<Formula>),
+    Always(Box<Formula>),
+    Eventually(Box<Formula>),
+    LeadsTo(Box<Formula>, Box<Formula>),
+    /// For every element of the set `domain` gives, `fn(binders..) -> Set<T>`, with `local`
+    /// bound to it; `exists` for some element.
+    Quant {
+        exists: bool,
+        local: LocalId,
+        domain: FnId,
+        body: Box<Formula>,
+    },
+}
+
+/// A `weakly_fair` or `strongly_fair`, for every combination of its binders.
+#[derive(Debug)]
+pub(crate) struct Fair {
+    pub strong: bool,
+    /// How many arguments its predicates and domains take after their states.
+    pub locals: usize,
+    /// Each binder and its domain, `fn(binders..) -> Set<T>`.
+    pub binders: Vec<(LocalId, FnId)>,
+    /// `fn(self, binders..) -> Bool`: whether the action has a step that changes the state.
+    pub enabled: FnId,
+    /// `fn(self, next, binders..) -> Bool`: whether the step to `next` is such a step.
+    pub taken: FnId,
 }
 
 /// Where a part of a property is checked.
@@ -54,15 +120,17 @@ enum Level {
 pub(crate) fn lower(program: &Program) -> Lowered<'_> {
     let properties = &program.model.properties;
     if properties.is_empty() {
-        return Lowered { program: Cow::Borrowed(program), initial: Vec::new(), unchecked: vec![] };
+        let program = Cow::Borrowed(program);
+        return Lowered { program, initial: Vec::new(), unchecked: vec![], live: Live::default() };
     }
     let mut lowered = program.clone();
     let mut initial = Vec::new();
     let mut unchecked = Vec::new();
+    let mut live = Live::default();
     for property in properties {
         let mut parts = Vec::new();
         conjuncts(&property.formula, &mut Vec::new(), &mut parts);
-        let mut liveness = false;
+        let mut liveness = Vec::new();
         for (binders, formula) in parts {
             match part(formula) {
                 Part::Initial(p) => initial.push(function(&mut lowered, property, &binders, p, 1)),
@@ -74,14 +142,208 @@ pub(crate) fn lower(program: &Program) -> Lowered<'_> {
                     let f = function(&mut lowered, property, &binders, p, 2);
                     lowered.model.step_properties.push(f);
                 }
-                Part::Liveness => liveness = true,
+                Part::Liveness => {
+                    let mut t = Template {
+                        program: &mut lowered,
+                        property,
+                        fns: &mut live.fns,
+                        atoms: Vec::new(),
+                    };
+                    let mut formula = t.formula(formula);
+                    for (local, domain) in binders.iter().rev() {
+                        let domain = t.domain(domain);
+                        let body = Box::new(formula);
+                        formula = Formula::Quant { exists: false, local: *local, domain, body };
+                    }
+                    liveness.push(formula);
+                }
             }
         }
-        if liveness {
+        if !liveness.is_empty() {
             unchecked.push(property.name.clone());
+            let (name, locals) = (property.name.clone(), property.locals.len());
+            live.properties.push(Liveness { name, locals, parts: liveness });
         }
     }
-    Lowered { program: Cow::Owned(lowered), initial, unchecked }
+    if !live.properties.is_empty() {
+        for fairness in &program.model.fairness {
+            let fair = fair(&mut lowered, fairness, &mut live.fns);
+            live.fairness.push(fair);
+        }
+    }
+    Lowered { program: Cow::Owned(lowered), initial, unchecked, live }
+}
+
+/// Builds a liveness part's formula, adding its predicates and domains to the program.
+struct Template<'a> {
+    program: &'a mut Program,
+    property: &'a Property,
+    fns: &'a mut Vec<(FnId, usize, usize)>,
+    /// The predicates made so far, each of the part it was made of: the same part twice is
+    /// the same atom, which the liveness check evaluates once and sees as one.
+    atoms: Vec<(&'a Temporal, FnId)>,
+}
+
+impl<'a> Template<'a> {
+    fn formula(&mut self, formula: &'a Temporal) -> Formula {
+        let level = level(formula);
+        if level != Level::Temporal {
+            let step = level == Level::Step;
+            if let Some((_, f)) = self.atoms.iter().find(|(made, _)| *made == formula) {
+                return Formula::Atom { f: *f, step };
+            }
+            let states = if step { 2 } else { 1 };
+            let f = function(self.program, self.property, &[], formula, states);
+            self.program.fns[f.index()].params += self.property.locals.len() as u32;
+            self.fns.push((f, states as usize, self.property.locals.len()));
+            self.atoms.push((formula, f));
+            return Formula::Atom { f, step };
+        }
+        let mut boxed = |formula: &'a Temporal| Box::new(self.formula(formula));
+        match formula {
+            Temporal::Not(p) => Formula::Not(boxed(p)),
+            Temporal::Implies(p, q) => Formula::Implies(boxed(p), boxed(q)),
+            Temporal::Always(p) => Formula::Always(boxed(p)),
+            Temporal::Eventually(p) => Formula::Eventually(boxed(p)),
+            Temporal::LeadsTo(p, q) => Formula::LeadsTo(boxed(p), boxed(q)),
+            Temporal::And(ps) => Formula::And(ps.iter().map(|p| self.formula(p)).collect()),
+            Temporal::Or(ps) => Formula::Or(ps.iter().map(|p| self.formula(p)).collect()),
+            Temporal::All(local, domain, body) | Temporal::Any(local, domain, body) => {
+                let exists = matches!(formula, Temporal::Any(..));
+                let domain = self.domain(domain);
+                let body = Box::new(self.formula(body));
+                Formula::Quant { exists, local: *local, domain, body }
+            }
+            Temporal::State(..) | Temporal::Step(..) => unreachable!("a predicate has no level"),
+        }
+    }
+
+    fn domain(&mut self, domain: &Domain) -> FnId {
+        let name = format!("{} (a domain)", self.property.name);
+        let f =
+            domain_function(self.program, name, &self.property.locals, domain, self.property.span);
+        self.fns.push((f, 0, self.property.locals.len()));
+        f
+    }
+}
+
+/// Adds `fn(locals..) -> Set<T>`, the set `domain` ranges over, and returns it.
+fn domain_function(
+    program: &mut Program,
+    name: String,
+    locals: &[Local],
+    domain: &Domain,
+    span: Span,
+) -> FnId {
+    let mut locals = locals.to_vec();
+    let params = locals.len() as u32;
+    let body = match domain {
+        Domain::Set(set) => set.clone(),
+        Domain::Type(ty) => {
+            let x = LocalId(locals.len() as u32);
+            locals.push(Local { name: "x".to_owned(), ty: *ty, span });
+            let value = Box::new(Expr { kind: ExprKind::Local(x), ty: *ty, span });
+            let binders = vec![(x, Domain::Type(*ty))];
+            let ty = program.intern(Type::Set(*ty));
+            Expr { kind: ExprKind::SetOf { binders, filter: None, value }, ty, span }
+        }
+    };
+    let ret = body.ty;
+    program.fns.push(Function { name, params, locals, ret, body, recursive: false, span });
+    FnId(u32::try_from(program.fns.len() - 1).expect("fewer than 2^32 functions"))
+}
+
+/// Adds the predicates and domains of `fairness`.
+fn fair(program: &mut Program, fairness: &Fairness, fns: &mut Vec<(FnId, usize, usize)>) -> Fair {
+    let span = fairness.span;
+    let state = program.intern(Type::Def(program.state));
+    let bool = program.intern(Type::Bool);
+    let m = fairness.locals.len();
+    let local = |i: usize, ty: Ty| Expr { kind: ExprKind::Local(LocalId(i as u32)), ty, span };
+    let name = program.actions[fairness.action.index()].name.clone();
+    let binders: Vec<(LocalId, FnId)> = fairness
+        .binders
+        .iter()
+        .map(|(x, domain)| {
+            let name = format!("{name} (a fair domain)");
+            let f = domain_function(program, name, &fairness.locals, domain, span);
+            fns.push((f, 0, m));
+            (*x, f)
+        })
+        .collect();
+    // An action of the fair action's steps that change the state, or the view: from `self`,
+    // or from `self` to `next`, with the binders after the states, and its successor last.
+    let action = |program: &mut Program, states: usize, what: &str| -> ActionId {
+        let t = states + m;
+        let mut locals: Vec<Local> = ["self", "next"][..states]
+            .iter()
+            .map(|name| Local { name: (*name).to_owned(), ty: state, span })
+            .collect();
+        locals.extend(fairness.locals.iter().cloned());
+        locals.push(Local { name: "step".to_owned(), ty: state, span });
+        let view = |program: &Program, i: usize| match fairness.changes {
+            Some(v) => Expr {
+                kind: ExprKind::Call(v, vec![local(i, state)]),
+                ty: program.fns[v.index()].ret,
+                span,
+            },
+            None => local(i, state),
+        };
+        let binary = |op, a, b| Expr {
+            kind: ExprKind::Binary(op, Box::new(a), Box::new(b)),
+            ty: bool,
+            span,
+        };
+        let mut cond = binary(BinOp::Ne, view(program, t), view(program, 0));
+        if states == 2 {
+            cond = binary(BinOp::And, binary(BinOp::Eq, local(t, state), local(1, state)), cond);
+        }
+        let mut args = vec![local(0, state)];
+        args.extend(fairness.args.iter().map(|arg| {
+            let mut arg = arg.clone();
+            shift(&mut arg, states as u32);
+            arg
+        }));
+        let then = Box::new(Step::If {
+            cond,
+            then: Box::new(Step::Yield(local(t, state))),
+            otherwise: Box::new(Step::Stop),
+        });
+        let body = Step::Bind { local: LocalId(t as u32), action: fairness.action, args, then };
+        let params = (states + m) as u32;
+        let name = format!("{name} ({what})");
+        program.actions.push(Action { name, params, locals, body, span });
+        ActionId(u32::try_from(program.actions.len() - 1).expect("fewer than 2^32 actions"))
+    };
+    let changing = action(program, 1, "a fair step");
+    let taking = action(program, 2, "a fair step to next");
+    // `enabled` of each, as a predicate with the binders after the states.
+    let mut predicate = |program: &mut Program, states: usize, action: ActionId| -> FnId {
+        let mut locals: Vec<Local> = ["self", "next"][..states]
+            .iter()
+            .map(|name| Local { name: (*name).to_owned(), ty: state, span })
+            .collect();
+        locals.extend(fairness.locals.iter().cloned());
+        let args = (0..states + m).map(|i| local(i, locals[i].ty)).collect();
+        let body = Expr { kind: ExprKind::Enabled(action, args), ty: bool, span };
+        let params = (states + m) as u32;
+        let name = format!("{name} (fair)");
+        program.fns.push(Function {
+            name,
+            params,
+            locals,
+            ret: bool,
+            body,
+            recursive: false,
+            span,
+        });
+        let f = FnId(u32::try_from(program.fns.len() - 1).expect("fewer than 2^32 functions"));
+        fns.push((f, states, m));
+        f
+    };
+    let enabled = predicate(program, 1, changing);
+    let taken = predicate(program, 2, taking);
+    Fair { strong: fairness.strong, locals: m, binders, enabled, taken }
 }
 
 /// The parts of `formula` that must all hold, each under the `all` binders around it.

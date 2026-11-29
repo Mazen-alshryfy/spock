@@ -27,6 +27,10 @@ struct Json<'a> {
     seconds: f64,
     unchecked: &'a [String],
     trace: Vec<Step<'a>>,
+    /// For a temporal property's violation by a behavior: the index in `trace` of the state
+    /// the last state steps back to forever.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    back_to: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -65,6 +69,10 @@ pub fn report(
         Outcome::Deadlock { .. } => Kind::Deadlock,
         Outcome::Error { message, .. } => Kind::Error { message, location },
     };
+    let back_to = match &report.outcome {
+        Outcome::TemporalViolated { back_to, .. } => *back_to,
+        _ => None,
+    };
     let json = Json {
         version: 1,
         spec,
@@ -76,6 +84,7 @@ pub fn report(
         seconds: report.elapsed.as_secs_f64(),
         unchecked: &report.unchecked,
         trace: report.outcome.trace().iter().map(|state| Step { program, state }).collect(),
+        back_to,
     };
     to_string(&json)
 }
@@ -109,6 +118,7 @@ pub fn spec_error(
         seconds: 0.0,
         unchecked: &[],
         trace: Vec::new(),
+        back_to: None,
     };
     to_string(&json)
 }

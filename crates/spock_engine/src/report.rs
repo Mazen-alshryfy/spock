@@ -39,8 +39,9 @@ pub struct Report {
     pub depth: u32,
     pub elapsed: Duration,
     pub outcome: Outcome,
-    /// The model's temporal properties with a part the engine doesn't check yet, liveness: the
-    /// outcome is about the rest of the model, their other parts included.
+    /// The model's temporal properties with a liveness part the check didn't get to, since it
+    /// stopped before (RFD0006): the outcome is about the rest of the model, their other parts
+    /// included.
     pub unchecked: Vec<String>,
 }
 
@@ -52,9 +53,11 @@ pub enum Outcome {
     InvariantViolated { name: String, trace: Vec<State> },
     /// A step property is violated by the trace's last step.
     PropertyViolated { name: String, trace: Vec<State> },
-    /// A temporal property is false of every behavior that starts with `trace`: for now, an
-    /// initial state that fails a part of the property about the first state.
-    TemporalViolated { name: String, trace: Vec<State> },
+    /// A temporal property is false of a behavior: `trace`, whose last state steps back to
+    /// `trace[back_to]` forever, a stutter if it is the last (RFD0006). Without `back_to`, it
+    /// is false of every behavior that starts with `trace`, an initial state that fails a part
+    /// of the property about the first state.
+    TemporalViolated { name: String, trace: Vec<State>, back_to: Option<usize> },
     /// The trace's last state has no successor.
     Deadlock { trace: Vec<State> },
     /// Evaluation failed, at `span` if the engine knows where. `trace` leads to the state

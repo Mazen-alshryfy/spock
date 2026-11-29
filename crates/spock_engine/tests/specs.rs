@@ -57,13 +57,13 @@ fn two_phase() {
     assert_tlc("two_phase.spock", "three_rms", Tlc::Ok(288, 11));
 }
 
-/// EWD840's and the allocator's temporal properties aren't checked yet; the rest is. The
-/// manifest says depth 10, but TLC itself (2026.11.28.004411, rev 40a7882) reports 9 on
-/// EWD840.cfg, with and without its properties, as a brute-force search does.
+/// The manifest says depth 10, but TLC itself (2026.11.28.004411, rev 40a7882) reports 9 on
+/// EWD840.cfg, with and without its properties, as a brute-force search does. TLC finds no
+/// error in its temporal properties, with the refinement's fairness, and neither does spock.
 #[test]
 fn ewd840() {
     assert_tlc("ewd840.spock", "ring_of_3", Tlc::Ok(302, 9));
-    assert!(!check_port("ewd840.spock", "ring_of_3").unchecked.is_empty());
+    assert!(check_port("ewd840.spock", "ring_of_3").unchecked.is_empty());
 }
 
 #[test]

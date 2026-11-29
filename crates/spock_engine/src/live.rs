@@ -1,0 +1,1298 @@
+//! Liveness under fairness (RFD0006): after the safety search, each liveness part of a
+//! property is checked on the graph the search found, in memory.
+//!
+//! A behavior of the model is a path through the graph, where every state may also step to
+//! itself (a stutter), that satisfies the fairness. A part `P` is violated when some behavior
+//! satisfies `!P`. The check builds a generalized Büchi automaton for `!P` by the tableau
+//! construction of Gerth, Peled, Vardi and Wolper, searches the product of the graph and the
+//! automaton with Tarjan's algorithm, and looks for a component that has a cycle, meets every
+//! acceptance set, and satisfies the fairness:
+//! - `weakly_fair(a)`: a state of the component where `a` isn't enabled, or a step in it that
+//!   takes `a`;
+//! - `strongly_fair(a)`: a step in it that takes `a`, or no state of it where `a` is enabled.
+//!   A component that fails only this is searched again without the states where `a` is
+//!   enabled (Emerson and Lei).
+//!
+//! It runs in steps: [`plan`] finds the predicates the parts and the fairness need, on one
+//! thread; the workers evaluate the parts' on every state and step of the graph, as TLC does
+//! during its search ([`Job`]); then, for each part, [`PartSearch`] finds the components that
+//! violate it if fair, the workers evaluate the fairness's predicates in those, and it looks
+//! for a fair one.
+//!
+//! A step predicate in a temporal formula is TLA's `[P]_state` under `always`, which a stutter
+//! satisfies, and `<<P>>_state` under `eventually`, which a stutter doesn't, as `always` of a
+//! step is a step property (RFD0001). A step predicate under neither is an error, as in TLA+.
+//! So every formula is insensitive to stuttering, and a lasso's stutters can be left out.
+//!
+//! The result is the same with any number of workers: the graph's states are numbered in the
+//! search's order, their steps are sorted, an error is the one in the first state, and the
+//! search runs in that order.
+
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    ops::Range,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
+
+use spock_ir::FnId;
+
+use crate::{
+    code::Param,
+    properties::{Formula, Live},
+    rt::{Error, Heap},
+    store::Store,
+    vm::Vm,
+    word::Word,
+};
+
+/// The states the search found and the steps between them, by the states' numbers.
+pub(crate) struct Graph {
+    /// Where each state's successors start in `succ`, and one past the last state's.
+    start: Vec<u32>,
+    /// Each state's successors, sorted, without the state itself: every state stutters.
+    succ: Vec<u32>,
+}
+
+/// A step of the graph: the index of a step in [`Graph::succ`], or a stutter.
+const STUTTER: u32 = u32::MAX;
+
+impl Graph {
+    /// The graph of `states` steps, numbered `0..states`, given as pairs.
+    pub fn new(states: usize, mut steps: Vec<(u32, u32)>) -> Graph {
+        steps.retain(|(s, t)| s != t);
+        steps.sort_unstable();
+        steps.dedup();
+        let mut start = Vec::with_capacity(states + 1);
+        let mut at = 0;
+        for s in 0..states as u32 {
+            start.push(at as u32);
+            while at < steps.len() && steps[at].0 == s {
+                at += 1;
+            }
+        }
+        start.push(at as u32);
+        Graph { start, succ: steps.into_iter().map(|(_, t)| t).collect() }
+    }
+
+    pub fn states(&self) -> usize {
+        self.start.len() - 1
+    }
+
+    /// The steps of `s`, as indices of `succ`.
+    fn edges(&self, s: u32) -> Range<usize> {
+        self.start[s as usize] as usize..self.start[s as usize + 1] as usize
+    }
+
+    /// The states `s` steps to, each with its step, the stutter included, in order.
+    fn steps(&self, s: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let edges = self.edges(s);
+        let at = edges.start + self.succ[edges.clone()].partition_point(|t| *t < s);
+        let step = |e: usize| (self.succ[e], e as u32);
+        (edges.start..at)
+            .map(step)
+            .chain(std::iter::once((s, STUTTER)))
+            .chain((at..edges.end).map(step))
+    }
+}
+
+/// A behavior that violates a part: `states` from an initial state, the last of which steps
+/// back to `states[back_to]` forever.
+pub(crate) struct Lasso {
+    pub name: String,
+    pub states: Vec<u32>,
+    pub back_to: usize,
+}
+
+/// A predicate to evaluate on every state or step: `f` with its arguments after the states.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Pred {
+    pub f: FnId,
+    pub args: Vec<Word>,
+}
+
+/// An atom of a formula: a predicate of a state, or of a step, by its index in [`Plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Atom {
+    step: bool,
+    pred: u32,
+}
+
+/// What planning needs from the search, to evaluate the domains of binders.
+pub(crate) struct Env<'a, 'c, 's> {
+    pub params: &'c HashMap<FnId, Param>,
+    pub store: &'s Store,
+    pub heap: &'a mut Heap<'s>,
+    pub vm: &'a mut Vm<'c, 's>,
+    /// The words of any state: a domain reads none.
+    pub any: &'a [Word],
+}
+
+/// What the check evaluates, and how it searches.
+pub(crate) struct Plan {
+    parts: Vec<Part>,
+    fair: Vec<FairInstance>,
+    /// The predicates of a state, and of a step, each with what to say if it fails.
+    states: Vec<(Pred, String)>,
+    steps: Vec<(Pred, String)>,
+    /// The predicates the parts' formulas use, by index.
+    formula_states: Vec<u32>,
+    formula_steps: Vec<u32>,
+}
+
+/// A part of a property, as the automaton of the behaviors that violate it.
+struct Part {
+    name: String,
+    automaton: Automaton,
+}
+
+/// A fairness, for one combination of its binders, by its predicates.
+struct FairInstance {
+    strong: bool,
+    /// The state predicate: the action has a step that changes the state.
+    enabled: u32,
+    /// The step predicate: the step is such a step of the action.
+    taken: u32,
+}
+
+/// Builds a [`Plan`]: the predicates found so far, and which property they are for.
+#[derive(Default)]
+struct Planner {
+    states: Vec<(Pred, String)>,
+    steps: Vec<(Pred, String)>,
+    ids: HashMap<(bool, Pred), u32>,
+    what: String,
+    /// Whether the atoms are of a part's formula, and those that are.
+    formula: bool,
+    formula_states: BTreeSet<u32>,
+    formula_steps: BTreeSet<u32>,
+}
+
+impl Planner {
+    fn atom(&mut self, f: FnId, step: bool, args: &[Word]) -> Atom {
+        let pred = Pred { f, args: args.to_vec() };
+        let list = if step { &mut self.steps } else { &mut self.states };
+        let next = list.len() as u32;
+        let pred = *self.ids.entry((step, pred.clone())).or_insert_with(|| {
+            list.push((pred, self.what.clone()));
+            next
+        });
+        if self.formula {
+            if step { &mut self.formula_steps } else { &mut self.formula_states }.insert(pred);
+        }
+        Atom { step, pred }
+    }
+}
+
+/// The plan for checking `live`: its parts, in order, and the predicates they need.
+pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
+    let mut planner = Planner { what: "the fairness".to_owned(), ..Planner::default() };
+    let mut fair = Vec::new();
+    for f in &live.fairness {
+        let mut args = vec![Word::FALSE; f.locals];
+        let mut all = Vec::new();
+        combinations(&f.binders, &mut args, env, &mut all)?;
+        for args in all {
+            let enabled = planner.atom(f.enabled, false, &args).pred;
+            let taken = planner.atom(f.taken, true, &args).pred;
+            fair.push(FairInstance { strong: f.strong, enabled, taken });
+        }
+    }
+    let mut parts = Vec::new();
+    planner.formula = true;
+    for property in &live.properties {
+        planner.what = property.name.clone();
+        let mut instances = Vec::new();
+        let mut args = vec![Word::FALSE; property.locals];
+        let context = |e: Error| e.context(&property.name);
+        for part in &property.parts {
+            split(part, &mut args, env, &mut instances).map_err(context)?;
+        }
+        for (part, mut args) in instances {
+            let negated = negate(part, &mut args, true, env, &mut planner).map_err(context)?;
+            let automaton = Automaton::new(&negated);
+            parts.push(Part { name: property.name.clone(), automaton });
+        }
+    }
+    let Planner { states, steps, formula_states, formula_steps, .. } = planner;
+    let (formula_states, formula_steps) =
+        (formula_states.into_iter().collect(), formula_steps.into_iter().collect());
+    Ok(Plan { parts, fair, states, steps, formula_states, formula_steps })
+}
+
+/// The elements of the set `domain` gives with `args`.
+fn domain(env: &mut Env, f: FnId, args: &[Word]) -> Result<Vec<Word>, Error> {
+    let param = env.params.get(&f).expect("every liveness function is compiled");
+    let set = env.vm.value_with(env.heap, param, args, env.any, None)?;
+    Ok(env.store.words(set).to_vec())
+}
+
+/// Every combination of the values of `binders`, each in `args`.
+fn combinations(
+    binders: &[(spock_ir::LocalId, FnId)],
+    args: &mut Vec<Word>,
+    env: &mut Env,
+    out: &mut Vec<Vec<Word>>,
+) -> Result<(), Error> {
+    let Some(((local, d), rest)) = binders.split_first() else {
+        out.push(args.clone());
+        return Ok(());
+    };
+    for value in domain(env, *d, args)? {
+        args[local.index()] = value;
+        combinations(rest, args, env, out)?;
+    }
+    Ok(())
+}
+
+/// The parts that must hold, with their arguments: `formula` split at `&&` and `all`.
+fn split<'f>(
+    formula: &'f Formula,
+    args: &mut Vec<Word>,
+    env: &mut Env,
+    out: &mut Vec<(&'f Formula, Vec<Word>)>,
+) -> Result<(), Error> {
+    match formula {
+        Formula::And(parts) => {
+            for part in parts {
+                split(part, args, env, out)?;
+            }
+        }
+        Formula::Quant { exists: false, local, domain: d, body } => {
+            for value in domain(env, *d, args)? {
+                args[local.index()] = value;
+                split(body, args, env, out)?;
+            }
+        }
+        _ => out.push((formula, args.clone())),
+    }
+    Ok(())
+}
+
+/// A formula in negation normal form, with `always` and `eventually`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Ltl {
+    True,
+    False,
+    /// An atom, or its negation if not `positive`. A step atom under `always` or `eventually`
+    /// is `stutter` on a stutter, whatever the atom says.
+    Lit {
+        atom: Atom,
+        positive: bool,
+        stutter: Option<bool>,
+    },
+    And(Vec<Ltl>),
+    Or(Vec<Ltl>),
+    Always(Box<Ltl>),
+    Eventually(Box<Ltl>),
+}
+
+fn and(parts: Vec<Ltl>) -> Ltl {
+    junction(parts, true)
+}
+
+fn or(parts: Vec<Ltl>) -> Ltl {
+    junction(parts, false)
+}
+
+/// The conjunction (`all`) or disjunction of `parts`, flattened and without its units.
+fn junction(parts: Vec<Ltl>, all: bool) -> Ltl {
+    let (unit, zero) = if all { (Ltl::True, Ltl::False) } else { (Ltl::False, Ltl::True) };
+    let mut out = Vec::new();
+    for part in parts {
+        match part {
+            p if p == zero => return zero,
+            p if p == unit => {}
+            Ltl::And(ps) if all => out.extend(ps),
+            Ltl::Or(ps) if !all => out.extend(ps),
+            p => out.push(p),
+        }
+    }
+    match out.len() {
+        0 => unit,
+        1 => out.pop().expect("one part"),
+        _ if all => Ltl::And(out),
+        _ => Ltl::Or(out),
+    }
+}
+
+fn always(p: Ltl) -> Ltl {
+    Ltl::Always(Box::new(p))
+}
+
+fn eventually(p: Ltl) -> Ltl {
+    Ltl::Eventually(Box::new(p))
+}
+
+/// The temporal operator nearest a formula, once its negations are pushed to its atoms.
+#[derive(Clone, Copy)]
+enum Under {
+    Nothing,
+    Always,
+    Eventually,
+}
+
+/// `formula` with `args`, or its negation if `negated`, in negation normal form, with its
+/// binders expanded.
+fn negate(
+    formula: &Formula,
+    args: &mut Vec<Word>,
+    negated: bool,
+    env: &mut Env,
+    plan: &mut Planner,
+) -> Result<Ltl, Error> {
+    nnf(formula, args, negated, Under::Nothing, env, plan)
+}
+
+/// [`negate`], for a formula `under` a temporal operator.
+fn nnf(
+    formula: &Formula,
+    args: &mut Vec<Word>,
+    negated: bool,
+    under: Under,
+    env: &mut Env,
+    plan: &mut Planner,
+) -> Result<Ltl, Error> {
+    let mut go = |f: &Formula, negated: bool, under: Under, args: &mut Vec<Word>, env: &mut Env| {
+        nnf(f, args, negated, under, env, plan)
+    };
+    // `always(p)` and `eventually(p)`, negated, swap.
+    let (boxed, diamond) = if negated {
+        (Under::Eventually, Under::Always)
+    } else {
+        (Under::Always, Under::Eventually)
+    };
+    Ok(match formula {
+        Formula::Atom { f, step } => {
+            let stutter = match under {
+                _ if !*step => None,
+                Under::Nothing => {
+                    let message = "a step predicate in a temporal formula needs `always` or \
+                                   `eventually` around it, as TLA+'s `[][A]_v` and `<><<A>>_v`";
+                    return Err(Error::new(message));
+                }
+                Under::Always => Some(true),
+                Under::Eventually => Some(false),
+            };
+            Ltl::Lit { atom: plan.atom(*f, *step, args), positive: !negated, stutter }
+        }
+        Formula::Not(p) => go(p, !negated, under, args, env)?,
+        Formula::And(ps) | Formula::Or(ps) => {
+            let parts =
+                ps.iter().map(|p| go(p, negated, under, args, env)).collect::<Result<_, _>>()?;
+            let all = matches!(formula, Formula::And(_)) != negated;
+            junction(parts, all)
+        }
+        Formula::Implies(p, q) => {
+            let (p, q) = (go(p, !negated, under, args, env)?, go(q, negated, under, args, env)?);
+            if negated { and(vec![p, q]) } else { or(vec![p, q]) }
+        }
+        Formula::Always(p) => {
+            let p = go(p, negated, boxed, args, env)?;
+            if negated { eventually(p) } else { always(p) }
+        }
+        Formula::Eventually(p) => {
+            let p = go(p, negated, diamond, args, env)?;
+            if negated { always(p) } else { eventually(p) }
+        }
+        Formula::LeadsTo(p, q) => {
+            if negated {
+                // `eventually(p && always(!q))`.
+                let p = go(p, false, Under::Eventually, args, env)?;
+                let q = go(q, true, Under::Always, args, env)?;
+                eventually(and(vec![p, always(q)]))
+            } else {
+                // `always(!p || eventually(q))`.
+                let p = go(p, true, Under::Always, args, env)?;
+                let q = go(q, false, Under::Eventually, args, env)?;
+                always(or(vec![p, eventually(q)]))
+            }
+        }
+        Formula::Quant { exists, local, domain: d, body } => {
+            let values = domain(env, *d, args)?;
+            let mut parts = Vec::with_capacity(values.len());
+            for value in values {
+                args[local.index()] = value;
+                parts.push(go(body, negated, under, args, env)?);
+            }
+            junction(parts, *exists == negated)
+        }
+    })
+}
+
+/// A generalized Büchi automaton: each state's literals hold where the behavior is in it.
+struct Automaton {
+    initial: Vec<u32>,
+    /// Each state's literals: an atom, and whether it holds.
+    labels: Vec<Vec<Literal>>,
+    /// Each state's successors, in order.
+    next: Vec<Vec<u32>>,
+    /// Each acceptance set, as a flag per state.
+    accepting: Vec<Vec<bool>>,
+}
+
+impl Automaton {
+    /// The automaton of the behaviors that satisfy `formula`, by the tableau construction
+    /// (Gerth, Peled, Vardi and Wolper, 1995).
+    fn new(formula: &Ltl) -> Automaton {
+        let mut t = Tableau::default();
+        let root = t.id(formula);
+        const INIT: u32 = u32::MAX;
+        let mut work = vec![Pending {
+            incoming: BTreeSet::from([INIT]),
+            new: BTreeSet::from([root]),
+            old: BTreeSet::new(),
+            next: BTreeSet::new(),
+        }];
+        let mut nodes: Vec<Pending> = Vec::new();
+        while let Some(mut node) = work.pop() {
+            let Some(&f) = node.new.iter().next() else {
+                if let Some(same) =
+                    nodes.iter_mut().find(|n| n.old == node.old && n.next == node.next)
+                {
+                    same.incoming.extend(node.incoming);
+                } else {
+                    let k = nodes.len() as u32;
+                    let next = node.next.clone();
+                    nodes.push(node);
+                    work.push(Pending {
+                        incoming: BTreeSet::from([k]),
+                        new: next,
+                        old: BTreeSet::new(),
+                        next: BTreeSet::new(),
+                    });
+                }
+                continue;
+            };
+            node.new.remove(&f);
+            if node.old.contains(&f) {
+                work.push(node);
+                continue;
+            }
+            let with = |node: &Pending, new: &[u32], next: &[u32]| {
+                let mut n = node.clone();
+                n.old.insert(f);
+                n.new.extend(new.iter().filter(|g| !node.old.contains(g)));
+                n.next.extend(next);
+                n
+            };
+            match t.forms[f as usize].clone() {
+                Ltl::False => {}
+                Ltl::True => work.push(with(&node, &[], &[])),
+                Ltl::Lit { atom, positive, stutter } => {
+                    // A literal and its opposite can't both hold, except two of a step under
+                    // `always`, on a stutter.
+                    let clashes = |other: Option<bool>| {
+                        let opposite = Ltl::Lit { atom, positive: !positive, stutter: other };
+                        !(stutter == Some(true) && other == Some(true))
+                            && t.ids.get(&opposite).is_some_and(|o| node.old.contains(o))
+                    };
+                    if ![None, Some(false), Some(true)].into_iter().any(clashes) {
+                        work.push(with(&node, &[], &[]));
+                    }
+                }
+                Ltl::And(ps) => {
+                    let ps: Vec<u32> = ps.iter().map(|p| t.id(p)).collect();
+                    work.push(with(&node, &ps, &[]));
+                }
+                Ltl::Or(ps) => {
+                    let ps: Vec<u32> = ps.iter().map(|p| t.id(p)).collect();
+                    // Reversed, so the first disjunct is expanded first.
+                    for p in ps.iter().rev() {
+                        work.push(with(&node, &[*p], &[]));
+                    }
+                }
+                // `eventually(p)`: `p` now, or `eventually(p)` next.
+                Ltl::Eventually(p) => {
+                    let p = t.id(&p);
+                    work.push(with(&node, &[p], &[]));
+                    work.push(with(&node, &[], &[f]));
+                }
+                // `always(p)`: `p` now, and `always(p)` next.
+                Ltl::Always(p) => {
+                    let p = t.id(&p);
+                    work.push(with(&node, &[p], &[f]));
+                }
+            }
+        }
+        let initial = (0..nodes.len() as u32)
+            .filter(|k| nodes[*k as usize].incoming.contains(&INIT))
+            .collect();
+        let labels = nodes
+            .iter()
+            .map(|n| {
+                let literal = |f: &u32| match &t.forms[*f as usize] {
+                    Ltl::Lit { atom, positive, stutter } => {
+                        Some(Literal { atom: *atom, positive: *positive, stutter: *stutter })
+                    }
+                    _ => None,
+                };
+                n.old.iter().filter_map(literal).collect()
+            })
+            .collect();
+        let mut next = vec![Vec::new(); nodes.len()];
+        for (j, n) in nodes.iter().enumerate() {
+            for &k in &n.incoming {
+                if k != INIT {
+                    next[k as usize].push(j as u32);
+                }
+            }
+        }
+        next.iter_mut().for_each(|n| n.sort_unstable());
+        // A set for each `eventually(q)`: the states where it isn't promised, or `q` holds.
+        let promises: Vec<(u32, u32)> = (0..t.forms.len() as u32)
+            .filter_map(|f| match &t.forms[f as usize] {
+                Ltl::Eventually(q) => Some((f, t.ids[&**q])),
+                _ => None,
+            })
+            .collect();
+        let accepting = promises
+            .iter()
+            .map(|(u, q)| nodes.iter().map(|n| !n.old.contains(u) || n.old.contains(q)).collect())
+            .collect();
+        Automaton { initial, labels, next, accepting }
+    }
+}
+
+/// A literal of an automaton state: see [`Ltl::Lit`].
+#[derive(Clone, Copy)]
+struct Literal {
+    atom: Atom,
+    positive: bool,
+    stutter: Option<bool>,
+}
+
+#[derive(Default)]
+struct Tableau {
+    forms: Vec<Ltl>,
+    ids: HashMap<Ltl, u32>,
+}
+
+impl Tableau {
+    fn id(&mut self, f: &Ltl) -> u32 {
+        if let Some(id) = self.ids.get(f) {
+            return *id;
+        }
+        let id = self.forms.len() as u32;
+        self.forms.push(f.clone());
+        self.ids.insert(f.clone(), id);
+        id
+    }
+}
+
+#[derive(Clone)]
+struct Pending {
+    incoming: BTreeSet<u32>,
+    new: BTreeSet<u32>,
+    old: BTreeSet<u32>,
+    next: BTreeSet<u32>,
+}
+
+/// A bit for each state or step.
+struct Bits(Vec<AtomicU64>);
+
+impl Bits {
+    fn new(len: usize) -> Bits {
+        Bits((0..len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn set(&self, i: usize) {
+        self.0[i / 64].fetch_or(1 << (i % 64), Ordering::Relaxed);
+    }
+
+    fn get(&self, i: usize) -> bool {
+        self.0[i / 64].load(Ordering::Relaxed) & (1 << (i % 64)) != 0
+    }
+}
+
+/// The values of a plan's predicates on a graph, as the workers find them.
+pub(crate) struct Eval {
+    pub graph: Graph,
+    states: Vec<Pred>,
+    steps: Vec<Pred>,
+    /// What each predicate is for, to say where an error is: the states', then the steps'.
+    what: Vec<String>,
+    state_bits: Vec<Bits>,
+    step_bits: Vec<Bits>,
+}
+
+/// The values of a plan's predicates on a graph.
+pub(crate) struct Values<'e> {
+    graph: &'e Graph,
+    states: &'e [Bits],
+    steps: &'e [Bits],
+}
+
+impl Eval {
+    pub fn new(plan: &Plan, graph: Graph) -> Eval {
+        let (n, e) = (graph.states(), graph.succ.len());
+        let what = plan.states.iter().chain(&plan.steps).map(|(_, what)| what.clone());
+        Eval {
+            states: plan.states.iter().map(|(p, _)| p.clone()).collect(),
+            steps: plan.steps.iter().map(|(p, _)| p.clone()).collect(),
+            what: what.collect(),
+            state_bits: plan.states.iter().map(|_| Bits::new(n)).collect(),
+            step_bits: plan.steps.iter().map(|_| Bits::new(e)).collect(),
+            graph,
+        }
+    }
+
+    /// The values found so far.
+    pub fn values(&self) -> Values<'_> {
+        Values { graph: &self.graph, states: &self.state_bits, steps: &self.step_bits }
+    }
+}
+
+/// What a job evaluates.
+enum Work {
+    /// The formulas' predicates on every state and step.
+    Formulas { states: Vec<u32>, steps: Vec<u32> },
+    /// The fairness's predicates on some states and steps: `(state, step)`.
+    Fairness { states: Vec<u32>, steps: Vec<(u32, u32)>, enabled: Vec<u32>, taken: Vec<u32> },
+}
+
+/// Predicates for the workers to evaluate, a unit at a time: a state and its steps, or, for
+/// the fairness, a state or a step.
+pub(crate) struct Job {
+    work: Work,
+    claim: AtomicUsize,
+    /// The first unit with an error: the units after it aren't needed.
+    cut: AtomicUsize,
+    error: Mutex<Option<(usize, Error)>>,
+}
+
+/// How many units a worker claims at a time.
+const CLAIM: usize = 64;
+
+impl Job {
+    /// The formulas' predicates of `plan`, on every state and step.
+    pub fn formulas(plan: &Plan) -> Job {
+        let (states, steps) = (plan.formula_states.clone(), plan.formula_steps.clone());
+        Job::new(Work::Formulas { states, steps })
+    }
+
+    fn new(work: Work) -> Job {
+        Job {
+            work,
+            claim: AtomicUsize::new(0),
+            cut: AtomicUsize::new(usize::MAX),
+            error: Mutex::new(None),
+        }
+    }
+
+    fn units(&self, eval: &Eval) -> usize {
+        match &self.work {
+            Work::Formulas { .. } => eval.graph.states(),
+            Work::Fairness { states, steps, .. } => states.len() + steps.len(),
+        }
+    }
+
+    /// The next units for a worker to evaluate, if any are left.
+    pub fn claim(&self, eval: &Eval) -> Option<Range<usize>> {
+        let n = self.units(eval);
+        let start = self.claim.fetch_add(CLAIM, Ordering::Relaxed);
+        (start < n && start <= self.cut.load(Ordering::Relaxed))
+            .then(|| start..(start + CLAIM).min(n))
+    }
+
+    /// Stops the job, as at an error in its first unit.
+    pub fn stop(&self) {
+        self.cut.store(0, Ordering::Relaxed);
+    }
+
+    /// Evaluates unit `i`: `words` gives a state's words.
+    pub fn run<'s>(
+        &self,
+        i: usize,
+        eval: &Eval,
+        params: &HashMap<FnId, Param>,
+        vm: &mut Vm<'_, 's>,
+        heap: &mut Heap<'s>,
+        words: &dyn Fn(u32) -> &'s [Word],
+    ) {
+        if i > self.cut.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut run = Run { eval, params, vm, heap, words };
+        let done = match &self.work {
+            Work::Formulas { states, steps } => run.formulas(i as u32, states, steps),
+            Work::Fairness { states: at, steps, enabled, taken } => match at.get(i) {
+                Some(s) => run.states(*s, enabled),
+                None => {
+                    let (s, e) = steps[i - at.len()];
+                    run.steps(s, e, taken)
+                }
+            },
+        };
+        if let Err((k, err)) = done {
+            let err = err.context(&eval.what[k]);
+            let mut error = self.error.lock().expect("the error");
+            if error.as_ref().is_none_or(|(first, _)| i < *first) {
+                *error = Some((i, err));
+            }
+            self.cut.fetch_min(i, Ordering::Relaxed);
+        }
+    }
+
+    /// The error in the first unit that has one, once the workers are done.
+    pub fn error(&self) -> Option<Error> {
+        self.error.lock().expect("the error").take().map(|(_, err)| err)
+    }
+}
+
+/// A worker evaluating predicates. An error comes with what it is for.
+struct Run<'r, 'c, 's> {
+    eval: &'r Eval,
+    params: &'r HashMap<FnId, Param>,
+    vm: &'r mut Vm<'c, 's>,
+    heap: &'r mut Heap<'s>,
+    words: &'r dyn Fn(u32) -> &'s [Word],
+}
+
+impl Run<'_, '_, '_> {
+    fn value(&mut self, p: &Pred, cur: u32, next: Option<u32>) -> Result<bool, Error> {
+        let param = self.params.get(&p.f).expect("every liveness function is compiled");
+        let (cur, next) = ((self.words)(cur), next.map(|t| (self.words)(t)));
+        let value = self.vm.value_with(self.heap, param, &p.args, cur, next)?;
+        Ok(self.heap.as_bool(value))
+    }
+
+    fn states(&mut self, s: u32, preds: &[u32]) -> Result<(), (usize, Error)> {
+        for &k in preds {
+            let eval = self.eval;
+            if self.value(&eval.states[k as usize], s, None).map_err(|e| (k as usize, e))? {
+                eval.state_bits[k as usize].set(s as usize);
+            }
+        }
+        Ok(())
+    }
+
+    fn steps(&mut self, s: u32, e: u32, preds: &[u32]) -> Result<(), (usize, Error)> {
+        let eval = self.eval;
+        let t = eval.graph.succ[e as usize];
+        for &k in preds {
+            let what = eval.states.len() + k as usize;
+            if self.value(&eval.steps[k as usize], s, Some(t)).map_err(|e| (what, e))? {
+                eval.step_bits[k as usize].set(e as usize);
+            }
+        }
+        Ok(())
+    }
+
+    fn formulas(&mut self, s: u32, states: &[u32], steps: &[u32]) -> Result<(), (usize, Error)> {
+        let eval = self.eval;
+        self.states(s, states)?;
+        for e in eval.graph.edges(s) {
+            self.steps(s, e as u32, steps)?;
+        }
+        Ok(())
+    }
+}
+
+impl Values<'_> {
+    /// Whether `atom` holds on state `s`, or on its step `e`, which isn't a stutter.
+    fn holds(&self, atom: Atom, s: u32, e: u32) -> bool {
+        match (atom.step, e) {
+            (false, _) => self.states[atom.pred as usize].get(s as usize),
+            (true, STUTTER) => unreachable!("a stutter's value is its literal's"),
+            (true, e) => self.steps[atom.pred as usize].get(e as usize),
+        }
+    }
+}
+
+/// The search for a behavior that violates a part of a plan.
+pub(crate) struct PartSearch<'v> {
+    name: &'v str,
+    product: Product<'v>,
+    roots: Vec<u32>,
+    /// The components that have a cycle that meets every acceptance set.
+    candidates: Vec<Vec<u32>>,
+}
+
+impl<'v> PartSearch<'v> {
+    /// Searches the product for part `k` of `plan`: what needs no fairness.
+    pub fn new(plan: &'v Plan, k: usize, values: &'v Values<'v>, initial: &[u32]) -> Self {
+        let part = &plan.parts[k];
+        let mut product = Product::new(values, &part.automaton, &plan.fair);
+        let roots = product.roots(initial);
+        let candidates = product.candidates(&roots);
+        PartSearch { name: &part.name, product, roots, candidates }
+    }
+
+    /// The fairness's predicates to evaluate in the candidates, if any.
+    pub fn fairness(&self) -> Option<Job> {
+        let fair = self.product.fair;
+        if fair.is_empty() || self.candidates.is_empty() {
+            return None;
+        }
+        let product = &self.product;
+        let mut states: Vec<u32> =
+            self.candidates.iter().flatten().map(|n| product.state(*n)).collect();
+        states.sort_unstable();
+        states.dedup();
+        let mut steps: Vec<(u32, u32)> = Vec::new();
+        for component in &self.candidates {
+            for &n in component {
+                for &(m, e) in product.successors(n) {
+                    if e != STUTTER && component.binary_search(&m).is_ok() {
+                        steps.push((product.state(n), e));
+                    }
+                }
+            }
+        }
+        steps.sort_unstable();
+        steps.dedup();
+        let enabled = fair.iter().map(|f| f.enabled).collect();
+        let taken = fair.iter().map(|f| f.taken).collect();
+        Some(Job::new(Work::Fairness { states, steps, enabled, taken }))
+    }
+
+    /// The shortest behavior that violates the part, once the fairness's predicates are known.
+    pub fn finish(mut self) -> Option<Lasso> {
+        let candidates = std::mem::take(&mut self.candidates);
+        let fair: Vec<FairCycle> =
+            candidates.into_iter().filter_map(|c| self.product.fair_component(c)).collect();
+        let (states, back_to) = self.product.nearest(&self.roots, &fair)?;
+        Some(Lasso { name: self.name.to_owned(), states, back_to })
+    }
+}
+
+impl Plan {
+    pub fn parts(&self) -> usize {
+        self.parts.len()
+    }
+}
+
+/// The product of the graph and an automaton, built as it is searched.
+struct Product<'v> {
+    values: &'v Values<'v>,
+    graph: &'v Graph,
+    automaton: &'v Automaton,
+    fair: &'v [FairInstance],
+    /// Each node's graph state and automaton state.
+    nodes: Vec<(u32, u32)>,
+    /// The node of each graph state and automaton state, at `s * states + q`.
+    ids: Vec<u32>,
+    /// Each expanded node's successors, as a range of `succ`.
+    edges: Vec<Option<(u32, u32)>>,
+    /// The successors, each with the graph's step to it.
+    succ: Vec<(u32, u32)>,
+}
+
+const NONE: u32 = u32::MAX;
+
+impl<'v> Product<'v> {
+    fn new(values: &'v Values<'v>, automaton: &'v Automaton, fair: &'v [FairInstance]) -> Self {
+        let graph = values.graph;
+        Product {
+            values,
+            graph,
+            automaton,
+            fair,
+            nodes: Vec::new(),
+            ids: vec![NONE; graph.states() * automaton.labels.len()],
+            edges: Vec::new(),
+            succ: Vec::new(),
+        }
+    }
+
+    fn node(&mut self, s: u32, q: u32) -> u32 {
+        let at = s as usize * self.automaton.labels.len() + q as usize;
+        if self.ids[at] == NONE {
+            self.ids[at] = self.nodes.len() as u32;
+            self.nodes.push((s, q));
+            self.edges.push(None);
+        }
+        self.ids[at]
+    }
+
+    /// Whether literal `l` holds on state `s`, or its step `e`.
+    fn holds(&self, l: &Literal, s: u32, e: u32) -> bool {
+        match l.stutter {
+            Some(value) if l.atom.step && e == STUTTER => value,
+            _ => self.values.holds(l.atom, s, e) == l.positive,
+        }
+    }
+
+    /// Expands node `n`, once: its successors are the steps of its state that its automaton
+    /// state's literals allow, to each next automaton state.
+    fn expand(&mut self, n: u32) {
+        if self.edges[n as usize].is_some() {
+            return;
+        }
+        let (s, q) = self.nodes[n as usize];
+        let from = self.succ.len() as u32;
+        let (automaton, graph) = (self.automaton, self.graph);
+        let label = &automaton.labels[q as usize];
+        if label.iter().all(|l| l.atom.step || self.holds(l, s, STUTTER)) {
+            for (t, e) in graph.steps(s) {
+                if label.iter().all(|l| !l.atom.step || self.holds(l, s, e)) {
+                    for &r in &automaton.next[q as usize] {
+                        let m = self.node(t, r);
+                        self.succ.push((m, e));
+                    }
+                }
+            }
+        }
+        self.edges[n as usize] = Some((from, self.succ.len() as u32));
+    }
+
+    fn successors(&self, n: u32) -> &[(u32, u32)] {
+        let (from, to) = self.edges[n as usize].expect("an expanded node");
+        &self.succ[from as usize..to as usize]
+    }
+
+    /// The nodes of the initial states, with the automaton's initial states.
+    fn roots(&mut self, initial: &[u32]) -> Vec<u32> {
+        let mut roots = Vec::new();
+        let automaton = self.automaton;
+        for &s in initial {
+            for &q in &automaton.initial {
+                roots.push(self.node(s, q));
+            }
+        }
+        roots
+    }
+
+    /// The components reachable from `roots` that have a cycle that meets every acceptance
+    /// set, each sorted.
+    fn candidates(&mut self, roots: &[u32]) -> Vec<Vec<u32>> {
+        let mut marks = Marks::dense();
+        let mut candidates = Vec::new();
+        for &root in roots {
+            if marks.get(root).is_none() {
+                self.tarjan(root, None, &mut marks, &mut |this, component| {
+                    if this.accepting(&component) {
+                        candidates.push(component);
+                    }
+                    false
+                });
+            }
+        }
+        candidates
+    }
+
+    /// Whether `component`, sorted, has a cycle, and a node in every acceptance set.
+    fn accepting(&self, component: &[u32]) -> bool {
+        let member = |m: &u32| component.binary_search(m).is_ok();
+        let cycle = component.iter().any(|&n| self.successors(n).iter().any(|(m, _)| member(m)));
+        let q = |n: &u32| self.nodes[*n as usize].1 as usize;
+        cycle && self.automaton.accepting.iter().all(|set| component.iter().any(|n| set[q(n)]))
+    }
+
+    /// The lasso to the fair component nearest `roots`, if any. Tarjan's algorithm finds the
+    /// components farthest from the roots first, so this looks at all.
+    fn nearest(&self, roots: &[u32], fair: &[FairCycle]) -> Option<(Vec<u32>, usize)> {
+        let of: HashMap<u32, usize> = fair
+            .iter()
+            .enumerate()
+            .flat_map(|(k, cycle)| cycle.component.iter().map(move |n| (*n, k)))
+            .collect();
+        if of.is_empty() {
+            return None;
+        }
+        let nearest = *self.path(roots, |n| of.contains_key(&n), None).last().expect("a node");
+        let FairCycle { component, witnesses } = &fair[of[&nearest]];
+        Some(self.lasso(roots, component, witnesses))
+    }
+
+    /// Tarjan's algorithm from `root`, within the sorted `within` if given, calling `emit` on
+    /// each component, sorted, until it returns true.
+    fn tarjan(
+        &mut self,
+        root: u32,
+        within: Option<&[u32]>,
+        marks: &mut Marks,
+        emit: &mut Emit<'_, Self>,
+    ) -> bool {
+        let inside = |m: u32| within.is_none_or(|w| w.binary_search(&m).is_ok());
+        let mut stack: Vec<u32> = Vec::new();
+        let mut calls: Vec<(u32, usize)> = Vec::new();
+        marks.visit(root);
+        self.expand(root);
+        stack.push(root);
+        calls.push((root, 0));
+        while let Some(&(n, i)) = calls.last() {
+            let next = self.successors(n).get(i).map(|(m, _)| *m);
+            calls.last_mut().expect("a call").1 += 1;
+            match next {
+                Some(m) if inside(m) => match marks.get(m) {
+                    None => {
+                        marks.visit(m);
+                        self.expand(m);
+                        stack.push(m);
+                        calls.push((m, 0));
+                    }
+                    Some(mark) if mark.on_stack => marks.lower(n, mark.index),
+                    Some(_) => {}
+                },
+                Some(_) => {}
+                None => {
+                    calls.pop();
+                    let mark = marks.get(n).expect("marked");
+                    if let Some(&(parent, _)) = calls.last() {
+                        marks.lower(parent, mark.low);
+                    }
+                    if mark.low == mark.index {
+                        let mut component = Vec::new();
+                        loop {
+                            let m = stack.pop().expect("on the stack");
+                            marks.leave(m);
+                            component.push(m);
+                            if m == n {
+                                break;
+                            }
+                        }
+                        component.sort_unstable();
+                        if emit(self, component) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// `component`, sorted, if it has a cycle that meets every acceptance set and satisfies
+    /// the fairness, with what the cycle must go through; or such a component inside it.
+    fn fair_component(&mut self, component: Vec<u32>) -> Option<FairCycle> {
+        let member = |m: u32| component.binary_search(&m).is_ok();
+        let edges: Vec<(u32, u32, u32)> = component
+            .iter()
+            .flat_map(|&n| self.successors(n).iter().map(move |&(m, e)| (n, m, e)))
+            .filter(|(_, m, _)| member(*m))
+            .collect();
+        if edges.is_empty() {
+            return None;
+        }
+        let mut witnesses = Vec::new();
+        for set in &self.automaton.accepting {
+            let n = component.iter().find(|&&n| set[self.nodes[n as usize].1 as usize])?;
+            witnesses.push(Witness::Node(*n));
+        }
+        let values = self.values;
+        for instance in self.fair {
+            let taken = edges.iter().find(|(n, _, e)| {
+                *e != STUTTER
+                    && values.holds(Atom { step: true, pred: instance.taken }, self.state(*n), *e)
+            });
+            if let Some(&(n, m, _)) = taken {
+                witnesses.push(Witness::Edge(n, m));
+                continue;
+            }
+            let enabled = |n: &u32| {
+                values.holds(Atom { step: false, pred: instance.enabled }, self.state(*n), STUTTER)
+            };
+            if !component.iter().any(enabled) {
+                continue;
+            }
+            if !instance.strong {
+                let disabled = component.iter().find(|n| !enabled(n))?;
+                witnesses.push(Witness::Node(*disabled));
+                continue;
+            }
+            // Strong fairness: a fair cycle must avoid every state where the action is enabled.
+            let rest: Vec<u32> = component.iter().copied().filter(|n| !enabled(n)).collect();
+            let mut marks = Marks::sparse();
+            let mut found = None;
+            for &root in &rest {
+                if marks.get(root).is_none()
+                    && self.tarjan(root, Some(&rest), &mut marks, &mut |this, inner| {
+                        found = this.fair_component(inner);
+                        found.is_some()
+                    })
+                {
+                    break;
+                }
+            }
+            return found;
+        }
+        Some(FairCycle { component, witnesses })
+    }
+
+    fn state(&self, n: u32) -> u32 {
+        self.nodes[n as usize].0
+    }
+
+    /// A shortest path from a root to `component`, then a cycle in it through every witness,
+    /// as graph states without stutters, and the index the last steps back to.
+    fn lasso(&self, roots: &[u32], component: &[u32], witnesses: &[Witness]) -> (Vec<u32>, usize) {
+        let within = Some(component);
+        let prefix = self.path(roots, |n| component.binary_search(&n).is_ok(), None);
+        let entry = *prefix.last().expect("a path to the component");
+        let mut cycle = vec![entry];
+        for witness in witnesses {
+            let at = *cycle.last().expect("a node");
+            match *witness {
+                Witness::Node(n) => cycle.extend(&self.path(&[at], |m| m == n, within)[1..]),
+                Witness::Edge(n, m) => {
+                    cycle.extend(&self.path(&[at], |k| k == n, within)[1..]);
+                    cycle.push(m);
+                }
+            }
+        }
+        // Back to the entry, by at least one step.
+        let at = *cycle.last().expect("a node");
+        let starts: Vec<u32> = self
+            .successors(at)
+            .iter()
+            .map(|(m, _)| *m)
+            .filter(|m| component.binary_search(m).is_ok())
+            .collect();
+        let back = self.path(&starts, |m| m == entry, within);
+        cycle.extend(&back[..back.len() - 1]);
+        let mut states: Vec<u32> = Vec::new();
+        for &n in &prefix {
+            if states.last() != Some(&self.state(n)) {
+                states.push(self.state(n));
+            }
+        }
+        let back_to = states.len() - 1;
+        for &n in &cycle[1..] {
+            if states.last() != Some(&self.state(n)) {
+                states.push(self.state(n));
+            }
+        }
+        // The cycle's last state steps back to the entry: drop it if it is the entry.
+        if states.len() - 1 > back_to && states.last() == Some(&states[back_to]) {
+            states.pop();
+        }
+        shortest(&mut states, back_to)
+    }
+
+    /// A shortest path of expanded nodes from one of `from` to a node `to` accepts, within the
+    /// sorted `within` if given.
+    fn path(&self, from: &[u32], to: impl Fn(u32) -> bool, within: Option<&[u32]>) -> Vec<u32> {
+        let mut parent: HashMap<u32, u32> = HashMap::new();
+        let mut queue = VecDeque::new();
+        for &n in from {
+            if parent.insert(n, n).is_none() {
+                queue.push_back(n);
+            }
+        }
+        while let Some(n) = queue.pop_front() {
+            if to(n) {
+                let mut path = vec![n];
+                let mut at = n;
+                while parent[&at] != at {
+                    at = parent[&at];
+                    path.push(at);
+                }
+                path.reverse();
+                return path;
+            }
+            if self.edges[n as usize].is_none() {
+                continue;
+            }
+            for &(m, _) in self.successors(n) {
+                let inside = within.is_none_or(|w| w.binary_search(&m).is_ok());
+                if inside && !parent.contains_key(&m) {
+                    parent.insert(m, n);
+                    queue.push_back(m);
+                }
+            }
+        }
+        unreachable!("the component is reachable, and strongly connected")
+    }
+}
+
+/// Tarjan's bookkeeping for a node.
+#[derive(Clone, Copy)]
+struct Mark {
+    index: u32,
+    low: u32,
+    on_stack: bool,
+}
+
+/// Tarjan's bookkeeping for every node, across the searches from each root: by node, or, for
+/// the few nodes of a component searched again, in a map.
+struct Marks {
+    dense: Vec<Option<Mark>>,
+    sparse: Option<HashMap<u32, Mark>>,
+    counter: u32,
+}
+
+impl Marks {
+    fn dense() -> Marks {
+        Marks { dense: Vec::new(), sparse: None, counter: 0 }
+    }
+
+    fn sparse() -> Marks {
+        Marks { dense: Vec::new(), sparse: Some(HashMap::new()), counter: 0 }
+    }
+
+    fn get(&self, n: u32) -> Option<Mark> {
+        match &self.sparse {
+            Some(marks) => marks.get(&n).copied(),
+            None => self.dense.get(n as usize).copied().flatten(),
+        }
+    }
+
+    fn mark(&mut self, n: u32) -> &mut Mark {
+        match &mut self.sparse {
+            Some(marks) => marks.get_mut(&n).expect("marked"),
+            None => self.dense[n as usize].as_mut().expect("marked"),
+        }
+    }
+
+    fn visit(&mut self, n: u32) {
+        let index = self.counter;
+        let mark = Mark { index, low: index, on_stack: true };
+        self.counter += 1;
+        match &mut self.sparse {
+            Some(marks) => {
+                marks.insert(n, mark);
+            }
+            None => {
+                if self.dense.len() <= n as usize {
+                    self.dense.resize(n as usize + 1, None);
+                }
+                self.dense[n as usize] = Some(mark);
+            }
+        }
+    }
+
+    fn lower(&mut self, n: u32, low: u32) {
+        let mark = self.mark(n);
+        mark.low = mark.low.min(low);
+    }
+
+    fn leave(&mut self, n: u32) {
+        self.mark(n).on_stack = false;
+    }
+}
+
+/// The shortest lasso for the same behavior as `states` stepping back to `states[back_to]`:
+/// the loop without repeats, and as early as it can start.
+fn shortest(states: &mut Vec<u32>, mut back_to: usize) -> (Vec<u32>, usize) {
+    let cycle = &states[back_to..];
+    let n = cycle.len();
+    let period = (1..=n)
+        .find(|p| n.is_multiple_of(*p) && (0..n).all(|i| cycle[i] == cycle[i % p]))
+        .expect("a cycle is its own period");
+    states.truncate(back_to + period);
+    // `.. x, [c0 .. x]` is `.., [x, c0 ..]`.
+    while back_to > 0 && states[back_to - 1] == *states.last().expect("a state") {
+        states.pop();
+        back_to -= 1;
+    }
+    (std::mem::take(states), back_to)
+}
+
+/// What Tarjan's algorithm calls with each component: true stops it.
+type Emit<'a, P> = dyn FnMut(&mut P, Vec<u32>) -> bool + 'a;
+
+/// A component with a fair cycle that meets every acceptance set, and what it goes through.
+struct FairCycle {
+    component: Vec<u32>,
+    witnesses: Vec<Witness>,
+}
+
+/// What a fair cycle must go through.
+enum Witness {
+    Node(u32),
+    Edge(u32, u32),
+}

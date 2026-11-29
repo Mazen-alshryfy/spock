@@ -1,7 +1,7 @@
 //! The safety parts of temporal properties are checked as TLC checks a `PROPERTY` (RFD0004,
 //! Temporal properties): split at `&&` and `all`, a part about the first state is checked on
 //! the initial states, `always` of a state formula is an invariant, `always` of a step formula
-//! is a step property, and anything else is liveness, left unchecked. Each part checked must
+//! is a step property, and anything else is liveness, checked after (RFD0006). Each part must
 //! give the report the invariant or step property it stands for gives, under the property's
 //! name. The counts are by hand: `x` counts up from its initial values to 4.
 
@@ -129,23 +129,33 @@ fn all_splits_a_property_into_a_part_for_each_element() {
 }
 
 #[test]
-fn a_property_with_liveness_is_unchecked_but_its_safety_parts_are_checked() {
+fn a_property_violated_in_its_safety_part_leaves_its_liveness_unchecked() {
     let violated = spec("{0}", "self", "properties = [State::small_and_done];");
     assert!(matches!(violated.outcome, Outcome::InvariantViolated { .. }), "{violated:?}");
     assert_eq!(xs(&violated), [0, 1, 2, 3]);
     assert_eq!(violated.unchecked, ["State::small_and_done"]);
-    let held = spec("{0}", "self", "properties = [State::bounded_and_done];");
+    // Its liveness is checked when the safety parts hold: without fairness, the counter may
+    // stop at 0, and so never reach 4.
+    let stops = spec("{0}", "self", "properties = [State::bounded_and_done];");
+    assert!(matches!(stops.outcome, Outcome::TemporalViolated { back_to: Some(0), .. }));
+    assert_eq!(xs(&stops), [0]);
+    assert!(stops.unchecked.is_empty());
+    let fair = "fairness = [weakly_fair(State::inc)]; properties = [State::bounded_and_done];";
+    let held = spec("{0}", "self", fair);
     assert_eq!(held.outcome, Outcome::Ok);
-    assert_eq!(held.unchecked, ["State::bounded_and_done"]);
+    assert!(held.unchecked.is_empty());
 }
 
 #[test]
-fn an_implication_is_left_to_liveness() {
-    // `zero ==> always(small)` is false here, but TLC checks it with its liveness checker,
-    // as a formula of the whole behavior, and so will spock's.
+fn an_implication_is_checked_as_liveness() {
+    // TLC checks `zero ==> always(small)` with its liveness checker, as a formula of the whole
+    // behavior, and so does spock: the counter from 0 reaches 3, which isn't small.
     let report = spec("{0}", "self", "properties = [State::zero_then_small];");
+    assert!(matches!(report.outcome, Outcome::TemporalViolated { back_to: Some(3), .. }));
+    assert_eq!(xs(&report), [0, 1, 2, 3]);
+    assert!(report.unchecked.is_empty());
+    let report = spec("{1}", "self", "properties = [State::zero_then_small];");
     assert_eq!(report.outcome, Outcome::Ok);
-    assert_eq!(report.unchecked, ["State::zero_then_small"]);
 }
 
 #[test]

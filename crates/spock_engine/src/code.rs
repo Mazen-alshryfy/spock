@@ -370,6 +370,15 @@ pub(crate) struct Entry {
     pub result: Reg,
 }
 
+/// A function the liveness check runs with arguments after its states: a predicate of a
+/// state or a step, or a binder's domain (RFD0006).
+#[derive(Clone, Debug)]
+pub(crate) struct Param {
+    pub entry: Entry,
+    /// The registers its arguments go in, in order.
+    pub params: Vec<Reg>,
+}
+
 /// A recursive function: where it starts, its parameters, and what a call saves.
 #[derive(Clone, Debug)]
 pub(crate) struct FnCode {
@@ -489,6 +498,8 @@ pub(crate) struct Compiled {
     pub constraints: Vec<Predicate>,
     /// A step that fails one isn't taken.
     pub step_constraints: Vec<Predicate>,
+    /// The functions the liveness check runs with arguments, by id (RFD0006).
+    pub params: std::collections::HashMap<spock_ir::FnId, Param>,
     /// Whether a state without successors is a deadlock.
     pub deadlock: bool,
 }
