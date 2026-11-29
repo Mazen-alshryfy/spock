@@ -18,6 +18,12 @@ const PROCS: Set<Proc> = { p for p: Proc };
 
 type Pc = | V0 | V1 | SE | AC
 
+// NTF: more than three times as many processes as may be faulty, and no more faulty than
+// that.
+fn ntf() -> Bool {
+    N >= 0 && T >= 0 && F >= 0 && N > 3 * T && T >= F
+}
+
 struct State {
     // The correct and the faulty processes: chosen at the start, and fixed.
     corr: Set<Proc>,
@@ -150,6 +156,7 @@ model four {
     const F = 1;
     init = State::init;
     next = State::next;
+    assumptions = [ntf];
     invariants = [State::type_ok, State::fc_constraints];
     properties = [State::corr_ltl, State::relay_ltl, State::unforg_ltl];
     fairness = [weakly_fair(State::step_from_correct_senders)];
@@ -161,6 +168,7 @@ model no_bcast {
     const F = 2;
     init = State::init_no_bcast;
     next = State::next;
+    assumptions = [ntf];
     invariants = [State::type_ok, State::fc_constraints, State::unforg];
     properties = [State::corr_ltl, State::relay_ltl];
 }

@@ -18,6 +18,15 @@ const PROCS: Set<Proc> = { p for p: Proc };
 
 type Pc = | V0 | V1 | AC | CR
 
+fn constants_are_natural() -> Bool {
+    N >= 0 && T >= 0 && F >= 0
+}
+
+// More than twice as many processes as may be faulty, and no more faulty than that.
+fn resilience() -> Bool {
+    N > 2 * T && T >= F && F >= 0
+}
+
 struct State {
     // The correct processes, and how many crashed.
     corr: Set<Proc>,
@@ -130,6 +139,7 @@ model four {
     const F = 1;
     init = State::init;
     next = State::next;
+    assumptions = [constants_are_natural, resilience];
     invariants = [State::type_ok];
     properties = [State::unforg_ltl, State::corr_ltl, State::relay_ltl, State::reliable_chan];
     fairness = [weakly_fair(State::correct_step)];

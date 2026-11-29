@@ -25,6 +25,12 @@ type Status =
     | U1
     | Byz;
 
+// NTF: more than three times as many processes as may be faulty, and no more faulty than
+// that.
+fn ntf() -> Bool {
+    N >= 0 && T >= 0 && F >= 0 && N > 3 * T && T >= F
+}
+
 struct State {
     // The proposals of 0 and 1 that correct processes sent, and that faulty ones did.
     n_snt0: 0..=N,
@@ -166,6 +172,7 @@ model four_procs {
     const F = 1;
     init = State::init;
     next = State::next;
+    assumptions = [ntf];
     fairness = [weakly_fair(State::progress)];
     properties = [State::one_step0, State::one_step1];
 }

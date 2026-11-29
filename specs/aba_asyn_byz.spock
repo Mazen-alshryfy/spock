@@ -21,6 +21,12 @@ const GUARD_R1: Int = T + 1;
 
 const GUARD_R2: Int = 2 * T + 1;
 
+// NTF: more than three times as many processes as may be faulty, and no more faulty than
+// that.
+fn ntf() -> Bool {
+    N >= 0 && T >= 0 && F >= 0 && N > 3 * T && T >= F
+}
+
 struct State {
     // The echoes and readies the correct processes sent.
     n_snt_e: Int,
@@ -157,6 +163,7 @@ model four {
     const F = 1;
     init = State::init;
     next = State::next;
+    assumptions = [ntf];
     invariants = [State::type_ok];
     properties = [State::unforg_ltl, State::corr_ltl, State::agreement_ltl];
     fairness = [weakly_fair(State::correct_step)];

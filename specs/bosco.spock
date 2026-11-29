@@ -25,6 +25,21 @@ const MORE_N_MINUS_T_DIV_2: Int = (N - T) / 2 + 1;
 
 type Pc = | V0 | V1 | S0 | S1 | D0 | D1 | U0 | U1
 
+fn constants_are_natural() -> Bool {
+    N >= 0 && T >= 0 && F >= 0 && MORE_N_PLUS_3T_DIV_2 >= 0 && MORE_N_MINUS_T_DIV_2 >= 0
+}
+
+// More than three times as many processes as may be faulty, and no more faulty than that.
+fn resilience() -> Bool {
+    N > 3 * T && T >= F && F >= 0
+}
+
+// The thresholds are the least numbers more than (N + 3T) / 2 and (N - T) / 2.
+fn thresholds() -> Bool {
+    (2 * MORE_N_PLUS_3T_DIV_2 == N + 3 * T + 1 || 2 * MORE_N_PLUS_3T_DIV_2 == N + 3 * T + 2)
+        && (2 * MORE_N_MINUS_T_DIV_2 == N - T + 1 || 2 * MORE_N_MINUS_T_DIV_2 == N - T + 2)
+}
+
 struct State {
     pc: Map<Proc, Pc>,
     // The echoes each correct process received, and those the correct processes sent.
@@ -151,5 +166,6 @@ model four {
     const F = 1;
     init = State::init;
     next = State::next;
+    assumptions = [constants_are_natural, resilience, thresholds];
     invariants = [State::lemma3_0, State::lemma3_1, State::lemma4_0, State::lemma4_1];
 }
