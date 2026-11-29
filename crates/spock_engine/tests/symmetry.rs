@@ -224,6 +224,36 @@ fn liveness_under_symmetry_is_an_error() {
 }
 
 #[test]
+fn a_false_assumption_comes_before_what_the_symmetry_refuses() {
+    // LEADER is a, which renaming changes, and not every process is the leader. TLC checks
+    // the assumptions and never the constants' symmetry, so it reports the assumption.
+    let body = format!(
+        "const LEADER: Proc = choose p: Proc {{ true }};
+        fn everyone_leads() -> Bool {{ all p: Proc {{ p == LEADER }} }}
+        fn someone_leads() -> Bool {{ any p: Proc {{ p == LEADER }} }}
+        {}
+        fn someone_enters() -> Temporal {{ eventually(|s: State| !s.nobody_critical()) }}
+    }}",
+        MUTEX.trim_end().strip_suffix('}').expect("the impl's brace")
+    );
+    let model = "type Proc = {a, b, c}; init = State::init; next = State::next;
+        symmetry = [Proc];";
+    let violated = Outcome::AssumptionViolated { name: "everyone_leads".into() };
+    let false_one = format!("{model} assumptions = [someone_leads, everyone_leads];");
+    assert_eq!(check_both(&spec(&body, &false_one)).outcome, violated);
+    // Under liveness too, which the engine refuses under a symmetry.
+    let live = format!("{false_one} properties = [State::someone_enters];");
+    assert_eq!(check_both(&spec(&body, &live)).outcome, violated);
+    // When the assumptions hold, the constant is still an error.
+    let true_one = format!("{model} assumptions = [someone_leads];");
+    let report = check_both(&spec(&body, &true_one));
+    let Outcome::Error { message, .. } = &report.outcome else {
+        panic!("not an error: {:?}", report.outcome)
+    };
+    assert!(message.contains("the constant LEADER isn't the same"), "{message}");
+}
+
+#[test]
 fn a_group_too_large_to_try_is_an_error() {
     // 10! renamings.
     let model = "type Proc = {a, b, c, d, e, f, g, h, i, j}; init = State::init;

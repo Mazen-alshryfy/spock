@@ -164,10 +164,12 @@ error at that state, as an invariant's is.
 
 ### Checks on the model
 
-Before the search, each constant whose type mentions a permuted type is renamed by each
-generator of the group, one transposition per type. Any change is an error at the
-constant: "symmetry over Acceptor, but the constant LEADER isn't the same when its atoms
-are renamed". Constants are values, so this check is exact. Code that names an atom of a
+Before the search, and after the assumptions, each constant whose type mentions a permuted
+type is renamed by each generator of the group, one transposition per type. Any change is
+an error at the constant: "symmetry over Acceptor, but the constant LEADER isn't the same
+when its atoms are renamed". TLC checks the assumptions and never this. So when a model's
+constants break both, spock reports the false assumption, as TLC does, and so it does under
+liveness, which it refuses under a symmetry (2026-11-29, raised by the syntax session). Constants are values, so this check is exact. Code that names an atom of a
 permuted type, or chooses one by spock's order (`choose`, `min`), can also break
 symmetry, and isn't checked (Unresolved questions).
 

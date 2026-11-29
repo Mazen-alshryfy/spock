@@ -20,7 +20,6 @@ use crate::{
     layout::Layout,
     order::int_of,
     rt::{Error, Heap, MAX_ELEMENTS},
-    symmetry::Symmetry,
     types::TypeChecks,
     vm::Native,
     vm::Vm,
@@ -171,7 +170,6 @@ pub(crate) fn compile(
         int_of(c.heap.store, c.consts[bound.index()])
     });
     types.constants(program, c.heap.store, &c.consts)?;
-    let symmetry = Symmetry::new(program, &c.code.layout, c.heap, &c.consts)?;
     c.splits = true;
     let init = c.action_entry(model.init, false)?;
     c.splits = false;
@@ -232,7 +230,8 @@ pub(crate) fn compile(
         constraints,
         step_constraints,
         params,
-        symmetry,
+        consts: std::mem::take(&mut c.consts),
+        symmetry: None,
         deadlock: model.deadlock,
     })
 }

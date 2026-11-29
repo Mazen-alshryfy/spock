@@ -450,6 +450,8 @@ Reports are deterministic, and in TLC's order:
 - **Assumptions**, functions of the constants alone (TLA+'s `ASSUME`), are evaluated in
   order before the initial states, as TLC evaluates its assumptions. The first false one
   stops the check, with no states; one whose evaluation fails is an error at its place.
+  They come before the checks of the symmetry (RFD0007) and its refusal of liveness, which
+  TLC doesn't make.
 - **A complete run** reports the distinct states, the depth, and the states generated:
   the initial states plus every successor `next` yielded from a reached state. None of
   these depends on order.

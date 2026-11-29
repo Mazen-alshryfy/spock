@@ -40,7 +40,7 @@ use crate::{
     seen::{Inserted, SeenSet, StateId},
     split::Splitter,
     store::Store,
-    symmetry::Renamer,
+    symmetry::{Renamer, Symmetry},
     vm::Vm,
     word::Word,
 };
@@ -415,7 +415,7 @@ fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (
         elapsed: started.elapsed(),
         unchecked: Vec::new(),
     };
-    let compiled = match compile(program, initial, &live.fns, &mut heap) {
+    let mut compiled = match compile(program, initial, &live.fns, &mut heap) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome =
@@ -423,6 +423,22 @@ fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (
             return (report(0, 0, 0, outcome), false);
         }
     };
+    if let Some(outcome) = assumptions(&compiled, &mut heap) {
+        return (report(0, 0, 0, outcome), false);
+    }
+    // The symmetry checks that no renaming changes a constant, which TLC doesn't. It comes
+    // after the assumptions, so a model whose constants break both is reported as TLC
+    // reports it, by the false assumption. So does the refusal below: the assumptions are
+    // checked in full either way.
+    compiled.symmetry =
+        match Symmetry::new(program, &compiled.code.layout, &mut heap, &compiled.consts) {
+            Ok(symmetry) => symmetry,
+            Err(err) => {
+                let outcome =
+                    Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
+                return (report(0, 0, 0, outcome), false);
+            }
+        };
     if compiled.symmetry.is_some() && !live.properties.is_empty() {
         let message = "the engine doesn't check liveness under symmetry yet: checking it on the \
                        classes of states can miss violations under fairness (RFD0007)";
@@ -431,9 +447,6 @@ fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (
             span: Some(program.model.span),
             trace: Vec::new(),
         };
-        return (report(0, 0, 0, outcome), false);
-    }
-    if let Some(outcome) = assumptions(&compiled, &mut heap) {
         return (report(0, 0, 0, outcome), false);
     }
     let vars = compiled.vars;
