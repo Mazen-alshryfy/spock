@@ -2685,12 +2685,14 @@ impl<'a> Lowerer<'a> {
         for (name, id) in &captures {
             inner.bind(name, b.ty(*id), body.span);
         }
+        // The parameters are the states and the captures; the body may bind more locals.
+        let params = inner.locals.len() as u32;
         let value = self.expr(&mut inner, body, ret)?;
         self.closures += 1;
         let id = FnId(self.program.fns.len() as u32);
         self.program.fns.push(ir::Function {
             name: format!("{} {}", what, self.closures),
-            params: inner.locals.len() as u32,
+            params,
             locals: inner.locals,
             ret: value.ty,
             body: value,

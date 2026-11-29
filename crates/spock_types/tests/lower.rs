@@ -116,6 +116,15 @@ fn well_typed_constructs_lower() {
         "",
     );
     ok("impl State { fn pair(self) -> Int { let (a, b) = (1, self.n); a + b } }", "");
+    // A closure's own binders aren't its parameters.
+    ok(
+        "impl State {
+            fn somebody_busy() -> Temporal {
+                always(eventually(|s: State| any p: Proc { s.pc[p] != Idle }))
+            }
+        }",
+        "properties = [State::somebody_busy];",
+    );
 }
 
 #[test]
