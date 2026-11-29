@@ -1,0 +1,93 @@
+// A farmer's 40-pound stone breaks into four pieces with which he can weigh any whole weight
+// from 1 to 40 on a balance: which pieces? A port of tlaplus/Examples
+// specifications/CarTalkPuzzle/CarTalkPuzzle.tla with the Toolbox's Model_1 and Model_2,
+// whose only check is an ASSUME that prints a constant expression. Spock has no printing,
+// so each assumption here is that the expression has the value TLC printed, in MC.out.
+// AllSolutions' breaks are functions from 1..P, so sequences, which is how TLC prints them.
+
+const N: Int;
+
+const P: Int;
+
+type Break = Map<Int, Int>;
+
+// Sum(f, S): the sum of b's values on s.
+fn sum(b: Break, s: Set<Int>) -> Int {
+    if s.is_empty() {
+        0
+    } else {
+        let x = choose x in s { true };
+        b[x] + sum(b, s - {x})
+    }
+}
+
+fn pieces() -> Set<Int> {
+    { i for i in 1..=P }
+}
+
+// The ways to break N pounds into P pieces, the lightest first.
+fn breaks() -> Set<Break> {
+    {
+        b for b in maps(pieces(), { w for w in 1..=N }) if sum(b, pieces()) == N
+            && all i in 1..=P { all j in i + 1..=P { b[i] <= b[j] } }
+    }
+}
+
+// Weight w balances the pieces t with the pieces s beside it.
+fn is_representation(w: Int, b: Break, s: Set<Int>, t: Set<Int>) -> Bool {
+    (s & t).is_empty() && w + sum(b, s) == sum(b, t)
+}
+
+fn is_solution(b: Break) -> Bool {
+    all w in 1..=N {
+        any s in pieces().subsets(), t in pieces().subsets() { is_representation(w, b, s, t) }
+    }
+}
+
+fn all_solutions() -> Set<Break> {
+    { b for b in breaks() if is_solution(b) }
+}
+
+// A break as the sequence TLC prints it, from its i-th piece on.
+fn as_seq(b: Break, i: Int) -> Seq<Int> {
+    if i > P { [] } else { [b[i]] ++ as_seq(b, i + 1) }
+}
+
+fn pow(base: Int, exp: Int) -> Int {
+    if exp == 0 { 1 } else { base * pow(base, exp - 1) }
+}
+
+// Model_1 prints <<3^5 - 1, 40 + 3^4>>.
+fn model_1_prints() -> Bool {
+    (pow(3, 5) - 1, 40 + pow(3, 4)) == (242, 121)
+}
+
+// Model_2 prints AllSolutions.
+fn model_2_prints() -> Bool {
+    { as_seq(b, 1) for b in all_solutions() }
+        == {
+            [1, 1, 3, 10],
+            [1, 1, 4, 9],
+            [1, 1, 5, 8],
+            [1, 2, 2, 10],
+            [1, 2, 3, 9],
+            [1, 2, 4, 8],
+            [1, 2, 5, 7],
+            [1, 2, 6, 6],
+            [1, 3, 3, 8],
+            [1, 3, 4, 7],
+            [1, 3, 5, 6],
+        }
+}
+
+model model_1 {
+    const N = 40;
+    const P = 4;
+    assumptions = [model_1_prints];
+}
+
+model model_2 {
+    const N = 15;
+    const P = 4;
+    assumptions = [model_2_prints];
+}

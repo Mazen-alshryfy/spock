@@ -376,5 +376,9 @@
   { "spock": "specs/stones.spock", "model": "forty_pounds",
     "tla": "specifications/Stones/Stones.tla", "cfg": "specifications/Stones/Stones.cfg" },
   { "spock": "specs/reachability_test.spock", "model": "all_graphs",
-    "tla": "specifications/MisraReachability/MCReachabilityTest.tla", "cfg": "specifications/MisraReachability/MCReachabilityTestAllGraphs.cfg" }
+    "tla": "specifications/MisraReachability/MCReachabilityTest.tla", "cfg": "specifications/MisraReachability/MCReachabilityTestAllGraphs.cfg" },
+  { "spock": "specs/car_talk_puzzle.spock", "model": "model_1",
+    "tla": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.tla", "cfg": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg" },
+  { "spock": "specs/car_talk_puzzle.spock", "model": "model_2",
+    "tla": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.tla", "cfg": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg" }
 ]
