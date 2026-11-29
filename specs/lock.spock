@@ -1,0 +1,50 @@
+// An abstract lock for two processes, as the PlusCal algorithm's steps: a process takes the
+// lock when it is free, and frees it after its critical section. A port of tlaplus/Examples
+// specifications/locks_auxiliary_vars/Lock.tla with Lock.cfg. TypeOK is the declared types.
+
+type Proc = 1..=2;
+
+type Pc = | L0 | L1 | Cs | L2
+
+struct State {
+    pc: Map<Proc, Pc>,
+    lock: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        State { pc: { p -> L0 for p: Proc }, lock: 1 }
+    }
+
+    action step(self, p: Proc) -> State {
+        match self.pc[p] {
+            L0 => self with { pc[p] = L1 },
+            L1 => {
+                require self.lock == 1;
+                self with { lock = 0, pc[p] = Cs }
+            }
+            Cs => self with { pc[p] = L2 },
+            L2 => self with { lock = 1, pc[p] = L0 },
+        }
+    }
+
+    action next(self) -> State {
+        any p: Proc { self.step(p) }
+    }
+
+    fn lock_cs(self, p: Proc) -> Bool {
+        self.pc[p] in {Cs, L2}
+    }
+
+    // At most one process holds the lock, and then it is taken.
+    fn lock_inv(self) -> Bool {
+        all i: Proc, j: Proc { i != j ==> !(self.lock_cs(i) && self.lock_cs(j)) }
+            && (any p: Proc { self.lock_cs(p) } ==> self.lock == 0)
+    }
+}
+
+model two_procs {
+    init = State::init;
+    next = State::next;
+    invariants = [State::lock_inv];
+}

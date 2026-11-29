@@ -100,5 +100,7 @@
   { "spock": "specs/two_phase_btm.spock", "model": "three_rms",
     "tla": "specifications/transaction_commit/2PCwithBTM.tla", "cfg": "specifications/transaction_commit/2PCwithBTM.cfg" },
   { "spock": "specs/cigarette_smokers.spock", "model": "three_ingredients",
-    "tla": "specifications/CigaretteSmokers/CigaretteSmokers.tla", "cfg": "specifications/CigaretteSmokers/CigaretteSmokers.cfg" }
+    "tla": "specifications/CigaretteSmokers/CigaretteSmokers.tla", "cfg": "specifications/CigaretteSmokers/CigaretteSmokers.cfg" },
+  { "spock": "specs/lock.spock", "model": "two_procs",
+    "tla": "specifications/locks_auxiliary_vars/Lock.tla", "cfg": "specifications/locks_auxiliary_vars/Lock.cfg" }
 ]
