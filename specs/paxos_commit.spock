@@ -1,0 +1,204 @@
+// Paxos Commit (Gray and Lamport): two-phase commit where each resource manager's vote is
+// decided by its own instance of Paxos, so the transaction survives a failed coordinator.
+// A port of tlaplus/Examples specifications/transaction_commit/PaxosCommit.tla.
+//
+// TLA+ keeps one set of records with a `type` field; here each kind of message has its own
+// struct and set. A set of records and its split by type determine each other, so the state
+// graph is the same. PCTypeOK is the declared types, with the ballots as ranges. Its
+// refinement of TCommit waits for refinement in spock; `consistent` is TCommit's invariant.
+
+type RM;
+
+type Acceptor;
+
+const MAX_BALLOT: Int;
+
+// The majorities: every two of them share an acceptor.
+const MAJORITIES: Set<Set<Acceptor>>;
+
+type Ballot = 0..=MAX_BALLOT;
+
+// A ballot an acceptor voted in, or -1 when it hasn't voted.
+type Voted = -1..=MAX_BALLOT;
+
+type RMState = | Working | Prepared | Committed | Aborted
+
+// What an instance decides about its resource manager.
+type Value = | Prepared | Aborted
+
+// An acceptor's state in one instance: the highest ballot it joined, and its last vote.
+struct Instance {
+    mbal: Ballot,
+    bal: Voted,
+    val: Option<Value>,
+}
+
+struct Phase1a { ins: RM, bal: Ballot }
+
+struct Phase1b { ins: RM, mbal: Ballot, bal: Voted, val: Option<Value>, acc: Acceptor }
+
+struct Phase2a { ins: RM, bal: Ballot, val: Value }
+
+struct Phase2b { acc: Acceptor, ins: RM, bal: Ballot, val: Value }
+
+type Decision = | Commit | Abort
+
+struct State {
+    rm_state: Map<RM, RMState>,
+    // a_state[ins][acc] is acceptor acc's state in the instance of resource manager ins.
+    a_state: Map<RM, Map<Acceptor, Instance>>,
+    // The messages ever sent.
+    phase1a: Set<Phase1a>,
+    phase1b: Set<Phase1b>,
+    phase2a: Set<Phase2a>,
+    phase2b: Set<Phase2b>,
+    decisions: Set<Decision>,
+}
+
+impl State {
+    action init() -> State {
+        let fresh = Instance { mbal: 0, bal: -1, val: None };
+        State {
+            rm_state: { rm -> Working for rm: RM },
+            a_state: { ins -> { acc -> fresh for acc: Acceptor } for ins: RM },
+            phase1a: {},
+            phase1b: {},
+            phase2a: {},
+            phase2b: {},
+            decisions: {},
+        }
+    }
+
+    action rm_prepare(self, rm: RM) -> State {
+        require self.rm_state[rm] == Working;
+        self with {
+            rm_state[rm] = RMState::Prepared,
+            phase2a = self.phase2a | {Phase2a { ins: rm, bal: 0, val: Value::Prepared }},
+        }
+    }
+
+    action rm_choose_to_abort(self, rm: RM) -> State {
+        require self.rm_state[rm] == Working;
+        self with {
+            rm_state[rm] = RMState::Aborted,
+            phase2a = self.phase2a | {Phase2a { ins: rm, bal: 0, val: Value::Aborted }},
+        }
+    }
+
+    action rm_rcv_commit(self, rm: RM) -> State {
+        require Commit in self.decisions;
+        self with { rm_state[rm] = Committed }
+    }
+
+    action rm_rcv_abort(self, rm: RM) -> State {
+        require Abort in self.decisions;
+        self with { rm_state[rm] = RMState::Aborted }
+    }
+
+    // The leader of ballot bal starts it in rm's instance.
+    action phase1a(self, bal: Ballot, rm: RM) -> State {
+        self with { phase1a = self.phase1a | {Phase1a { ins: rm, bal }} }
+    }
+
+    // With phase 1b messages from a majority, the leader proposes the value of the highest
+    // vote among them, or Aborted when none of them has voted.
+    action phase2a(self, bal: Ballot, rm: RM) -> State {
+        require !any m in self.phase2a { m.bal == bal && m.ins == rm };
+        any ms in MAJORITIES {
+            let mset = { m for m in self.phase1b if m.ins == rm && m.mbal == bal && m.acc in ms };
+            require all acc in ms { any m in mset { m.acc == acc } };
+            let maxbal = { m.bal for m in mset }.max();
+            // Votes in one ballot are for one value, so any vote in maxbal will do.
+            let val = match (choose m in mset { m.bal == maxbal }).val {
+                Some(v) => v,
+                None => Value::Aborted,
+            };
+            self with { phase2a = self.phase2a | {Phase2a { ins: rm, bal, val }} }
+        }
+    }
+
+    action decide(self) -> State {
+        any {
+            {
+                require all rm: RM { self.decided(rm, Value::Prepared) };
+                self with { decisions = self.decisions | {Commit} }
+            },
+            {
+                require any rm: RM { self.decided(rm, Value::Aborted) };
+                self with { decisions = self.decisions | {Abort} }
+            },
+        }
+    }
+
+    action phase1b(self, acc: Acceptor) -> State {
+        any m in self.phase1a {
+            let instance = self.a_state[m.ins][acc];
+            require instance.mbal < m.bal;
+            let reply = Phase1b {
+                ins: m.ins,
+                mbal: m.bal,
+                bal: instance.bal,
+                val: instance.val,
+                acc,
+            };
+            self with {
+                a_state[m.ins][acc].mbal = m.bal,
+                phase1b = self.phase1b | {reply},
+            }
+        }
+    }
+
+    action phase2b(self, acc: Acceptor) -> State {
+        any m in self.phase2a {
+            require self.a_state[m.ins][acc].mbal <= m.bal;
+            self with {
+                a_state[m.ins][acc] = Instance { mbal: m.bal, bal: m.bal, val: Some(m.val) },
+                phase2b = self.phase2b | {Phase2b { acc, ins: m.ins, bal: m.bal, val: m.val }},
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any rm: RM {
+                any {
+                    self.rm_prepare(rm),
+                    self.rm_choose_to_abort(rm),
+                    self.rm_rcv_commit(rm),
+                    self.rm_rcv_abort(rm),
+                }
+            },
+            any bal in 1..=MAX_BALLOT, rm: RM {
+                any { self.phase1a(bal, rm), self.phase2a(bal, rm) }
+            },
+            self.decide(),
+            any acc: Acceptor {
+                any { self.phase1b(acc), self.phase2b(acc) }
+            },
+        }
+    }
+
+    // Some majority voted for v in one ballot of rm's instance.
+    fn decided(self, rm: RM, v: Value) -> Bool {
+        any b: Ballot, ms in MAJORITIES {
+            all acc in ms { Phase2b { acc, ins: rm, bal: b, val: v } in self.phase2b }
+        }
+    }
+
+    // No resource manager commits while another aborts.
+    fn consistent(self) -> Bool {
+        all r1: RM, r2: RM {
+            !(self.rm_state[r1] == RMState::Aborted && self.rm_state[r2] == Committed)
+        }
+    }
+}
+
+model two_rms {
+    type RM = {r1, r2};
+    type Acceptor = {a1, a2, a3};
+    const MAX_BALLOT = 1;
+    const MAJORITIES = {{a1, a2}, {a1, a3}, {a2, a3}};
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+}

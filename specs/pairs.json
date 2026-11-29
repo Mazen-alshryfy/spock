@@ -12,5 +12,7 @@
     "tla": "specifications/locks_auxiliary_vars/Peterson.tla", "cfg": "specifications/locks_auxiliary_vars/Peterson.cfg",
     "unported": ["LSpec"] },
   { "spock": "specs/simple_allocator.spock", "model": "three_clients",
-    "tla": "specifications/allocator/SimpleAllocator.tla", "cfg": "specifications/allocator/SimpleAllocator.cfg" }
+    "tla": "specifications/allocator/SimpleAllocator.tla", "cfg": "specifications/allocator/SimpleAllocator.cfg" },
+  { "spock": "specs/paxos_commit.spock", "model": "two_rms",
+    "tla": "specifications/transaction_commit/PaxosCommit.tla", "cfg": "specifications/transaction_commit/PaxosCommit.cfg" }
 ]
