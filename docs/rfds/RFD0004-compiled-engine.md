@@ -60,6 +60,23 @@ Two measurements show what words and compiled code reach. Both programs are in
 So the search is not the bottleneck. Evaluation is, and slice 2 is still 40 times slower
 than the hand-compiled code on one core.
 
+Slice 3 compiles spock_ir, with one generic word per field. `bench/run.ts` times the ports
+against TLC on the originals, the whole command, as RFD0003's oracle runs TLC. Medians of 3
+runs after a warm-up, wall seconds, from `bench/results/2026-11-29-4f88717.json`:
+
+| Model | Distinct, depth | spock, 1 worker | TLC, 1 | spock, 12 | TLC, 12 |
+|---|---|---|---|---|---|
+| MCLamportMutex | 724,274, 61 | 3.54 | 13.3 | 0.82 | 3.54 |
+| MCBakery | 655,200, 1 | 3.11 | 8.36 | 0.52 | 5.40 |
+| GameOfLife | 65,536, 1 | 1.98 | 9.19 | 0.52 | 2.44 |
+| PaxosCommit | 1,321,761, 28 | 10.3 | 151.8 | 2.18 | 20.8 |
+
+Both give the same answers. Spock is 2.7 to 14.7 times faster than TLC on one worker, but
+still 23 times slower than the hand-compiled MCLamportMutex. On 12 workers the times vary
+more, some runs taking twice the median. The machine was shared, and each level ends at a
+barrier, so a worker that loses its core holds up the rest; that is probably why. Slices 4
+and 5 are for the gap on one core.
+
 ## Goals
 
 - **Every model compiles.** There is no interpreter and no fallback. A construct the
