@@ -1,0 +1,38 @@
+// Processes count to N, each on its own: a spec other files use and refine.
+
+type Proc;
+
+const N: Int;
+
+type Phase = | Counting | Counted
+
+struct State {
+    count: Map<Proc, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { count: { p -> 0 for p: Proc } }
+    }
+
+    action step(self, p: Proc) -> State {
+        require self.count[p] < N;
+        self with { count[p] = self.count[p] + 1 }
+    }
+
+    action next(self) -> State {
+        any p: Proc {
+            self.step(p)
+        }
+    }
+
+    fn phase(self, p: Proc) -> Phase {
+        if self.count[p] < N { Counting } else { Counted }
+    }
+}
+
+spec main {
+    init = State::init;
+    next = State::next;
+    fairness = [all p: Proc { weakly_fair(|s: State| s.step(p)) }];
+}

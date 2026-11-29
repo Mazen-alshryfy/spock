@@ -17,24 +17,52 @@ fn err<T>(span: Span, message: impl Into<String>) -> R<T> {
     Err(Diagnostic::new(span, message))
 }
 
-fn sp(span: Span) -> ir::Span {
-    ir::Span { file: 0, lo: span.lo, hi: span.hi }
-}
+mod refine;
 
 /// Lowers `model` (or the file's only model) and everything it uses to a program, or gives
 /// the errors it finds, in the order they are written: one for each constant, function and
-/// action with an error in its value or body, or else the first error of the file.
+/// action with an error in its value or body, or else the first error of the file. The files
+/// `file` uses are read from `path`'s directory.
 pub fn lower(
+    file: &ast::File,
+    path: &str,
+    model: Option<&str>,
+) -> Result<ir::Program, Vec<Diagnostic>> {
+    lower_files(file, path, model).map_err(|errors| {
+        // A diagnostic without a file points into the file checked.
+        errors
+            .into_iter()
+            .map(|mut d| {
+                if d.file.as_deref() == Some(path) {
+                    d.file = None;
+                }
+                d
+            })
+            .collect()
+    })
+}
+
+fn lower_files(
     file: &ast::File,
     path: &str,
     model: Option<&str>,
 ) -> Result<ir::Program, Vec<Diagnostic>> {
     let one = |d: Diagnostic| vec![d];
     let model = choose_model(file, model).map_err(one)?;
+    let sources = crate::files::read_used(file, path).map_err(one)?;
+    let units = units(file, path, &sources).map_err(one)?;
+    let mut files: Vec<String> = Vec::new();
+    for unit in &units {
+        if !files.contains(&unit.path) {
+            files.push(unit.path.clone());
+        }
+    }
     let mut lowerer = Lowerer {
-        file,
+        units,
+        cur: 0,
         model,
-        program: ir::Program { files: vec![path.to_owned()], ..ir::Program::default() },
+        program: ir::Program { files, ..ir::Program::default() },
+        specs: HashMap::new(),
         types: HashMap::new(),
         alias_stack: Vec::new(),
         alias_tys: HashMap::new(),
@@ -51,12 +79,84 @@ pub fn lower(
         closures: 0,
     };
     lowerer.run()?;
-    crate::order::order_consts(&mut lowerer.program).map_err(one)?;
-    if let Err(invalid) = lowerer.program.validate() {
+    let program = &mut lowerer.program;
+    crate::order::order_consts(program).map_err(one)?;
+    if let Err(invalid) = program.validate() {
         let span = Span { lo: invalid.span.lo, hi: invalid.span.hi };
-        return Err(vec![Diagnostic::new(span, format!("internal error: {invalid}"))]);
+        let d = Diagnostic::new(span, format!("internal error: {invalid}"))
+            .in_file(&program.files[invalid.span.file as usize]);
+        return Err(vec![d]);
     }
     Ok(lowerer.program)
+}
+
+/// A file the check reads, once for each `use` of it, with the names it's used under.
+struct Unit<'a> {
+    file: &'a ast::File,
+    path: String,
+    /// Its index in [`ir::Program::files`], for spans.
+    index: u32,
+    /// What its items' names start with: nothing for the file checked, `consensus::` for the
+    /// file `use consensus` reads, `consensus::other::` for one that file uses.
+    prefix: String,
+    /// The `use` that reads it, and the unit that has the `use`, where its givens are lowered.
+    used: Option<(&'a ast::UseItem, usize)>,
+    /// The names of its `use`s, and their units.
+    uses: HashMap<String, usize>,
+}
+
+/// The file checked, and a unit for each `use`, in its file and in the files it uses.
+fn units<'a>(
+    file: &'a ast::File,
+    path: &str,
+    sources: &'a [crate::files::Source],
+) -> R<Vec<Unit<'a>>> {
+    let mut paths = vec![path.to_owned()];
+    let mut units = vec![Unit {
+        file,
+        path: path.to_owned(),
+        index: 0,
+        prefix: String::new(),
+        used: None,
+        uses: HashMap::new(),
+    }];
+    let mut next = 0;
+    while next < units.len() {
+        let parent = next;
+        next += 1;
+        let (parent_file, parent_path) = (units[parent].file, units[parent].path.clone());
+        for u in crate::files::uses(parent_file) {
+            let name = u.name();
+            if units[parent].uses.contains_key(&name.text) {
+                return Err(Diagnostic::new(
+                    name.span,
+                    format!("this file uses a file as {} twice; name one `as` another", name.text),
+                )
+                .in_file(&parent_path));
+            }
+            let used_path = crate::files::used_path(&parent_path, u);
+            let source = sources.iter().find(|s| s.path == used_path).expect("read_used read it");
+            let index = match paths.iter().position(|p| *p == used_path) {
+                Some(i) => i,
+                None => {
+                    paths.push(used_path.clone());
+                    paths.len() - 1
+                }
+            };
+            let prefix = format!("{}{}::", units[parent].prefix, name.text);
+            let child = units.len();
+            units[parent].uses.insert(name.text.clone(), child);
+            units.push(Unit {
+                file: &source.file,
+                path: used_path,
+                index: index as u32,
+                prefix,
+                used: Some((u, parent)),
+                uses: HashMap::new(),
+            });
+        }
+    }
+    Ok(units)
 }
 
 /// The model named, or the file's only one.
@@ -98,7 +198,8 @@ fn choose_model<'a>(file: &'a ast::File, model: Option<&str>) -> R<&'a ast::Mode
 #[derive(Clone, Copy)]
 enum TypeName<'a> {
     Def(TypeId),
-    Alias(&'a TypeExpr),
+    /// A type alias, or a type a `use` gives, with the unit whose names its target means.
+    Alias(&'a TypeExpr, usize),
 }
 
 #[derive(Clone)]
@@ -114,17 +215,25 @@ enum Callable<'a> {
         params: Vec<Ty>,
         ret: Ty,
     },
-    /// A function to `Temporal` or `Fairness`: lowered where a model uses it.
+    /// A function to `Temporal` or `Fairness`: lowered where a model uses it, with the names
+    /// of its unit.
     Formula {
         item: &'a FnItem,
         fairness: bool,
+        unit: usize,
     },
 }
 
 struct Lowerer<'a> {
-    file: &'a ast::File,
+    units: Vec<Unit<'a>>,
+    /// The unit being lowered, whose names unqualified names mean.
+    cur: usize,
     model: &'a ast::ModelItem,
     program: ir::Program,
+    /// Every unit's specs, by qualified name, with their units.
+    specs: HashMap<String, (&'a ast::SpecItem, usize)>,
+    /// Types, constants, constructors and callables are by qualified name: `State`,
+    /// `consensus::State`.
     types: HashMap<String, TypeName<'a>>,
     alias_stack: Vec<String>,
     /// What each alias names, lowered once: a range's bounds are new constants each time
@@ -133,10 +242,9 @@ struct Lowerer<'a> {
     /// Constructor names and the variants that have them.
     ctors: HashMap<String, Vec<(TypeId, u32)>>,
     consts: HashMap<String, (ConstId, Ty)>,
-    const_items: HashMap<String, &'a ast::ConstItem>,
-    /// The constants in the order of their ids, with their values and whether the model gave
-    /// them.
-    const_order: Vec<(&'a ast::ConstItem, &'a Expr, bool)>,
+    const_items: HashMap<String, ConstDef<'a>>,
+    /// The constants in the order of their ids.
+    const_order: Vec<ConstDef<'a>>,
     const_typed: HashSet<String>,
     const_stack: Vec<String>,
     /// The model's atoms.
@@ -161,21 +269,32 @@ enum Ctx {
     Formula,
 }
 
+/// A declared constant: its item, in `unit`, and its value, in `value_unit`, which is another
+/// unit's when a `use` gives it.
+#[derive(Clone, Copy)]
+struct ConstDef<'a> {
+    item: &'a ast::ConstItem,
+    unit: usize,
+    value: &'a Expr,
+    value_unit: usize,
+    /// Whether the model gave the value, which may then name atoms.
+    from_model: bool,
+}
+
 struct Body {
     locals: Vec<ir::Local>,
     scopes: Vec<Vec<(String, LocalId)>>,
     has_self: bool,
     ctx: Ctx,
+    /// The file the body is in, for its locals' spans.
+    file: u32,
 }
 
 impl Body {
-    fn new(ctx: Ctx) -> Body {
-        Body { locals: Vec::new(), scopes: vec![Vec::new()], has_self: false, ctx }
-    }
-
     fn bind(&mut self, name: &str, ty: Ty, span: Span) -> LocalId {
         let id = LocalId(self.locals.len() as u32);
-        self.locals.push(ir::Local { name: name.to_owned(), ty, span: sp(span) });
+        let span = ir::Span { file: self.file, lo: span.lo, hi: span.hi };
+        self.locals.push(ir::Local { name: name.to_owned(), ty, span });
         self.scopes.last_mut().expect("a scope").push((name.to_owned(), id));
         id
     }
@@ -217,22 +336,83 @@ const SETTINGS: &[&str] = &[
 ];
 
 impl<'a> Lowerer<'a> {
+    // Units and names.
+
+    fn unit(&self) -> &Unit<'a> {
+        &self.units[self.cur]
+    }
+
+    /// Runs `f` with `unit`'s names, and says that its error is in `unit`'s file.
+    fn in_unit<T>(&mut self, unit: usize, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let outer = std::mem::replace(&mut self.cur, unit);
+        let result = f(self);
+        self.cur = outer;
+        result.map_err(|d| d.in_file(&self.units[unit].path))
+    }
+
+    /// `name` declared in the current unit, qualified.
+    fn q(&self, name: &str) -> String {
+        format!("{}{}", self.unit().prefix, name)
+    }
+
+    /// The unit a path's leading names of `use`s lead to, from the current unit, and the rest
+    /// of the path: `consensus::State` is `State` in the unit of `use consensus`.
+    fn scoped<'p>(&self, path: &'p ast::Path) -> (usize, &'p [ast::Ident]) {
+        let mut unit = self.cur;
+        let mut rest = path.segments.as_slice();
+        while rest.len() > 1
+            && let Some(&child) = self.units[unit].uses.get(&rest[0].text)
+        {
+            unit = child;
+            rest = &rest[1..];
+        }
+        (unit, rest)
+    }
+
+    /// The qualified name a path means.
+    fn qualify(&self, path: &ast::Path) -> String {
+        let (unit, rest) = self.scoped(path);
+        let text: Vec<&str> = rest.iter().map(|s| s.text.as_str()).collect();
+        format!("{}{}", self.units[unit].prefix, text.join("::"))
+    }
+
+    fn sp(&self, span: Span) -> ir::Span {
+        ir::Span { file: self.unit().index, lo: span.lo, hi: span.hi }
+    }
+
+    /// An empty body in the current unit.
+    fn body(&self, ctx: Ctx) -> Body {
+        Body {
+            locals: Vec::new(),
+            scopes: vec![Vec::new()],
+            has_self: false,
+            ctx,
+            file: self.unit().index,
+        }
+    }
+
     /// The passes, in order. Each constant's value, and each function's and action's body, is
     /// lowered on its own, so an error in one doesn't hide those in others.
     fn run(&mut self) -> Result<(), Vec<Diagnostic>> {
         let one = |d: Diagnostic| vec![d];
         self.declare_types().map_err(one)?;
         self.declare_consts().map_err(one)?;
+        self.check_givens().map_err(one)?;
         self.define_types().map_err(one)?;
         // A constant's value may call functions, so their signatures come first.
         self.declare_callables().map_err(one)?;
+        self.declare_specs().map_err(one)?;
         let mut errors = self.define_consts();
         errors.extend(self.define_callables());
         if !errors.is_empty() {
-            errors.sort_by_key(|d| (d.span.lo, d.span.hi));
+            let files = &self.program.files;
+            errors.sort_by_key(|d| {
+                let file = d.file.as_ref().and_then(|f| files.iter().position(|p| p == f));
+                (file.unwrap_or(0), d.span.lo, d.span.hi)
+            });
             return Err(errors);
         }
-        self.lower_model().map_err(one)?;
+        self.in_unit(0, |this| this.lower_model()).map_err(one)?;
         self.mark_recursion().map_err(one)
     }
 
@@ -258,7 +438,7 @@ impl<'a> Lowerer<'a> {
         if let Some(id) = self.program.recursive_action() {
             let action = &self.program.actions[id.index()];
             let span = Span { lo: action.span.lo, hi: action.span.hi };
-            return err(
+            let d = Diagnostic::new(
                 span,
                 format!(
                     "action {} reaches itself, through the actions it takes steps of or asks \
@@ -266,6 +446,7 @@ impl<'a> Lowerer<'a> {
                     action.name
                 ),
             );
+            return Err(d.in_file(&self.program.files[action.span.file as usize]));
         }
         Ok(())
     }
@@ -289,23 +470,49 @@ impl<'a> Lowerer<'a> {
     }
 
     fn declare_types(&mut self) -> R<()> {
-        let mut atoms_given: HashMap<&str, &ast::ModelEntry> = HashMap::new();
-        for entry in &self.model.entries {
+        let model = self.model;
+        let mut atoms_given: HashMap<&'a str, &'a ast::ModelEntry> = HashMap::new();
+        for entry in &model.entries {
             if let ast::ModelEntry::Atoms { ty, .. } = entry
                 && atoms_given.insert(&ty.text, entry).is_some()
             {
                 return err(ty.span, format!("the model gives {} atoms twice", ty.text));
             }
         }
-        for item in &self.file.items {
+        for unit in 0..self.units.len() {
+            self.in_unit(unit, |this| this.declare_unit_types(&mut atoms_given))?;
+        }
+        if let Some((name, entry)) = atoms_given.into_iter().next() {
+            let span = match entry {
+                ast::ModelEntry::Atoms { span, .. } => *span,
+                _ => Span::default(),
+            };
+            return err(span, format!("{name} isn't an abstract type (`type {name};`)"));
+        }
+        Ok(())
+    }
+
+    /// The current unit's types. Its abstract types are atoms the model gives, in the file
+    /// checked, or types its `use` gives.
+    fn declare_unit_types(
+        &mut self,
+        atoms_given: &mut HashMap<&'a str, &'a ast::ModelEntry>,
+    ) -> R<()> {
+        let file = self.unit().file;
+        for item in &file.items {
             let (name, kind, span) = match item {
                 Item::Struct(s) => (&s.name, TypeDefKind::Struct(Vec::new()), s.span),
                 Item::Type(t) => match &t.def {
                     ast::TypeDef::Alias(target) => {
-                        self.declare_type_name(&t.name, TypeName::Alias(target))?;
+                        self.declare_type_name(&t.name, TypeName::Alias(target, self.cur))?;
                         continue;
                     }
                     ast::TypeDef::Variant(_) => (&t.name, TypeDefKind::Variant(Vec::new()), t.span),
+                    ast::TypeDef::Atoms if self.cur != 0 => {
+                        let (ty, parent) = self.given_type(&t.name)?;
+                        self.declare_type_name(&t.name, TypeName::Alias(ty, parent))?;
+                        continue;
+                    }
                     ast::TypeDef::Atoms => {
                         let Some(ast::ModelEntry::Atoms { atoms, .. }) =
                             atoms_given.remove(t.name.text.as_str())
@@ -325,7 +532,8 @@ impl<'a> Lowerer<'a> {
                 _ => continue,
             };
             let id = TypeId(self.program.types.len() as u32);
-            self.program.types.push(ir::TypeDef { name: name.text.clone(), kind, span: sp(span) });
+            let def = ir::TypeDef { name: self.q(&name.text), kind, span: self.sp(span) };
+            self.program.types.push(def);
             self.declare_type_name(name, TypeName::Def(id))?;
             if let TypeDefKind::Atoms(names) = &self.program.types[id.index()].kind {
                 for (i, atom) in names.iter().enumerate() {
@@ -333,12 +541,119 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        if let Some((name, entry)) = atoms_given.into_iter().next() {
-            let span = match entry {
-                ast::ModelEntry::Atoms { span, .. } => *span,
-                _ => Span::default(),
-            };
-            return err(span, format!("{name} isn't an abstract type (`type {name};`)"));
+        Ok(())
+    }
+
+    /// The type the current unit's `use` gives for its abstract type `name`, and the unit the
+    /// `use` is in.
+    fn given_type(&self, name: &ast::Ident) -> R<(&'a TypeExpr, usize)> {
+        let (u, parent) = self.unit().used.expect("a used unit");
+        for given in &u.givens {
+            if let ast::Given::Type { name: given, ty, .. } = given
+                && given.text == name.text
+            {
+                return Ok((ty, parent));
+            }
+        }
+        let file = &u.file.text;
+        Err(Diagnostic::new(
+            u.span,
+            format!(
+                "use {} needs `type {} = ..;`: {file}.spock leaves the type to a model",
+                u.name().text,
+                name.text
+            ),
+        )
+        .in_file(&self.units[parent].path))
+    }
+
+    /// The value the current unit's `use` gives for its constant `name`, and the unit the
+    /// `use` is in.
+    fn given_const(&self, name: &ast::Ident) -> R<(&'a Expr, usize)> {
+        let (u, parent) = self.unit().used.expect("a used unit");
+        for given in &u.givens {
+            if let ast::Given::Const { name: given, value, .. } = given
+                && given.text == name.text
+            {
+                return Ok((value, parent));
+            }
+        }
+        let file = &u.file.text;
+        Err(Diagnostic::new(
+            u.span,
+            format!(
+                "use {} needs `const {} = ..;`: {file}.spock leaves the constant to a model",
+                u.name().text,
+                name.text
+            ),
+        )
+        .in_file(&self.units[parent].path))
+    }
+
+    /// Each `use` gives only abstract types and constants without values, once each.
+    fn check_givens(&self) -> R<()> {
+        for unit in &self.units {
+            let Some((u, parent)) = unit.used else { continue };
+            let mut seen = HashSet::new();
+            for given in &u.givens {
+                let (name, span, ok) = match given {
+                    ast::Given::Type { name, span, .. } => (
+                        name,
+                        *span,
+                        unit.file.items.iter().any(|i| {
+                            matches!(i, Item::Type(t)
+                                if t.name.text == name.text && t.def == ast::TypeDef::Atoms)
+                        }),
+                    ),
+                    ast::Given::Const { name, span, .. } => (
+                        name,
+                        *span,
+                        unit.file.items.iter().any(|i| {
+                            matches!(i, Item::Const(c)
+                                if c.name.text == name.text && c.value.is_none())
+                        }),
+                    ),
+                };
+                let in_parent = |d: Diagnostic| Err(d.in_file(&self.units[parent].path));
+                if !seen.insert(&name.text) {
+                    return in_parent(Diagnostic::new(
+                        span,
+                        format!("this use gives {} twice", name.text),
+                    ));
+                }
+                if !ok {
+                    let what = match given {
+                        ast::Given::Type { .. } => format!("abstract type {}", name.text),
+                        ast::Given::Const { .. } => {
+                            format!("constant {} without a value", name.text)
+                        }
+                    };
+                    return in_parent(Diagnostic::new(
+                        span,
+                        format!("{}.spock has no {what} to give", u.file.text),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every unit's specs.
+    fn declare_specs(&mut self) -> R<()> {
+        for unit in 0..self.units.len() {
+            let file = self.units[unit].file;
+            for item in &file.items {
+                if let Item::Spec(spec) = item {
+                    let key = format!("{}{}", self.units[unit].prefix, spec.name.text);
+                    if self.specs.insert(key, (spec, unit)).is_some() {
+                        let d = Diagnostic::new(
+                            spec.name.span,
+                            format!("spec {} is declared twice", spec.name.text),
+                        );
+                        return Err(d.in_file(&self.units[unit].path));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -349,24 +664,34 @@ impl<'a> Lowerer<'a> {
         if BUILTIN.contains(&name.text.as_str()) {
             return err(name.span, format!("{} is a built-in type", name.text));
         }
-        if self.types.insert(name.text.clone(), def).is_some() {
+        if self.types.insert(self.q(&name.text), def).is_some() {
             return err(name.span, format!("type {} is declared twice", name.text));
         }
         Ok(())
     }
 
     fn define_types(&mut self) -> R<()> {
-        for item in &self.file.items {
+        for unit in 0..self.units.len() {
+            self.in_unit(unit, |this| this.define_unit_types())?;
+        }
+        Ok(())
+    }
+
+    fn define_unit_types(&mut self) -> R<()> {
+        let file = self.unit().file;
+        for item in &file.items {
             match item {
                 Item::Struct(s) => {
-                    let Some(TypeName::Def(id)) = self.types.get(&s.name.text).copied() else {
+                    let Some(TypeName::Def(id)) = self.types.get(&self.q(&s.name.text)).copied()
+                    else {
                         continue;
                     };
                     let fields = self.fields(&s.fields)?;
                     self.program.types[id.index()].kind = TypeDefKind::Struct(fields);
                 }
                 Item::Type(ast::TypeItem { name, def: ast::TypeDef::Variant(decls), .. }) => {
-                    let Some(TypeName::Def(id)) = self.types.get(&name.text).copied() else {
+                    let Some(TypeName::Def(id)) = self.types.get(&self.q(&name.text)).copied()
+                    else {
                         continue;
                     };
                     let mut ctors = Vec::new();
@@ -387,7 +712,7 @@ impl<'a> Lowerer<'a> {
                                     fields.push(ir::Field {
                                         name: i.to_string(),
                                         ty,
-                                        span: sp(t.span),
+                                        span: self.sp(t.span),
                                     });
                                 }
                                 fields
@@ -396,10 +721,10 @@ impl<'a> Lowerer<'a> {
                         ctors.push(ir::Ctor {
                             name: decl.name.text.clone(),
                             fields,
-                            span: sp(decl.span),
+                            span: self.sp(decl.span),
                         });
                         self.ctors
-                            .entry(decl.name.text.clone())
+                            .entry(self.q(&decl.name.text))
                             .or_default()
                             .push((id, index as u32));
                     }
@@ -421,29 +746,36 @@ impl<'a> Lowerer<'a> {
                 return err(decl.name.span, format!("field {} is declared twice", decl.name.text));
             }
             let ty = self.ty(&decl.ty)?;
-            fields.push(ir::Field { name: decl.name.text.clone(), ty, span: sp(decl.span) });
+            fields.push(ir::Field { name: decl.name.text.clone(), ty, span: self.sp(decl.span) });
         }
         Ok(fields)
     }
 
+    /// The type `name` names in the current unit.
     fn named_type(&mut self, name: &ast::Ident) -> R<Ty> {
-        match self.types.get(&name.text).copied() {
+        let key = self.q(&name.text);
+        self.type_named(&key, name)
+    }
+
+    /// The type of the qualified name `key`, written `name`.
+    fn type_named(&mut self, key: &str, name: &ast::Ident) -> R<Ty> {
+        match self.types.get(key).copied() {
             Some(TypeName::Def(id)) => Ok(self.intern(Type::Def(id))),
-            Some(TypeName::Alias(target)) => {
-                if let Some(ty) = self.alias_tys.get(&name.text) {
+            Some(TypeName::Alias(target, unit)) => {
+                if let Some(ty) = self.alias_tys.get(key) {
                     return Ok(*ty);
                 }
-                if self.alias_stack.contains(&name.text) {
+                if self.alias_stack.iter().any(|k| k == key) {
                     return err(
                         name.span,
                         format!("type {} is defined in terms of itself", name.text),
                     );
                 }
-                self.alias_stack.push(name.text.clone());
-                let ty = self.ty(target);
+                self.alias_stack.push(key.to_owned());
+                let ty = self.in_unit(unit, |this| this.ty(target));
                 self.alias_stack.pop();
                 let ty = ty?;
-                self.alias_tys.insert(name.text.clone(), ty);
+                self.alias_tys.insert(key.to_owned(), ty);
                 Ok(ty)
             }
             None => err(name.span, format!("there's no type {}", name.text)),
@@ -462,8 +794,17 @@ impl<'a> Lowerer<'a> {
                 Ok(self.intern(Type::Range { lo, hi }))
             }
             TypeExprKind::Path(path, args) => {
-                if path.segments.len() != 1 {
+                let (unit, rest) = self.scoped(path);
+                if rest.len() != 1 {
                     return err(path.span, format!("there's no type {}", path.text()));
+                }
+                if unit != self.cur {
+                    if !args.is_empty() {
+                        return err(t.span, format!("{} takes no type arguments", path.text()));
+                    }
+                    let key = self.qualify(path);
+                    let written = ast::Ident { text: path.text(), span: path.span };
+                    return self.type_named(&key, &written);
                 }
                 let name = path.last();
                 let arity = |n: usize| -> R<()> {
@@ -533,7 +874,7 @@ impl<'a> Lowerer<'a> {
     /// A range's bound as a constant, minus `minus`.
     fn bound_const(&mut self, e: &Expr, minus: Option<i64>) -> R<ConstId> {
         let int = self.int_ty();
-        let mut body = Body::new(Ctx::Const { model: false });
+        let mut body = self.body(Ctx::Const { model: false });
         let mut value = self.expr(&mut body, e, Some(int))?;
         if let Some(minus) = minus {
             let span = value.span;
@@ -550,7 +891,7 @@ impl<'a> Lowerer<'a> {
             ty: int,
             locals: body.locals,
             value,
-            span: sp(e.span),
+            span: self.sp(e.span),
         });
         Ok(id)
     }
@@ -619,19 +960,12 @@ impl<'a> Lowerer<'a> {
     // Constants.
 
     fn declare_consts(&mut self) -> R<()> {
-        let items: Vec<&'a ast::ConstItem> = self
-            .file
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Const(c) => Some(c),
-                _ => None,
-            })
-            .collect();
+        let model = self.model;
+        let main_items: Vec<&'a ast::ConstItem> = const_items(self.units[0].file).collect();
         let mut given: HashMap<&str, &'a Expr> = HashMap::new();
-        for entry in &self.model.entries {
+        for entry in &model.entries {
             if let ast::ModelEntry::Const { name, value, .. } = entry {
-                let Some(item) = items.iter().find(|c| c.name.text == name.text) else {
+                let Some(item) = main_items.iter().find(|c| c.name.text == name.text) else {
                     return err(name.span, format!("there's no constant {}", name.text));
                 };
                 if item.value.is_some() {
@@ -642,83 +976,106 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        let mut values: HashMap<&str, (&'a Expr, bool)> = HashMap::new();
-        for item in &items {
-            if values.contains_key(item.name.text.as_str()) {
-                return err(
-                    item.name.span,
-                    format!("constant {} is declared twice", item.name.text),
-                );
-            }
-            let value = match (&item.value, given.get(item.name.text.as_str())) {
-                (Some(v), _) => (v, false),
-                (None, Some(v)) => (*v, true),
-                (None, None) => {
-                    return err(
-                        self.model.name.span,
-                        format!(
-                            "model {} needs a value for {}: `const {} = ..;`",
-                            self.model.name.text, item.name.text, item.name.text
-                        ),
-                    );
+        // Every unit's constants, with where their values come from.
+        let mut defs: Vec<ConstDef<'a>> = Vec::new();
+        for unit in 0..self.units.len() {
+            self.in_unit(unit, |this| {
+                let file = this.unit().file;
+                let mut names = HashSet::new();
+                for item in const_items(file) {
+                    if !names.insert(&item.name.text) {
+                        return err(
+                            item.name.span,
+                            format!("constant {} is declared twice", item.name.text),
+                        );
+                    }
+                    let (value, value_unit, from_model) =
+                        match (&item.value, given.get(item.name.text.as_str())) {
+                            (Some(v), _) => (v, unit, false),
+                            (None, _) if unit != 0 => {
+                                let (value, parent) = this.given_const(&item.name)?;
+                                (value, parent, false)
+                            }
+                            (None, Some(v)) => (*v, unit, true),
+                            (None, None) => {
+                                return err(
+                                    model.name.span,
+                                    format!(
+                                        "model {} needs a value for {}: `const {} = ..;`",
+                                        model.name.text, item.name.text, item.name.text
+                                    ),
+                                );
+                            }
+                        };
+                    defs.push(ConstDef { item, unit, value, value_unit, from_model });
                 }
-            };
-            values.insert(&item.name.text, value);
+                Ok(())
+            })?;
         }
+        let key = |this: &Self, d: &ConstDef| {
+            format!("{}{}", this.units[d.unit].prefix, d.item.name.text)
+        };
+        let keys: Vec<String> = defs.iter().map(|d| key(self, d)).collect();
+        // What each value names, by qualified name.
+        let deps: Vec<Vec<usize>> = defs
+            .iter()
+            .map(|d| {
+                let mut names = HashSet::new();
+                names_in(d.value, &mut names);
+                let prefix = &self.units[d.value_unit].prefix;
+                let named: HashSet<String> = names.iter().map(|n| format!("{prefix}{n}")).collect();
+                (0..defs.len()).filter(|&j| named.contains(&keys[j])).collect()
+            })
+            .collect();
         // Order the constants so each value uses only earlier ones.
-        let mut order: Vec<&'a ast::ConstItem> = Vec::new();
-        let mut state: HashMap<&str, bool> = HashMap::new();
-        fn visit<'a>(
-            item: &'a ast::ConstItem,
-            items: &[&'a ast::ConstItem],
-            values: &HashMap<&str, (&'a Expr, bool)>,
-            state: &mut HashMap<&'a str, bool>,
-            order: &mut Vec<&'a ast::ConstItem>,
-        ) -> R<()> {
-            match state.get(item.name.text.as_str()) {
+        fn visit(
+            i: usize,
+            deps: &[Vec<usize>],
+            state: &mut [Option<bool>],
+            order: &mut Vec<usize>,
+        ) -> Result<(), usize> {
+            match state[i] {
                 Some(true) => return Ok(()),
-                Some(false) => {
-                    return err(
-                        item.name.span,
-                        format!("constant {} is defined in terms of itself", item.name.text),
-                    );
-                }
+                Some(false) => return Err(i),
                 None => {}
             }
-            state.insert(&item.name.text, false);
-            let mut names = HashSet::new();
-            names_in(values[item.name.text.as_str()].0, &mut names);
-            for dep in items.iter().filter(|c| names.contains(c.name.text.as_str())) {
-                visit(dep, items, values, state, order)?;
+            state[i] = Some(false);
+            for &dep in &deps[i] {
+                visit(dep, deps, state, order)?;
             }
-            state.insert(&item.name.text, true);
-            order.push(item);
+            state[i] = Some(true);
+            order.push(i);
             Ok(())
         }
-        for item in &items {
-            visit(item, &items, &values, &mut state, &mut order)?;
+        let mut state = vec![None; defs.len()];
+        let mut order = Vec::new();
+        for i in 0..defs.len() {
+            if let Err(cycle) = visit(i, &deps, &mut state, &mut order) {
+                let item = defs[cycle].item;
+                let d = Diagnostic::new(
+                    item.name.span,
+                    format!("constant {} is defined in terms of itself", item.name.text),
+                );
+                return Err(d.in_file(&self.units[defs[cycle].unit].path));
+            }
         }
         // Ids first, so a range in a constant's type can refer to any constant.
         let placeholder = self.bool_ty();
-        for item in &order {
+        for &i in &order {
+            let d = defs[i];
+            let span =
+                ir::Span { file: self.units[d.unit].index, lo: d.item.span.lo, hi: d.item.span.hi };
             let id = ConstId(self.program.consts.len() as u32);
             self.program.consts.push(ir::Const {
-                name: item.name.text.clone(),
+                name: keys[i].clone(),
                 ty: placeholder,
                 locals: Vec::new(),
-                value: ir::Expr {
-                    kind: ir::ExprKind::Bool(false),
-                    ty: placeholder,
-                    span: sp(item.span),
-                },
-                span: sp(item.span),
+                value: ir::Expr { kind: ir::ExprKind::Bool(false), ty: placeholder, span },
+                span,
             });
-            self.consts.insert(item.name.text.clone(), (id, placeholder));
-        }
-        for item in &order {
-            let (value, from_model) = values[item.name.text.as_str()];
-            self.const_items.insert(item.name.text.clone(), item);
-            self.const_order.push((item, value, from_model));
+            self.consts.insert(keys[i].clone(), (id, placeholder));
+            self.const_items.insert(keys[i].clone(), d);
+            self.const_order.push(d);
         }
         Ok(())
     }
@@ -733,8 +1090,8 @@ impl<'a> Lowerer<'a> {
             return err(span, format!("constant {name}'s type depends on itself"));
         }
         self.const_stack.push(name.to_owned());
-        let item = self.const_items[name];
-        let ty = self.ty(&item.ty);
+        let def = self.const_items[name];
+        let ty = self.in_unit(def.unit, |this| this.ty(&def.item.ty));
         self.const_stack.pop();
         let ty = ty?;
         self.consts.insert(name.to_owned(), (id, ty));
@@ -747,20 +1104,26 @@ impl<'a> Lowerer<'a> {
     fn define_consts(&mut self) -> Vec<Diagnostic> {
         let mut errors = Vec::new();
         let mut typed = Vec::new();
-        for (item, value, from_model) in self.const_order.clone() {
-            match self.const_ty(&item.name.text, item.name.span) {
-                Ok(_) => typed.push((item, value, from_model)),
+        for def in self.const_order.clone() {
+            let key = format!("{}{}", self.units[def.unit].prefix, def.item.name.text);
+            let typing = self.in_unit(def.unit, |this| this.const_ty(&key, def.item.name.span));
+            match typing {
+                Ok(_) => typed.push((key, def)),
                 Err(e) => errors.push(e),
             }
         }
-        for (item, value, from_model) in typed {
-            let (id, ty) = self.consts[&item.name.text];
-            let mut body = Body::new(Ctx::Const { model: from_model });
-            match self.expr(&mut body, value, Some(ty)) {
-                Ok(value) => {
+        for (key, def) in typed {
+            let (id, ty) = self.consts[&key];
+            let lowered = self.in_unit(def.value_unit, |this| {
+                let mut body = this.body(Ctx::Const { model: def.from_model });
+                let value = this.expr(&mut body, def.value, Some(ty))?;
+                Ok((value, body.locals))
+            });
+            match lowered {
+                Ok((value, locals)) => {
                     let c = &mut self.program.consts[id.index()];
                     c.value = value;
-                    c.locals = body.locals;
+                    c.locals = locals;
                 }
                 Err(e) => errors.push(e),
             }
@@ -770,9 +1133,11 @@ impl<'a> Lowerer<'a> {
 
     // Functions and actions.
 
+    /// The current unit's functions and actions, with their `impl`'s type.
     fn fn_items(&self) -> Vec<(Option<&'a ast::Ident>, &'a FnItem)> {
         let mut out = Vec::new();
-        for item in &self.file.items {
+        let file = self.unit().file;
+        for item in &file.items {
             match item {
                 Item::Fn(f) => out.push((None, f)),
                 Item::Impl(i) => out.extend(i.items.iter().map(|f| (Some(&i.ty), f))),
@@ -782,12 +1147,25 @@ impl<'a> Lowerer<'a> {
         out
     }
 
+    /// A callable's qualified name in the current unit: `State::f` for a method, `f` for a
+    /// free function.
+    fn callable_key(&self, owner: Option<&ast::Ident>, f: &FnItem) -> String {
+        match owner {
+            Some(owner) => self.q(&format!("{}::{}", owner.text, f.name.text)),
+            None => self.q(&f.name.text),
+        }
+    }
+
     fn declare_callables(&mut self) -> R<()> {
+        for unit in 0..self.units.len() {
+            self.in_unit(unit, |this| this.declare_unit_callables())?;
+        }
+        Ok(())
+    }
+
+    fn declare_unit_callables(&mut self) -> R<()> {
         for (owner, f) in self.fn_items() {
-            let key = match owner {
-                Some(owner) => format!("{}::{}", owner.text, f.name.text),
-                None => f.name.text.clone(),
-            };
+            let key = self.callable_key(owner, f);
             if self.callables.contains_key(&key) {
                 return err(f.name.span, format!("{key} is defined twice"));
             }
@@ -811,7 +1189,7 @@ impl<'a> Lowerer<'a> {
                         ),
                     );
                 }
-                self.callables.insert(key, Callable::Formula { item: f, fairness });
+                self.callables.insert(key, Callable::Formula { item: f, fairness, unit: self.cur });
                 continue;
             }
             let mut params = Vec::new();
@@ -837,10 +1215,10 @@ impl<'a> Lowerer<'a> {
                         body: ir::Expr {
                             kind: ir::ExprKind::Bool(false),
                             ty: ret,
-                            span: sp(f.span),
+                            span: self.sp(f.span),
                         },
                         recursive: false,
-                        span: sp(f.span),
+                        span: self.sp(f.span),
                     });
                     Callable::Fn { id, params, ret }
                 }
@@ -857,7 +1235,7 @@ impl<'a> Lowerer<'a> {
                         params: params.len() as u32,
                         locals: Vec::new(),
                         body: ir::Step::Stop,
-                        span: sp(f.span),
+                        span: self.sp(f.span),
                     });
                     Callable::Action { id, params, ret }
                 }
@@ -870,26 +1248,26 @@ impl<'a> Lowerer<'a> {
     /// Lowers each function's and action's body, and gives the errors of those that have one.
     fn define_callables(&mut self) -> Vec<Diagnostic> {
         let mut errors = Vec::new();
-        for (owner, f) in self.fn_items() {
-            if let Err(e) = self.define_callable(owner, f) {
-                errors.push(e);
+        for unit in 0..self.units.len() {
+            let items = self.in_unit(unit, |this| Ok(this.fn_items())).expect("no error");
+            for (owner, f) in items {
+                if let Err(e) = self.in_unit(unit, |this| this.define_callable(owner, f)) {
+                    errors.push(e);
+                }
             }
         }
         errors
     }
 
     fn define_callable(&mut self, owner: Option<&ast::Ident>, f: &'a FnItem) -> R<()> {
-        let key = match owner {
-            Some(owner) => format!("{}::{}", owner.text, f.name.text),
-            None => f.name.text.clone(),
-        };
+        let key = self.callable_key(owner, f);
         let callable = self.callables[&key].clone();
         let (params, kind) = match &callable {
             Callable::Fn { params, .. } => (params.clone(), Ctx::Fn),
             Callable::Action { params, .. } => (params.clone(), Ctx::Action),
             Callable::Formula { .. } => return Ok(()),
         };
-        let mut body = Body::new(kind);
+        let mut body = self.body(kind);
         let mut types = params.iter();
         if let Some(span) = f.self_param {
             body.has_self = true;
@@ -922,7 +1300,7 @@ impl<'a> Lowerer<'a> {
     // Expressions.
 
     fn mk(&self, kind: ir::ExprKind, ty: Ty, span: Span) -> ir::Expr {
-        ir::Expr { kind, ty, span: sp(span) }
+        ir::Expr { kind, ty, span: self.sp(span) }
     }
 
     fn expr(&mut self, b: &mut Body, e: &Expr, want: Option<Ty>) -> R<ir::Expr> {
@@ -1279,27 +1657,31 @@ impl<'a> Lowerer<'a> {
     fn path_expr(&mut self, b: &mut Body, path: &ast::Path, want: Option<Ty>) -> R<ir::Expr> {
         use ir::ExprKind as K;
         let span = path.span;
-        if let [name] = path.segments.as_slice() {
-            if let Some(local) = b.lookup(&name.text) {
-                let ty = b.ty(local);
-                return Ok(self.mk(K::Local(local), ty, span));
-            }
-            if let Some((id, _)) = self.consts.get(&name.text).copied() {
-                let ty = self.const_ty(&name.text, name.span)?;
+        if let [name] = path.segments.as_slice()
+            && let Some(local) = b.lookup(&name.text)
+        {
+            let ty = b.ty(local);
+            return Ok(self.mk(K::Local(local), ty, span));
+        }
+        if let (unit, [name]) = self.scoped(path) {
+            let key = format!("{}{}", self.units[unit].prefix, name.text);
+            if let Some((id, _)) = self.consts.get(&key).copied() {
+                let ty = self.const_ty(&key, name.span)?;
                 return Ok(self.mk(K::Const(id), ty, span));
             }
-            if matches!(b.ctx, Ctx::Const { model: true })
-                && let Some(atoms) = self.atoms.get(&name.text).cloned()
-            {
-                let atom = match want.map(|w| self.program.ty(w).clone()) {
-                    Some(Type::Def(id)) => atoms.iter().find(|(t, _)| *t == id).copied(),
-                    _ if atoms.len() == 1 => Some(atoms[0]),
-                    _ => None,
-                };
-                if let Some((ty_id, index)) = atom {
-                    let ty = self.intern(Type::Def(ty_id));
-                    return Ok(self.mk(K::Atom(ty_id, index), ty, span));
-                }
+        }
+        if let [name] = path.segments.as_slice()
+            && matches!(b.ctx, Ctx::Const { model: true })
+            && let Some(atoms) = self.atoms.get(&name.text).cloned()
+        {
+            let atom = match want.map(|w| self.program.ty(w).clone()) {
+                Some(Type::Def(id)) => atoms.iter().find(|(t, _)| *t == id).copied(),
+                _ if atoms.len() == 1 => Some(atoms[0]),
+                _ => None,
+            };
+            if let Some((ty_id, index)) = atom {
+                let ty = self.intern(Type::Def(ty_id));
+                return Ok(self.mk(K::Atom(ty_id, index), ty, span));
             }
         }
         if let Some((ty_id, index)) = self.resolve_ctor(path, want)? {
@@ -1317,7 +1699,7 @@ impl<'a> Lowerer<'a> {
             return Ok(self.mk(K::Ctor(ty_id, index, Vec::new()), ty, span));
         }
         let text = path.text();
-        if self.callables.contains_key(&text) {
+        if self.callables.contains_key(&self.qualify(path)) {
             return err(span, format!("{text} is a function; call it: `{text}(..)`"));
         }
         if path.segments.len() == 1 && self.atoms.contains_key(&text) {
@@ -1329,7 +1711,9 @@ impl<'a> Lowerer<'a> {
     /// The constructor `path` names, if it names one: `Read`, `Pc::Read`, `None`.
     fn resolve_ctor(&mut self, path: &ast::Path, want: Option<Ty>) -> R<Option<(TypeId, u32)>> {
         let span = path.span;
-        match path.segments.as_slice() {
+        let (unit, rest) = self.scoped(path);
+        let prefix = self.units[unit].prefix.clone();
+        match rest {
             [name] => {
                 if let Some(w) = want
                     && let Some((id, ctors)) = self.variant_ctors(w)
@@ -1346,7 +1730,7 @@ impl<'a> Lowerer<'a> {
                         ),
                     );
                 }
-                match self.ctors.get(&name.text).map(Vec::as_slice) {
+                match self.ctors.get(&format!("{prefix}{}", name.text)).map(Vec::as_slice) {
                     Some([one]) => Ok(Some(*one)),
                     Some(many) if many.len() > 1 => {
                         let types: Vec<String> = many
@@ -1366,7 +1750,9 @@ impl<'a> Lowerer<'a> {
                 }
             }
             [ty, name] => {
-                let Some(TypeName::Def(id)) = self.types.get(&ty.text).copied() else {
+                let Some(TypeName::Def(id)) =
+                    self.types.get(&format!("{prefix}{}", ty.text)).copied()
+                else {
                     return Ok(None);
                 };
                 let TypeDefKind::Variant(ctors) = &self.program.def(id).kind else {
@@ -1405,8 +1791,9 @@ impl<'a> Lowerer<'a> {
             }
         };
         // A struct.
-        if let [name] = path.segments.as_slice()
-            && let Some(TypeName::Def(id)) = self.types.get(&name.text).copied()
+        if let (unit, [name]) = self.scoped(path)
+            && let key = format!("{}{}", self.units[unit].prefix, name.text)
+            && let Some(TypeName::Def(id)) = self.types.get(&key).copied()
             && let TypeDefKind::Struct(decls) = self.program.def(id).kind.clone()
         {
             let ty = self.intern(Type::Def(id));
@@ -1562,7 +1949,8 @@ impl<'a> Lowerer<'a> {
             return Ok(self.mk(K::Ctor(id, 1, vec![value]), ty, span));
         }
         let want_for_ctor = want;
-        if !self.callables.contains_key(&text)
+        let key = self.qualify(path);
+        if !self.callables.contains_key(&key)
             && let Some((id, index)) = self.resolve_ctor(path, want_for_ctor)?
         {
             let ty = self.intern(Type::Def(id));
@@ -1571,7 +1959,7 @@ impl<'a> Lowerer<'a> {
             let args = self.call_args(b, args, &params, &ctor.name, span)?;
             return Ok(self.mk(K::Ctor(id, index, args), ty, span));
         }
-        match self.callables.get(&text).cloned() {
+        match self.callables.get(&key).cloned() {
             Some(Callable::Fn { id, params, ret }) => {
                 let args = self.call_args(b, args, &params, &text, span)?;
                 Ok(self.mk(K::Call(id, args), ret, span))
@@ -2523,7 +2911,7 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Call { callee, args } => {
                 let ExprKind::Path(path) = &callee.kind else { return Ok(None) };
-                let key = path.text();
+                let key = self.qualify(path);
                 let Some(Callable::Action { id, params, ret }) = self.callables.get(&key).cloned()
                 else {
                     return Ok(None);
@@ -2541,10 +2929,10 @@ impl<'a> Lowerer<'a> {
         let ExprKind::Path(path) = &e.kind else {
             return err(e.span, format!("{what} names a function: `State::{what}`"));
         };
-        let key = path.text();
+        let key = self.qualify(path);
         match self.callables.get(&key) {
             Some(c) => Ok((key, c.clone())),
-            None => err(path.span, format!("there's no function {key}")),
+            None => err(path.span, format!("there's no function {}", path.text())),
         }
     }
 
@@ -2555,56 +2943,56 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn lower_model(&mut self) -> R<()> {
-        let model = self.model;
-        let mut settings: HashMap<&str, &Expr> = HashMap::new();
-        for entry in &model.entries {
-            if let ast::ModelEntry::Set { key, value, .. } = entry {
-                if !SETTINGS.contains(&key.text.as_str()) {
-                    return err(
-                        key.span,
-                        format!(
-                            "a model has no setting {}; it has {}",
-                            key.text,
-                            SETTINGS.join(", ")
-                        ),
-                    );
-                }
-                if settings.insert(&key.text, value).is_some() {
-                    return err(key.span, format!("{} is set twice", key.text));
-                }
+    /// The spec a path names, and its unit.
+    fn find_spec(&self, path: &ast::Path) -> R<(&'a ast::SpecItem, usize)> {
+        match self.specs.get(&self.qualify(path)) {
+            Some(found) => Ok(*found),
+            None => err(path.span, format!("there's no spec {}", path.text())),
+        }
+    }
+
+    /// A spec's settings, by name.
+    fn spec_settings(&self, spec: &'a ast::SpecItem, unit: usize) -> R<HashMap<&'a str, &'a Expr>> {
+        let in_spec = |d: Diagnostic| d.in_file(&self.units[unit].path);
+        let mut settings = HashMap::new();
+        for entry in &spec.entries {
+            let ast::ModelEntry::Set { key, value, .. } = entry else { continue };
+            if !["init", "next", "fairness"].contains(&key.text.as_str()) {
+                let message =
+                    format!("a spec has init, next and fairness; {} is a model's", key.text);
+                return Err(in_spec(Diagnostic::new(key.span, message)));
+            }
+            if settings.insert(key.text.as_str(), value).is_some() {
+                let message = format!("{} is set twice", key.text);
+                return Err(in_spec(Diagnostic::new(key.span, message)));
             }
         }
-        let mut m = ir::Model {
-            name: model.name.text.clone(),
-            deadlock: true,
-            span: sp(model.span),
-            ..ir::Model::default()
-        };
+        Ok(settings)
+    }
+
+    /// The initial states and the next-state relation `settings` give, in the current unit,
+    /// and the state type; `owner` is the model or spec, for errors.
+    fn behavior(
+        &mut self,
+        settings: &HashMap<&str, &'a Expr>,
+        owner: &str,
+        name: &ast::Ident,
+    ) -> R<(ActionId, ActionId, Ty)> {
         let Some(init) = settings.get("init") else {
-            return err(
-                model.name.span,
-                format!("model {} needs `init = State::init;`", model.name.text),
-            );
+            return err(name.span, format!("{owner} {} needs `init = State::init;`", name.text));
         };
-        let (key, Callable::Action { id, params, ret }) = self.callable(init, "init")? else {
+        let (key, Callable::Action { id: init_id, params, ret }) = self.callable(init, "init")?
+        else {
             return err(init.span, "init is an action");
         };
         if !params.is_empty() {
             return err(init.span, format!("{key} takes parameters, and init can't"));
         }
-        m.init = id;
-        let Type::Def(state) = *self.program.ty(ret) else {
-            unreachable!("actions return structs")
-        };
-        self.program.state = state;
         let Some(next) = settings.get("next") else {
-            return err(
-                model.name.span,
-                format!("model {} needs `next = State::next;`", model.name.text),
-            );
+            return err(name.span, format!("{owner} {} needs `next = State::next;`", name.text));
         };
-        let (key, Callable::Action { id, params, ret: next_ret }) = self.callable(next, "next")?
+        let (key, Callable::Action { id: next_id, params, ret: next_ret }) =
+            self.callable(next, "next")?
         else {
             return err(next.span, "next is an action");
         };
@@ -2614,7 +3002,94 @@ impl<'a> Lowerer<'a> {
                 format!("{key} must take only `self` and return the state init returns"),
             );
         }
-        m.next = id;
+        Ok((init_id, next_id, ret))
+    }
+
+    /// The fairness `settings` give, in the current unit, of behaviors of `state`s.
+    fn behavior_fairness(
+        &mut self,
+        settings: &HashMap<&str, &'a Expr>,
+        state: Ty,
+    ) -> R<Vec<ir::Fairness>> {
+        let mut fairness = Vec::new();
+        if let Some(value) = settings.get("fairness") {
+            for e in self.list(value) {
+                self.fairness(e, state, &mut fairness, 0)?;
+            }
+        }
+        Ok(fairness)
+    }
+
+    fn lower_model(&mut self) -> R<()> {
+        let model = self.model;
+        let mut settings: HashMap<&str, &Expr> = HashMap::new();
+        let mut spec = None;
+        let mut refinements: &[ast::Refinement] = &[];
+        for entry in &model.entries {
+            match entry {
+                ast::ModelEntry::Set { key, value, .. } => {
+                    if !SETTINGS.contains(&key.text.as_str()) {
+                        return err(
+                            key.span,
+                            format!(
+                                "a model has no setting {}; it has {}, spec and refines",
+                                key.text,
+                                SETTINGS.join(", ")
+                            ),
+                        );
+                    }
+                    if settings.insert(&key.text, value).is_some() {
+                        return err(key.span, format!("{} is set twice", key.text));
+                    }
+                }
+                ast::ModelEntry::Spec { spec: path, span } => {
+                    if spec.replace(path).is_some() {
+                        return err(*span, "spec is set twice");
+                    }
+                }
+                ast::ModelEntry::Refines { refinements: these, span } => {
+                    if !refinements.is_empty() {
+                        return err(*span, "refines is set twice");
+                    }
+                    refinements = these;
+                }
+                ast::ModelEntry::Atoms { .. } | ast::ModelEntry::Const { .. } => {}
+            }
+        }
+        let mut m = ir::Model {
+            name: model.name.text.clone(),
+            deadlock: true,
+            span: self.sp(model.span),
+            ..ir::Model::default()
+        };
+        // The behaviors: the model's own, or its spec's.
+        let behavior = match spec {
+            Some(path) => {
+                for key in ["init", "next", "fairness"] {
+                    if let Some(e) = settings.get(key) {
+                        return err(
+                            e.span,
+                            format!("the model's spec, {}, gives its {key}", path.text()),
+                        );
+                    }
+                }
+                let (spec, unit) = self.find_spec(path)?;
+                Some((self.spec_settings(spec, unit)?, unit, spec))
+            }
+            None => None,
+        };
+        let (init, next, ret) = match &behavior {
+            Some((settings, unit, spec)) => {
+                self.in_unit(*unit, |this| this.behavior(settings, "spec", &spec.name))?
+            }
+            None => self.behavior(&settings, "model", &model.name)?,
+        };
+        m.init = init;
+        m.next = next;
+        let Type::Def(state) = *self.program.ty(ret) else {
+            unreachable!("actions return structs")
+        };
+        self.program.state = state;
         let predicates = |this: &Self, key: &str, states: usize| -> R<Vec<FnId>> {
             let Some(value) = settings.get(key) else { return Ok(Vec::new()) };
             let mut ids = Vec::new();
@@ -2657,7 +3132,7 @@ impl<'a> Lowerer<'a> {
                 let ExprKind::Path(p) = &e.kind else {
                     return err(e.span, "symmetry lists abstract types");
                 };
-                match self.types.get(&p.text()) {
+                match self.types.get(&self.qualify(p)) {
                     Some(TypeName::Def(id))
                         if matches!(self.program.def(*id).kind, TypeDefKind::Atoms(_)) =>
                     {
@@ -2675,11 +3150,14 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(value) = settings.get("properties") {
             for e in self.list(value) {
-                let mut body = Body::new(Ctx::Formula);
+                let mut body = self.body(Ctx::Formula);
                 let (name, formula) = match &e.kind {
-                    ExprKind::Path(p) => match self.callables.get(&p.text()).cloned() {
-                        Some(Callable::Formula { item, fairness: false }) => {
-                            (p.text(), self.temporal(&mut body, &item.body.tail, ret, 0)?)
+                    ExprKind::Path(p) => match self.callables.get(&self.qualify(p)).cloned() {
+                        Some(Callable::Formula { item, fairness: false, unit }) => {
+                            let formula = self.in_unit(unit, |this| {
+                                this.temporal(&mut body, &item.body.tail, ret, 0)
+                            })?;
+                            (p.text(), formula)
                         }
                         Some(Callable::Fn { .. }) => {
                             return err(
@@ -2706,14 +3184,18 @@ impl<'a> Lowerer<'a> {
                     name,
                     locals: body.locals,
                     formula,
-                    span: sp(e.span),
+                    span: self.sp(e.span),
                 });
             }
         }
-        if let Some(value) = settings.get("fairness") {
-            for e in self.list(value) {
-                self.fairness(e, ret, &mut m.fairness, 0)?;
+        m.fairness = match &behavior {
+            Some((settings, unit, _)) => {
+                self.in_unit(*unit, |this| this.behavior_fairness(settings, ret))?
             }
+            None => self.behavior_fairness(&settings, ret)?,
+        };
+        for r in refinements {
+            self.refinement(r, ret, &mut m)?;
         }
         self.program.model = m;
         Ok(())
@@ -2744,9 +3226,13 @@ impl<'a> Lowerer<'a> {
                         err(e.span, format!("{name} takes one formula"))
                     }
                     ("leads_to", _) => err(e.span, "leads_to takes two formulas"),
-                    _ => match self.callables.get(&name).cloned() {
-                        Some(Callable::Formula { item, fairness: false }) if args.is_empty() => {
-                            self.temporal(b, &item.body.tail, state, depth + 1)
+                    _ => match self.callables.get(&self.qualify(path)).cloned() {
+                        Some(Callable::Formula { item, fairness: false, unit })
+                            if args.is_empty() =>
+                        {
+                            self.in_unit(unit, |this| {
+                                this.temporal(b, &item.body.tail, state, depth + 1)
+                            })
                         }
                         _ => err(e.span, format!("{name} isn't a temporal formula")),
                     },
@@ -2796,7 +3282,7 @@ impl<'a> Lowerer<'a> {
                     self.lift_fn(b, params, body, state, Some(bool_ty), "predicate")?;
                 Ok(if params.len() == 1 { T::State(id, args) } else { T::Step(id, args) })
             }
-            ExprKind::Path(path) => match self.callables.get(&path.text()).cloned() {
+            ExprKind::Path(path) => match self.callables.get(&self.qualify(path)).cloned() {
                 Some(Callable::Fn { id, params, ret })
                     if self.program.ty(ret) == &Type::Bool
                         && params.iter().all(|p| *p == state) =>
@@ -2810,8 +3296,8 @@ impl<'a> Lowerer<'a> {
                         ),
                     }
                 }
-                Some(Callable::Formula { item, fairness: false }) => {
-                    self.temporal(b, &item.body.tail, state, depth + 1)
+                Some(Callable::Formula { item, fairness: false, unit }) => {
+                    self.in_unit(unit, |this| this.temporal(b, &item.body.tail, state, depth + 1))
                 }
                 _ => err(e.span, format!("{} isn't a predicate or a formula", path.text())),
             },
@@ -2853,7 +3339,7 @@ impl<'a> Lowerer<'a> {
             return err(body.span, format!("a {what} takes one state, or two for a step"));
         }
         let captures = self.captures(b, body);
-        let mut inner = Body::new(Ctx::Fn);
+        let mut inner = self.body(Ctx::Fn);
         for p in params {
             let ty = self.ty(&p.ty)?;
             self.expect_ty(ty, state, p.ty.span)?;
@@ -2874,7 +3360,7 @@ impl<'a> Lowerer<'a> {
             ret: value.ty,
             body: value,
             recursive: false,
-            span: sp(body.span),
+            span: self.sp(body.span),
         });
         let args = captures
             .iter()
@@ -2884,7 +3370,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn fairness(&mut self, e: &Expr, state: Ty, out: &mut Vec<ir::Fairness>, depth: u32) -> R<()> {
-        let mut body = Body::new(Ctx::Formula);
+        let mut body = self.body(Ctx::Formula);
         self.fairness_in(&mut body, Vec::new(), e, state, out, depth)
     }
 
@@ -2915,10 +3401,11 @@ impl<'a> Lowerer<'a> {
                 all.extend(self.names(b, more, "a fairness's")?);
                 self.fairness_in(b, all, &body.tail, state, out, depth)
             }
-            ExprKind::Path(path) => match self.callables.get(&path.text()).cloned() {
-                Some(Callable::Formula { item, fairness: true }) => {
-                    self.fairness_in(b, binders, &item.body.tail, state, out, depth + 1)
-                }
+            ExprKind::Path(path) => match self.callables.get(&self.qualify(path)).cloned() {
+                Some(Callable::Formula { item, fairness: true, unit }) => self
+                    .in_unit(unit, |this| {
+                        this.fairness_in(b, binders, &item.body.tail, state, out, depth + 1)
+                    }),
                 _ => err(e.span, format!("{} isn't a function to `Fairness`", path.text())),
             },
             ExprKind::Call { callee, args } => {
@@ -2928,10 +3415,21 @@ impl<'a> Lowerer<'a> {
                 let strong = match path.text().as_str() {
                     "weakly_fair" => false,
                     "strongly_fair" => true,
-                    other => {
-                        return match self.callables.get(other).cloned() {
-                            Some(Callable::Formula { item, fairness: true }) if args.is_empty() => {
-                                self.fairness_in(b, binders, &item.body.tail, state, out, depth + 1)
+                    _ => {
+                        return match self.callables.get(&self.qualify(path)).cloned() {
+                            Some(Callable::Formula { item, fairness: true, unit })
+                                if args.is_empty() =>
+                            {
+                                self.in_unit(unit, |this| {
+                                    this.fairness_in(
+                                        b,
+                                        binders,
+                                        &item.body.tail,
+                                        state,
+                                        out,
+                                        depth + 1,
+                                    )
+                                })
                             }
                             _ => err(e.span, "a fairness is weakly_fair(..) or strongly_fair(..)"),
                         };
@@ -2955,7 +3453,7 @@ impl<'a> Lowerer<'a> {
                     return err(e.span, "a fairness takes an action");
                 };
                 let (action, args) = match &action_arg.kind {
-                    ExprKind::Path(p) => match self.callables.get(&p.text()).cloned() {
+                    ExprKind::Path(p) => match self.callables.get(&self.qualify(p)).cloned() {
                         Some(Callable::Action { id, params, .. }) if params == [state] => {
                             (id, Vec::new())
                         }
@@ -2988,7 +3486,7 @@ impl<'a> Lowerer<'a> {
                             return err(arg.span, "changes takes one state");
                         }
                         let (id, captured) = self.lift_fn(
-                            &mut Body::new(Ctx::Formula),
+                            &mut self.body(Ctx::Formula),
                             params,
                             body,
                             state,
@@ -3007,7 +3505,7 @@ impl<'a> Lowerer<'a> {
                     action,
                     args,
                     changes,
-                    span: sp(e.span),
+                    span: self.sp(e.span),
                 });
                 Ok(())
             }
@@ -3024,7 +3522,7 @@ impl<'a> Lowerer<'a> {
     ) -> R<(ActionId, Vec<ir::Expr>)> {
         let [param] = params else { return err(body.span, "a fairness's action takes one state") };
         let captures = self.captures(b, body);
-        let mut inner = Body::new(Ctx::Action);
+        let mut inner = self.body(Ctx::Action);
         let ty = self.ty(&param.ty)?;
         self.expect_ty(ty, state, param.ty.span)?;
         inner.bind(&param.name.text, ty, param.name.span);
@@ -3040,7 +3538,7 @@ impl<'a> Lowerer<'a> {
             params: params_count,
             locals: inner.locals,
             body: step,
-            span: sp(body.span),
+            span: self.sp(body.span),
         });
         let args = captures
             .iter()
@@ -3055,6 +3553,14 @@ impl<'a> Lowerer<'a> {
 struct Bound {
     binders: Vec<(LocalId, ir::Domain)>,
     parts: Vec<(LocalId, ir::Expr)>,
+}
+
+/// A file's constants, in order.
+fn const_items(file: &ast::File) -> impl Iterator<Item = &ast::ConstItem> {
+    file.items.iter().filter_map(|i| match i {
+        Item::Const(c) => Some(c),
+        _ => None,
+    })
 }
 
 /// Whether an expression's type comes only from where it is: `None`, `{}` and `[]`, alone or

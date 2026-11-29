@@ -198,7 +198,8 @@ fn every_pair_names_a_model_that_lowers() {
         let (spec, model) = (pair["spock"].as_str().unwrap(), pair["model"].as_str().unwrap());
         let path = format!("{root}/{spec}");
         let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{spec}: {e}"));
-        if let Err(d) = spock_types::load(spec, &source, Some(model)) {
+        // The path from here, so that the files the spec uses are found next to it.
+        if let Err(d) = spock_types::load(&path, &source, Some(model)) {
             panic!("{spec} {model}: {}", d.render(spec, &source));
         }
     }

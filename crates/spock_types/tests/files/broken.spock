@@ -1,0 +1,9 @@
+struct State {
+    x: Int,
+}
+
+impl State {
+    fn wrong(self) -> Bool {
+        self.x
+    }
+}

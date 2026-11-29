@@ -33,7 +33,8 @@ pub(crate) fn order_consts(p: &mut Program) -> Result<(), Diagnostic> {
             return Err(Diagnostic::new(
                 Span { lo: c.span.lo, hi: c.span.hi },
                 format!("constant {} needs itself, through {through}", c.name),
-            ));
+            )
+            .in_file(&p.files[c.span.file as usize]));
         }
     }
     if order.iter().enumerate().all(|(k, &i)| k == i) {

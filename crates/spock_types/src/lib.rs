@@ -5,6 +5,7 @@
 //! type its position declares. Nothing is inferred: there are no type variables, and an
 //! empty literal (`{}`, `[]`, `None`) needs a position that says its type.
 
+mod files;
 mod lower;
 mod order;
 

@@ -464,6 +464,131 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(
         error("", "colour = 3;"),
-        "a model has no setting colour; it has init, next, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock"
+        "a model has no setting colour; it has init, next, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, spec and refines"
     );
+}
+
+fn file(name: &str) -> (String, String) {
+    let path = format!("{}/tests/files/{name}", env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(&path).unwrap();
+    (path, source)
+}
+
+#[test]
+fn a_file_uses_another_with_what_it_leaves_to_a_model() {
+    let (path, source) = file("pairs.spock");
+    let program = load(&path, &source, Some("counted")).unwrap_or_else(|d| panic!("{d}"));
+    let names: Vec<&str> = program.types.iter().map(|t| t.name.as_str()).collect();
+    for name in ["Node", "State", "counter::Phase", "counter::State", "small::State"] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    // counter's Proc is pairs' Node, not a type of its own.
+    assert!(!names.iter().any(|n| n.ends_with("Proc")), "{names:?}");
+    let consts: Vec<&str> = program.consts.iter().map(|c| c.name.as_str()).collect();
+    assert!(consts.contains(&"counter::N") && consts.contains(&"small::N"), "{consts:?}");
+    assert_eq!(program.files.len(), 2, "pairs.spock and counter.spock, once: {:?}", program.files);
+    assert!(program.fns.iter().any(|f| f.name == "counter::State::phase"));
+    assert!(program.actions.iter().any(|a| a.name == "small::State::step"));
+}
+
+#[test]
+fn a_refinement_is_a_step_property_and_temporal_properties() {
+    let (path, source) = file("pairs.spock");
+    let program = load(&path, &source, Some("counted")).unwrap();
+    let model = &program.model;
+    let steps: Vec<&str> =
+        model.step_properties.iter().map(|f| program.fns[f.index()].name.as_str()).collect();
+    assert_eq!(steps, ["refines counter::main via State::as_counter"]);
+    let properties: Vec<&str> = model.properties.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        properties,
+        [
+            "refines counter::main via State::as_counter: initial states",
+            "refines counter::main via State::as_counter: fairness",
+        ]
+    );
+    let spec = load(&path, &source, Some("counter_itself")).unwrap();
+    assert_eq!(spec.actions[spec.model.init.index()].name, "counter::State::init");
+    assert_eq!(spec.model.fairness.len(), 1);
+}
+
+#[test]
+fn a_use_gives_what_the_file_leaves_to_a_model_and_only_that() {
+    let dir = format!("{}/tests/files", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{dir}/inline.spock");
+    let error = |source: &str| match load(&path, source, None) {
+        Ok(_) => panic!("{source} lowers"),
+        Err(d) => (d.message, d.file),
+    };
+    let tail = "struct State { x: Int }
+impl State { action init() -> State { State { x: 0 } } action next(self) -> State { self } }
+model m { type Node = {a}; init = State::init; next = State::next; }";
+    assert_eq!(
+        error(&format!("type Node;\nuse counter {{ const N = 1; }}\n{tail}")),
+        (
+            "use counter needs `type Proc = ..;`: counter.spock leaves the type to a model".into(),
+            None
+        )
+    );
+    assert_eq!(
+        error(&format!(
+            "type Node;\nuse counter {{ type Proc = Node; const N = 1; const M = 2; }}\n{tail}"
+        ))
+        .0,
+        "counter.spock has no constant M without a value to give"
+    );
+    assert_eq!(
+        error(&format!(
+            "type Node;\nuse counter {{ type Proc = Node; type Proc = Node; const N = 1; }}\n{tail}"
+        ))
+        .0,
+        "this use gives Proc twice"
+    );
+    assert_eq!(
+        error(&format!("type Node;\nuse counter {{ type Proc = Node; const N = 1; }}\nuse counter {{ type Proc = Node; const N = 2; }}\n{tail}")).0,
+        "this file uses a file as counter twice; name one `as` another"
+    );
+    let (message, file) = error(&format!("type Node;\nuse nowhere;\n{tail}"));
+    assert!(message.starts_with("can't read "), "{message}");
+    assert_eq!(file, None);
+    let (message, file) = error(&format!("type Node;\nuse loop_a;\n{tail}"));
+    assert!(message.contains("uses itself"), "{message}");
+    assert!(file.unwrap().ends_with("loop_b.spock"));
+    // An error in a used file says which file.
+    let (message, file) = error(&format!("type Node;\nuse broken;\n{tail}"));
+    assert_eq!(message, "expected `Bool`, found `Int`");
+    assert!(file.unwrap().ends_with("broken.spock"));
+}
+
+#[test]
+fn a_refinement_maps_states_to_the_spec_s() {
+    let dir = format!("{}/tests/files", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{dir}/inline.spock");
+    let source = "type Node;
+use counter { type Proc = Node; const N = 1; }
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn as_counter(self) -> Int { self.x }
+}
+model m {
+    type Node = {a};
+    init = State::init;
+    next = State::next;
+    refines = [counter::main via State::as_counter];
+}
+model n {
+    type Node = {a};
+    init = State::init;
+    next = State::next;
+    refines = [counter::other via State::as_counter];
+}";
+    let message = |model| load(&path, source, Some(model)).unwrap_err().message;
+    assert_eq!(
+        message("m"),
+        "State::as_counter must be fn(self) -> `counter::State` to map the model's states to \
+         counter::main's"
+    );
+    assert_eq!(message("n"), "there's no spec counter::other");
 }

@@ -1,0 +1,65 @@
+// Counts in pairs, so that it refines counter.spock with N = 2 * HALF.
+
+type Node;
+
+const HALF: Int;
+
+use counter { type Proc = Node; const N = 2 * HALF; }
+
+use counter as small { type Proc = Node; const N = 1; }
+
+struct State {
+    pairs: Map<Node, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { pairs: { n -> 0 for n: Node } }
+    }
+
+    // Two steps of counter's at once: a refinement violation.
+    action next(self) -> State {
+        any n: Node {
+            require self.pairs[n] < HALF;
+            self with { pairs[n] = self.pairs[n] + 1 }
+        }
+    }
+
+    fn as_counter(self) -> counter::State {
+        counter::State { count: { n -> 2 * self.pairs[n] for n: Node } }
+    }
+
+    fn as_small(self) -> small::State {
+        let count = { n -> if self.pairs[n] < 1 { self.pairs[n] } else { 1 } for n: Node };
+        small::State { count: count }
+    }
+
+    fn done(self) -> Bool {
+        all n: Node { self.as_counter().phase(n) == counter::Phase::Counted }
+    }
+}
+
+model counted {
+    type Node = {a, b};
+    const HALF = 1;
+    init = State::init;
+    next = State::next;
+    refines = [counter::main via State::as_counter];
+    deadlock = false;
+}
+
+model small_counted {
+    type Node = {a, b};
+    const HALF = 2;
+    init = State::init;
+    next = State::next;
+    refines = [small::main via State::as_small];
+    deadlock = false;
+}
+
+model counter_itself {
+    type Node = {a, b};
+    const HALF = 2;
+    spec = counter::main;
+    deadlock = false;
+}

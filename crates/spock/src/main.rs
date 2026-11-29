@@ -92,15 +92,31 @@ fn check(args: impl Iterator<Item = String>) -> ExitCode {
     let program = match spock_types::load_all(spec, &source, args.model.as_deref()) {
         Ok(program) => program,
         Err(diagnostics) => {
+            // An error is in the file checked, or in a file it uses.
+            let file_of = |d: &Diagnostic| -> (String, String) {
+                match &d.file {
+                    Some(path) => {
+                        let text = std::fs::read_to_string(path).unwrap_or_default();
+                        (path.clone(), text)
+                    }
+                    None => (spec.to_owned(), source.clone()),
+                }
+            };
             // The report has one outcome, the first error; the text has every one.
             if let (true, Some(first)) = (args.json, diagnostics.first()) {
-                let location = location(spec, &source, first.span);
+                let (path, text) = file_of(first);
+                let location = location(&path, &text, first.span);
                 let json =
                     json::spec_error(spec, args.model.as_deref(), &first.message, Some(location));
                 println!("{json}");
             }
-            let rendered: Vec<String> =
-                diagnostics.iter().map(|d| d.render(spec, &source)).collect();
+            let rendered: Vec<String> = diagnostics
+                .iter()
+                .map(|d| {
+                    let (path, text) = file_of(d);
+                    d.render(&path, &text)
+                })
+                .collect();
             eprint!("{}", rendered.join("\n"));
             if diagnostics.len() > 1 {
                 eprintln!("\n{} errors", diagnostics.len());
