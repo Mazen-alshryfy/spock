@@ -231,7 +231,8 @@ pub struct Report {
     pub depth: u32,
     pub elapsed: Duration,
     pub outcome: Outcome,
-    /// The model's temporal properties with a part the engine doesn't check yet: liveness.
+    /// The model's temporal properties with a liveness part the check didn't get to, since it
+    /// stopped before (RFD0006).
     pub unchecked: Vec<String>,
 }
 
@@ -440,10 +441,10 @@ The engine checks the safety parts of a temporal property, as TLC checks a `PROP
 - **`always(p)` of a state formula** is an invariant, and its violation an invariant's.
 - **`always(p)` of a step formula** is a step property, checked on every step that changes
   the state: TLA+'s `[][p]_state`.
-- **Any other part is liveness.** The engine doesn't check it yet, and the report lists
-  the property as unchecked. Its other parts are still checked. `p ==> always(q)` is
-  liveness too, since TLC checks it as a formula of the whole behavior, with its liveness
-  checker.
+- **Any other part is liveness**, checked after the search on the graph it found
+  (RFD0006). If the search stops first, at a violation, the report lists the property as
+  unchecked. `p ==> always(q)` is liveness too, since TLC checks it as a formula of the
+  whole behavior, with its liveness checker.
 
 Each part checked becomes a function of the program, `fn(self: State) -> Bool` or
 `fn(self: State, next: State) -> Bool`, named after its property, so the compiler and the
@@ -505,7 +506,8 @@ compile time, the layout of each field, and states per second for each level.
    hand-compiled code on one core.
 5. **Slice 5.** Machine code. Target: within 3x of hand-compiled code, and 100x TLC with
    all cores on the large models.
-6. **Then** symmetry and views, liveness under fairness, and refinement's fairness.
+6. **Then** symmetry and views. Liveness under fairness, refinement's fairness included,
+   is RFD0006's.
 
 Each slice is measured on the ports of the benchmark models against TLC on the originals,
 with 1 and 12 workers, and the raw data is committed. The benchmark models are MCBakery,

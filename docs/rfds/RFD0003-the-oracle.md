@@ -168,8 +168,13 @@ invariant, 13 a property, 150 an error.
   `error`. A violation has a `name`: the function's, such as `State::no_lost_update`. An
   error has a `message` and a `location`, `{ "file", "line", "column" }` or `null`.
 - A spec that doesn't parse or type-check still gets a report: an `error` with no states.
-- `unchecked` names the model's properties the engine didn't check, such as temporal
-  properties before the engine checks them. The outcome is about the rest of the model.
+- `unchecked` names the model's properties the engine didn't check all of. The outcome is
+  about the rest of the model.
+- `unchecked` is empty unless the check stopped before liveness: at a violation, a deadlock,
+  an error or `--max-distinct` (RFD0006).
+- `back_to`, for a temporal property's violation, is the index in `trace` of the state the
+  last state steps back to forever: the last index when the behavior ends stuttering. A
+  violation by an initial state has none, and the key is left out.
 - `trace` is the counterexample, a shortest one for a safety problem, from an initial state.
   Each entry has the state, its fields in declared order, the action that reached it
   (`null` for an initial state or when the engine doesn't say), and the action's arguments

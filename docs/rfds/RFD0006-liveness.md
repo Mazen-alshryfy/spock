@@ -54,9 +54,10 @@ The largest graph is 85 million steps. Kept as 4-byte state ids, that is 340 MB.
 
 - Symmetry or views with liveness. TLC's liveness under symmetry can miss violations.
   Spock rejects symmetry and views today, and liveness won't change that.
-- Parallel cycle detection, in the first cut. Properties are checked one per core.
-- The shortest lasso. TLC's isn't the shortest either, and the oracle doesn't compare
-  lassos.
+- Parallel cycle detection, in the first cut. The workers evaluate the predicates, and one
+  thread searches the product.
+- TLC's lasso. TLC's isn't the shortest, and the oracle doesn't compare lassos. Spock's is
+  the shortest way to the nearest fair component, then a cycle in it.
 
 ## Guide-level explanation
 
@@ -114,40 +115,53 @@ satisfies `Fairness /\ !P`.
   step of the behavior is a step of `a` that changes it. `strongly_fair(a)` holds unless
   `a` is enabled infinitely often and taken finitely often.
 - **Properties.** The parts RFD0004 checks as safety are checked as they are now. Each
-  other part is checked here. A property's liveness parts are checked together, as one
-  formula, against all of the model's fairness.
+  other part is checked here, against all of the model's fairness: a property is split at
+  `&&` and `all`, as for safety, and each part is checked on its own, in order. The first
+  part violated is the report.
+- **Step predicates.** Under `always`, a step predicate `p` is TLA+'s `[p]_state`, which a
+  stutter satisfies, as a step property is (RFD0004). Under `eventually` it is
+  `<<p>>_state`, which a stutter doesn't. The operator that counts is the nearest once
+  negations are pushed to the predicates, so `!eventually(p)` puts `p` under `always`. A
+  step predicate under neither, such as `p ==> always(q)` with `p` of a step, is an error,
+  as TLA+'s level check rejects it: whether the first step satisfies `p` would depend on
+  whether it stutters. So every formula is insensitive to stuttering, and a step to the
+  same state is a stutter (decided 2026-11-29).
 
 ### The method
 
 For a property `P`:
 
-1. **An automaton for `!P`.** The part's negation, in negation normal form, becomes a
-   generalized Büchi automaton by the tableau construction (Gerth, Peled, Vardi and
-   Wolper). Its atoms are the property's state and step predicates. A state predicate
-   reads the state a transition leaves, a step predicate reads the step.
-2. **The product.** Nodes are pairs of a graph state and an automaton state, from the
-   initial states that match the automaton's initial states. It is built as it is
-   searched, from the graph and the automaton, and not stored apart from the nodes it
-   visits.
-3. **Fair cycles.** Tarjan's algorithm finds the product's strongly connected components.
-   A component violates `P` when:
-   - it has a cycle: more than one node, or a node that steps to itself;
-   - it meets each of the automaton's acceptance sets;
+1. **An automaton for `!P`.** The part's negation, in negation normal form with `always`
+   and `eventually`, its binders expanded, becomes a generalized Büchi automaton by the
+   tableau construction (Gerth, Peled, Vardi and Wolper). Its atoms are the property's
+   state and step predicates, each with the values of the binders: the same predicate
+   written twice in a property is one atom. A state predicate reads the state a transition
+   leaves, a step predicate reads the step.
+2. **The predicates' values.** The workers evaluate every atom of every part on every state
+   and step of the graph, as TLC does during its search, into a bit per state or step. An
+   error is the one in the first state, in the graph's order.
+3. **The product.** Nodes are pairs of a graph state and an automaton state, from the
+   initial states with the automaton's initial states. It is built as it is searched, and
+   not stored apart from the nodes it visits.
+4. **Fair cycles.** Tarjan's algorithm finds the product's strongly connected components.
+   A component is a candidate when it has a cycle and meets each acceptance set. The
+   workers then evaluate the fairness's predicates on the candidates' states and steps
+   only. A candidate violates `P` when:
    - every `weakly_fair(a)` is satisfied in it: a node where `a` isn't enabled, or a step
      inside it that takes `a`;
    - every `strongly_fair(a)` is satisfied in it: a step inside it that takes `a`, or no
      node where `a` is enabled. A component that fails only this is searched again
      without its nodes where `a` is enabled, as in Emerson and Lei's method.
-4. **The lasso.** A shortest path from an initial node to the component, then a cycle in
-   it through a node of each acceptance set and a step of each fair action it needs. The
-   trace is the graph states of the path and the cycle, each with the action and
-   arguments of its step, as traces are today.
+5. **The lasso.** A shortest path from an initial node to the nearest violating component,
+   then a cycle in it through a node of each acceptance set and a step or node for each
+   fairness it needs. The trace is the graph states of the path and the cycle without
+   stutters, each with the action and arguments of a step to it, as traces are today. The
+   cycle is cut to its shortest period, and starts as early as the path allows: the same
+   behavior, as a shorter lasso.
 
-Formulas in the shapes most specs use skip the automaton. `eventually(p)` is violated by a
-fair cycle reachable through states where `p` is false, `leads_to(p, q)` by a state where
-`p` holds and `q` doesn't, then a fair cycle through states where `q` is false, and
-`always(eventually(p))` by a fair component with no `p`. These are special cases of the
-method, and the tests check that both give the same answers.
+The first draft planned fast paths for `eventually`, `leads_to` and `always(eventually)`,
+skipping the automaton. The general method checks all 60 pairs, and the predicates, not
+the automaton, are what costs, so there are none (2026-11-29).
 
 ### Predicates for fairness
 
@@ -159,15 +173,17 @@ Each fairness becomes predicates the engine compiles, as RFD0004's safety parts 
   that binds `a(args)` and requires the successor to equal `next` and to change the state or
   the view. It is RFD0005's refinement step, for an action instead of a spec.
 
-Taken is evaluated only on steps inside a component that is otherwise a violation, so
-models whose properties hold pay for it rarely.
+Both are evaluated only in the candidate components, so models whose properties hold pay
+for them rarely: on cf1s_folklore four_procs, evaluating taken on all 22 million steps
+made the check three times slower.
 
 ### Recording the graph
 
 When a model has a liveness part, each worker records the steps it explores, as pairs of
-state ids, into the new states' and the seen states' ids alike. After the search, the
-states are numbered in the order of their positions (RFD0004), which doesn't depend on the
-number of workers, and the pairs become one array of successors per state in that order.
+state ids, to new states and to states seen before alike, but not to the states the
+constraints exclude. After the search, the states are numbered in the order of the
+frontiers, which doesn't depend on the number of workers, and the pairs become one sorted
+array of successors per state. A step to the same state is dropped: every state stutters.
 The states' words are already in the seen set, so predicates run on them directly.
 
 ### Reports
@@ -176,28 +192,32 @@ The states' words are already in the seen set, so predicates run on them directl
 - `Outcome::TemporalViolated { name, trace }` gains `back_to: Option<usize>`: the index in
   `trace` the last state steps back to, forever. `None` is a violation by an initial state,
   as today. A stutter is a step back to the last state.
-- `--json` (RFD0003) adds `back_to` to the report. It is the syntax session's to name.
+- `--json` (RFD0003) adds `back_to` next to `trace`, left out when there is none. The CLI
+  prints "then back to state N forever", N counted from 1, or "then stutters forever"
+  (agreed with the syntax session, 2026-11-29).
 - A safety violation found by the search is reported, and liveness isn't checked, as TLC
   does.
 - `--max-distinct` stops before liveness, and the properties stay unchecked.
 
 ### Invariants
 
-- **The same report with any number of workers.** The graph is numbered by position, its
-  steps are sorted, Tarjan's algorithm runs in that order, and the lasso is the first found
-  in it.
-- **Every behavior counts.** A missed edge can only hide a violation, so the tests check
-  that the recorded graph has exactly the steps a brute-force enumeration finds.
+- **The same report with any number of workers.** The graph is numbered by frontier, its
+  steps are sorted, an error is the first state's, Tarjan's algorithm runs in that order,
+  and the lasso goes to the nearest component. Every test checks with 1 and 4 workers.
+- **Every behavior counts.** A missed edge can only hide a violation. The tests check
+  violations and lassos found by hand, so a missing step shows as a missing violation.
 - **Fairness as RFD0001 says.** Each fairness kind has tests where the property holds only
-  because of it, and fails without it.
+  because of it, and fails without it, and strong fairness has one where only a cycle
+  inside a component is fair.
 
 ### Rollout and validation
 
-1. Record the graph; the special cases; weak fairness; lassos in the report.
-2. Strong fairness.
-3. The tableau, for every other formula.
-4. Each slice: engine tests against hand-checked answers and everystate, mutation checks,
-   and the oracle's verdicts on the 60 pairs, run by the syntax session.
+One slice, implemented 2026-11-29: the graph, the tableau, weak and strong fairness, and
+lassos in the report. Engine tests check hand-found answers (`tests/liveness.rs`), and
+mutation checks show they catch the faults they are for. On the 60 pairs, every verdict
+matches the TLC answers known so far: no violation on the 40 pairs partial only for
+liveness, and real_time_hour_clock mc's violation of ErrorTemporal. The oracle's run over
+all of them, by the syntax session, is the acceptance check.
 
 ## Drawbacks
 
@@ -232,7 +252,6 @@ The states' words are already in the seen set, so predicates run on them directl
 
 ## Unresolved questions
 
-- The JSON name for the cycle: `back_to`, or TLC's "Back to state".
 - Whether `--progress` reports the liveness phase.
 - When a model has several properties with liveness, whether to report every one violated,
   or the first, as now.
