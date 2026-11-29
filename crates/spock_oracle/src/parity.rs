@@ -129,24 +129,42 @@ pub fn compare(checked: Named, reference: Named, unported: &[String]) -> Verdict
     }
 }
 
-/// Whether two builds of spock give one answer: the same outcome and unchecked properties,
-/// the same distinct states and depth for a complete run, and a counterexample as long for a
-/// violation. Counts at a violation aren't compared, since with several workers they depend on
-/// the order of exploration.
-pub fn same(new: &Answer, old: &Answer) -> bool {
-    let answer = |a: &Answer| {
-        let complete = a.kind == Kind::Ok;
-        let failed = matches!(a.kind, Kind::Error | Kind::NotRun);
-        (
-            a.kind,
-            a.name.clone(),
-            complete.then_some((a.distinct, a.depth)),
-            a.trace,
-            a.unchecked.clone(),
-            failed.then(|| a.message.clone()),
-        )
-    };
-    answer(new) == answer(old)
+/// How two builds of spock answer differently, or nothing when they give one answer: the same
+/// outcome and unchecked properties, the same distinct states and depth, and a counterexample
+/// as long. The counts at a violation are compared too, since a report doesn't depend on the
+/// number of workers (RFD0004). Generated states aren't: they count work, not an answer.
+pub fn differences(new: &Answer, old: &Answer) -> Vec<String> {
+    let mut differences = Vec::new();
+    if (new.kind, &new.name) != (old.kind, &old.name) {
+        differences.push("the outcome".to_owned());
+    }
+    if !new.answered() || !old.answered() {
+        if new.message != old.message {
+            differences.push("the message".to_owned());
+        }
+        return differences;
+    }
+    let counts = [
+        ("distinct states", new.distinct, old.distinct),
+        ("the depth", new.depth, old.depth),
+        ("the counterexample's length", new.trace, old.trace),
+    ];
+    for (what, new, old) in counts {
+        if new != old {
+            differences.push(format!("{what}, {} against {}", show(new), show(old)));
+        }
+    }
+    let gained: Vec<&str> =
+        new.unchecked.iter().filter(|p| !old.unchecked.contains(p)).map(String::as_str).collect();
+    let lost: Vec<&str> =
+        old.unchecked.iter().filter(|p| !new.unchecked.contains(p)).map(String::as_str).collect();
+    if !gained.is_empty() {
+        differences.push(format!("it didn't check {}", gained.join(", ")));
+    }
+    if !lost.is_empty() {
+        differences.push(format!("it checked {}", lost.join(", ")));
+    }
+    differences
 }
 
 fn show(n: Option<u64>) -> String {
@@ -203,15 +221,31 @@ mod tests {
     }
 
     #[test]
-    fn two_builds_agree_on_answers_not_on_counts_at_a_violation() {
+    fn two_builds_agree_on_answers_and_on_counts_at_a_violation() {
         let ok = answer(Kind::Ok, 288, 11, None);
-        assert!(same(&ok, &answer(Kind::Ok, 288, 11, None)));
-        assert!(!same(&ok, &answer(Kind::Ok, 289, 11, None)));
-        let checked_more = Answer { unchecked: vec!["State::live".into()], ..ok.clone() };
-        assert!(!same(&ok, &checked_more));
+        assert!(differences(&ok, &answer(Kind::Ok, 288, 11, None)).is_empty());
+        assert_eq!(
+            differences(&ok, &answer(Kind::Ok, 289, 11, None)),
+            ["distinct states, 288 against 289"]
+        );
+        let checked_less = Answer { unchecked: vec!["State::live".into()], ..ok.clone() };
+        assert_eq!(differences(&checked_less, &ok), ["it didn't check State::live"]);
+        assert_eq!(differences(&ok, &checked_less), ["it checked State::live"]);
         let violation = answer(Kind::Invariant, 14, 7, Some(7));
-        assert!(same(&violation, &answer(Kind::Invariant, 20, 7, Some(7))));
-        assert!(!same(&violation, &answer(Kind::Invariant, 14, 8, Some(8))));
+        let generated_more = Answer { generated: Some(99), ..violation.clone() };
+        assert!(differences(&violation, &generated_more).is_empty());
+        assert_eq!(
+            differences(&violation, &answer(Kind::Invariant, 20, 7, Some(7))),
+            ["distinct states, 14 against 20"]
+        );
+        assert_eq!(
+            differences(&violation, &answer(Kind::Ok, 20, 7, None)),
+            [
+                "the outcome",
+                "distinct states, 14 against 20",
+                "the counterexample's length, 7 against ?"
+            ]
+        );
     }
 
     #[test]

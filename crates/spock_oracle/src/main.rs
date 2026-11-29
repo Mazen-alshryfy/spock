@@ -290,11 +290,12 @@ fn against_baseline(options: &Options, selected: &[&Pair], baseline: &Path) -> E
         let label = format!("{} {}", pair.spock, pair.model);
         let new = run_spock(&options.spock, options.workers, pair);
         let old = run_spock(baseline, options.workers, pair);
-        if parity::same(&new, &old) {
+        let differences = parity::differences(&new, &old);
+        if differences.is_empty() {
             println!("SAME {label}: {}", new.describe());
         } else {
             different += 1;
-            println!("DIFF {label}");
+            println!("DIFF {label}: {}", differences.join("; "));
             println!("       spock:    {}", new.describe());
             println!("       baseline: {}", old.describe());
         }
