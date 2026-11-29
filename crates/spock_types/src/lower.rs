@@ -61,6 +61,7 @@ pub fn lower(file: &ast::File, path: &str, model: Option<&str>) -> R<ir::Program
         program: ir::Program { files: vec![path.to_owned()], ..ir::Program::default() },
         types: HashMap::new(),
         alias_stack: Vec::new(),
+        alias_tys: HashMap::new(),
         ctors: HashMap::new(),
         consts: HashMap::new(),
         const_items: HashMap::new(),
@@ -116,6 +117,9 @@ struct Lowerer<'a> {
     program: ir::Program,
     types: HashMap<String, TypeName<'a>>,
     alias_stack: Vec<String>,
+    /// What each alias names, lowered once: a range's bounds are new constants each time
+    /// they're lowered, and `Option<Node>` must be one type wherever it's written.
+    alias_tys: HashMap<String, Ty>,
     /// Constructor names and the variants that have them.
     ctors: HashMap<String, Vec<(TypeId, u32)>>,
     consts: HashMap<String, (ConstId, Ty)>,
@@ -408,6 +412,9 @@ impl<'a> Lowerer<'a> {
         match self.types.get(&name.text).copied() {
             Some(TypeName::Def(id)) => Ok(self.intern(Type::Def(id))),
             Some(TypeName::Alias(target)) => {
+                if let Some(ty) = self.alias_tys.get(&name.text) {
+                    return Ok(*ty);
+                }
                 if self.alias_stack.contains(&name.text) {
                     return err(
                         name.span,
@@ -417,7 +424,9 @@ impl<'a> Lowerer<'a> {
                 self.alias_stack.push(name.text.clone());
                 let ty = self.ty(target);
                 self.alias_stack.pop();
-                ty
+                let ty = ty?;
+                self.alias_tys.insert(name.text.clone(), ty);
+                Ok(ty)
             }
             None => err(name.span, format!("there's no type {}", name.text)),
         }

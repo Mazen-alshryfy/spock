@@ -132,6 +132,12 @@ fn well_typed_constructs_lower() {
         "",
     );
     ok("impl State { fn pair(self) -> Int { let (a, b) = (1, self.n); a + b } }", "");
+    // An alias of a range is one type, inside an `Option` too.
+    ok(
+        "const N: Int; type Small = 0..N;
+         fn last(m: Map<Proc, Option<Small>>, p: Proc) -> Option<Small> { m[p] }",
+        "const N = 3;",
+    );
     // A closure's own binders aren't its parameters.
     ok(
         "impl State {
