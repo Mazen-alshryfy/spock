@@ -14,8 +14,19 @@
 //! sees the state's words. A worker that loses the race for a slot reads the winner's state
 //! and either finds its own (a duplicate) or probes on; its unpublished copy is overwritten
 //! by the next state it appends.
+//!
+//! Each state also has a mark, a 64-bit word any worker may lower: the search keeps the
+//! position at which a one-worker search would have found the state first (RFD0004).
+//!
+//! The table doesn't grow while workers insert. Between levels, or while every worker
+//! waits, the search doubles it ([`SeenSet::grow`]); the arenas don't move.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::{
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+};
+
+use crate::hash;
 
 /// States per arena chunk.
 const CHUNK: usize = 1 << 16;
@@ -45,14 +56,11 @@ impl StateId {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Inserted {
-    /// The state wasn't there, and now is.
     New(StateId),
-    /// The state was there already.
     Seen(StateId),
 }
 
-/// The right to append to one worker's arena of one set. There is one per arena, and it
-/// borrows its set, so only its holder writes there.
+/// The one writer of a worker's arena.
 pub struct Writer<'s> {
     set: &'s SeenSet,
     worker: usize,
@@ -64,7 +72,6 @@ impl Writer<'_> {
         self.worker
     }
 
-    /// How many states this worker has stored.
     pub fn len(&self) -> usize {
         self.len
     }
@@ -73,25 +80,30 @@ impl Writer<'_> {
         self.len == 0
     }
 
-    /// Inserts `state`, whose hash is `hash`, unless the set has it already.
+    /// Inserts `state` and returns its id: new, with `mark` as its mark, or the id it was
+    /// stored under before. `hash` must be `hash::words(state)` if the set is to grow.
+    ///
+    /// # Panics
+    ///
+    /// If the table is full.
     #[inline]
-    pub fn insert(&mut self, state: &[u32], hash: u64) -> Inserted {
+    pub fn insert(&mut self, state: &[u32], hash: u64, mark: u64) -> Inserted {
         let set = self.set;
         debug_assert_eq!(state.len(), set.width);
+        let (slots, mask) = set.table();
         let tag = (hash >> TAG_SHIFT) | 1;
-        let mut i = hash as usize & set.mask;
-        // The copy in the arena, once written for this insert.
+        let mut i = hash as usize & mask;
         let mut copied = false;
         let mut probes = 0;
         loop {
-            let mut slot = set.slots[i].load(Ordering::Acquire);
+            let mut slot = slots[i].load(Ordering::Acquire);
             if slot == 0 {
                 if !copied {
-                    self.append(state);
+                    self.append(state, mark);
                     copied = true;
                 }
                 let id = StateId::new(self.worker, self.len);
-                match set.slots[i].compare_exchange(
+                match slots[i].compare_exchange(
                     0,
                     (tag << TAG_SHIFT) | id.0,
                     Ordering::AcqRel,
@@ -99,6 +111,7 @@ impl Writer<'_> {
                 ) {
                     Ok(_) => {
                         self.len += 1;
+                        set.arenas[self.worker].published.store(self.len, Ordering::Release);
                         return Inserted::New(id);
                     }
                     Err(winner) => slot = winner,
@@ -110,28 +123,30 @@ impl Writer<'_> {
                     return Inserted::Seen(id);
                 }
             }
-            i = (i + 1) & set.mask;
+            i = (i + 1) & mask;
             probes += 1;
-            assert!(probes <= set.mask, "the seen set is full");
+            assert!(probes <= mask, "the seen set is full");
         }
     }
 
-    /// Writes `state` at the end of this worker's arena, unpublished.
-    fn append(&self, state: &[u32]) {
+    /// Writes `state` and its mark where the next state goes, unpublished.
+    fn append(&self, state: &[u32], mark: u64) {
         let set = self.set;
         let (chunk, offset) = (self.len / CHUNK, self.len % CHUNK);
         let cell = &set.arenas[self.worker].chunks[chunk];
         let mut base = cell.load(Ordering::Acquire);
         if base.is_null() {
-            let words = vec![0u32; CHUNK * set.width].into_boxed_slice();
+            // u64s, so every mark is 8-aligned: the stride is even.
+            let words = vec![0u64; CHUNK * set.stride / 2].into_boxed_slice();
             base = Box::into_raw(words).cast::<u32>();
             cell.store(base, Ordering::Release);
         }
-        // SAFETY: only this writer writes this arena, and only at `self.len`, which no slot
-        // names yet, so nothing reads these words while they are written. The chunk holds
-        // CHUNK states of `width` words.
+        // SAFETY: only this writer writes its arena, and nothing published names this entry
+        // yet, so no one reads it.
         unsafe {
-            std::ptr::copy_nonoverlapping(state.as_ptr(), base.add(offset * set.width), set.width);
+            let entry = base.add(offset * set.stride);
+            std::ptr::copy_nonoverlapping(state.as_ptr(), entry, set.width);
+            entry.add(set.mark_at).cast::<u64>().write(mark);
         }
     }
 }
@@ -139,32 +154,59 @@ impl Writer<'_> {
 struct Arena {
     chunks: Box<[AtomicPtr<u32>]>,
     claimed: AtomicBool,
+    /// States this arena's writer published.
+    published: AtomicUsize,
 }
 
 pub struct SeenSet {
     width: usize,
-    mask: usize,
-    slots: Box<[AtomicU64]>,
+    /// Words from one entry to the next: the state, padded to an even length, and its mark.
+    stride: usize,
+    mark_at: usize,
+    slots: UnsafeCell<Box<[AtomicU64]>>,
+    mask: UnsafeCell<usize>,
     arenas: Box<[Arena]>,
 }
 
+// SAFETY: workers share the table only through its atomic slots; `grow`, the one place that
+// replaces the table, requires that no other thread uses the set meanwhile. The arenas are
+// written only by their writer, and read only where a published slot names them.
+unsafe impl Sync for SeenSet {}
+unsafe impl Send for SeenSet {}
+
+fn zeroed(log2: u32) -> Box<[AtomicU64]> {
+    (0..1usize << log2).map(|_| AtomicU64::new(0)).collect()
+}
+
 impl SeenSet {
-    /// A set of states of `width` words, with `2^capacity_log2` slots, for `workers` workers.
-    /// It holds fewer states than slots: probes stay short while it is at most half full.
+    /// A set of states of `width` words, with `2^capacity_log2` slots and an arena for each
+    /// of `workers` writers. Keep it at most half full, or probes get long.
     pub fn new(width: usize, capacity_log2: u32, workers: usize) -> Self {
         assert!(width > 0, "a state has at least one word");
         assert!(workers > 0 && workers <= 1 << WORKER_BITS, "1 to 256 workers");
-        let slots = (0..1usize << capacity_log2).map(|_| AtomicU64::new(0)).collect();
         let arenas = (0..workers)
             .map(|_| Arena {
                 chunks: (0..CHUNKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
                 claimed: AtomicBool::new(false),
+                published: AtomicUsize::new(0),
             })
             .collect();
-        SeenSet { width, mask: (1 << capacity_log2) - 1, slots, arenas }
+        let mark_at = width.next_multiple_of(2);
+        SeenSet {
+            width,
+            stride: mark_at + 2,
+            mark_at,
+            slots: UnsafeCell::new(zeroed(capacity_log2)),
+            mask: UnsafeCell::new((1 << capacity_log2) - 1),
+            arenas,
+        }
     }
 
-    /// The writer for `worker`'s arena. Panics if it was taken already.
+    /// The writer of `worker`'s arena.
+    ///
+    /// # Panics
+    ///
+    /// If the arena has a writer already.
     pub fn writer(&self, worker: usize) -> Writer<'_> {
         let claimed = self.arenas[worker].claimed.swap(true, Ordering::AcqRel);
         assert!(!claimed, "worker {worker}'s arena has a writer already");
@@ -175,13 +217,37 @@ impl SeenSet {
         self.width
     }
 
-    /// Starts loading the slot `hash` probes first, so a later `insert` with it doesn't
-    /// wait for memory. Inserting states found together this way overlaps their cache misses.
+    fn table(&self) -> (&[AtomicU64], usize) {
+        // SAFETY: only `grow` replaces the table, and nothing uses the set while it does.
+        unsafe { (&*self.slots.get(), *self.mask.get()) }
+    }
+
+    /// Slots in the table.
+    pub fn capacity(&self) -> usize {
+        self.table().1 + 1
+    }
+
+    /// States stored.
+    pub fn len(&self) -> usize {
+        self.arenas.iter().map(|a| a.published.load(Ordering::Acquire)).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// States `worker`'s arena holds.
+    pub fn arena_len(&self, worker: usize) -> usize {
+        self.arenas[worker].published.load(Ordering::Acquire)
+    }
+
+    /// Loads the slot `hash` starts probing at into the cache, ahead of an insert.
     #[inline(always)]
     pub fn prefetch(&self, hash: u64) {
-        let slot = &self.slots[hash as usize & self.mask];
+        let (slots, mask) = self.table();
+        let slot = &slots[hash as usize & mask];
         #[cfg(target_arch = "aarch64")]
-        // SAFETY: a prefetch is a hint; it reads nothing and can't fault.
+        // SAFETY: a prefetch reads nothing and can't fault.
         unsafe {
             std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) slot as *const AtomicU64, options(nostack, preserves_flags, readonly));
         }
@@ -189,27 +255,74 @@ impl SeenSet {
         let _ = slot;
     }
 
-    /// The state `id` names.
+    /// The state stored under `id`.
     ///
     /// # Safety
     ///
-    /// `id` came from this set: an insert into it returned it. An id from another set may
-    /// name words that don't exist, or that a writer is still writing.
+    /// `id` must have been returned by this set's `insert`: an id from another set may name
+    /// words no one wrote.
     #[inline]
     pub unsafe fn get(&self, id: StateId) -> &[u32] {
         self.published(id)
     }
 
-    /// The state a published `id` names. Only called with ids read from this set's slots,
-    /// which are published.
     #[inline]
-    fn published(&self, id: StateId) -> &[u32] {
+    fn entry(&self, id: StateId) -> *mut u32 {
         let (chunk, offset) = (id.index() / CHUNK, id.index() % CHUNK);
         let base = self.arenas[id.worker()].chunks[chunk].load(Ordering::Acquire);
-        // SAFETY: a published id's words were written before its slot was (the CAS is
-        // Release, and loading the slot is Acquire), and its chunk never moves or changes
-        // again.
-        unsafe { std::slice::from_raw_parts(base.add(offset * self.width), self.width) }
+        debug_assert!(!base.is_null());
+        // SAFETY: a published id names an entry in an allocated chunk.
+        unsafe { base.add(offset * self.stride) }
+    }
+
+    #[inline]
+    fn published(&self, id: StateId) -> &[u32] {
+        // SAFETY: the id came from a published slot, so its words were written before.
+        unsafe { std::slice::from_raw_parts(self.entry(id), self.width) }
+    }
+
+    fn mark_cell(&self, id: StateId) -> &AtomicU64 {
+        // SAFETY: a published entry's mark is 8-aligned (chunks are u64s and the stride is
+        // even), and only atomics access it once the entry is published.
+        unsafe { AtomicU64::from_ptr(self.entry(id).add(self.mark_at).cast::<u64>()) }
+    }
+
+    /// The state's mark.
+    pub fn mark(&self, id: StateId) -> u64 {
+        self.mark_cell(id).load(Ordering::Acquire)
+    }
+
+    /// Lowers the state's mark to `mark`, if that is lower.
+    pub fn lower_mark(&self, id: StateId, mark: u64) {
+        self.mark_cell(id).fetch_min(mark, Ordering::AcqRel);
+    }
+
+    /// Doubles the table, rehashing every state.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may use the set until it returns.
+    pub unsafe fn grow(&self) {
+        let log2 = self.capacity().trailing_zeros() + 1;
+        let slots = zeroed(log2);
+        let mask = (1usize << log2) - 1;
+        for (worker, arena) in self.arenas.iter().enumerate() {
+            for index in 0..arena.published.load(Ordering::Acquire) {
+                let id = StateId::new(worker, index);
+                let hash = hash::words(self.published(id));
+                let tag = (hash >> TAG_SHIFT) | 1;
+                let mut i = hash as usize & mask;
+                while slots[i].load(Ordering::Relaxed) != 0 {
+                    i = (i + 1) & mask;
+                }
+                slots[i].store((tag << TAG_SHIFT) | id.0, Ordering::Relaxed);
+            }
+        }
+        // SAFETY: the caller guarantees no one else uses the set.
+        unsafe {
+            *self.slots.get() = slots;
+            *self.mask.get() = mask;
+        }
     }
 }
 
@@ -219,9 +332,12 @@ impl Drop for SeenSet {
             for cell in &arena.chunks {
                 let base = cell.load(Ordering::Acquire);
                 if !base.is_null() {
-                    // SAFETY: `append` made `base` from a boxed slice of CHUNK * width words.
+                    // SAFETY: allocated in `append` as a boxed slice of this many u64s.
                     drop(unsafe {
-                        Box::from_raw(std::ptr::slice_from_raw_parts_mut(base, CHUNK * self.width))
+                        Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                            base.cast::<u64>(),
+                            CHUNK * self.stride / 2,
+                        ))
                     });
                 }
             }
@@ -239,26 +355,27 @@ mod tests {
         let set = SeenSet::new(3, 4, 1);
         let mut w = set.writer(0);
         let a = [1, 2, 3];
-        let Inserted::New(id) = w.insert(&a, hash::words(&a)) else { panic!() };
-        assert_eq!(w.insert(&a, hash::words(&a)), Inserted::Seen(id));
+        let Inserted::New(id) = w.insert(&a, hash::words(&a), 0) else { panic!() };
+        assert_eq!(w.insert(&a, hash::words(&a), 0), Inserted::Seen(id));
         // SAFETY: `id` came from this set.
         assert_eq!(unsafe { set.get(id) }, &a);
     }
 
     #[test]
     fn colliding_states_are_told_apart() {
-        // Every state gets the same hash, so each probe compares the words.
+        // Every state gets the same hash, so each probe compares the words. (Growing would
+        // rehash them properly; this set never grows.)
         let set = SeenSet::new(2, 6, 1);
         let mut w = set.writer(0);
         let ids: Vec<_> = (0..20)
-            .map(|i| match w.insert(&[i, i + 1], 42) {
+            .map(|i| match w.insert(&[i, i + 1], 42, 0) {
                 Inserted::New(id) => id,
                 seen => panic!("{i}: {seen:?}"),
             })
             .collect();
         for (i, id) in ids.iter().enumerate() {
             let i = i as u32;
-            assert_eq!(w.insert(&[i, i + 1], 42), Inserted::Seen(*id));
+            assert_eq!(w.insert(&[i, i + 1], 42, 0), Inserted::Seen(*id));
         }
     }
 
@@ -276,7 +393,7 @@ mod tests {
                         for i in 0..10_000u32 {
                             let k = (i * 7919 + t as u32 * 104_729) % 10_000;
                             let state = [k, !k];
-                            if let Inserted::New(_) = w.insert(&state, hash::words(&state)) {
+                            if let Inserted::New(_) = w.insert(&state, hash::words(&state), 0) {
                                 news += 1;
                             }
                         }
@@ -295,8 +412,38 @@ mod tests {
         let set = SeenSet::new(1, 2, 1);
         let mut w = set.writer(0);
         for i in 0..5 {
-            w.insert(&[i], hash::words(&[i]));
+            w.insert(&[i], hash::words(&[i]), 0);
         }
+    }
+
+    #[test]
+    fn marks_only_go_down_and_growing_keeps_every_state() {
+        let set = SeenSet::new(3, 4, 2);
+        let mut w = set.writer(1);
+        let ids: Vec<_> = (0..7u32)
+            .map(|i| {
+                let state = [i, i * 3, !i];
+                let Inserted::New(id) = w.insert(&state, hash::words(&state), 100 + u64::from(i))
+                else {
+                    panic!("{i} is new")
+                };
+                id
+            })
+            .collect();
+        set.lower_mark(ids[2], 5);
+        set.lower_mark(ids[2], 50);
+        assert_eq!(set.mark(ids[2]), 5);
+        assert_eq!(set.mark(ids[3]), 103);
+        assert_eq!(set.len(), 7);
+        // SAFETY: nothing else uses the set.
+        unsafe { set.grow() };
+        assert_eq!(set.capacity(), 32);
+        for (i, id) in ids.iter().enumerate() {
+            let i = i as u32;
+            let state = [i, i * 3, !i];
+            assert_eq!(w.insert(&state, hash::words(&state), 0), Inserted::Seen(*id));
+        }
+        assert_eq!(set.mark(ids[2]), 5, "a mark survives growing");
     }
 
     #[test]

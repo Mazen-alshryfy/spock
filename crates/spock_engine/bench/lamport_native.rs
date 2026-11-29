@@ -229,7 +229,7 @@ fn worker(shared: &Shared, barrier: &Barrier, id: usize) {
                         return;
                     }
                     let words = succ.pack();
-                    if let Inserted::New(new) = writer.insert(&words, hash::words(&words)) {
+                    if let Inserted::New(new) = writer.insert(&words, hash::words(&words), 0) {
                         if !succ.invariants_hold() {
                             shared.failed.store(true, Ordering::Relaxed);
                         }
@@ -279,7 +279,9 @@ fn main() {
         };
         let mut boot = shared.set.writer(t);
         let words = init.pack();
-        let Inserted::New(first) = boot.insert(&words, hash::words(&words)) else { unreachable!() };
+        let Inserted::New(first) = boot.insert(&words, hash::words(&words), 0) else {
+            unreachable!()
+        };
         shared.frontier.write().unwrap().push(first);
         let barrier = Barrier::new(t);
         std::thread::scope(|s| {

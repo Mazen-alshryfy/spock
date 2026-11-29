@@ -58,7 +58,7 @@ fn main() {
                             for i in from..from + per {
                                 let k = mix(i ^ 0x5bd1_e995) % distinct;
                                 state(k, width, &mut buf);
-                                if let Inserted::New(_) = w.insert(&buf, hash::words(&buf)) {
+                                if let Inserted::New(_) = w.insert(&buf, hash::words(&buf), 0) {
                                     news += 1;
                                 }
                             }
@@ -85,7 +85,7 @@ fn main() {
                             if i + (ahead as u64) < end {
                                 fill(i + ahead as u64, &mut ring, &mut hashes);
                             }
-                            if let Inserted::New(_) = w.insert(&buf, h) {
+                            if let Inserted::New(_) = w.insert(&buf, h, 0) {
                                 news += 1;
                             }
                         }
