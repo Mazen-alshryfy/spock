@@ -61,6 +61,7 @@ impl Answer {
             (Kind::Ok, _) => "no error".to_owned(),
             (Kind::Invariant, Some(n)) => format!("invariant {n} violated"),
             (Kind::StepProperty, Some(n)) => format!("step property {n} violated"),
+            (Kind::StepProperty, None) => "a step property violated".to_owned(),
             (Kind::Temporal, Some(n)) => format!("temporal property {n} violated"),
             (Kind::Temporal, None) => "a temporal property violated".to_owned(),
             (Kind::Deadlock, _) => "deadlock".to_owned(),
