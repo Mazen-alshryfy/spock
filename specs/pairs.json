@@ -178,5 +178,13 @@
     "tla": "specifications/SpecificationRefinement/abstract.tla", "cfg": "specifications/SpecificationRefinement/abstract.cfg" },
   { "spock": "specs/increment_locked.spock", "model": "two_threads",
     "tla": "specifications/SpecificationRefinement/good.tla", "cfg": "specifications/SpecificationRefinement/good.cfg",
-    "unported": ["Refinement", "RefinesBad"] }
+    "unported": ["Refinement", "RefinesBad"] },
+  { "spock": "specs/scheduling_allocator.spock", "model": "three_clients",
+    "tla": "specifications/allocator/SchedulingAllocator.tla", "cfg": "specifications/allocator/SchedulingAllocator.cfg" },
+  { "spock": "specs/allocator_implementation.spock", "model": "three_clients",
+    "tla": "specifications/allocator/AllocatorImplementation.tla", "cfg": "specifications/allocator/AllocatorImplementation.cfg",
+    "unported": ["SchedAllocator"] },
+  { "spock": "specs/scheduling_allocator.spock", "model": "refinement",
+    "tla": "specifications/allocator/AllocatorRefinement.tla", "cfg": "specifications/allocator/AllocatorRefinement.cfg",
+    "unported": ["SimpleAllocator"] }
 ]
