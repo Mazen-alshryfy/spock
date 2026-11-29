@@ -16,6 +16,12 @@ const EDGES: Set<(Proc, Proc)>;
 
 const MAX_COUNTER: Int;
 
+// EdgeFacts: every edge joins two distinct processes, and no edge enters the leader. That
+// the leader is a process is its type.
+fn edge_facts() -> Bool {
+    (all (p, q) in EDGES { p != q }) && in_edges(LEADER).is_empty()
+}
+
 struct State {
     active: Map<Proc, Bool>,
     // For each edge, the messages sent and not yet acknowledged, from either end; the
@@ -186,6 +192,7 @@ model mc {
     const MAX_COUNTER = 3;
     init = State::init;
     next = State::next;
+    assumptions = [edge_facts];
     invariants = [
         State::type_ok,
         State::counters_consistent,

@@ -36,6 +36,16 @@ const HORIZON: Int =
 
 type Decision = | Go | Wait | Withdraw
 
+// StaleShrink's ASSUME: a node at least, R natural, and L and D positive. That the nodes
+// are natural and the rule one of two are their types.
+fn some_node() -> Bool {
+    NODE_COUNT >= 1
+}
+
+fn bounds_are_natural() -> Bool {
+    R >= 0 && L >= 1 && D >= 1
+}
+
 struct State {
     // The clock, which nodes never read.
     now: Int,
@@ -155,6 +165,7 @@ model patient {
     const RULE = Patient;
     init = State::init;
     next = State::next;
+    assumptions = [some_node, bounds_are_natural];
     invariants = [State::type_ok, State::safety, State::progress];
 }
 
@@ -166,6 +177,7 @@ model tie_break_cascade {
     const RULE = TieBreak;
     init = State::init;
     next = State::next;
+    assumptions = [some_node, bounds_are_natural];
     invariants = [State::type_ok, State::safety, State::progress];
 }
 
@@ -177,6 +189,7 @@ model patient_too_short {
     const RULE = Patient;
     init = State::init;
     next = State::next;
+    assumptions = [some_node, bounds_are_natural];
     invariants = [State::type_ok, State::safety, State::progress];
 }
 
@@ -188,5 +201,6 @@ model patient_waits_twice {
     const RULE = Patient;
     init = State::init;
     next = State::next;
+    assumptions = [some_node, bounds_are_natural];
     invariants = [State::type_ok, State::safety, State::progress];
 }

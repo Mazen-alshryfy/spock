@@ -25,6 +25,24 @@ struct RingBuffer {
     writers: Map<Index, Set<Writer>>,
 }
 
+// ExactlyOneWriter, AtLeastOneReader, SizeIsPositive and MaxPublishedIsPositive. That
+// writers and readers are finite and disjoint are their types.
+fn exactly_one_writer() -> Bool {
+    { w for w: Writer }.len() == 1
+}
+
+fn at_least_one_reader() -> Bool {
+    !{ r for r: Reader }.is_empty()
+}
+
+fn size_is_positive() -> Bool {
+    SIZE >= 1
+}
+
+fn max_published_is_positive() -> Bool {
+    MAX_PUBLISHED >= 1
+}
+
 struct State {
     ringbuffer: RingBuffer,
     // The last sequence number the producer published, and each consumer read.
@@ -156,6 +174,12 @@ model spmc {
     const MAX_PUBLISHED = 10;
     init = State::init;
     next = State::next;
+    assumptions = [
+        exactly_one_writer,
+        at_least_one_reader,
+        size_is_positive,
+        max_published_is_positive,
+    ];
     invariants = [State::type_ok, State::no_data_races];
     constraints = [State::state_constraint];
     properties = [State::liveliness];

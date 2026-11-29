@@ -12,6 +12,32 @@ const CAPACITY2: Map<Jug, Int>;
 
 const GOAL: Int;
 
+// DieHardest's ASSUMEs, but the two about TLC's registers and its search: the two
+// configurations differ, and each can reach the goal.
+fn configurations_differ() -> Bool {
+    CAPACITY1 != CAPACITY2
+}
+
+fn divides(d: Int, n: Int) -> Bool {
+    any k in 0..=n { n == d * k }
+}
+
+// HasSolution: the goal fits in the largest jug, and the GCD of the capacities divides it.
+fn has_solution(capacity: Map<Jug, Int>, goal: Int) -> Bool {
+    let caps: Set<Int> = { capacity[j] for j in capacity.keys() };
+    let nonzero: Set<Int> = caps - {0};
+    let gcd: Int = if nonzero.is_empty() {
+        0
+    } else {
+        { d for d in 1..=nonzero.min() if all n in nonzero { divides(d, n) } }.max()
+    };
+    goal <= caps.max() && divides(gcd, goal)
+}
+
+fn both_have_solutions() -> Bool {
+    has_solution(CAPACITY1, GOAL) && has_solution(CAPACITY2, GOAL)
+}
+
 struct State {
     c1: Map<Jug, Int>,
     c2: Map<Jug, Int>,
@@ -70,5 +96,6 @@ model five_three_three {
     const GOAL = 4;
     init = State::init;
     next = State::next;
+    assumptions = [configurations_differ, both_have_solutions];
     invariants = [State::not_solved];
 }

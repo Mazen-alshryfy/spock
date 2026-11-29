@@ -38,6 +38,21 @@ type Phase =
 
 // None is TLA+'s NIL. An inner node's keys each have a child with smaller keys, and its last
 // child has the rest.
+// btree's and MCbtree's ASSUMEs: MaxOccupancyPermitsSplitting, NodePoolIsNonEmpty and
+// KeyDomainIsNonEmpty, which imply NodeBoundIsNat. The ten states and the keys' order are
+// types.
+fn max_occupancy_permits_splitting() -> Bool {
+    MAX_OCCUPANCY >= 2
+}
+
+fn node_pool_is_non_empty() -> Bool {
+    MAX_NODE >= 1
+}
+
+fn key_domain_is_non_empty() -> Bool {
+    MAX_KEY >= 1
+}
+
 struct State {
     root: Node,
     is_leaf: Map<Node, Bool>,
@@ -392,6 +407,11 @@ model mc {
     const MAX_KEY = 4;
     init = State::init;
     next = State::next;
+    assumptions = [
+        max_occupancy_permits_splitting,
+        node_pool_is_non_empty,
+        key_domain_is_non_empty,
+    ];
     invariants = [
         State::inners_must_have_last,
         State::leaves_cant_have_last,

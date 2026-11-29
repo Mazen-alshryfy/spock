@@ -25,6 +25,20 @@ type Offset = 0..=MAX_OFFSET;
 
 type Cell = raf::Cell;
 
+// BuffSzIsPositive, SymbolsIsNonEmpty and MaxOffsetIsNat. That the symbols are finite and
+// Arbitrary isn't one of them are their types.
+fn buff_sz_is_positive() -> Bool {
+    BUFF_SZ >= 1
+}
+
+fn symbols_is_non_empty() -> Bool {
+    !{ s for s: Symbol }.is_empty()
+}
+
+fn max_offset_is_nat() -> Bool {
+    MAX_OFFSET >= 0
+}
+
 struct State {
     dirty: Bool,
     length: Offset,
@@ -269,6 +283,7 @@ model braf {
     const BUFF_SZ = 2;
     init = State::init;
     next = State::next;
+    assumptions = [buff_sz_is_positive, symbols_is_non_empty, max_offset_is_nat];
     invariants = [
         State::type_ok,
         State::inv1,

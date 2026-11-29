@@ -24,6 +24,11 @@ fn quorum_assumption() -> Bool {
     all q1 in QUORUMS, q2 in QUORUMS { !(q1 & q2).is_empty() }
 }
 
+// MCVoting assumes QuorumNonEmpty, a theorem of QuorumAssumption, to check it.
+fn quorum_non_empty() -> Bool {
+    all q in QUORUMS { !q.is_empty() }
+}
+
 struct State {
     // The ballots and values of each acceptor's votes.
     votes: Map<Acceptor, Set<(Ballot, Value)>>,
@@ -121,7 +126,7 @@ model three_acceptors {
     const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}};
     const MAX_BALLOT = 1;
     spec = main;
-    assumptions = [quorum_assumption];
+    assumptions = [quorum_assumption, quorum_non_empty];
     invariants = [State::inv];
     refines = [consensus::main via State::as_consensus];
     symmetry = [Acceptor, Value];
@@ -135,7 +140,7 @@ model three_ballots {
     const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}};
     const MAX_BALLOT = 2;
     spec = main;
-    assumptions = [quorum_assumption];
+    assumptions = [quorum_assumption, quorum_non_empty];
     invariants = [State::inv];
     refines = [consensus::main via State::as_consensus];
     deadlock = false;

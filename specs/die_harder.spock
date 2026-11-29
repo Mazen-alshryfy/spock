@@ -10,6 +10,15 @@ const CAPACITY: Map<Jug, Int>;
 
 const GOAL: Int;
 
+// DieHarder's ASSUME: every jug holds some water, and the goal is natural.
+fn capacities_are_positive() -> Bool {
+    all j: Jug { j in CAPACITY.keys() && CAPACITY[j] > 0 }
+}
+
+fn goal_is_natural() -> Bool {
+    GOAL >= 0
+}
+
 struct State {
     contents: Map<Jug, Int>,
 }
@@ -67,5 +76,6 @@ model three_and_five {
     const GOAL = 4;
     init = State::init;
     next = State::next;
+    assumptions = [capacities_are_positive, goal_is_natural];
     invariants = [State::type_ok, State::not_solved];
 }

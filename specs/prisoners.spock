@@ -11,6 +11,11 @@ const OTHER_PRISONERS: Set<Prisoner> = { p for p: Prisoner } - {COUNTER};
 
 const PRISONERS: Int = { p for p: Prisoner }.len();
 
+// Prisoners's ASSUME: more than one prisoner. That the counter is one is its type.
+fn more_than_one_prisoner() -> Bool {
+    PRISONERS > 1
+}
+
 struct State {
     switch_a_up: Bool,
     switch_b_up: Bool,
@@ -88,6 +93,7 @@ model four {
     const COUNTER = p1;
     init = State::init;
     next = State::next;
+    assumptions = [more_than_one_prisoner];
     invariants = [State::count_invariant, State::safety];
     properties = [State::liveness];
     fairness = [

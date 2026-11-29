@@ -5,6 +5,11 @@
 
 type Value;
 
+// ValueNonempty: there is a value.
+fn value_nonempty() -> Bool {
+    !{ v for v: Value }.is_empty()
+}
+
 struct State {
     chosen: Set<Value>,
 }
@@ -48,6 +53,7 @@ model inductive {
     type Value = {a, b, c};
     init = State::init_inv;
     next = State::next;
+    assumptions = [value_nonempty];
     invariants = [State::inv];
     deadlock = false;
 }
@@ -55,6 +61,7 @@ model inductive {
 model three_values {
     type Value = {a, b, c};
     spec = main;
+    assumptions = [value_nonempty];
     invariants = [State::inv];
     deadlock = false;
 }
@@ -63,6 +70,7 @@ model live {
     type Value = {v1, v2, v3};
     init = State::init;
     next = State::next;
+    assumptions = [value_nonempty];
     invariants = [State::inv];
     properties = [State::success];
     fairness = [weakly_fair(State::next)];

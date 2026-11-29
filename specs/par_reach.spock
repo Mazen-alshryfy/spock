@@ -17,6 +17,11 @@ use reachable { type Node = Node; const ROOT = ROOT; const SUCC = SUCC; }
 
 type Pc = | A | B | C | Done
 
+// ProcsAssump: a process at least. RootAssump is ROOT's type.
+fn procs_assump() -> Bool {
+    !{ p for p: Proc }.is_empty()
+}
+
 struct State {
     marked: Set<Node>,
     // The nodes still to visit.
@@ -120,6 +125,7 @@ model mc {
     const SUCC = { n1 -> {n1, n2}, n2 -> {n1, n2}, n3 -> {n1, n2}, n4 -> {n1, n2} };
     init = State::init;
     next = State::next;
+    assumptions = [procs_assump];
     invariants = [State::inv];
     fairness = [all p: Proc { weakly_fair(|s: State| s.process(p)) }];
     refines = [reachable::main via State::as_reachable];

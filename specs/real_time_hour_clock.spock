@@ -12,6 +12,11 @@ const SECONDS_PER_HOUR: Int;
 
 type Real = 0..=MAX_REAL;
 
+// MCRealTimeHourClock's ASSUME: Rho is positive.
+fn rho_is_positive() -> Bool {
+    RHO > 0
+}
+
 struct State {
     hr: 1..=12,
     now: Real,
@@ -56,5 +61,6 @@ model mc {
     const SECONDS_PER_HOUR = 2;
     init = State::init;
     next = State::next;
+    assumptions = [rho_is_positive];
     properties = [State::error_temporal];
 }
