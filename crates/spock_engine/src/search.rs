@@ -54,8 +54,6 @@ fn as_words(words: &[u32]) -> &[Word] {
 }
 
 enum Problem {
-    /// A state the constraints exclude violates an invariant: TLC still checks it.
-    Invariant(String, Vec<Word>),
     StepProperty(String, Vec<Word>),
     Deadlock,
     Error(Error),
@@ -266,9 +264,8 @@ fn run(program: &Program, options: &Options) -> Report {
                 new = true;
             }
         }
-        if (new || !in_model)
-            && let Some(name) = violated(&mut checks, heap, &compiled, state)?
-        {
+        // RFD0001: a state that fails a constraint isn't reached, so it isn't checked.
+        if new && let Some(name) = violated(&mut checks, heap, &compiled, state)? {
             outcome = Some(Outcome::InvariantViolated { name, trace: vec![values(state)] });
             return Ok(false);
         }
@@ -525,10 +522,6 @@ impl Search<'_, '_> {
             };
         let mut trace = self.trace(depth, parent_of(*pos));
         Some(match problem {
-            Problem::Invariant(name, state) => {
-                trace.push(self.step_at(&level.frontier, *pos, state));
-                Outcome::InvariantViolated { name: name.clone(), trace }
-            }
             Problem::StepProperty(name, state) => {
                 trace.push(self.step_at(&level.frontier, *pos, state));
                 Outcome::PropertyViolated { name: name.clone(), trace }
@@ -605,30 +598,27 @@ fn expand_level<'s>(
                 let in_model = failing(checks, heap, &compiled.constraints, succ, None)?.is_none()
                     && failing(checks, heap, &compiled.step_constraints, cur, Some(succ))?
                         .is_none();
-                if !in_model && let Some(name) = violated(checks, heap, compiled, succ)? {
-                    event = Some((at, Problem::Invariant(name, succ.to_vec())));
-                    return Ok(false);
+                // RFD0001: a successor that fails a constraint isn't reached, so it isn't
+                // counted, checked or explored, and the step to it isn't taken.
+                if !in_model {
+                    return Ok(true);
                 }
-                if in_model {
-                    let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
-                    let words = as_u32(succ);
-                    match writer.insert(words, hash::words(words), pos) {
-                        Inserted::New(id) => {
-                            found.new.push(id);
-                            let checked = violated(checks, heap, compiled, succ);
-                            if !matches!(checked, Ok(None)) {
-                                found
-                                    .violations
-                                    .push((id, checked.map(|v| v.expect("a violation"))));
-                                level.cut.fetch_min(p, Ordering::Relaxed);
-                                // Nothing after it in this state's successors comes first.
-                                return Ok(false);
-                            }
+                let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
+                let words = as_u32(succ);
+                match writer.insert(words, hash::words(words), pos) {
+                    Inserted::New(id) => {
+                        found.new.push(id);
+                        let checked = violated(checks, heap, compiled, succ);
+                        if !matches!(checked, Ok(None)) {
+                            found.violations.push((id, checked.map(|v| v.expect("a violation"))));
+                            level.cut.fetch_min(p, Ordering::Relaxed);
+                            // Nothing after it in this state's successors comes first.
+                            return Ok(false);
                         }
-                        Inserted::Seen(id) => {
-                            if id.index() >= level.watermarks[id.worker()] {
-                                seen.lower_mark(id, pos);
-                            }
+                    }
+                    Inserted::Seen(id) => {
+                        if id.index() >= level.watermarks[id.worker()] {
+                            seen.lower_mark(id, pos);
                         }
                     }
                 }
