@@ -82,6 +82,9 @@ impl Scope {
     }
 }
 
+/// The most integers in a range built when compiling.
+const FOLD_MAX: usize = 1 << 12;
+
 /// The element of `e`, if it is a set literal with one.
 fn only_element(e: &Expr) -> Option<&Expr> {
     match &e.kind {
@@ -806,6 +809,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     fn expr_kind(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
         let p = self.p;
+        if self.is_literal(e) {
+            let w = self.literal(e);
+            return Ok(self.konst(w));
+        }
         Ok(match &e.kind {
             ExprKind::Bool(b) => self.konst(Word::bool(*b)),
             ExprKind::Int(n) => {
@@ -997,6 +1004,95 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
             ExprKind::Enabled(action, args) => self.enabled(*action, args, scope)?,
         })
+    }
+
+    /// Whether `e`'s value needs no state, no local and nothing that can fail: integer
+    /// arithmetic that doesn't overflow or divide by zero, and sets, sequences, tuples, structs
+    /// and constructors of literals and constants, and ranges between known integers of at most
+    /// `FOLD_MAX` of them. Such a value is built once, when compiling.
+    fn is_literal(&self, e: &Expr) -> bool {
+        let leaf = |e: &Expr| match &e.kind {
+            ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Atom(..) => true,
+            ExprKind::Const(id) => id.index() < self.consts.len(),
+            ExprKind::Ctor(_, _, fields) => fields.is_empty(),
+            _ => false,
+        };
+        let all = |items: &[Expr]| items.iter().all(|item| leaf(item) || self.is_literal(item));
+        match &e.kind {
+            ExprKind::Unary(UnOp::Neg, _) | ExprKind::Binary(..) => self.known_int(e).is_some(),
+            ExprKind::Set(items)
+            | ExprKind::Seq(items)
+            | ExprKind::Tuple(items)
+            | ExprKind::Struct(_, items) => all(items),
+            ExprKind::Ctor(_, _, fields) => !fields.is_empty() && all(fields),
+            ExprKind::Builtin(Builtin::RangeSet, args) => {
+                match (self.known_int(&args[0]), self.known_int(&args[1])) {
+                    (Some(lo), Some(hi)) => hi < lo || (hi as i128 - lo as i128) < FOLD_MAX as i128,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// The integer `e` is, if it is a literal, a constant, or arithmetic on them that doesn't
+    /// fail: what `Heap::arith` would give.
+    fn known_int(&self, e: &Expr) -> Option<i64> {
+        match &e.kind {
+            ExprKind::Int(n) => Some(*n),
+            ExprKind::Const(id) => self.consts.get(id.index())?.as_small(),
+            ExprKind::Unary(UnOp::Neg, a) => self.known_int(a)?.checked_neg(),
+            ExprKind::Binary(op, a, b) => {
+                let (x, y) = (self.known_int(a)?, self.known_int(b)?);
+                match op {
+                    BinOp::Add => x.checked_add(y),
+                    BinOp::Sub => x.checked_sub(y),
+                    BinOp::Mul => x.checked_mul(y),
+                    BinOp::Div => x.checked_div(y),
+                    BinOp::Rem => x.checked_rem(y),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The value of `e`, a leaf or one for which `is_literal` holds.
+    fn literal(&mut self, e: &Expr) -> Word {
+        let all = |c: &mut Self, items: &[Expr]| -> Vec<Word> {
+            items.iter().map(|item| c.literal(item)).collect()
+        };
+        match &e.kind {
+            ExprKind::Bool(b) => Word::bool(*b),
+            ExprKind::Atom(ty, i) => Word::atom(ty.0, *i),
+            ExprKind::Const(id) => self.consts[id.index()],
+            ExprKind::Int(_) | ExprKind::Unary(..) | ExprKind::Binary(..) => {
+                let n = self.known_int(e).expect("a known integer");
+                self.heap.int(n)
+            }
+            ExprKind::Ctor(ty, i, fields) if fields.is_empty() => Word::ctor(ty.0, *i),
+            ExprKind::Ctor(ty, i, fields) => {
+                let fields = all(self, fields);
+                self.heap.data(Word::ctor(ty.0, *i), &fields)
+            }
+            ExprKind::Struct(_, fields) | ExprKind::Tuple(fields) => {
+                let fields = all(self, fields);
+                self.heap.tuple(&fields)
+            }
+            ExprKind::Set(items) => {
+                let mut items = all(self, items);
+                self.heap.set(&mut items)
+            }
+            ExprKind::Seq(items) => {
+                let items = all(self, items);
+                self.heap.seq(&items)
+            }
+            ExprKind::Builtin(Builtin::RangeSet, args) => {
+                let (lo, hi) = (self.literal(&args[0]), self.literal(&args[1]));
+                self.heap.range(lo, hi).expect("a range of at most FOLD_MAX integers")
+            }
+            kind => unreachable!("not a literal: {kind:?}"),
+        }
     }
 
     fn build(
@@ -1558,5 +1654,55 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 .collect();
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    /// Whether the code for a step setting `s` to `value` builds a value while checking.
+    fn builds(value: &str) -> bool {
+        let source = format!(
+            "type Color = | Red | Green | Blue
+            const N: Int;
+            struct State {{ z: Int, s: Set<Int>, t: (Int, Seq<Int>), b: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ z: 0, s: {{}}, t: (0, []), b: false }} }}
+                action next(self) -> State {{ self with {{ {value} }} }}
+            }}
+            model m {{ const N = 3; init = State::init; next = State::next; }}"
+        );
+        let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let compiled = compile(&program, &mut heap).expect("the spec compiles");
+        compiled
+            .code
+            .insts
+            .iter()
+            .any(|inst| matches!(inst, Inst::BuildFinish { .. } | Inst::Op2 { op: Op2::Range, .. }))
+    }
+
+    #[test]
+    fn literal_values_are_built_when_compiling() {
+        assert!(!builds("z = 1"));
+        assert!(!builds("s = {3, 1, N}"));
+        assert!(!builds("s = 1..=N"));
+        assert!(!builds("s = (0..N) - {1}"));
+        assert!(!builds("t = (N, [2, 1])"));
+        assert!(!builds("b = Blue in {Red, Blue}"));
+        assert!(!builds("z = (0..=4095).len()"));
+    }
+
+    #[test]
+    fn values_that_read_the_state_are_built_when_checking() {
+        assert!(builds("s = {3, self.z}"));
+        assert!(builds("s = 1..=self.z"));
+        assert!(builds("t = (N, [2, self.z])"));
+        assert!(builds("b = Blue in {Red, if self.b { Blue } else { Green }}"));
+        // Longer ranges, which may never be evaluated, aren't built when compiling.
+        assert!(builds("z = (0..=4096).len()"));
     }
 }
