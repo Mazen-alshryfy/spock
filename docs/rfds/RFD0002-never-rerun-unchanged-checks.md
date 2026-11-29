@@ -4,13 +4,13 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-26
-- Updated: 2026-11-28
+- Updated: 2026-11-29
 
 ## Summary
 
 Spock keys every result by everything it depends on: the spock build, the spec
-(every module it loads, models included), the code linked to it, and the run
-parameters that can change the answer. It keeps results and explored state
+(every file it reads), the code linked to it, and the run parameters that can
+change the answer. It keeps results and explored state
 spaces in a content-addressed cache built from the mechanisms of `oxc_cache`
 (from the `oxfmt --cache` work): BLAKE3 digests, a checksummed and atomically
 written cache directory, a store bounded by generations, and the build's binary
@@ -25,8 +25,8 @@ repeat work that has already been done:
 
 - CI checks every model on every commit, even when the commit only touched
   code or docs.
-- After editing an invariant, TLC explores the whole state space again,
-  although the states reachable under `Init` and `Next` are the same.
+- After editing an invariant, a model checker explores the whole state space
+  again, although the states reachable under `init` and `next` are the same.
 - Every worktree of a repository checks the same specs from scratch.
 
 TLC's `-recover` resumes a run from a checkpoint, but it doesn't check that
@@ -43,7 +43,7 @@ the inputs are the same as before, so it can't be trusted to skip work.
 
 ## Non-goals
 
-- Reusing part of a state graph after `Init` or `Next` change. That's
+- Reusing part of a state graph after `init` or `next` change. That's
   incremental model checking, which is a research problem of its own.
 - A shared remote cache. The keys are content addresses, so one can be added
   later without changing them.
@@ -57,16 +57,16 @@ the user's cache directory (`~/Library/Caches/spock` on macOS,
 repository share it.
 
 ```console
-$ spock check PaxosCommit.spock      # explores, then saves the result and the states
-Checked 1,321,761 distinct states (16,959,159 generated), depth 28, in 9.8 s.
+$ spock check specs/paxos_commit.spock      # explores, then saves the result and the states
+two_rms: ok, 1,321,761 distinct states, depth 28 (15,242,979 generated in 2.86 s)
 
-$ spock check PaxosCommit.spock      # nothing changed
-Checked 1,321,761 distinct states (16,959,159 generated), depth 28, in 9.8 s.
+$ spock check specs/paxos_commit.spock      # nothing changed
+two_rms: ok, 1,321,761 distinct states, depth 28 (15,242,979 generated in 2.86 s)
 spock: answered from the cache (checked 2026-11-26 10:31:07)
 
-$ $EDITOR PaxosCommit.spock          # edit only PCTypeOK
-$ spock check PaxosCommit.spock
-Checked 1,321,761 distinct states (16,959,159 generated), depth 28, in 0.4 s.
+$ $EDITOR specs/paxos_commit.spock          # edit only State::consistent
+$ spock check specs/paxos_commit.spock
+two_rms: ok, 1,321,761 distinct states, depth 28 (15,242,979 generated in 0.40 s)
 spock: re-checked the invariants on 1,321,761 cached states
 ```
 
@@ -90,16 +90,16 @@ unchanged.
 | Input | Decides the result | Decides the state space |
 |---|---|---|
 | The spock build: version and binary digest (`BuildId`) | yes | yes |
-| What the run read: every module file, every path it looked for a module at and didn't find, and the linked code | yes, by content | no |
-| The state graph: variables, constants' values, `Init`, `Next`, constraints, symmetry and view, and the definitions they use | (covered by what was read) | yes, semantically |
-| Parameters that change the answer: engine, deadlock check | yes | engine only |
+| What the run read: the spec's files, every path it looked for one at and didn't find, and the linked code | yes, by content | no |
+| The state graph: the state type, constants' values, `init`, `next`, constraints, symmetry and view, and the definitions they use | (covered by what was read) | yes, semantically |
+| Parameters that change the answer: the model, `--max-distinct` | yes | the model |
 | Workers, output format, cache location | no | no |
 
 A run records what it reads with oxc_cache's `Recorder`: each file as it reads
-it, and each path where it looked for a module and found nothing. That second
-kind matters: a `Naturals.spock` added next to the spec would replace the
-built-in module, so the earlier answer no longer holds. The recording is the
-run's `Inputs`.
+it, and each path where it looked for a file and found nothing. That second
+kind matters once a spec can `use` other files (RFD0001): a file added where
+the run looked for one would change what it reads, so the earlier answer no
+longer holds. The recording is the run's `Inputs`.
 
 The **result key** is the digest of the build, `Inputs::fingerprint` (what
 was read, not when) and the parameters. A run is identified by its **shape**:
@@ -111,10 +111,10 @@ a `stat` of each input, reads only the files whose `stat` changed, and returns
 the same, and the answer comes from the store without parsing the spec.
 
 The **state-space key** covers only what decides which states are
-reachable. It is the digest of the resolved IR of the definitions reachable
-from `Init`, `Next` and the constraints, with source positions left out, and
-of the constants' values. An edit that leaves that IR the same, such as a
-comment, formatting, an invariant, or a definition `Next` doesn't use, keeps
+reachable. It is the digest of the model's `spock_ir` reachable from `init`,
+`next`, the constraints, symmetry and view, with spans left out, and of the
+constants' values. An edit that leaves that IR the same, such as a
+comment, formatting, an invariant, or a definition `next` doesn't use, keeps
 the state space.
 
 A key is `Digest::of` (BLAKE3 over JSON, which is self-delimiting) of a
@@ -126,11 +126,11 @@ run from.
 
 ### What is not cached
 
-A result that can't be keyed by everything it depends on isn't kept. These
-make a run uncacheable: operators whose results depend on something outside
-the inputs (`RandomElement`, `JavaTime`, `TLCGet`, `TLCSet`, `IOEnv`,
-`IOExec`), and printing during the run (`Print`, `PrintT`), whose output a
-cached answer wouldn't repeat. Such a run says so on stderr.
+A result that can't be keyed by everything it depends on isn't kept. Spock has
+nothing whose result depends on something outside the inputs, such as the
+time, randomness or the environment, and nothing that prints during a run,
+whose output a cached answer wouldn't repeat. If it gets any, a run that uses
+them is uncacheable, and says so on stderr.
 
 ### Storage
 
@@ -147,7 +147,7 @@ cached answer wouldn't repeat. Such a run says so on stderr.
   counterexample (states and action labels), and when and how long the
   original run took.
 - **State spaces** are one file each. A space file holds a header (format,
-  key, engine, variable names, status), the states in breadth-first order,
+  key, the state's fields, status), the states in breadth-first order,
   each state's parent, and two bits per state: *expanded* and *has
   successors*. The payload is checksummed with BLAKE3 and written through a
   temporary file and a rename. `spaces/` keeps the 32 most recently used
@@ -189,14 +189,14 @@ writing at once each merge into the store as it is on disk when they save.
 - A cached answer is only used under a key covering the build, the content
   of every file the run read, every path it found missing, and the
   parameters.
-- A stored state space is only used under a key covering the build, the
-  engine and the semantic digest of the state graph.
+- A stored state space is only used under a key covering the build and the
+  semantic digest of the state graph.
 
 ### Validation
 
 - The vendored `spock_cache` keeps oxc_cache's property tests (digests,
   corruption, retention, stat races).
-- End-to-end tests: run, edit (comment, invariant, `Next`, constant, linked
+- End-to-end tests: run, edit (comment, invariant, `next`, constant, linked
   file), run again. Each run's stdout and exit code must equal a `--no-cache`
   run's, and stderr must name the path the cache took (result hit, re-check,
   or exploration).
@@ -217,7 +217,7 @@ writing at once each merge into the store as it is on disk when they save.
   edit would re-explore, and editing an invariant is exactly the loop people
   run most often.
 - **Per-definition incremental exploration:** reuse part of the graph after
-  `Next` changes. Out of scope (see non-goals).
+  `next` changes. Out of scope (see non-goals).
 - **A project-local cache (`.spock/`):** easier to see, but worktrees would
   not share it. `--cache-location` covers CI caching of a known directory.
 
@@ -246,8 +246,8 @@ writing at once each merge into the store as it is on disk when they save.
 
 ### During implementation
 
-- The space file's encoding for the compiled engine (fixed-size words, which
-  could be mapped into memory directly).
+- The space file's encoding: the engine's fixed-size words, which could be
+  mapped into memory directly.
 
 ### Out of scope
 
