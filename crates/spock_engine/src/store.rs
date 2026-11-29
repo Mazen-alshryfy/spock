@@ -1,0 +1,462 @@
+//! The compound values a check makes, each stored once (hash-consing, RFD0004).
+//!
+//! An entry is a kind and an array of words: a set's elements sorted in TLC's order
+//! ([`crate::order`]), a sequence's elements, a record's fields as name and value words
+//! sorted by name, a function's arguments and values sorted by argument, or a lazy set's
+//! parameters. Interning an array returns the word of the one entry equal to it, so two
+//! values are equal exactly when their words are.
+//!
+//! The index is an open-addressing table like the seen set's: a slot holds 16 bits of the
+//! entry's hash and its id. Entries live in per-writer arenas of chunks that never move, so
+//! an entry's words stay valid for the store's life. Publishing a slot with Release makes
+//! the entry's words visible to a reader that loads it with Acquire.
+//!
+//! The table grows only when no other thread uses the store ([`Store::grow`]): the search
+//! grows it between levels, while its workers wait.
+
+use std::{
+    alloc::{Layout, alloc_zeroed, dealloc},
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+};
+
+use crate::word::{Tag, Word};
+
+/// What an entry is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[repr(u8)]
+pub enum Kind {
+    Set = 0,
+    Seq = 1,
+    Record = 2,
+    Fcn = 3,
+    /// `a..b`: `[a, b]`.
+    Interval = 4,
+    /// `SUBSET s`: `[s]`.
+    Subset = 5,
+    /// `[s -> t]`: `[s, t]`.
+    Functions = 6,
+    /// `[a : s, b : t]`: names and sets, sorted by name.
+    Records = 7,
+    /// `s \X t`: the sets.
+    Product = 8,
+    /// `Seq(s)`: `[s]`.
+    Seqs = 9,
+    /// `s \cup t`, `s \cap t` and `s \ t` when they can't be enumerated: `[s, t]`.
+    Union = 10,
+    Intersection = 11,
+    Difference = 12,
+    Nat = 13,
+    Int = 14,
+    Strings = 15,
+}
+
+impl Kind {
+    const ALL: [Kind; 16] = [
+        Kind::Set,
+        Kind::Seq,
+        Kind::Record,
+        Kind::Fcn,
+        Kind::Interval,
+        Kind::Subset,
+        Kind::Functions,
+        Kind::Records,
+        Kind::Product,
+        Kind::Seqs,
+        Kind::Union,
+        Kind::Intersection,
+        Kind::Difference,
+        Kind::Nat,
+        Kind::Int,
+        Kind::Strings,
+    ];
+
+    pub fn tag(self) -> Tag {
+        match self {
+            Kind::Set => Tag::Set,
+            Kind::Seq => Tag::Seq,
+            Kind::Record => Tag::Record,
+            Kind::Fcn => Tag::Fcn,
+            _ => Tag::Lazy,
+        }
+    }
+}
+
+/// Words per chunk. A value longer than a chunk gets a chunk of its own.
+const CHUNK: usize = 1 << 20;
+const OFFSET_BITS: u32 = 20;
+const CHUNK_BITS: u32 = 16;
+const CHUNKS: usize = 1 << CHUNK_BITS;
+const WRITER_SHIFT: u32 = OFFSET_BITS + CHUNK_BITS;
+const ID_BITS: u32 = 48;
+const ID_MASK: u64 = (1 << ID_BITS) - 1;
+const LEN_MASK: u64 = (1 << 32) - 1;
+
+#[repr(align(128))]
+struct Arena {
+    chunks: Box<[AtomicPtr<u64>]>,
+    /// Each chunk's length in words, for freeing it.
+    sizes: Box<[AtomicUsize]>,
+    /// Entries this arena's writer published.
+    count: AtomicUsize,
+    claimed: AtomicBool,
+}
+
+pub struct Store {
+    /// Replaced only by `grow`, which no other thread may run beside.
+    slots: UnsafeCell<Box<[AtomicU64]>>,
+    arenas: Box<[Arena]>,
+}
+
+// SAFETY: every field but `slots` is Sync. `slots` is read through shared references, and
+// replaced only by `grow`, whose caller guarantees no other thread uses the store meanwhile.
+unsafe impl Sync for Store {}
+
+fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
+    let n = 1usize << log2;
+    let layout = Layout::array::<AtomicU64>(n).expect("a table this size");
+    // SAFETY: the layout isn't empty, and zero is a valid AtomicU64. Zeroed pages come from
+    // the OS untouched, so a large table costs memory only where it is used.
+    unsafe {
+        let ptr = alloc_zeroed(layout).cast::<AtomicU64>();
+        assert!(!ptr.is_null(), "out of memory for a table of {n} slots");
+        Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, n))
+    }
+}
+
+impl Store {
+    /// A store with `2^log2` slots and an arena for each of `writers` writers.
+    pub fn new(log2: u32, writers: usize) -> Store {
+        assert!(writers > 0 && writers <= 256, "1 to 256 writers");
+        let arenas = (0..writers)
+            .map(|_| Arena {
+                chunks: (0..CHUNKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+                sizes: (0..CHUNKS).map(|_| AtomicUsize::new(0)).collect(),
+                count: AtomicUsize::new(0),
+                claimed: AtomicBool::new(false),
+            })
+            .collect();
+        Store { slots: UnsafeCell::new(zeroed_slots(log2)), arenas }
+    }
+
+    fn slots(&self) -> &[AtomicU64] {
+        // SAFETY: `grow` is the only writer of the box, and it runs alone.
+        unsafe { &*self.slots.get() }
+    }
+
+    /// The writer for arena `writer`. Panics if it was taken already.
+    pub fn writer(&self, writer: usize) -> StoreWriter<'_> {
+        let claimed = self.arenas[writer].claimed.swap(true, Ordering::AcqRel);
+        assert!(!claimed, "store arena {writer} has a writer already");
+        StoreWriter { store: self, writer, chunk: None, offset: 0, next_chunk: 0 }
+    }
+
+    /// How many entries the store holds.
+    pub fn len(&self) -> usize {
+        self.arenas.iter().map(|a| a.count.load(Ordering::Relaxed)).sum()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.slots().len()
+    }
+
+    /// The kind and words of the entry `word` names.
+    #[inline]
+    pub fn get(&self, word: Word) -> (Kind, &[Word]) {
+        debug_assert!(word.is_compound());
+        self.entry(word.id())
+    }
+
+    /// The words of a compound value.
+    #[inline]
+    pub fn words(&self, word: Word) -> &[Word] {
+        self.get(word).1
+    }
+
+    #[inline]
+    fn entry(&self, id: u64) -> (Kind, &[Word]) {
+        let writer = (id >> WRITER_SHIFT) as usize;
+        let chunk = ((id >> OFFSET_BITS) as usize) & (CHUNKS - 1);
+        let offset = (id as usize) & (CHUNK - 1);
+        let base = self.arenas[writer].chunks[chunk].load(Ordering::Acquire);
+        debug_assert!(!base.is_null());
+        // SAFETY: `id` came from a published slot (or this writer's own staged entry), so
+        // the header and words were written before it was published, and chunks never move.
+        unsafe {
+            let header = *base.add(offset);
+            let kind = Kind::ALL[(header >> 56) as usize];
+            let len = (header & LEN_MASK) as usize;
+            let words = std::slice::from_raw_parts(base.add(offset + 1).cast::<Word>(), len);
+            (kind, words)
+        }
+    }
+
+    /// Doubles the table until it has `2^log2` slots or more, rehashing every entry.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may use the store while this runs.
+    pub unsafe fn grow(&self, log2: u32) {
+        if self.slots().len() >= 1 << log2 {
+            return;
+        }
+        let new = zeroed_slots(log2);
+        let mask = new.len() - 1;
+        for slot in self.slots() {
+            let raw = slot.load(Ordering::Relaxed);
+            if raw == 0 {
+                continue;
+            }
+            let (kind, words) = self.entry(raw & ID_MASK);
+            let mut i = entry_hash(kind, words) as usize & mask;
+            while new[i].load(Ordering::Relaxed) != 0 {
+                i = (i + 1) & mask;
+            }
+            new[i].store(raw, Ordering::Relaxed);
+        }
+        // SAFETY: the caller guarantees nothing else reads the slots meanwhile.
+        unsafe { *self.slots.get() = new };
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        for arena in &self.arenas {
+            for (cell, size) in arena.chunks.iter().zip(arena.sizes.iter()) {
+                let base = cell.load(Ordering::Relaxed);
+                if !base.is_null() {
+                    let layout = Layout::array::<u64>(size.load(Ordering::Relaxed)).unwrap();
+                    // SAFETY: `alloc_chunk` allocated `base` with this layout.
+                    unsafe { dealloc(base.cast(), layout) };
+                }
+            }
+        }
+    }
+}
+
+/// The right to append to one arena. There is one per arena, and it borrows its store.
+pub struct StoreWriter<'s> {
+    store: &'s Store,
+    writer: usize,
+    /// The chunk small entries go to, once there is one, and the next free word in it.
+    chunk: Option<usize>,
+    offset: usize,
+    next_chunk: usize,
+}
+
+const K0: u64 = 0xa076_1d64_78bd_642f;
+const K1: u64 = 0xe703_7ed1_a0b4_28db;
+
+#[inline(always)]
+fn fold(a: u64, b: u64) -> u64 {
+    let m = u128::from(a) * u128::from(b);
+    (m as u64) ^ ((m >> 64) as u64)
+}
+
+/// The hash of an entry.
+#[inline]
+pub fn entry_hash(kind: Kind, words: &[Word]) -> u64 {
+    let mut h = K0 ^ ((kind as u64) << 32) ^ words.len() as u64;
+    for w in words {
+        h = fold(h ^ w.raw(), K1);
+    }
+    fold(h, K0 ^ K1)
+}
+
+impl<'s> StoreWriter<'s> {
+    pub fn store(&self) -> &'s Store {
+        self.store
+    }
+
+    /// The word of the value `kind` and `words` make, stored once.
+    pub fn intern(&mut self, kind: Kind, words: &[Word]) -> Word {
+        let store = self.store;
+        let slots = store.slots();
+        let mask = slots.len() - 1;
+        let hash = entry_hash(kind, words);
+        let tag = (hash >> ID_BITS) | 1;
+        let mut i = hash as usize & mask;
+        let mut staged: Option<u64> = None;
+        let mut probes = 0;
+        loop {
+            let mut slot = slots[i].load(Ordering::Acquire);
+            if slot == 0 {
+                let id = *staged.get_or_insert_with(|| self.stage(kind, words));
+                match slots[i].compare_exchange(
+                    0,
+                    (tag << ID_BITS) | id,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        self.commit(words.len());
+                        store.arenas[self.writer].count.fetch_add(1, Ordering::Relaxed);
+                        return Word::compound(kind.tag(), id);
+                    }
+                    Err(winner) => slot = winner,
+                }
+            }
+            if slot >> ID_BITS == tag {
+                let id = slot & ID_MASK;
+                let (k, w) = store.entry(id);
+                if k == kind && w == words {
+                    if let Some(staged) = staged {
+                        self.abandon(staged);
+                    }
+                    return Word::compound(kind.tag(), id);
+                }
+            }
+            i = (i + 1) & mask;
+            probes += 1;
+            assert!(probes <= mask, "the value store is full");
+        }
+    }
+
+    /// Writes an entry where the next one goes, unpublished, and returns its id.
+    fn stage(&mut self, kind: Kind, words: &[Word]) -> u64 {
+        let need = words.len() + 1;
+        let arena = &self.store.arenas[self.writer];
+        let (chunk, offset) = if need > CHUNK {
+            // A chunk of its own.
+            (self.alloc_chunk(need), 0)
+        } else {
+            let chunk = match self.chunk {
+                Some(chunk) if self.offset + need <= CHUNK => chunk,
+                _ => {
+                    let chunk = self.alloc_chunk(CHUNK);
+                    self.chunk = Some(chunk);
+                    self.offset = 0;
+                    chunk
+                }
+            };
+            (chunk, self.offset)
+        };
+        let base = arena.chunks[chunk].load(Ordering::Relaxed);
+        // SAFETY: only this writer writes its arena, at words no published id names yet,
+        // and the chunk has room for the header and the words.
+        unsafe {
+            *base.add(offset) = ((kind as u64) << 56) | words.len() as u64;
+            std::ptr::copy_nonoverlapping(
+                words.as_ptr().cast::<u64>(),
+                base.add(offset + 1),
+                words.len(),
+            );
+        }
+        ((self.writer as u64) << WRITER_SHIFT) | ((chunk as u64) << OFFSET_BITS) | offset as u64
+    }
+
+    /// Keeps the entry just staged.
+    fn commit(&mut self, len: usize) {
+        if len < CHUNK {
+            self.offset += len + 1;
+        }
+    }
+
+    /// Forgets an entry staged but found already there. A small entry is overwritten by the
+    /// next one. A large value's chunk of its own stays unused until the store is dropped.
+    fn abandon(&mut self, _id: u64) {}
+
+    fn alloc_chunk(&mut self, words: usize) -> usize {
+        let chunk = self.next_chunk;
+        assert!(chunk < CHUNKS, "store arena {} is full", self.writer);
+        self.next_chunk += 1;
+        let layout = Layout::array::<u64>(words).expect("a chunk this size");
+        // SAFETY: the layout isn't empty.
+        let base = unsafe { alloc_zeroed(layout) }.cast::<u64>();
+        assert!(!base.is_null(), "out of memory for a chunk of {words} words");
+        let arena = &self.store.arenas[self.writer];
+        arena.sizes[chunk].store(words, Ordering::Relaxed);
+        arena.chunks[chunk].store(base, Ordering::Release);
+        chunk
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_values_get_one_word() {
+        let store = Store::new(8, 1);
+        let mut w = store.writer(0);
+        let a = w.intern(Kind::Seq, &[Word::int(1), Word::int(2)]);
+        let b = w.intern(Kind::Seq, &[Word::int(1), Word::int(2)]);
+        let c = w.intern(Kind::Set, &[Word::int(1), Word::int(2)]);
+        assert_eq!(a, b);
+        assert_ne!(a, c, "the kind is part of the value");
+        assert_eq!(store.get(a), (Kind::Seq, &[Word::int(1), Word::int(2)][..]));
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn a_large_value_gets_a_chunk_of_its_own() {
+        let store = Store::new(8, 1);
+        let mut w = store.writer(0);
+        let big: Vec<Word> = (0..(CHUNK as i32 + 5)).map(Word::int).collect();
+        let small = w.intern(Kind::Seq, &[Word::TRUE]);
+        let a = w.intern(Kind::Seq, &big);
+        assert_eq!(w.intern(Kind::Seq, &big), a);
+        assert_eq!(store.words(a).len(), big.len());
+        assert_eq!(store.words(small), &[Word::TRUE]);
+    }
+
+    #[test]
+    fn a_small_value_after_a_large_one_gets_its_own_chunk() {
+        let store = Store::new(8, 1);
+        let mut w = store.writer(0);
+        let big: Vec<Word> = (0..(CHUNK as i32 + 5)).map(Word::int).collect();
+        let a = w.intern(Kind::Seq, &big);
+        let small = w.intern(Kind::Seq, &[Word::TRUE]);
+        assert_eq!(store.words(a), &big[..], "the small value didn't overwrite the large one");
+        assert_eq!(store.words(small), &[Word::TRUE]);
+    }
+
+    #[test]
+    fn growing_keeps_every_value() {
+        let store = Store::new(4, 1);
+        let mut w = store.writer(0);
+        let words: Vec<Word> =
+            (0..6).map(|i| w.intern(Kind::Seq, &[Word::int(i), Word::int(i * 7)])).collect();
+        // SAFETY: nothing else uses the store.
+        unsafe { store.grow(12) };
+        assert_eq!(store.capacity(), 1 << 12);
+        for (i, word) in words.iter().enumerate() {
+            let i = i as i32;
+            assert_eq!(w.intern(Kind::Seq, &[Word::int(i), Word::int(i * 7)]), *word);
+        }
+        assert_eq!(store.len(), 6);
+    }
+
+    #[test]
+    fn writers_racing_store_each_value_once() {
+        let store = Store::new(16, 8);
+        let words: Vec<Vec<Word>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|t| {
+                    let store = &store;
+                    s.spawn(move || {
+                        let mut w = store.writer(t);
+                        (0..2000)
+                            .map(|i| {
+                                let k = (i * 7919 + t as i32 * 104_729) % 2000;
+                                (k, w.intern(Kind::Set, &[Word::int(k), Word::int(-k)]))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    let mut v = h.join().unwrap();
+                    v.sort_by_key(|(k, _)| *k);
+                    v.into_iter().map(|(_, w)| w).collect()
+                })
+                .collect()
+        });
+        assert_eq!(store.len(), 2000);
+        for other in &words[1..] {
+            assert_eq!(other, &words[0], "every writer got the same words");
+        }
+    }
+}

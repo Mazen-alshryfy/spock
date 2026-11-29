@@ -444,6 +444,11 @@ dependencies = [
 [[package]]
 name = "spock_engine"
 version = "0.0.1"
+dependencies = [
+ "spock_check",
+ "spock_eval",
+ "tempfile",
+]
 
 [[package]]
 name = "spock_eval"
