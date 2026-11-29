@@ -228,6 +228,8 @@
     "tla": "specifications/StaleViewShrink/StaleShrink.tla", "cfg": "specifications/StaleViewShrink/StaleShrinkV6Wait2x.cfg" },
   { "spock": "specs/span_tree_test.spock", "model": "four_nodes",
     "tla": "specifications/SpanningTree/SpanTreeTest.tla", "cfg": "specifications/SpanningTree/SpanTreeTest4Nodes.cfg" },
+  { "spock": "specs/dining_philosophers_pcal.spock", "model": "five",
+    "tla": "specifications/DiningPhilosophers/DiningPhilosophersPCal.tla", "cfg": "specifications/DiningPhilosophers/DiningPhilosophersPCal.cfg" },
   { "spock": "specs/sliding_puzzles.spock", "model": "klotski",
     "tla": "specifications/SlidingPuzzles/SlidingPuzzles.tla", "cfg": "specifications/SlidingPuzzles/SlidingPuzzles.cfg" },
   { "spock": "specs/queens_pluscal.spock", "model": "four",
@@ -237,5 +239,7 @@
   { "spock": "specs/dijkstra_mutex.spock", "model": "three",
     "tla": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.tla", "cfg": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg" },
   { "spock": "specs/ewd687a.spock", "model": "mc",
-    "tla": "specifications/ewd687a/MCEWD687a.tla", "cfg": "specifications/ewd687a/MCEWD687a.cfg" }
+    "tla": "specifications/ewd687a/MCEWD687a.tla", "cfg": "specifications/ewd687a/MCEWD687a.cfg" },
+  { "spock": "specs/dining_philosophers.spock", "model": "anim",
+    "tla": "specifications/DiningPhilosophers/DiningPhilosophers_anim.tla", "cfg": "specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg" }
 ]

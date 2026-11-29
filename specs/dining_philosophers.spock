@@ -87,3 +87,10 @@ model five {
     properties = [State::no_livelock, State::no_starvation];
     fairness = State::fairness;
 }
+
+// DiningPhilosophers_anim.cfg: the spec alone, whose behaviors TLC's alias draws.
+model anim {
+    const N = 5;
+    init = State::init;
+    next = State::next;
+}

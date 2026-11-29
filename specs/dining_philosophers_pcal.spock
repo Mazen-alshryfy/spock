@@ -1,0 +1,113 @@
+// The dining philosophers with clean and dirty forks (Chandy and Misra), in PlusCal: a
+// philosopher hands a dirty fork it holds to its neighbour, cleaned, and eats once it holds
+// both its forks clean, which dirties them. A port of tlaplus/Examples
+// specifications/DiningPhilosophers/DiningPhilosophersPCal.tla with its cfg. TypeOK is the
+// declared types. Each PlusCal label is an action of the same name.
+
+const NP: Int;
+
+type Phil = 1..=NP;
+
+struct Fork {
+    holder: Phil,
+    clean: Bool,
+}
+
+type Pc = | Loop | Eat | Think
+
+struct State {
+    forks: Map<Phil, Fork>,
+    pc: Map<Phil, Pc>,
+    hungry: Map<Phil, Bool>,
+}
+
+fn left_fork(p: Int) -> Int {
+    p
+}
+
+fn right_fork(p: Int) -> Int {
+    if p == NP { 1 } else { p + 1 }
+}
+
+fn left_philosopher(p: Int) -> Int {
+    if p == 1 { NP } else { p - 1 }
+}
+
+fn right_philosopher(p: Int) -> Int {
+    if p == NP { 1 } else { p + 1 }
+}
+
+fn share_fork(p: Int, q: Int) -> Bool {
+    !({left_fork(p), right_fork(p)} & {left_fork(q), right_fork(q)}).is_empty()
+}
+
+impl State {
+    action init() -> State {
+        State {
+            forks: { f -> Fork { holder: if f == 2 { 1 } else { f }, clean: false } for f: Phil },
+            pc: { p -> Loop for p: Phil },
+            hungry: { p -> true for p: Phil },
+        }
+    }
+
+    fn can_eat(self, p: Phil) -> Bool {
+        let (l, r) = (self.forks[left_fork(p)], self.forks[right_fork(p)]);
+        l.holder == p && r.holder == p && l.clean && r.clean
+    }
+
+    action loop(self, p: Phil) -> State {
+        require self.pc[p] == Loop;
+        let (lf, rf) = (left_fork(p), right_fork(p));
+        let forks = if self.forks[lf].holder == p && !self.forks[lf].clean {
+            self.forks with { [lf] = Fork { holder: left_philosopher(p), clean: true } }
+        } else if self.forks[rf].holder == p && !self.forks[rf].clean {
+            self.forks with { [rf] = Fork { holder: right_philosopher(p), clean: true } }
+        } else {
+            self.forks
+        };
+        let pc = if !self.hungry[p] { Think } else if self.can_eat(p) { Eat } else { Loop };
+        self with { forks = forks, pc[p] = pc }
+    }
+
+    action think(self, p: Phil) -> State {
+        require self.pc[p] == Think;
+        self with { hungry[p] = true, pc[p] = Loop }
+    }
+
+    action eat(self, p: Phil) -> State {
+        require self.pc[p] == Eat;
+        self with {
+            hungry[p] = false,
+            forks[left_fork(p)].clean = false,
+            forks[right_fork(p)].clean = false,
+            pc[p] = Loop,
+        }
+    }
+
+    action philosopher(self, p: Phil) -> State {
+        any { self.loop(p), self.think(p), self.eat(p) }
+    }
+
+    action next(self) -> State {
+        any p: Phil { self.philosopher(p) }
+    }
+
+    fn exclusive_access(self) -> Bool {
+        all p: Phil, q: Phil {
+            p != q && share_fork(p, q) ==> !(self.pc[p] == Eat && self.pc[q] == Eat)
+        }
+    }
+
+    fn nobody_starves() -> Temporal {
+        all p: Phil { always(eventually(|s: State| !s.hungry[p])) }
+    }
+}
+
+model five {
+    const NP = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::exclusive_access];
+    properties = [State::nobody_starves];
+    fairness = [all p: Phil { weakly_fair(|s: State| s.philosopher(p)) }];
+}
