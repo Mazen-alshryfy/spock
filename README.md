@@ -45,12 +45,14 @@ and an invariant is a function to `Bool`. Spock checks the same properties TLA+ 
 deadlock, temporal properties under fairness, refinement) and gives the same answers as TLC. An
 external oracle checks that on ports of the TLA+ examples.
 
-Status: spock checks invariants, step properties, deadlock, the safety parts of temporal
-properties, and a refinement's steps and initial states. Next is liveness under fairness,
-which also checks a refinement's fairness, then symmetry and views. [`specs/`](specs/) has 119
-ports of tlaplus/Examples; the oracle checks 169 of their models against TLC, or everystate
-where TLC takes too long, and spock agrees on every one, short of the liveness it doesn't
-check yet. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
-[RFD0004](docs/rfds/RFD0004-compiled-engine.md) for the engine, [RFD0003](docs/rfds/RFD0003-the-oracle.md) for the oracle,
-[RFD0002](docs/rfds/RFD0002-never-rerun-unchanged-checks.md) for the cache, and the drafts [RFD0005](docs/rfds/RFD0005-refinement.md) for
-refinement and specs in several files and [RFD0006](docs/rfds/RFD0006-liveness.md) for liveness.
+Status: spock checks assumptions, invariants, step properties, deadlock, temporal properties
+under weak and strong fairness, refinement (steps, initial states and fairness), and symmetry.
+Next are views. [`specs/`](specs/) has 125 ports of tlaplus/Examples; the oracle checks 176 of
+their models against TLC, or everystate where TLC takes too long, and spock agrees on every
+one. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
+[RFD0004](docs/rfds/RFD0004-compiled-engine.md) for the engine,
+[RFD0003](docs/rfds/RFD0003-the-oracle.md) for the oracle,
+[RFD0002](docs/rfds/RFD0002-never-rerun-unchanged-checks.md) for the cache, and the drafts
+[RFD0005](docs/rfds/RFD0005-refinement.md) for refinement and specs in several files,
+[RFD0006](docs/rfds/RFD0006-liveness.md) for liveness and
+[RFD0007](docs/rfds/RFD0007-symmetry-and-views.md) for symmetry and views.
