@@ -236,6 +236,10 @@ Expressions are Rust's, plus sets, maps and quantifiers:
 | `e with { f = 1, m[k].g = 2 }`, `m with { [k] = v }` | update | `[e EXCEPT !.f = 1, ![k].g = 2]`, `[m EXCEPT ![k] = v]` |
 | `enabled(self.a(x))` | `a` has a successor | `ENABLED` |
 
+A binder is a name, or a tuple of names that takes each element apart:
+`{ v for (b, v) in votes if b > 0 }`. A later binder's domain can't use those names, and
+the binders of temporal formulas and fairness are names.
+
 ### Actions
 
 An action's body is a few statements and then a step:

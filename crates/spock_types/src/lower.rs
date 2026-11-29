@@ -980,11 +980,11 @@ impl<'a> Lowerer<'a> {
             ExprKind::SetOf { value, binders, filter } => {
                 b.enter();
                 let result = (|| {
-                    let binders = self.binders(b, binders)?;
+                    let Bound { binders, parts } = self.binders(b, binders)?;
                     let filter = match filter {
                         Some(f) => {
                             let bool_ty = self.bool_ty();
-                            Some(Box::new(self.expr(b, f, Some(bool_ty))?))
+                            Some(Box::new(with_lets(&parts, self.expr(b, f, Some(bool_ty))?)))
                         }
                         None => None,
                     };
@@ -992,7 +992,7 @@ impl<'a> Lowerer<'a> {
                         Type::Set(t) => Some(*t),
                         _ => None,
                     });
-                    let value = self.expr(b, value, elem)?;
+                    let value = with_lets(&parts, self.expr(b, value, elem)?);
                     let ty = self.intern(Type::Set(value.ty));
                     Ok(self.mk(K::SetOf { binders, filter, value: Box::new(value) }, ty, span))
                 })();
@@ -1167,9 +1167,9 @@ impl<'a> Lowerer<'a> {
             ExprKind::Quant { quant, binders, body } => {
                 b.enter();
                 let result = (|| {
-                    let lowered = self.binders(b, binders)?;
+                    let Bound { binders: lowered, parts } = self.binders(b, binders)?;
                     let bool_ty = self.bool_ty();
-                    let body = self.block(b, body, Some(bool_ty))?;
+                    let body = with_lets(&parts, self.block(b, body, Some(bool_ty))?);
                     match quant {
                         Quant::Choose => {
                             let (local, domain) = lowered.into_iter().next().expect("one binder");
@@ -1813,19 +1813,7 @@ impl<'a> Lowerer<'a> {
                 let value = self.expr(b, value, ty)?;
                 let lets = self.let_pattern(b, pattern, value, *span)?;
                 let body = self.stmts(b, rest, tail, want)?;
-                Ok(lets.into_iter().rev().fold(body, |body, (local, value)| {
-                    let ty = body.ty;
-                    let span = body.span;
-                    ir::Expr {
-                        kind: ir::ExprKind::Let {
-                            local,
-                            value: Box::new(value),
-                            body: Box::new(body),
-                        },
-                        ty,
-                        span,
-                    }
-                }))
+                Ok(with_lets(&lets, body))
             }
         }
     }
@@ -1906,21 +1894,53 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Binders, each in scope for the next: call inside `enter` and `leave`.
-    fn binders(&mut self, b: &mut Body, binders: &[ast::Binder]) -> R<Vec<(LocalId, ir::Domain)>> {
-        let mut out = Vec::new();
+    /// Binders, each in scope for the next: call inside `enter` and `leave`. A binder that
+    /// takes a tuple apart, `(a, b) in s`, binds the whole tuple, and the `let`s of its parts
+    /// go around what the binders scope.
+    fn binders(&mut self, b: &mut Body, binders: &[ast::Binder]) -> R<Bound> {
+        let mut out = Bound { binders: Vec::new(), parts: Vec::new() };
         for binder in binders {
-            let PatternKind::Path(p) = &binder.pattern.kind else {
-                return err(binder.pattern.span, "a binder is a name");
-            };
-            if p.segments.len() != 1 {
-                return err(binder.pattern.span, "a binder is a name");
-            }
             let (domain, ty) = self.domain(b, &binder.domain)?;
-            let local = b.bind(&p.text(), ty, p.span);
-            out.push((local, domain));
+            if let ir::Domain::Set(set) = &domain
+                && out.parts.iter().any(|(part, _)| mentions(set, *part))
+            {
+                return err(
+                    binder.pattern.span,
+                    "this binder's domain uses a part of a tuple an earlier binder takes apart; \
+                     bind that tuple by name",
+                );
+            }
+            match &binder.pattern.kind {
+                PatternKind::Path(p) if p.segments.len() == 1 => {
+                    out.binders.push((b.bind(&p.text(), ty, p.span), domain));
+                }
+                PatternKind::Tuple(_) => {
+                    let whole = b.bind("(tuple)", ty, binder.pattern.span);
+                    out.binders.push((whole, domain));
+                    let span = binder.pattern.span;
+                    let value = self.mk(ir::ExprKind::Local(whole), ty, span);
+                    out.parts.extend(self.let_pattern(b, &binder.pattern, value, span)?);
+                }
+                _ => return err(binder.pattern.span, "a binder is a name or a tuple of names"),
+            }
         }
         Ok(out)
+    }
+
+    /// Binders that are names, where there is no body for the `let`s of a tuple's parts.
+    fn names(
+        &mut self,
+        b: &mut Body,
+        binders: &[ast::Binder],
+        whose: &str,
+    ) -> R<Vec<(LocalId, ir::Domain)>> {
+        let Bound { binders: lowered, parts } = self.binders(b, binders)?;
+        if !parts.is_empty() {
+            let tuple = binders.iter().find(|x| matches!(x.pattern.kind, PatternKind::Tuple(_)));
+            let span = tuple.map_or(binders[0].pattern.span, |x| x.pattern.span);
+            return err(span, format!("{whose} binder is a name"));
+        }
+        Ok(lowered)
     }
 
     // Patterns.
@@ -2231,8 +2251,11 @@ impl<'a> Lowerer<'a> {
             ExprKind::Quant { quant: Quant::Any, binders, body } => {
                 b.enter();
                 let result = (|| {
-                    let binders = self.binders(b, binders)?;
+                    let Bound { binders, parts } = self.binders(b, binders)?;
                     let then = self.step_block(b, body, state)?;
+                    let then = parts.into_iter().rev().fold(then, |then, (local, value)| {
+                        ir::Step::Let { local, value, then: Box::new(then) }
+                    });
                     Ok(binders.into_iter().rev().fold(then, |then, (local, domain)| {
                         ir::Step::OneOf { local, domain, then: Box::new(then) }
                     }))
@@ -2563,7 +2586,7 @@ impl<'a> Lowerer<'a> {
                 }
                 b.enter();
                 let result = (|| {
-                    let lowered = self.binders(b, binders)?;
+                    let lowered = self.names(b, binders, "a formula's")?;
                     let inner = self.temporal(b, &body.tail, state, depth)?;
                     Ok(lowered.into_iter().rev().fold(
                         inner,
@@ -2701,7 +2724,7 @@ impl<'a> Lowerer<'a> {
                     return err(body.span, "a fairness's quantifier has no `let`s");
                 }
                 let mut all = binders;
-                all.extend(self.binders(b, more)?);
+                all.extend(self.names(b, more, "a fairness's")?);
                 self.fairness_in(b, all, &body.tail, state, out, depth)
             }
             ExprKind::Path(path) => match self.callables.get(&path.text()).cloned() {
@@ -2840,6 +2863,35 @@ impl<'a> Lowerer<'a> {
 }
 
 /// For each node of a graph, whether it can reach itself.
+/// Lowered binders, and the `let`s of the parts of the tuples they take apart, in order.
+struct Bound {
+    binders: Vec<(LocalId, ir::Domain)>,
+    parts: Vec<(LocalId, ir::Expr)>,
+}
+
+/// `body` inside `let`s, the first outermost.
+fn with_lets(lets: &[(LocalId, ir::Expr)], body: ir::Expr) -> ir::Expr {
+    lets.iter().rev().fold(body, |body, (local, value)| {
+        let (ty, span) = (body.ty, body.span);
+        ir::Expr {
+            kind: ir::ExprKind::Let {
+                local: *local,
+                value: Box::new(value.clone()),
+                body: Box::new(body),
+            },
+            ty,
+            span,
+        }
+    })
+}
+
+/// Whether `e` reads `local`.
+fn mentions(e: &ir::Expr, local: LocalId) -> bool {
+    let mut found = false;
+    e.visit(&mut |e| found |= matches!(e.kind, ir::ExprKind::Local(l) if l == local));
+    found
+}
+
 fn reaches_itself(edges: &[Vec<usize>]) -> Vec<bool> {
     (0..edges.len())
         .map(|start| {

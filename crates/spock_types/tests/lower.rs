@@ -108,6 +108,17 @@ fn well_typed_constructs_lower() {
          symmetry = [Proc];",
     );
     ok(
+        "impl State {
+            fn sums(self) -> Set<Int> { { a + b for (a, b) in {(1, 2), (3, 4)} if a < b } }
+            fn ordered(self) -> Bool { all (a, (b, c)) in {(1, (2, 3))} { a < b && b < c } }
+            fn least(self) -> (Int, Int) { choose (a, b) in {(1, 2)} { a < b } }
+            action assign(self) -> State {
+                any (p, j) in { (p, 1) for p: Proc } { self with { pc[p] = Busy { job: j } } }
+            }
+        }",
+        "",
+    );
+    ok(
         "fn idle(pc: Map<Proc, Pc>, p: Proc) -> Map<Proc, Pc> { pc with { [p] = Idle } }
          impl State { action stop(self, p: Proc) -> State { self with { pc = idle(self.pc, p) } } }",
         "",
@@ -161,6 +172,24 @@ fn recursion_is_marked_on_functions_and_rejected_on_actions() {
 
 #[test]
 fn errors_say_what_is_wrong() {
+    assert_eq!(
+        error(
+            "impl State { fn f(self) -> Bool { all (a, b) in {(1, 2)}, c in {a} { c < b } } }",
+            ""
+        ),
+        "this binder's domain uses a part of a tuple an earlier binder takes apart; bind that tuple by name"
+    );
+    assert_eq!(
+        error(
+            "impl State { fn f() -> Temporal { all (p, q) in {(1, 2)} { always(|s: State| s.n < p + q) } } }",
+            "properties = [State::f];"
+        ),
+        "a formula's binder is a name"
+    );
+    assert_eq!(
+        error("impl State { fn f(self) -> Bool { all Some(x) in {Some(1)} { x > 0 } } }", ""),
+        "a binder is a name or a tuple of names"
+    );
     assert_eq!(
         error("impl State { fn f(self) -> Int { true } }", ""),
         "expected `Int`, found `Bool`"
