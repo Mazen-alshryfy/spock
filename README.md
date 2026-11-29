@@ -45,10 +45,11 @@ and an invariant is a function to `Bool`. Spock checks the same properties TLA+ 
 deadlock, temporal properties under fairness, refinement) and gives the same answers as TLC. An
 external oracle checks that on ports of the TLA+ examples.
 
-Status: spock checks invariants, step properties and deadlock; temporal properties, symmetry,
-views and refinement are next. [`specs/`](specs/) has 115 ports of tlaplus/Examples; the oracle
-checks 151 of their models against TLC, and spock agrees with TLC on every one, short of the
-temporal properties and refinements it doesn't check yet. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
+Status: spock checks invariants, step properties, deadlock and a refinement's steps. Next are
+temporal properties, which also check a refinement's initial states and fairness, then
+symmetry and views. [`specs/`](specs/) has 115 ports of tlaplus/Examples; the oracle checks 151
+of their models against TLC, and spock agrees with TLC on every one, short of the temporal
+properties it doesn't check yet. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
 [RFD0004](docs/rfds/RFD0004-compiled-engine.md) for the engine, [RFD0003](docs/rfds/RFD0003-the-oracle.md) for the oracle,
 [RFD0002](docs/rfds/RFD0002-never-rerun-unchanged-checks.md) for the cache and [RFD0005](docs/rfds/RFD0005-refinement.md), a draft, for
 refinement and specs in several files.
