@@ -232,23 +232,14 @@ impl<'a> Lowerer<'a> {
         for (i, recursive) in reaches_itself(&calls).into_iter().enumerate() {
             self.program.fns[i].recursive = recursive;
         }
-        let binds: Vec<Vec<usize>> = self
-            .program
-            .actions
-            .iter()
-            .map(|a| {
-                let mut callees = Vec::new();
-                step_binds(&a.body, &mut callees);
-                callees
-            })
-            .collect();
-        if let Some(i) = reaches_itself(&binds).into_iter().position(|r| r) {
-            let action = &self.program.actions[i];
+        if let Some(id) = self.program.recursive_action() {
+            let action = &self.program.actions[id.index()];
             let span = Span { lo: action.span.lo, hi: action.span.hi };
             return err(
                 span,
                 format!(
-                    "action {} takes a step of itself; an action can't be recursive",
+                    "action {} reaches itself, through the actions it takes steps of or asks \
+                     `enabled` about; an action can't be recursive",
                     action.name
                 ),
             );
@@ -575,31 +566,6 @@ impl<'a> Lowerer<'a> {
     fn is_int(&mut self, ty: Ty) -> bool {
         let int = self.int_ty();
         self.erase(ty) == int
-    }
-
-    fn finite(&self, ty: Ty, seen: &mut Vec<TypeId>) -> bool {
-        match self.program.ty(ty) {
-            Type::Bool | Type::Range { .. } => true,
-            Type::Int | Type::Seq(_) => false,
-            Type::Set(t) => self.finite(*t, seen),
-            Type::Map(k, v) => self.finite(*k, seen) && self.finite(*v, seen),
-            Type::Tuple(items) => items.iter().all(|t| self.finite(*t, seen)),
-            Type::Def(id) => {
-                if seen.contains(id) {
-                    return false;
-                }
-                seen.push(*id);
-                let finite = match &self.program.def(*id).kind {
-                    TypeDefKind::Atoms(_) => true,
-                    TypeDefKind::Struct(fields) => fields.iter().all(|f| self.finite(f.ty, seen)),
-                    TypeDefKind::Variant(ctors) => {
-                        ctors.iter().flat_map(|c| &c.fields).all(|f| self.finite(f.ty, seen))
-                    }
-                };
-                seen.pop();
-                finite
-            }
-        }
     }
 
     fn struct_fields(&self, ty: Ty) -> Option<(TypeId, Vec<ir::Field>)> {
@@ -1926,7 +1892,7 @@ impl<'a> Lowerer<'a> {
             }
             ast::Domain::Type(t) => {
                 let ty = self.ty(t)?;
-                if !self.finite(ty, &mut Vec::new()) {
+                if !self.program.finite(ty) {
                     return err(
                         t.span,
                         format!(
@@ -2891,24 +2857,6 @@ fn reaches_itself(edges: &[Vec<usize>]) -> Vec<bool> {
             false
         })
         .collect()
-}
-
-/// The actions a step binds.
-fn step_binds(step: &ir::Step, out: &mut Vec<usize>) {
-    match step {
-        ir::Step::Yield(_) | ir::Step::Stop => {}
-        ir::Step::Let { then, .. } | ir::Step::OneOf { then, .. } => step_binds(then, out),
-        ir::Step::Any(branches) => branches.iter().for_each(|b| step_binds(b, out)),
-        ir::Step::If { then, otherwise, .. } => {
-            step_binds(then, out);
-            step_binds(otherwise, out);
-        }
-        ir::Step::Match { arms, .. } => arms.iter().for_each(|(_, s)| step_binds(s, out)),
-        ir::Step::Bind { action, then, .. } => {
-            out.push(action.index());
-            step_binds(then, out);
-        }
-    }
 }
 
 fn flatten_or<'p>(p: &'p ir::Pattern, out: &mut Vec<&'p ir::Pattern>) {

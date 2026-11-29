@@ -285,4 +285,27 @@ fn validate_rejects_wrong_shapes() {
     let mut not_a_predicate = lost_update();
     not_a_predicate.model.invariants.push(FnId(9));
     assert!(not_a_predicate.validate().unwrap_err().message.contains("function 9"));
+
+    // The engine lists a type's values, so a binder's type must have finitely many.
+    let mut infinite = lost_update();
+    let int = infinite.intern(Type::Int);
+    if let Step::OneOf { domain, .. } = &mut infinite.actions[3].body {
+        *domain = Domain::Type(int);
+    }
+    let message = infinite.validate().unwrap_err().message;
+    assert_eq!(message, "next ranges over Int, which has infinitely many values");
+
+    // The engine inlines actions, so none may take a step of itself.
+    let mut recursive = lost_update();
+    let state = recursive.actions[3].locals[0].ty;
+    let this = Expr { kind: ExprKind::Local(LocalId(0)), ty: state, span: Span::default() };
+    recursive.actions[3].body = Step::Bind {
+        local: LocalId(2),
+        action: ActionId(3),
+        args: vec![this],
+        then: Box::new(Step::Stop),
+    };
+    assert!(recursive.validate().unwrap_err().message.starts_with("action next reaches itself"));
+    assert_eq!(recursive.recursive_action(), Some(ActionId(3)));
+    assert_eq!(lost_update().recursive_action(), None);
 }

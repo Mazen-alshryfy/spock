@@ -440,14 +440,16 @@ pub struct Model {
     pub name: String,
     pub init: ActionId,
     pub next: ActionId,
-    /// Must hold in every reached state, in this order.
+    /// Must hold in every state found, in this order.
     pub invariants: Vec<FnId>,
-    /// Must hold for every step `(s, t)`: TLA+'s `[][P]_vars`.
+    /// Must hold for every step `(s, t)` found, to a new state or not: TLA+'s `[][P]_vars`.
     pub step_properties: Vec<FnId>,
-    /// A successor that fails one isn't reached: not counted, checked or explored (TLC's
-    /// `CONSTRAINT`). A state whose successors all fail is not a deadlock.
+    /// A state that fails one, initial or a successor, is checked but not counted or
+    /// explored, as with TLC's `CONSTRAINT`. A state whose successors all fail is not a
+    /// deadlock.
     pub constraints: Vec<FnId>,
-    /// A step that fails one isn't taken, in the same way (TLC's `ACTION_CONSTRAINT`).
+    /// The successor of a step that fails one is checked, and the step's step properties,
+    /// but the successor isn't counted or explored, as with TLC's `ACTION_CONSTRAINT`.
     pub step_constraints: Vec<FnId>,
     pub properties: Vec<Property>,
     pub fairness: Vec<Fairness>,
@@ -505,6 +507,42 @@ pub struct Fairness {
     /// any step that changes the state counts.
     pub changes: Option<FnId>,
     pub span: Span,
+}
+
+impl Step {
+    /// Calls `expr` on every expression in the step, as [`Expr::visit`] does, and `bind` on the
+    /// action of every [`Step::Bind`].
+    pub fn visit(&self, expr: &mut dyn FnMut(&Expr), bind: &mut dyn FnMut(ActionId)) {
+        match self {
+            Step::Yield(e) => e.visit(expr),
+            Step::Stop => {}
+            Step::Let { value, then, .. } => {
+                value.visit(expr);
+                then.visit(expr, bind);
+            }
+            Step::OneOf { domain, then, .. } => {
+                if let Domain::Set(set) = domain {
+                    set.visit(expr);
+                }
+                then.visit(expr, bind);
+            }
+            Step::Any(branches) => branches.iter().for_each(|b| b.visit(expr, bind)),
+            Step::If { cond, then, otherwise } => {
+                cond.visit(expr);
+                then.visit(expr, bind);
+                otherwise.visit(expr, bind);
+            }
+            Step::Match { scrutinee, arms } => {
+                scrutinee.visit(expr);
+                arms.iter().for_each(|(_, s)| s.visit(expr, bind));
+            }
+            Step::Bind { action, args, then, .. } => {
+                bind(*action);
+                args.iter().for_each(|a| a.visit(expr));
+                then.visit(expr, bind);
+            }
+        }
+    }
 }
 
 impl Expr {
@@ -607,6 +645,76 @@ impl Program {
             TypeDefKind::Struct(fields) => fields,
             _ => &[],
         }
+    }
+
+    /// Whether the values of `ty` can be listed, as a [`Domain::Type`] needs: it has no `Int`
+    /// or `Seq`, also inside sets, maps, tuples and named types, and no named type in it
+    /// contains itself.
+    pub fn finite(&self, ty: Ty) -> bool {
+        fn finite(p: &Program, ty: Ty, open: &mut Vec<TypeId>) -> bool {
+            match p.ty(ty) {
+                Type::Bool | Type::Range { .. } => true,
+                Type::Int | Type::Seq(_) => false,
+                Type::Set(t) => finite(p, *t, open),
+                Type::Map(k, v) => finite(p, *k, open) && finite(p, *v, open),
+                Type::Tuple(items) => items.iter().all(|t| finite(p, *t, open)),
+                Type::Def(id) => {
+                    if open.contains(id) {
+                        return false;
+                    }
+                    open.push(*id);
+                    let fields: Vec<Ty> = match &p.def(*id).kind {
+                        TypeDefKind::Atoms(_) => Vec::new(),
+                        TypeDefKind::Struct(fields) => fields.iter().map(|f| f.ty).collect(),
+                        TypeDefKind::Variant(ctors) => {
+                            ctors.iter().flat_map(|c| &c.fields).map(|f| f.ty).collect()
+                        }
+                    };
+                    let all = fields.into_iter().all(|t| finite(p, t, open));
+                    open.pop();
+                    all
+                }
+            }
+        }
+        finite(self, ty, &mut Vec::new())
+    }
+
+    /// An action that reaches itself through the actions it takes steps of ([`Step::Bind`]) or
+    /// asks about ([`ExprKind::Enabled`]), directly or through the functions it calls. The
+    /// engine inlines actions, so a valid program has none; functions may recurse.
+    pub fn recursive_action(&self) -> Option<ActionId> {
+        // Actions are nodes 0..A, and functions A.. after them.
+        let actions = self.actions.len();
+        let mut edges = vec![Vec::new(); actions + self.fns.len()];
+        let refs = |e: &Expr, out: &mut Vec<usize>| match &e.kind {
+            ExprKind::Call(f, _) => out.push(actions + f.index()),
+            ExprKind::Enabled(a, _) => out.push(a.index()),
+            _ => {}
+        };
+        for (i, action) in self.actions.iter().enumerate() {
+            let (mut used, mut stepped) = (Vec::new(), Vec::new());
+            action.body.visit(&mut |e| refs(e, &mut used), &mut |a| stepped.push(a.index()));
+            edges[i] = used.into_iter().chain(stepped).collect();
+        }
+        for (i, f) in self.fns.iter().enumerate() {
+            let out = &mut edges[actions + i];
+            f.body.visit(&mut |e| refs(e, out));
+        }
+        (0..actions)
+            .find(|&start| {
+                let mut seen = vec![false; edges.len()];
+                let mut todo = edges[start].clone();
+                while let Some(node) = todo.pop() {
+                    if node == start {
+                        return true;
+                    }
+                    if node < seen.len() && !std::mem::replace(&mut seen[node], true) {
+                        todo.extend(&edges[node]);
+                    }
+                }
+                false
+            })
+            .map(|i| ActionId(i as u32))
     }
 
     /// The [`Ty`] of `ty`, added if it is new.

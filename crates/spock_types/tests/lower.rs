@@ -138,7 +138,19 @@ fn recursion_is_marked_on_functions_and_rejected_on_actions() {
     assert_eq!(recursive, [("sum", true), ("twice", false)]);
     assert_eq!(
         error("impl State { action again(self) -> State { any { self, self.again() } } }", ""),
-        "action State::again takes a step of itself; an action can't be recursive"
+        "action State::again reaches itself, through the actions it takes steps of or asks \
+         `enabled` about; an action can't be recursive"
+    );
+    // Through enabled, and through a function that asks it.
+    assert!(
+        error(
+            "impl State {
+                fn stuck(self) -> Bool { !enabled(self.wait()) }
+                action wait(self) -> State { require !self.stuck(); self }
+            }",
+            "",
+        )
+        .starts_with("action State::wait reaches itself")
     );
 }
 

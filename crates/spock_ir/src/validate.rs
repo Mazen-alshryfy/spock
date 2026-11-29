@@ -102,6 +102,17 @@ impl<'p> Validator<'p> {
         for a in &p.actions {
             self.action(a)?;
         }
+        if let Some(id) = p.recursive_action() {
+            let action = &p.actions[id.index()];
+            return Err(invalid(
+                action.span,
+                format!(
+                    "action {} reaches itself through the actions it takes steps of or asks \
+                     `enabled` about; actions are inlined, so none may",
+                    action.name
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -193,7 +204,21 @@ impl<'p> Validator<'p> {
     fn domain(&self, domain: &Domain, span: Span, scope: &Scope) -> Result {
         match domain {
             Domain::Set(set) => self.expr(set, scope),
-            Domain::Type(ty) => self.ty(*ty, span),
+            Domain::Type(ty) => {
+                self.ty(*ty, span)?;
+                if self.program.finite(*ty) {
+                    Ok(())
+                } else {
+                    Err(invalid(
+                        span,
+                        format!(
+                            "{} ranges over {}, which has infinitely many values",
+                            scope.what,
+                            self.program.show(*ty)
+                        ),
+                    ))
+                }
+            }
         }
     }
 
