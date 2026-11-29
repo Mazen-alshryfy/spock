@@ -1,0 +1,90 @@
+// A linearizable memory, from Lamport's Specifying Systems: each processor sends a read or a
+// write over the memory interface, the memory performs it at once, and replies. A port of
+// tlaplus/Examples specifications/SpecifyingSystems/CachingMemory/InternalMemory.tla with
+// MCInternalMemory's model, whose Send and Reply put the processor and the value on the
+// interface. TypeInvariant is the declared types.
+
+type Proc;
+
+type Adr;
+
+type Val;
+
+type Request =
+    | Rd { adr: Adr }
+    | Wr { adr: Adr, val: Val };
+
+// What a processor's buffer holds: its request, the value it read, or nothing.
+type Buf =
+    | Req(Request)
+    | Value(Val)
+    | NoVal;
+
+type Ctl =
+    | Rdy
+    | Busy
+    | Done;
+
+struct State {
+    mem_int: (Proc, Buf),
+    mem: Map<Adr, Val>,
+    ctl: Map<Proc, Ctl>,
+    buf: Map<Proc, Buf>,
+}
+
+fn requests() -> Set<Request> {
+    { Rd { adr } for adr: Adr } | { Wr { adr, val } for adr: Adr, val: Val }
+}
+
+impl State {
+    // MCInitMemInt is the interface holding a processor and NoVal.
+    action init() -> State {
+        let mem = one_of(maps({ a for a: Adr }, { v for v: Val }));
+        let p = choose p: Proc { true };
+        State {
+            mem_int: (p, NoVal),
+            mem,
+            ctl: { p -> Rdy for p: Proc },
+            buf: { p -> NoVal for p: Proc },
+        }
+    }
+
+    action req(self, p: Proc) -> State {
+        require self.ctl[p] == Rdy;
+        any req in requests() {
+            self with { mem_int = (p, Req(req)), buf[p] = Req(req), ctl[p] = Busy }
+        }
+    }
+
+    // A busy processor's buffer holds its request.
+    action do(self, p: Proc) -> State {
+        require self.ctl[p] == Busy;
+        match self.buf[p] {
+            Req(Wr { adr, val }) => self with { mem[adr] = val, buf[p] = NoVal, ctl[p] = Done },
+            Req(Rd { adr }) => self with { buf[p] = Value(self.mem[adr]), ctl[p] = Done },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    action rsp(self, p: Proc) -> State {
+        require self.ctl[p] == Done;
+        self with { mem_int = (p, self.buf[p]), ctl[p] = Rdy }
+    }
+
+    action next(self) -> State {
+        any p: Proc {
+            any { self.req(p), self.do(p), self.rsp(p) }
+        }
+    }
+}
+
+model two_procs {
+    type Proc = {p1, p2};
+    type Adr = {a1, a2, a3};
+    type Val = {v1, v2};
+    init = State::init;
+    next = State::next;
+}

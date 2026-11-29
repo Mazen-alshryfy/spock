@@ -72,5 +72,7 @@
   { "spock": "specs/alternating_bit.spock", "model": "two_data",
     "tla": "specifications/SpecifyingSystems/TLC/MCAlternatingBit.tla", "cfg": "specifications/SpecifyingSystems/TLC/MCAlternatingBit.cfg", "unported": ["ABCSpec"] },
   { "spock": "specs/ab_correctness.spock", "model": "two_data",
-    "tla": "specifications/SpecifyingSystems/TLC/ABCorrectness.tla", "cfg": "specifications/SpecifyingSystems/TLC/ABCorrectness.cfg" }
+    "tla": "specifications/SpecifyingSystems/TLC/ABCorrectness.tla", "cfg": "specifications/SpecifyingSystems/TLC/ABCorrectness.cfg" },
+  { "spock": "specs/internal_memory.spock", "model": "two_procs",
+    "tla": "specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.tla", "cfg": "specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.cfg" }
 ]
