@@ -269,6 +269,8 @@
     "tla": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.tla", "cfg": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg" },
   { "spock": "specs/ewd687a.spock", "model": "mc",
     "tla": "specifications/ewd687a/MCEWD687a.tla", "cfg": "specifications/ewd687a/MCEWD687a.cfg" },
+  { "spock": "specs/key_value_store.spock", "model": "small",
+    "tla": "specifications/KeyValueStore/MCKVS.tla", "cfg": "specifications/KeyValueStore/MCKVSSafetySmall.cfg" },
   { "spock": "specs/btree.spock", "model": "mc",
     "tla": "specifications/btree/MCbtree.tla", "cfg": "specifications/btree/MCbtree.cfg" },
   { "spock": "specs/crdt.spock", "model": "mc",
