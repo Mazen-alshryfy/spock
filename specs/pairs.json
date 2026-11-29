@@ -153,5 +153,11 @@
   { "spock": "specs/yo_yo_pruning.spock", "model": "five_nodes",
     "tla": "specifications/YoYo/MCYoYoPruning.tla", "cfg": "specifications/YoYo/MCYoYoPruning.cfg" },
   { "spock": "specs/yo_yo_pruning.spock", "model": "all_graphs",
-    "tla": "specifications/YoYo/YoYoAllGraphs.tla", "cfg": "specifications/YoYo/YoYoAllGraphs.cfg" }
+    "tla": "specifications/YoYo/YoYoAllGraphs.tla", "cfg": "specifications/YoYo/YoYoAllGraphs.cfg" },
+  { "spock": "specs/german_data.spock", "model": "two_nodes",
+    "tla": "specifications/GermanProtocol/MCGermanData.tla", "cfg": "specifications/GermanProtocol/MCGermanData.cfg",
+    "symmetry": false, "unported": ["Refinement"] },
+  { "spock": "specs/german_cmp_with_mutex.spock", "model": "two_nodes",
+    "tla": "specifications/GermanProtocol/MCGermanCMPWithMutex.tla", "cfg": "specifications/GermanProtocol/MCGermanCMPWithMutex.cfg",
+    "symmetry": false }
 ]

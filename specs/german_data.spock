@@ -1,0 +1,256 @@
+// German's cache coherence protocol with data: german_control.spock's caches and channels
+// carry values, a cache with exclusive access writes, and an invalidated exclusive copy goes
+// back to memory. A port of tlaplus/Examples specifications/GermanProtocol/GermanData.tla
+// with MCGermanData's model. TypeOK is the declared types and `type_ok`. Its refinement of
+// GermanControl (Refinement) waits for refinement in spock, and its symmetry for the engine,
+// so the oracle runs TLC without it.
+
+type Node;
+
+type Data;
+
+type CacheState =
+    | I
+    | S
+    | E;
+
+// What a cache asks the home node for, on channel 1.
+type Request =
+    | ReqS
+    | ReqE;
+
+// What the home node sends a cache, on channel 2.
+type ToCache =
+    | Inv
+    | GntS
+    | GntE;
+
+// What a cache answers an invalidation with, on channel 3.
+type Ack =
+    | InvAck;
+
+// A cache line: None is TLA+'s NoData.
+struct Line {
+    state: CacheState,
+    data: Option<Data>,
+}
+
+// A channel's slot for each node: a None command is an empty slot.
+struct Chan1 {
+    cmd: Option<Request>,
+    data: Option<Data>,
+}
+
+struct Chan2 {
+    cmd: Option<ToCache>,
+    data: Option<Data>,
+}
+
+struct Chan3 {
+    cmd: Option<Ack>,
+    data: Option<Data>,
+}
+
+struct State {
+    cache: Map<Node, Line>,
+    chan1: Map<Node, Chan1>,
+    chan2: Map<Node, Chan2>,
+    chan3: Map<Node, Chan3>,
+    // The caches the home node has still to invalidate, and those that share the line.
+    inv_set: Set<Node>,
+    shr_set: Set<Node>,
+    // Whether a cache holds the line exclusively.
+    ex_gntd: Bool,
+    // The request the home node serves, and whose.
+    cur_cmd: Option<Request>,
+    cur_ptr: Option<Node>,
+    // None is TLA+'s NoData, which TypeOK rules out.
+    mem_data: Option<Data>,
+    // The last value written.
+    aux_data: Data,
+}
+
+impl State {
+    action init() -> State {
+        any d: Data {
+            State {
+                cache: { i -> Line { state: I, data: None } for i: Node },
+                chan1: { i -> Chan1 { cmd: None, data: None } for i: Node },
+                chan2: { i -> Chan2 { cmd: None, data: None } for i: Node },
+                chan3: { i -> Chan3 { cmd: None, data: None } for i: Node },
+                inv_set: {},
+                shr_set: {},
+                ex_gntd: false,
+                cur_cmd: None,
+                cur_ptr: None,
+                mem_data: Some(d),
+                aux_data: d,
+            }
+        }
+    }
+
+    action store(self, i: Node, d: Data) -> State {
+        require self.cache[i].state == E;
+        self with { cache[i].data = Some(d), aux_data = d }
+    }
+
+    action send_req(self, i: Node) -> State {
+        require self.chan1[i].cmd == None;
+        any c in {ReqS, ReqE} {
+            require self.cache[i].state in (if c == ReqS { {I} } else { {I, S} });
+            self with { chan1[i].cmd = Some(c) }
+        }
+    }
+
+    action recv_gnt(self, i: Node) -> State {
+        require self.chan2[i].cmd == Some(GntS) || self.chan2[i].cmd == Some(GntE);
+        self with {
+            cache[i].state = if self.chan2[i].cmd == Some(GntS) { S } else { E },
+            cache[i].data = self.chan2[i].data,
+            chan2[i] = Chan2 { cmd: None, data: None },
+        }
+    }
+
+    action send_inv_ack(self, i: Node) -> State {
+        require self.chan2[i].cmd == Some(Inv) && self.chan3[i].cmd == None;
+        let data = if self.cache[i].state == E { self.cache[i].data } else { None };
+        self with {
+            chan2[i] = Chan2 { cmd: None, data: None },
+            chan3[i] = Chan3 { cmd: Some(InvAck), data },
+            cache[i] = Line { state: I, data: None },
+        }
+    }
+
+    action recv_req(self, i: Node) -> State {
+        require self.cur_cmd == None && self.chan1[i].cmd != None;
+        self with {
+            cur_cmd = self.chan1[i].cmd,
+            cur_ptr = Some(i),
+            chan1[i].cmd = None,
+            inv_set = self.shr_set,
+        }
+    }
+
+    action send_inv(self, i: Node) -> State {
+        require self.chan2[i].cmd == None && i in self.inv_set;
+        require self.cur_cmd == Some(ReqE) || (self.cur_cmd == Some(ReqS) && self.ex_gntd);
+        self with { chan2[i].cmd = Some(Inv), inv_set = self.inv_set - {i} }
+    }
+
+    action recv_inv_ack(self, i: Node) -> State {
+        require self.chan3[i].cmd == Some(InvAck) && self.cur_cmd != None;
+        let s = self with { shr_set = self.shr_set - {i} };
+        if self.ex_gntd {
+            s with {
+                ex_gntd = false,
+                mem_data = self.chan3[i].data,
+                chan3[i] = Chan3 { cmd: None, data: None },
+            }
+        } else {
+            s with { chan3[i].cmd = None }
+        }
+    }
+
+    action send_gnt(self, i: Node) -> State {
+        require self.cur_cmd != None && self.cur_ptr == Some(i);
+        require self.chan2[i].cmd == None && !self.ex_gntd;
+        let exclusive = self.cur_cmd == Some(ReqE);
+        require exclusive ==> self.shr_set.is_empty();
+        self with {
+            chan2[i] = Chan2 {
+                cmd: Some(if exclusive { GntE } else { GntS }),
+                data: self.mem_data,
+            },
+            shr_set = self.shr_set | {i},
+            ex_gntd = exclusive,
+            cur_cmd = None,
+            cur_ptr = None,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any i: Node, d: Data { self.store(i, d) },
+            any i: Node {
+                any {
+                    self.send_req(i),
+                    self.recv_req(i),
+                    self.send_inv(i),
+                    self.send_inv_ack(i),
+                    self.recv_inv_ack(i),
+                    self.send_gnt(i),
+                    self.recv_gnt(i),
+                }
+            },
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.mem_data != None
+    }
+
+    fn coherence(self) -> Bool {
+        all i: Node, j: Node {
+            i != j
+                ==> (self.cache[i].state == E ==> self.cache[j].state == I)
+                    && (self.cache[i].state == S ==> self.cache[j].state in {I, S})
+        }
+    }
+
+    fn data_prop(self) -> Bool {
+        (!self.ex_gntd ==> self.mem_data == Some(self.aux_data))
+            && all i: Node {
+                self.cache[i].state != I ==> self.cache[i].data == Some(self.aux_data)
+            }
+    }
+
+    fn transaction_consistency(self) -> Bool {
+        (self.cur_cmd == None) == (self.cur_ptr == None)
+    }
+
+    fn directory_accurate(self) -> Bool {
+        all i: Node { self.cache[i].state in {S, E} ==> i in self.shr_set }
+    }
+
+    fn exclusive_isolation(self) -> Bool {
+        all i: Node {
+            self.cache[i].state == E
+                ==> self.ex_gntd
+                    && all j: Node {
+                        j != i
+                            ==> self.cache[j].state == I
+                                && !(self.chan2[j].cmd in {Some(GntS), Some(GntE)})
+                                && self.chan3[j].cmd != Some(InvAck)
+                    }
+        }
+    }
+
+    fn writeback_carries_latest(self) -> Bool {
+        all i: Node {
+            self.chan3[i].cmd == Some(InvAck) && self.cur_cmd != None && self.ex_gntd
+                ==> self.chan3[i].data == Some(self.aux_data)
+                    && all j: Node {
+                        j != i
+                            ==> self.cache[j].state != E
+                                && self.chan2[j].cmd != Some(GntE)
+                                && self.chan3[j].cmd != Some(InvAck)
+                    }
+        }
+    }
+}
+
+model two_nodes {
+    type Node = {n1, n2};
+    type Data = {d1, d2};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::coherence,
+        State::data_prop,
+        State::transaction_consistency,
+        State::directory_accurate,
+        State::exclusive_isolation,
+        State::writeback_carries_latest,
+    ];
+}
