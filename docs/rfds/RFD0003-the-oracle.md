@@ -48,12 +48,17 @@ PASS specs/die_hard.spock die_hard: the same problem, after 7 states
        TLC:        invariant NotSolved violated, after 7 states, 14 distinct, 73 generated, depth 7
        everystate: invariant NotSolved violated, after 7 states, 14 distinct, 73 generated, depth 7
 ...
-PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock didn't check State::liveness, TDSpec
+PASS specs/ewd840.spock ring_of_3: the same distinct states and depth
        spock:      no error, 302 distinct, 1817 generated, depth 9
        TLC:        no error, 302 distinct, 2001 generated, depth 9
        everystate: no error, 302 distinct, 2001 generated, depth 9
 ...
-71 pairs: 36 pass, 35 partial, 0 fail, 0 skipped; 0 held to everystate, as TLC gave no answer; everystate disagrees with TLC on 0
+PASS specs/bcast_folklore.spock four: the same distinct states and depth; held to everystate's answer, as TLC gave none
+       spock:      no error, 501552 distinct, 9718336 generated, depth 9
+       TLC:        not run: the pair runs no TLC, which takes too long on it
+       everystate: no error, 501552 distinct, 9718336 generated, depth 9
+...
+176 pairs: 176 pass, 0 partial, 0 fail, 0 skipped; 1 held to everystate, as TLC gave no answer; everystate disagrees with TLC on 0
 ```
 
 - `--pairs` names the pairs file, `specs/pairs.json` by default.
