@@ -39,5 +39,7 @@
     "symmetry": false },
   { "spock": "specs/vote_proof.spock", "model": "three_acceptors",
     "tla": "specifications/byzpaxos/VoteProof.tla", "cfg": "specifications/byzpaxos/VoteProof.cfg",
-    "unported": ["Refines"] }
+    "unported": ["Refines"] },
+  { "spock": "specs/sailfish.spock", "model": "three_nodes",
+    "tla": "specifications/dag-consensus/TLCSailfish1.tla", "cfg": "specifications/dag-consensus/TLCSailfish1.cfg" }
 ]

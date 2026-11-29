@@ -1,0 +1,274 @@
+// Sailfish, DAG-based Byzantine consensus (Giuliano Losa): in each round every node adds a
+// vertex to a DAG of blocks, pointing at a quorum of the previous round's vertices, and a
+// node delivers the log up to a leader vertex once a quorum of the next round votes for it.
+// A port of tlaplus/Examples specifications/dag-consensus/TLCSailfish1.tla, which instantiates
+// Sailfish.tla, BlockDag.tla and Digraph.tla with three nodes, one of them Byzantine.
+//
+// TLA+'s vertices are <<node, round>> and the genesis <<>>. OrderSet orders a set by CHOOSE,
+// which spock answers with the least element; the state graph doesn't depend on that order,
+// since the last vertex of a log is the leader vertex it was linearized from. TypeOK is the
+// declared types and type_ok.
+
+type Node;
+
+// The rounds the nodes go through.
+const MAX_ROUND: Int;
+
+type Round = 1..=MAX_ROUND;
+
+type Vertex =
+    | Genesis
+    | V(Node, Round);
+
+const BYZANTINE: Set<Node>;
+
+const CORRECT: Set<Node> = { n for n: Node } - BYZANTINE;
+
+const QUORUMS: Set<Set<Node>>;
+
+// The leader of round r is SCHEDULE[(r - 1) % SCHEDULE.len()].
+const SCHEDULE: Seq<Node>;
+
+// The first round in which the system is synchronous.
+const GST: Int;
+
+struct Dag {
+    vs: Set<Vertex>,
+    es: Set<(Vertex, Vertex)>,
+}
+
+struct State {
+    // The DAG's vertices and its edges, from each vertex to those it points at.
+    vs: Set<Vertex>,
+    es: Set<(Vertex, Vertex)>,
+    // Each correct node's round, 0 before it starts, and the log it delivered.
+    round: Map<Node, 0..=MAX_ROUND>,
+    log: Map<Node, Seq<Vertex>>,
+}
+
+fn leader(r: Int) -> Node {
+    SCHEDULE[(r - 1) % SCHEDULE.len()]
+}
+
+fn round_of(v: Vertex) -> Int {
+    match v {
+        Genesis => 0,
+        V(_, r) => r,
+    }
+}
+
+// The nodes of the vertices in vs, which never hold the genesis.
+fn nodes(vs: Set<Vertex>) -> Set<Node> {
+    {
+        n for n: Node if any v in vs {
+            match v {
+                Genesis => false,
+                V(m, _) => m == n,
+            }
+        }
+    }
+}
+
+fn leader_vertex(r: Int) -> Vertex {
+    if r > 0 { V(leader(r), r) } else { Genesis }
+}
+
+fn is_leader(v: Vertex) -> Bool {
+    leader_vertex(round_of(v)) == v
+}
+
+fn children(dag: Dag, v: Vertex) -> Set<Vertex> {
+    { c for c in dag.vs if (v, c) in dag.es }
+}
+
+// The vertices reachable from those in vs.
+fn descendants(dag: Dag, vs: Set<Vertex>) -> Set<Vertex> {
+    if vs.is_empty() {
+        {}
+    } else {
+        let children = { c for c in dag.vs if any v in vs { (v, c) in dag.es } };
+        children | descendants(dag, children)
+    }
+}
+
+// The part of dag reachable from vs.
+fn sub_dag(dag: Dag, vs: Set<Vertex>) -> Dag {
+    let reached = descendants(dag, vs) | vs;
+    Dag { vs: reached, es: { e for e in dag.es if e.0 in reached } }
+}
+
+// The vertices of s in some fixed order: TLA+'s OrderSet, with the chosen vertex last.
+fn order_set(s: Set<Vertex>) -> Seq<Vertex> {
+    if s.is_empty() {
+        []
+    } else {
+        let e = choose e in s { true };
+        order_set(s - {e}).push(e)
+    }
+}
+
+// The leader vertex of dag in the highest round below r.
+fn previous_leader(dag: Dag, r: Int) -> Vertex {
+    let rounds = { round_of(l) for l in dag.vs if is_leader(l) && round_of(l) < r };
+    choose l in dag.vs { is_leader(l) && round_of(l) == rounds.max() }
+}
+
+// The log up to the leader vertex l: the log up to the previous leader, then what l reaches
+// that it doesn't, then l.
+fn linearize(dag: Dag, l: Vertex) -> Seq<Vertex> {
+    if dag.vs == {Genesis} {
+        []
+    } else {
+        let dag_of_l = sub_dag(dag, {l});
+        let prev = previous_leader(dag_of_l, round_of(l));
+        let dag_of_prev = sub_dag(dag, {prev});
+        let remaining = dag_of_l.vs - dag_of_prev.vs;
+        linearize(dag_of_prev, prev) ++ order_set(remaining - {l}) ++ [l]
+    }
+}
+
+// One of s1 and s2 is a prefix of the other.
+fn compatible(s1: Seq<Vertex>, s2: Seq<Vertex>) -> Bool {
+    all i in 0..{s1.len(), s2.len()}.min() { s1[i] == s2[i] }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            vs: {Genesis},
+            es: {},
+            round: { n -> 0 for n in CORRECT },
+            log: { n -> [] for n in CORRECT },
+        }
+    }
+
+    fn dag(self) -> Dag {
+        Dag { vs: self.vs, es: self.es }
+    }
+
+    fn in_round(self, r: Int) -> Set<Vertex> {
+        { v for v in self.vs if round_of(v) == r }
+    }
+
+    // A quorum, with add, of the vertices that don't point at the leader vertex of round
+    // r - 1.
+    fn no_leader_vote_quorum(self, r: Int, vertices: Set<Vertex>, add: Set<Node>) -> Bool {
+        let no_leader_vote =
+            { v for v in vertices if !(leader_vertex(r - 1) in children(self.dag(), v)) };
+        (nodes(no_leader_vote) | add) in QUORUMS
+    }
+
+    action correct_node(self, n: Node) -> State {
+        if self.round[n] == 0 {
+            let new_v = V(n, 1);
+            self with { round[n] = 1, vs = self.vs | {new_v}, es = self.es | {(new_v, Genesis)} }
+        } else {
+            let later = { r for r: Round if r > self.round[n] };
+            any r in later {
+                let previous = self.in_round(r - 1);
+                any delivered in previous.subsets() {
+                    require nodes(delivered) in QUORUMS;
+                    require r >= GST ==> CORRECT <= nodes(delivered);
+                    require leader_vertex(r - 1) in delivered
+                        ==> leader_vertex(r - 2) in children(self.dag(), leader_vertex(r - 1))
+                            || self.no_leader_vote_quorum(r - 1, delivered, {});
+                    require leader(r) == n
+                        ==> leader_vertex(r - 1) in delivered
+                            || self.no_leader_vote_quorum(r, self.in_round(r), {n});
+                    let new_v = V(n, r);
+                    let es = self.es | { (new_v, pv) for pv in delivered };
+                    let votes = { pv for pv in delivered if (pv, leader_vertex(r - 2)) in es };
+                    let delivers = r > 2 && nodes(votes) in QUORUMS;
+                    self with {
+                        vs = self.vs | {new_v},
+                        es = es,
+                        round[n] = r,
+                        log[n] = if delivers {
+                            linearize(self.dag(), leader_vertex(r - 2))
+                        } else {
+                            self.log[n]
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    // A Byzantine node can't equivocate, since vertices are disseminated by reliable
+    // broadcast, and a vertex that doesn't point at a quorum is ignored.
+    action byzantine_node(self, n: Node) -> State {
+        any r: Round {
+            let new_v = V(n, r);
+            require !(new_v in self.vs);
+            if r == 1 {
+                self with { vs = self.vs | {new_v}, es = self.es | {(new_v, Genesis)} }
+            } else {
+                let previous = self.in_round(r - 1);
+                any delivered in previous.subsets() {
+                    require nodes(delivered) in QUORUMS;
+                    require leader(r) == n
+                        ==> leader_vertex(r - 1) in delivered
+                            || self.no_leader_vote_quorum(r, self.in_round(r), {n});
+                    self with {
+                        vs = self.vs | {new_v},
+                        es = self.es | { (new_v, pv) for pv in delivered },
+                    }
+                }
+            }
+        }
+    }
+
+    // Once every correct node is in the last round, the state stutters rather than deadlock.
+    action terminate(self) -> State {
+        require all n in CORRECT { self.round[n] == MAX_ROUND };
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            any n in CORRECT { self.correct_node(n) },
+            any n in BYZANTINE { self.byzantine_node(n) },
+            self.terminate(),
+        }
+    }
+
+    fn bounded(self) -> Bool {
+        all n in CORRECT { self.round[n] <= MAX_ROUND }
+    }
+
+    // TypeOK beyond the declared types: a vertex points at the round before its own, and
+    // edges join vertices of the DAG.
+    fn type_ok(self) -> Bool {
+        all v in self.vs {
+            v == Genesis || all c in children(self.dag(), v) { round_of(c) == round_of(v) - 1 }
+        } && all e in self.es { e.0 in self.vs && e.1 in self.vs }
+    }
+
+    fn agreement(self) -> Bool {
+        all n1 in CORRECT, n2 in CORRECT { compatible(self.log[n1], self.log[n2]) }
+    }
+
+    // After synchrony, a correct leader's vertex is in the log of every correct node two
+    // rounds later.
+    fn liveness(self) -> Bool {
+        all r: Round {
+            r >= GST && !(leader(r) in BYZANTINE)
+                ==> all n in CORRECT {
+                    self.round[n] >= r + 2 ==> leader_vertex(r) in self.log[n].elements()
+                }
+        }
+    }
+}
+
+model three_nodes {
+    type Node = {n1, n2, n3};
+    const MAX_ROUND = 5;
+    const BYZANTINE = {n1};
+    const QUORUMS = {{n1, n3}, {n2, n3}, {n1, n2, n3}};
+    const SCHEDULE = [n1, n2, n3];
+    const GST = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::agreement, State::liveness];
+    constraints = [State::bounded];
+}
