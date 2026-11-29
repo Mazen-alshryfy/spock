@@ -1,0 +1,46 @@
+// The water jugs of Die Hard 3: with a 3 and a 5 gallon jug, measure out 4 gallons.
+// A port of tlaplus/Examples specifications/DieHard/DieHard.tla. The "invariant" that the big
+// jug never holds 4 gallons is violated, and its counterexample is the solution.
+
+struct State {
+    big: 0..=5,
+    small: 0..=3,
+}
+
+fn min(m: Int, n: Int) -> Int {
+    if m < n { m } else { n }
+}
+
+impl State {
+    action init() -> State {
+        State { big: 0, small: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self with { small = 3 },
+            self with { big = 5 },
+            self with { small = 0 },
+            self with { big = 0 },
+            {
+                let big = min(self.big + self.small, 5);
+                State { big, small: self.small - (big - self.big) }
+            },
+            {
+                let small = min(self.big + self.small, 3);
+                State { big: self.big - (small - self.small), small }
+            },
+        }
+    }
+
+    fn not_solved(self) -> Bool {
+        self.big != 4
+    }
+}
+
+// TLC: DieHard.cfg, which finds the solution.
+model die_hard {
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_solved];
+}

@@ -1,0 +1,16 @@
+[
+  { "spock": "specs/die_hard.spock", "model": "die_hard",
+    "tla": "specifications/DieHard/DieHard.tla", "cfg": "specifications/DieHard/DieHard.cfg" },
+  { "spock": "specs/tcommit.spock", "model": "three_rms",
+    "tla": "specifications/transaction_commit/TCommit.tla", "cfg": "specifications/transaction_commit/TCommit.cfg" },
+  { "spock": "specs/two_phase.spock", "model": "three_rms",
+    "tla": "specifications/transaction_commit/TwoPhase.tla", "cfg": "specifications/transaction_commit/TwoPhase.cfg" },
+  { "spock": "specs/ewd840.spock", "model": "ring_of_3",
+    "tla": "specifications/ewd840/EWD840.tla", "cfg": "specifications/ewd840/EWD840.cfg",
+    "unported": ["TDSpec"] },
+  { "spock": "specs/peterson.spock", "model": "two_procs",
+    "tla": "specifications/locks_auxiliary_vars/Peterson.tla", "cfg": "specifications/locks_auxiliary_vars/Peterson.cfg",
+    "unported": ["LSpec"] },
+  { "spock": "specs/simple_allocator.spock", "model": "three_clients",
+    "tla": "specifications/allocator/SimpleAllocator.tla", "cfg": "specifications/allocator/SimpleAllocator.cfg" }
+]
