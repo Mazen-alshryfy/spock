@@ -137,7 +137,7 @@ fn the_json_report_writes_values_as_serde_does() {
 
 #[test]
 fn the_json_report_has_the_counts_of_a_complete_run() {
-    let (code, report) = json(&["check", "specs/ewd840.spock"]);
+    let (code, report) = json(&["check", "specs/ewd840.spock", "--model", "ring_of_3"]);
     assert_eq!(code, 0);
     assert_eq!(
         (report["outcome"]["kind"].as_str(), &report["distinct"], &report["depth"]),

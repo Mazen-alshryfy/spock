@@ -8,6 +8,8 @@
   { "spock": "specs/ewd840.spock", "model": "ring_of_3",
     "tla": "specifications/ewd840/EWD840.tla", "cfg": "specifications/ewd840/EWD840.cfg",
     "unported": ["TDSpec"] },
+  { "spock": "specs/ewd840.spock", "model": "json",
+    "tla": "specifications/ewd840/EWD840_json.tla", "cfg": "specifications/ewd840/EWD840_json.cfg" },
   { "spock": "specs/peterson.spock", "model": "two_procs",
     "tla": "specifications/locks_auxiliary_vars/Peterson.tla", "cfg": "specifications/locks_auxiliary_vars/Peterson.cfg",
     "unported": ["LSpec"] },

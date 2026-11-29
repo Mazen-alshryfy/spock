@@ -1,7 +1,7 @@
 // Dijkstra's termination detection in a ring (EWD 840): a token goes around the ring and
 // comes back white only if every node is passive. A port of tlaplus/Examples
-// specifications/ewd840/EWD840.tla. Its refinement of SyncTerminationDetection (TDSpec)
-// waits for refinement in spock.
+// specifications/ewd840/EWD840.tla, with EWD840.cfg and EWD840_json.cfg. Its refinement of
+// SyncTerminationDetection (TDSpec) waits for refinement in spock.
 
 const N: Int;
 
@@ -101,5 +101,15 @@ model ring_of_3 {
     invariants = [State::termination_detection, State::inv];
     properties = [State::liveness];
     fairness = [weakly_fair(State::system)];
+    deadlock = false;
+}
+
+// EWD840_json.cfg, four nodes: its JsonInv is Inv, or else the trace exported as JSON, which
+// TLC evaluates only once Inv fails.
+model json {
+    const N = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
     deadlock = false;
 }
