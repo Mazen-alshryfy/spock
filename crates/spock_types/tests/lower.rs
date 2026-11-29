@@ -1,6 +1,6 @@
 //! Lowering every spec in `specs/`, and what the checker rejects.
 
-use spock_ir::{Step, TypeDefKind};
+use spock_ir::{Step, Temporal, TypeDefKind};
 use spock_types::{load, models};
 
 fn specs() -> Vec<(String, String)> {
@@ -544,6 +544,48 @@ model m {{ init = State::init; next = State::next; step_properties = [State::p];
         "steps_to takes an action call: `steps_to(self.step(p), next)`"
     );
     assert_eq!(error("steps_to(self.up(1), 3)"), "expected `State`, found `Int`");
+}
+
+#[test]
+fn a_property_may_be_a_fairness() {
+    let path = format!("{}/tests/files/inline.spock", env!("CARGO_MANIFEST_DIR"));
+    let source = |properties: &str| {
+        format!(
+            "struct State {{ x: Int }}
+impl State {{
+    action init() -> State {{ State {{ x: 0 }} }}
+    action next(self) -> State {{ State {{ x: 1 - self.x }} }}
+    fn fair() -> Fairness {{ [weakly_fair(State::next)] }}
+    fn at_one(self) -> Bool {{ self.x == 1 }}
+    fn fair_then_one() -> Temporal {{
+        strongly_fair(State::next) ==> always(eventually(State::at_one))
+    }}
+}}
+model m {{ init = State::init; next = State::next; properties = [{properties}]; }}"
+        )
+    };
+    let formula = |properties: &str| {
+        let program = load(&path, &source(properties), None).unwrap_or_else(|d| panic!("{d}"));
+        let property = &program.model.properties[0];
+        (property.name.clone(), property.formula.clone())
+    };
+    // weakly_fair(a) is always(eventually(!enabled <a>)) || always(eventually(<a>)).
+    let (name, weak) = formula("State::fair");
+    assert_eq!(name, "State::fair");
+    let Temporal::Or(sides) = weak else { panic!("{weak:?}") };
+    let [Temporal::Always(disabled), Temporal::Always(taken)] = sides.as_slice() else {
+        panic!("{sides:?}")
+    };
+    assert!(
+        matches!(**disabled, Temporal::Eventually(ref p) if matches!(**p, Temporal::State(..)))
+    );
+    assert!(matches!(**taken, Temporal::Eventually(ref p) if matches!(**p, Temporal::Step(..))));
+    // strongly_fair(a) is eventually(always(!enabled <a>)) || always(eventually(<a>)), and
+    // either may be part of a formula.
+    let (_, strong) = formula("State::fair_then_one");
+    let Temporal::Implies(fair, _) = strong else { panic!("{strong:?}") };
+    let Temporal::Or(sides) = *fair else { panic!("{fair:?}") };
+    assert!(matches!(sides[0], Temporal::Eventually(ref p) if matches!(**p, Temporal::Always(_))));
 }
 
 #[test]

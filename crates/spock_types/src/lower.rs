@@ -3279,9 +3279,10 @@ impl<'a> Lowerer<'a> {
                 let mut body = self.body(Ctx::Formula);
                 let (name, formula) = match &e.kind {
                     ExprKind::Path(p) => match self.callables.get(&self.qualify(p)).cloned() {
-                        Some(Callable::Formula { item, fairness: false, unit }) => {
-                            let formula = self.in_unit(unit, |this| {
-                                this.temporal(&mut body, &item.body.tail, ret, 0)
+                        Some(Callable::Formula { item, fairness, unit }) => {
+                            let formula = self.in_unit(unit, |this| match fairness {
+                                false => this.temporal(&mut body, &item.body.tail, ret, 0),
+                                true => this.fair(&mut body, &item.body.tail, ret, 0),
                             })?;
                             (p.text(), formula)
                         }
@@ -3289,7 +3290,8 @@ impl<'a> Lowerer<'a> {
                             return err(
                                 e.span,
                                 format!(
-                                    "{} is a predicate; a property is a fn to `Temporal`",
+                                    "{} is a predicate; a property is a fn to `Temporal` or \
+                                     `Fairness`",
                                     p.text()
                                 ),
                             );
@@ -3297,7 +3299,10 @@ impl<'a> Lowerer<'a> {
                         _ => {
                             return err(
                                 e.span,
-                                format!("{} isn't a function to `Temporal`", p.text()),
+                                format!(
+                                    "{} isn't a function to `Temporal` or `Fairness`",
+                                    p.text()
+                                ),
                             );
                         }
                     },
@@ -3352,12 +3357,20 @@ impl<'a> Lowerer<'a> {
                         err(e.span, format!("{name} takes one formula"))
                     }
                     ("leads_to", _) => err(e.span, "leads_to takes two formulas"),
+                    ("weakly_fair" | "strongly_fair", _) => self.fair(b, e, state, depth),
                     _ => match self.callables.get(&self.qualify(path)).cloned() {
                         Some(Callable::Formula { item, fairness: false, unit })
                             if args.is_empty() =>
                         {
                             self.in_unit(unit, |this| {
                                 this.temporal(b, &item.body.tail, state, depth + 1)
+                            })
+                        }
+                        Some(Callable::Formula { item, fairness: true, unit })
+                            if args.is_empty() =>
+                        {
+                            self.in_unit(unit, |this| {
+                                this.fair(b, &item.body.tail, state, depth + 1)
                             })
                         }
                         _ => err(e.span, format!("{name} isn't a temporal formula")),
@@ -3425,13 +3438,24 @@ impl<'a> Lowerer<'a> {
                 Some(Callable::Formula { item, fairness: false, unit }) => {
                     self.in_unit(unit, |this| this.temporal(b, &item.body.tail, state, depth + 1))
                 }
+                Some(Callable::Formula { item, fairness: true, unit }) => {
+                    self.in_unit(unit, |this| this.fair(b, &item.body.tail, state, depth + 1))
+                }
                 _ => err(e.span, format!("{} isn't a predicate or a formula", path.text())),
             },
             _ => err(
                 e.span,
-                "a temporal formula is always, eventually, leads_to, a predicate, or these combined",
+                "a temporal formula is always, eventually, leads_to, weakly_fair, strongly_fair, \
+                 a predicate, or these combined",
             ),
         }
+    }
+
+    /// A fairness in a temporal formula: that behaviors are fair to the actions it names.
+    fn fair(&mut self, b: &mut Body, e: &Expr, state: Ty, depth: u32) -> R<ir::Temporal> {
+        let mut fairness = Vec::new();
+        self.fairness_in(b, Vec::new(), e, state, &mut fairness, depth)?;
+        Ok(self.fairness_property(&fairness, state, self.sp(e.span)))
     }
 
     /// The enclosing locals that `body` may use, which a lifted closure takes as parameters.

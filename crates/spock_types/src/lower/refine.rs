@@ -1,7 +1,8 @@
 //! Refinement (RFD0005): `refines = [s via f]` lowered to what the IR has. Whether one of
 //! `s`'s actions steps from `x` to `y` is `enabled` of an action that takes the action's
 //! step and requires that it reach `y` (`make.rs`). The steps' check is then a step property,
-//! and the initial states' and the fairness's are temporal properties.
+//! and the initial states' and the fairness's are temporal properties. A fairness that a
+//! model's property states is the same formula, read through no mapping.
 
 use spock_ir::{self as ir, ActionId, BinOp, ExprKind as K, FnId, LocalId, Temporal, Ty, UnOp};
 use spock_syntax::ast;
@@ -9,12 +10,13 @@ use spock_syntax::ast;
 use super::make::{Frame, Make, Taken};
 use super::{Callable, Lowerer, R, err};
 
-/// A refinement being lowered.
+/// A refinement being lowered, or the model's own behavior, for a fairness its property
+/// states.
 struct Refined {
-    /// `refines consensus::main via State::as_consensus`.
+    /// `refines consensus::main via State::as_consensus`, or `fairness`.
     name: String,
-    /// The function from the model's states to the spec's.
-    map: FnId,
+    /// The function from the model's states to the spec's, or none: the model's states.
+    map: Option<FnId>,
     /// The model's state type, and the spec's.
     low: Ty,
     high: Ty,
@@ -25,7 +27,10 @@ struct Refined {
 impl Refined {
     /// `f(state)`: the spec's state.
     fn mapped(&self, state: ir::Expr) -> ir::Expr {
-        self.make.expr(K::Call(self.map, vec![state]), self.high)
+        match self.map {
+            Some(map) => self.make.expr(K::Call(map, vec![state]), self.high),
+            None => state,
+        }
     }
 }
 
@@ -59,7 +64,7 @@ impl<'a> Lowerer<'a> {
         };
         let refined = Refined {
             name: format!("refines {} via {}", r.spec.text(), r.map.text()),
-            map,
+            map: Some(map),
             low: state,
             high,
             make: Make { bool_ty: self.bool_ty(), at: self.sp(r.span) },
@@ -73,8 +78,13 @@ impl<'a> Lowerer<'a> {
                 1 => format!("{}: fairness", refined.name),
                 _ => format!("{}: fairness {}", refined.name, k + 1),
             };
-            let fair = self.refined_fairness(&refined, f, name);
-            m.properties.push(fair);
+            let formula = self.fairness_formula(&refined, f);
+            m.properties.push(ir::Property {
+                name,
+                locals: f.locals.clone(),
+                formula,
+                span: refined.make.at,
+            });
         }
         Ok(())
     }
@@ -119,11 +129,34 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A fairness written in a model's property, as TLA+ allows `WF_vars(A)` there: each
+    /// condition is what a refinement's is, of the model's own behavior.
+    pub(super) fn fairness_property(
+        &mut self,
+        fairness: &[ir::Fairness],
+        state: Ty,
+        at: ir::Span,
+    ) -> Temporal {
+        let itself = Refined {
+            name: "fairness".to_owned(),
+            map: None,
+            low: state,
+            high: state,
+            make: Make { bool_ty: self.bool_ty(), at },
+        };
+        let mut formulas: Vec<Temporal> =
+            fairness.iter().map(|f| self.fairness_formula(&itself, f)).collect();
+        match formulas.len() {
+            1 => formulas.remove(0),
+            _ => Temporal::And(formulas),
+        }
+    }
+
     /// One of the spec's fairness conditions, of the mapped behavior. `weakly_fair(a)` is
     /// `always(eventually(!enabled <a>)) || always(eventually(<a>))` and `strongly_fair(a)` is
     /// `eventually(always(!enabled <a>)) || always(eventually(<a>))`, where `<a>` is a step of
     /// `a` that changes what the fairness says it must change, read through the mapping.
-    fn refined_fairness(&mut self, r: &Refined, f: &ir::Fairness, name: String) -> ir::Property {
+    fn fairness_formula(&mut self, r: &Refined, f: &ir::Fairness) -> Temporal {
         let taken = self.spec_action(r, f.action);
         let action_name = self.program.actions[f.action.index()].name.clone();
         // The action's parameters after `self`, which the fairness's arguments give.
@@ -169,13 +202,11 @@ impl<'a> Lowerer<'a> {
         let taken = always(eventually(Temporal::Step(taken, f.args.clone())));
         let disabled =
             if f.strong { eventually(always(disabled)) } else { always(eventually(disabled)) };
-        let formula = f
-            .binders
+        f.binders
             .iter()
             .rev()
             .fold(Temporal::Or(vec![disabled, taken]), |inner, (local, domain)| {
                 Temporal::All(*local, domain.clone(), Box::new(inner))
-            });
-        ir::Property { name, locals: f.locals.clone(), formula, span: r.make.at }
+            })
     }
 }

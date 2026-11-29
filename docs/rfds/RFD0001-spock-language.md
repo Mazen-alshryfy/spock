@@ -329,6 +329,13 @@ model two_procs_live {
 calls. A step counts if it changes the state, or, with `changes: |s: State| (s.x, s.y)`,
 if it changes that view.
 
+A fairness may be a property too, as TLA+'s `PROPERTY Liveness` checks `WF_vars(Do(p))`: a
+model's `properties` may name a `fn liveness() -> Fairness`, and `weakly_fair(..)` and
+`strongly_fair(..)` may be part of a temporal formula. There `weakly_fair(a)` is
+`always(eventually(!enabled <a>)) || always(eventually(<a>))` and `strongly_fair(a)` is
+`eventually(always(!enabled <a>)) || always(eventually(<a>))`, where `enabled <a>` is that
+`a` has a step that counts, and `<a>` that a step is one.
+
 ### Models
 
 ```rust
@@ -541,6 +548,8 @@ The front end lowers a module and one model to `spock_ir::Program`
 - closures are lifted into functions, with what they capture as extra parameters;
 - `steps_to(a, t)` is `enabled` of an action the front end makes, once for each action,
   which takes `a`'s step and stops unless it reaches `t`;
+- a fairness in a property is the formula a refinement makes of a fairness (RFD0005), of
+  the model's own states;
 - each function says whether it is recursive;
 - `Option<T>` is a variant with constructors `None` and `Some`.
 
