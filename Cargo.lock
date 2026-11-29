@@ -663,6 +663,7 @@ dependencies = [
 name = "spock_oracle"
 version = "0.0.1"
 dependencies = [
+ "clap",
  "serde",
  "serde_json",
 ]

@@ -9,5 +9,6 @@ publish.workspace = true
 # The oracle links no spock crate: it runs `spock check --json` as a command, as it runs TLC and
 # everystate.
 [dependencies]
+clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -92,17 +92,62 @@ enum Against {
     Baseline(PathBuf),
 }
 
-const USAGE: &str = "usage: spock_oracle --examples <tlaplus/Examples checkout> [--pairs specs/pairs.json] \
-[--spock target/release/spock] [--tlc tla2tools.jar] [--java java] [--class-path PATH]... \
-[--everystate target/release/everystate] [--no-everystate] [--workers N] [--filter TEXT] [--tlc-only] \
-[--no-cache]
-       spock_oracle --baseline <another spock> [--pairs ..] [--spock ..] [--workers N] [--filter TEXT]";
+/// Checks that spock's answers are TLC's, on the ports in a pairs file (RFD0003).
+#[derive(clap::Parser)]
+#[command(name = "spock_oracle")]
+struct Cli {
+    /// A checkout of tlaplus/Examples, which the pairs' TLA+ paths are relative to.
+    #[arg(long, value_name = "DIR", required_unless_present = "baseline")]
+    examples: Option<PathBuf>,
+    /// The pairs file.
+    #[arg(long, value_name = "FILE", default_value = "specs/pairs.json")]
+    pairs: PathBuf,
+    /// The spock to check.
+    #[arg(long, value_name = "SPOCK", default_value = "target/release/spock")]
+    spock: PathBuf,
+    /// TLC's tla2tools.jar [default: ~/.cache/spock/tlc-deps/tools/tla2tools.jar].
+    #[arg(long, value_name = "JAR")]
+    tlc: Option<PathBuf>,
+    /// The JVM [default: $JAVA_HOME/bin/java, else Homebrew's OpenJDK, else java].
+    #[arg(long, value_name = "JAVA")]
+    java: Option<PathBuf>,
+    /// Where TLC finds modules it doesn't ship, after its jar [default: the community
+    /// modules' jar and tlapm's library, under ~/.cache/spock/tlc-deps].
+    #[arg(long, value_name = "PATH")]
+    class_path: Vec<PathBuf>,
+    /// everystate's binary, which `cargo gc build --release -p everystate` builds.
+    #[arg(long, value_name = "EVERYSTATE", default_value = "target/release/everystate")]
+    everystate: PathBuf,
+    /// Run TLC alone, without everystate.
+    #[arg(long, conflicts_with = "everystate")]
+    no_everystate: bool,
+    /// spock's workers. TLC and everystate run with one.
+    #[arg(long, value_name = "N", default_value_t = 4, value_parser = clap::value_parser!(u64).range(1..))]
+    workers: u64,
+    /// Check the pairs whose paths contain TEXT.
+    #[arg(long, value_name = "TEXT")]
+    filter: Option<String>,
+    /// Print TLC's answers, filling its cache, and check nothing.
+    #[arg(long)]
+    tlc_only: bool,
+    /// Run TLC and everystate again, rather than read what they printed before.
+    #[arg(long)]
+    no_cache: bool,
+    /// Check spock against another build of spock instead of TLC, on each pair's model once,
+    /// so that a change shows it changes no answer.
+    #[arg(
+        long,
+        value_name = "SPOCK",
+        conflicts_with_all = ["examples", "tlc", "java", "class_path", "everystate", "no_everystate", "tlc_only"]
+    )]
+    baseline: Option<PathBuf>,
+}
 
 fn main() -> ExitCode {
-    let options = match parse_args(std::env::args().skip(1)) {
+    let options = match options(clap::Parser::parse()) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("{message}\n{USAGE}");
+            eprintln!("{message}");
             return ExitCode::from(2);
         }
     };
@@ -258,67 +303,30 @@ fn against_baseline(options: &Options, selected: &[&Pair], baseline: &Path) -> E
     if different > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
-    let mut examples = None;
-    let mut pairs = PathBuf::from("specs/pairs.json");
-    let mut spock = PathBuf::from("target/release/spock");
-    let mut jar = None;
-    let mut java = None;
-    let mut class_path = Vec::new();
-    let mut workers = 4;
-    let mut filter = None;
-    let mut tlc_only = false;
-    let mut everystate = None;
-    let mut no_everystate = false;
-    let mut cache = Some(PathBuf::from("target/spock-oracle"));
-    let mut baseline = None;
-    while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{arg} takes a value"));
-        match arg.as_str() {
-            "--examples" => examples = Some(PathBuf::from(value()?)),
-            "--pairs" => pairs = PathBuf::from(value()?),
-            "--spock" => spock = PathBuf::from(value()?),
-            "--tlc" => jar = Some(PathBuf::from(value()?)),
-            "--java" => java = Some(PathBuf::from(value()?)),
-            "--class-path" => class_path.push(PathBuf::from(value()?)),
-            "--everystate" => everystate = Some(PathBuf::from(value()?)),
-            "--no-everystate" => no_everystate = true,
-            "--workers" => {
-                workers = value()?.parse().map_err(|_| "--workers takes a number".to_string())?
-            }
-            "--filter" => filter = Some(value()?),
-            "--tlc-only" => tlc_only = true,
-            "--no-cache" => cache = None,
-            "--baseline" => baseline = Some(PathBuf::from(value()?)),
-            _ => return Err(format!("unknown argument {arg}")),
-        }
-    }
-    if let Some(baseline) = baseline {
-        let tla = examples.is_some() || jar.is_some() || java.is_some() || !class_path.is_empty();
-        if tla || everystate.is_some() || no_everystate {
-            return Err("--baseline checks spock against spock, without TLC or everystate".into());
-        }
-        if tlc_only {
-            return Err("--tlc-only runs TLC, and --baseline doesn't".into());
-        }
+/// What to check against what, from the command line, with the defaults that clap can't give:
+/// TLC's files, which may be missing, and absolute paths.
+fn options(cli: Cli) -> Result<Options, String> {
+    let Cli { pairs, spock, filter, .. } = cli;
+    let workers = cli.workers as usize;
+    if let Some(baseline) = cli.baseline {
         let against = Against::Baseline(baseline);
         return Ok(Options { pairs, spock, workers, filter, against });
     }
-    let examples = examples.ok_or("--examples names a checkout of tlaplus/Examples")?;
-    let jar = jar.or_else(|| home(TLC_JAR)).ok_or(format!(
+    let examples = cli.examples.ok_or("--examples names a checkout of tlaplus/Examples")?;
+    let jar = cli.tlc.or_else(|| home(TLC_JAR)).ok_or(format!(
         "--tlc names tla2tools.jar; the default, ~/{TLC_JAR}, is missing: \
          wget -P ~/.cache/spock/tlc-deps/tools {TLC_ROLLING}"
     ))?;
-    let class_path = if class_path.is_empty() { default_class_path()? } else { class_path };
+    let class_path = if cli.class_path.is_empty() { default_class_path()? } else { cli.class_path };
     // TLC and everystate run in a scratch directory, so the paths they're given are absolute.
     let examples = absolute(examples)?;
     let jar = absolute(jar)?;
     let class_path = class_path.into_iter().map(absolute).collect::<Result<_, _>>()?;
-    let tlc = tlc::Tlc { jar, java: java.unwrap_or_else(find_java), class_path };
-    let everystate = if no_everystate {
+    let tlc = tlc::Tlc { jar, java: cli.java.unwrap_or_else(find_java), class_path };
+    let everystate = if cli.no_everystate {
         None
     } else {
-        let binary = absolute(everystate.unwrap_or_else(|| PathBuf::from(EVERYSTATE)))?;
+        let binary = absolute(cli.everystate)?;
         if !binary.exists() {
             return Err(format!(
                 "--everystate names everystate's binary, and {} is missing: \
@@ -328,12 +336,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         }
         Some(Everystate { binary })
     };
-    let against = Against::Tla { examples, tlc, everystate, cache, only: tlc_only };
+    let cache = (!cli.no_cache).then(|| PathBuf::from("target/spock-oracle"));
+    let against = Against::Tla { examples, tlc, everystate, cache, only: cli.tlc_only };
     Ok(Options { pairs, spock, workers, filter, against })
 }
-
-/// everystate's default binary, which `cargo gc build --release -p everystate` builds.
-const EVERYSTATE: &str = "target/release/everystate";
 
 /// TLC's default jar, relative to the home directory: the rolling build that tlaplus/Examples'
 /// CI downloads, where `bench/` finds it too, so both compare spock with one TLC.
