@@ -2,7 +2,8 @@
 // write over the memory interface, the memory performs it at once, and replies. A port of
 // tlaplus/Examples specifications/SpecifyingSystems/CachingMemory/InternalMemory.tla with
 // MCInternalMemory's model, whose Send and Reply put the processor and the value on the
-// interface. TypeInvariant is the declared types.
+// interface, and of Liveness/LiveInternalMemory.tla with MCLiveInternalMemory's.
+// TypeInvariant is the declared types.
 
 type Proc;
 
@@ -76,6 +77,14 @@ impl State {
             any { self.req(p), self.do(p), self.rsp(p) }
         }
     }
+
+    action do_or_rsp(self, p: Proc) -> State {
+        any { self.do(p), self.rsp(p) }
+    }
+
+    fn liveness_property() -> Temporal {
+        all p: Proc { leads_to(|s: State| s.ctl[p] == Busy, |s: State| s.ctl[p] == Rdy) }
+    }
 }
 
 model two_procs {
@@ -84,4 +93,16 @@ model two_procs {
     type Val = {v1, v2};
     init = State::init;
     next = State::next;
+}
+
+// LiveInternalMemory's LISpec, with Liveness2 as its fairness. Its property Liveness, the
+// fairness of each processor's Do and Rsp, waits for spock to check fairness as a property.
+model live {
+    type Proc = {p1, p2};
+    type Adr = {a1, a2, a3};
+    type Val = {v1, v2};
+    init = State::init;
+    next = State::next;
+    properties = [State::liveness_property];
+    fairness = [all p: Proc { weakly_fair(|s: State| s.do_or_rsp(p)) }];
 }

@@ -186,6 +186,12 @@
     "unported": ["SchedAllocator"] },
   { "spock": "specs/inner_sequential.spock", "model": "mc",
     "tla": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.tla", "cfg": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg" },
+  { "spock": "specs/internal_memory.spock", "model": "live",
+    "tla": "specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.tla", "cfg": "specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.cfg",
+    "unported": ["Liveness"] },
+  { "spock": "specs/write_through_cache.spock", "model": "live",
+    "tla": "specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.tla", "cfg": "specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.cfg",
+    "unported": ["LM_Inner_LISpec", "LM_Inner_Liveness"] },
   { "spock": "specs/scheduling_allocator.spock", "model": "refinement",
     "tla": "specifications/allocator/AllocatorRefinement.tla", "cfg": "specifications/allocator/AllocatorRefinement.cfg",
     "unported": ["SimpleAllocator"] }

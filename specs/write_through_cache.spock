@@ -2,9 +2,11 @@
 // cache, and writes go to every cache that holds the address and, through a queue, to main
 // memory. A port of tlaplus/Examples specifications/SpecifyingSystems/CachingMemory/
 // WriteThroughCache.tla with MCWriteThroughCache's model, whose Send and Reply put the
-// processor and the value on the interface. TypeInvariant and LM_Inner_TypeInvariant are the
-// declared types. Its refinement of InternalMemory (LM_Inner_ISpec) waits for refinement in
-// spock.
+// processor and the value on the interface, and of Liveness/LiveWriteThroughCache.tla with
+// MCLiveWriteThroughCache's. TypeInvariant and LM_Inner_TypeInvariant are the declared types.
+// Its refinements of InternalMemory (LM_Inner_ISpec, LM_Inner_LISpec) wait for refinement in
+// spock, and LM_Inner_Liveness, which says that Do and Rsp steps keep happening, for temporal
+// properties about steps.
 
 type Proc;
 
@@ -159,6 +161,34 @@ impl State {
         }
     }
 
+    action rsp_or_do_rd(self, p: Proc) -> State {
+        any { self.rsp(p), self.do_rd(p) }
+    }
+
+    action rd_miss_or_do_wr(self, p: Proc) -> State {
+        any { self.rd_miss(p), self.do_wr(p) }
+    }
+
+    // LiveWriteThroughCache's QCond: the queue is full or holds a read.
+    fn q_cond(self) -> Bool {
+        self.mem_q.len() == Q_LEN
+            || any (q, r) in self.mem_q.elements() {
+                match r {
+                    Rd { adr } => true,
+                    Wr { adr, val } => false,
+                }
+            }
+    }
+
+    action mem_q_wr_if_q_cond(self) -> State {
+        require self.q_cond();
+        self.mem_q_wr()
+    }
+
+    action serve_mem_q(self) -> State {
+        any { self.mem_q_wr_if_q_cond(), self.mem_q_rd() }
+    }
+
     fn coherence(self) -> Bool {
         all p: Proc, q: Proc, a: Adr {
             let (x, y) = (self.cache[p][a], self.cache[q][a]);
@@ -175,4 +205,19 @@ model two_procs {
     init = State::init;
     next = State::next;
     invariants = [State::coherence];
+}
+
+// LiveWriteThroughCache's LSpec.
+model live {
+    type Proc = {p1, p2};
+    type Adr = {a1};
+    type Val = {v1, v2};
+    const Q_LEN = 1;
+    init = State::init;
+    next = State::next;
+    fairness = [
+        all p: Proc { weakly_fair(|s: State| s.rsp_or_do_rd(p)) },
+        all p: Proc { strongly_fair(|s: State| s.rd_miss_or_do_wr(p)) },
+        weakly_fair(State::serve_mem_q),
+    ];
 }
