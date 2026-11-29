@@ -1,0 +1,103 @@
+// A key-value store as a request and a response: get, insert, update and delete one key at
+// a time. A port of tlaplus/Examples specifications/btree/kvstore.tla with kvstore.cfg; the
+// B-tree of btree.tla refines it. TypeOK is the declared types. As in TLA+, only an insert
+// waits to be working before it responds, so the other responses may repeat. Spec's
+// fairness, over op alone, matters to no property of the cfg, so the port leaves it out.
+
+type Key;
+
+type Val;
+
+type Op = | Get | Insert | Delete | Update
+
+// TLA+'s <<k>> and <<k, v>>.
+type Args = | One(Key) | Two(Key, Val)
+
+type Ret = | Value(Val) | Ok | Error | Missing
+
+type Phase = | Ready | Working
+
+struct State {
+    // None is TLA+'s NIL.
+    op: Option<Op>,
+    args: Option<Args>,
+    ret: Option<Ret>,
+    state: Phase,
+    // Each key's value, or None for TLA+'s MISSING.
+    dict: Map<Key, Option<Val>>,
+}
+
+fn lookup(v: Option<Val>) -> Ret {
+    match v {
+        Some(x) => Value(x),
+        None => Missing,
+    }
+}
+
+impl State {
+    action init() -> State {
+        State { op: None, args: None, ret: None, state: Ready, dict: { k -> None for k: Key } }
+    }
+
+    action request(self, op: Op, args: Args) -> State {
+        require self.state == Ready;
+        self with { op = Some(op), args = Some(args), ret = None, state = Working }
+    }
+
+    action get_resp(self) -> State {
+        require self.op == Some(Get);
+        require let Some(One(key)) = self.args;
+        self with { ret = Some(lookup(self.dict[key])), state = Ready }
+    }
+
+    action insert_resp(self) -> State {
+        require self.op == Some(Insert) && self.state == Working;
+        require let Some(Two(key, val)) = self.args;
+        if self.dict[key] == None {
+            self with { dict[key] = Some(val), ret = Some(Ok), state = Ready }
+        } else {
+            self with { ret = Some(Error), state = Ready }
+        }
+    }
+
+    action update_resp(self) -> State {
+        require self.op == Some(Update);
+        require let Some(Two(key, val)) = self.args;
+        if self.dict[key] != None {
+            self with { dict[key] = Some(val), ret = Some(Ok), state = Ready }
+        } else {
+            self with { ret = Some(Error), state = Ready }
+        }
+    }
+
+    action delete_resp(self) -> State {
+        require self.op == Some(Delete);
+        require let Some(One(key)) = self.args;
+        self with { ret = Some(Ok), state = Ready, dict[key] = None }
+    }
+
+    action next(self) -> State {
+        any {
+            any k: Key {
+                any {
+                    self.request(Get, One(k)),
+                    self.request(Delete, One(k)),
+                    any v: Val {
+                        any { self.request(Insert, Two(k, v)), self.request(Update, Two(k, v)) }
+                    },
+                }
+            },
+            self.get_resp(),
+            self.insert_resp(),
+            self.update_resp(),
+            self.delete_resp(),
+        }
+    }
+}
+
+model three_keys {
+    type Key = {A, B, C};
+    type Val = {X, Y, Z};
+    init = State::init;
+    next = State::next;
+}

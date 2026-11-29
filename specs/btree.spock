@@ -1,0 +1,420 @@
+// A B-tree as a key-value store: gets, inserts and updates, where an insert into a full
+// leaf first splits it, and its parents as far up as they're full. A port of
+// tlaplus/Examples specifications/btree/btree.tla with MCbtree's model, which bounds the
+// keys and the pool of nodes. TypeOk is the declared types. The refinement of kvstore
+// waits for refinement in spock.
+
+const MAX_KEY: Int;
+
+const MAX_NODE: Int;
+
+const MAX_OCCUPANCY: Int;
+
+type Key = 1..=MAX_KEY;
+
+type Node = 1..=MAX_NODE;
+
+type Val;
+
+type Op = | Get | Insert | Update
+
+// TLA+'s args: NIL, <<key>> or <<key, val>>.
+type Args = | NoArgs | KeyOnly(Key) | KeyVal(Key, Val)
+
+// TLA+'s ret: NIL, a value, "ok", "error" or MISSING.
+type Ret = | NoRet | Value(Val) | Ok | Error | Missing
+
+// The domain of child_of and val_of.
+const SLOTS: Set<(Node, Key)> = { (n, k) for n: Node, k: Key };
+
+type Phase =
+    | Ready
+    | GetValue
+    | FindLeafToAdd
+    | WhichToSplit
+    | AddToLeaf
+    | SplitLeaf
+    | SplitInner
+    | SplitRootLeaf
+    | SplitRootInner
+    | UpdateLeaf
+
+// None is TLA+'s NIL. An inner node's keys each have a child with smaller keys, and its last
+// child has the rest.
+struct State {
+    root: Node,
+    is_leaf: Map<Node, Bool>,
+    keys_of: Map<Node, Set<Key>>,
+    child_of: Map<(Node, Key), Option<Node>>,
+    last_of: Map<Node, Option<Node>>,
+    val_of: Map<(Node, Key), Option<Val>>,
+    // The leaf an insert or an update works on.
+    focus: Option<Node>,
+    // The nodes an insert splits, the last first.
+    to_split: Seq<Node>,
+    op: Option<Op>,
+    args: Args,
+    ret: Ret,
+    state: Phase,
+}
+
+impl State {
+    // Every node is free, and ChooseFreeNode's CHOOSE takes the least.
+    action init() -> State {
+        State {
+            root: 1,
+            is_leaf: { n -> true for n: Node },
+            keys_of: { n -> {} for n: Node },
+            child_of: { slot -> None for slot in SLOTS },
+            last_of: { n -> None for n: Node },
+            val_of: { slot -> None for slot in SLOTS },
+            focus: None,
+            to_split: [],
+            op: None,
+            args: NoArgs,
+            ret: NoRet,
+            state: Ready,
+        }
+    }
+
+    fn child_node_for(self, node: Node, key: Key) -> Option<Node> {
+        let keys = self.keys_of[node];
+        if keys.is_empty() || key >= keys.max() {
+            self.last_of[node]
+        } else {
+            self.child_of[(node, { k for k in keys if k > key }.min())]
+        }
+    }
+
+    // InnersMustHaveLast gives every inner node its children, so None doesn't happen.
+    fn find_leaf_node(self, node: Node, key: Key) -> Node {
+        if self.is_leaf[node] {
+            node
+        } else {
+            match self.child_node_for(node, key) {
+                Some(child) => self.find_leaf_node(child, key),
+                None => node,
+            }
+        }
+    }
+
+    fn at_max_occupancy(self, node: Node) -> Bool {
+        self.keys_of[node].len() == MAX_OCCUPANCY
+    }
+
+    fn is_free(self, node: Node) -> Bool {
+        self.is_leaf[node] && self.keys_of[node].is_empty()
+    }
+
+    fn choose_free_node(self) -> Node {
+        choose n: Node { self.is_free(n) }
+    }
+
+    fn parent_of(self, node: Node) -> Node {
+        choose p: Node {
+            any k: Key { self.child_of[(p, k)] == Some(node) } || self.last_of[p] == Some(node)
+        }
+    }
+
+    fn parent_key_of(self, node: Node) -> Key {
+        let p = self.parent_of(node);
+        choose k in self.keys_of[p] { self.child_of[(p, k)] == Some(node) }
+    }
+
+    fn is_last_of_parent(self, node: Node) -> Bool {
+        self.last_of[self.parent_of(node)] == Some(node)
+    }
+
+    action get_req(self, key: Key) -> State {
+        require self.state == Ready;
+        self with { op = Some(Get), args = KeyOnly(key), ret = NoRet, state = GetValue }
+    }
+
+    action get_value(self) -> State {
+        require self.state == GetValue;
+        require let KeyOnly(key) = self.args;
+        let node = self.find_leaf_node(self.root, key);
+        let ret = if key in self.keys_of[node] {
+            match self.val_of[(node, key)] {
+                Some(v) => Value(v),
+                None => NoRet,
+            }
+        } else {
+            Missing
+        };
+        self with { state = Ready, ret = ret }
+    }
+
+    action insert_req(self, key: Key, val: Val) -> State {
+        require self.state == Ready;
+        self with {
+            op = Some(Insert),
+            args = KeyVal(key, val),
+            ret = NoRet,
+            state = FindLeafToAdd,
+        }
+    }
+
+    action update_req(self, key: Key, val: Val) -> State {
+        require self.state == Ready;
+        self with {
+            op = Some(Update),
+            args = KeyVal(key, val),
+            ret = NoRet,
+            focus = Some(self.find_leaf_node(self.root, key)),
+            state = UpdateLeaf,
+        }
+    }
+
+    action update_leaf(self) -> State {
+        require self.state == UpdateLeaf;
+        require let KeyVal(key, val) = self.args;
+        require let Some(focus) = self.focus;
+        let s = if key in self.keys_of[focus] {
+            self with { val_of[(focus, key)] = Some(val), ret = Ok }
+        } else {
+            self with { ret = Error }
+        };
+        s with { state = Ready, focus = None }
+    }
+
+    action find_leaf_to_add(self) -> State {
+        require self.state == FindLeafToAdd;
+        require let KeyVal(key, _) = self.args;
+        let leaf = self.find_leaf_node(self.root, key);
+        if self.at_max_occupancy(leaf) {
+            self with { focus = Some(leaf), to_split = [leaf], state = WhichToSplit }
+        } else {
+            self with { focus = Some(leaf), to_split = [], state = AddToLeaf }
+        }
+    }
+
+    // Split the root, or the first node whose parent isn't full; add a full parent first.
+    action which_to_split(self) -> State {
+        require self.state == WhichToSplit;
+        let node = self.to_split.head();
+        if node == self.root {
+            self with { state = if self.is_leaf[node] { SplitRootLeaf } else { SplitRootInner } }
+        } else {
+            let parent = self.parent_of(node);
+            if self.at_max_occupancy(parent) {
+                self with { to_split = [parent] ++ self.to_split }
+            } else {
+                self with { state = if self.is_leaf[node] { SplitLeaf } else { SplitInner } }
+            }
+        }
+    }
+
+    action add_to_leaf(self) -> State {
+        require self.state == AddToLeaf;
+        require let KeyVal(key, val) = self.args;
+        require let Some(focus) = self.focus;
+        let s = if !(key in self.keys_of[focus]) {
+            self with {
+                ret = Ok,
+                keys_of[focus] = self.keys_of[focus] | {key},
+                val_of[(focus, key)] = Some(val),
+            }
+        } else {
+            self with { ret = Error }
+        };
+        s with { state = Ready }
+    }
+
+    // The middle key, or the upper of the two middle ones.
+    fn pivot_of(keys: Set<Key>) -> Key {
+        choose k in keys {
+            let smaller = { x for x in keys if x < k }.len();
+            let larger = { x for x in keys if x > k }.len();
+            smaller == larger || smaller == larger + 1
+        }
+    }
+
+    // A leaf's keys from the pivot up, and their values, move to n2.
+    fn split_values(self, n1: Node, n2: Node, up: Set<Key>) -> Map<(Node, Key), Option<Val>> {
+        { slot -> self.split_value(n1, n2, up, slot) for slot in SLOTS }
+    }
+
+    fn split_value(self, n1: Node, n2: Node, up: Set<Key>, slot: (Node, Key)) -> Option<Val> {
+        let (n, k) = slot;
+        if n == n1 && k in up {
+            None
+        } else if n == n2 && k in up {
+            self.val_of[(n1, k)]
+        } else {
+            self.val_of[slot]
+        }
+    }
+
+    action split_root_leaf(self) -> State {
+        require self.state == SplitRootLeaf;
+        require let KeyVal(key_to_insert, _) = self.args;
+        let n1 = self.to_split.head();
+        let n2 = self.choose_free_node();
+        let new_root = choose n: Node { self.is_free(n) && n != n2 };
+        let keys = self.keys_of[n1];
+        let pivot = State::pivot_of(keys);
+        let n2_keys = { x for x in keys if x >= pivot };
+        self with {
+            root = new_root,
+            is_leaf[new_root] = false,
+            is_leaf[n2] = true,
+            keys_of[new_root] = {pivot},
+            keys_of[n1] = { x for x in keys if x < pivot },
+            keys_of[n2] = n2_keys,
+            child_of[(new_root, pivot)] = Some(n1),
+            last_of[new_root] = Some(n2),
+            val_of = self.split_values(n1, n2, n2_keys),
+            state = AddToLeaf,
+            focus = Some(if key_to_insert < pivot { n1 } else { n2 }),
+        }
+    }
+
+    // A child after the root splits: n1's children above the pivot move to n2, and the new
+    // root's child for the pivot is n1.
+    fn split_root_child(
+        self,
+        new_root: Node,
+        n1: Node,
+        n2: Node,
+        pivot: Key,
+        n2_keys: Set<Key>,
+        slot: (Node, Key),
+    ) -> Option<Node> {
+        let (n, k) = slot;
+        if n == new_root && k == pivot {
+            Some(n1)
+        } else if n == n1 && k in n2_keys {
+            None
+        } else if n == n2 && k in n2_keys {
+            self.child_of[(n1, k)]
+        } else {
+            self.child_of[slot]
+        }
+    }
+
+    // The pivot moves up to the new root, and n1's children above it move to n2.
+    action split_root_inner(self) -> State {
+        require self.state == SplitRootInner;
+        let n1 = self.to_split.head();
+        let n2 = self.choose_free_node();
+        let new_root = choose n: Node { self.is_free(n) && n != n2 };
+        let keys = self.keys_of[n1];
+        let pivot = State::pivot_of(keys);
+        let n1_keys = { x for x in keys if x < pivot };
+        let n2_keys = { x for x in keys if x > pivot };
+        self with {
+            root = new_root,
+            is_leaf[new_root] = false,
+            is_leaf[n2] = false,
+            keys_of[new_root] = {pivot},
+            keys_of[n1] = n1_keys,
+            keys_of[n2] = n2_keys,
+            child_of = {
+                slot -> self.split_root_child(new_root, n1, n2, pivot, n2_keys, slot)
+                for slot in SLOTS
+            },
+            last_of[new_root] = Some(n2),
+            last_of[n1] = self.child_of[(n1, pivot)],
+            last_of[n2] = self.last_of[n1],
+            to_split = [],
+            state = AddToLeaf,
+        }
+    }
+
+    // The pivot moves up to the parent, whose child for it becomes n1, and n2 takes n1's
+    // place.
+    action split_leaf(self) -> State {
+        require self.state == SplitLeaf;
+        require let KeyVal(key_to_insert, _) = self.args;
+        let n1 = self.to_split.head();
+        let n2 = self.choose_free_node();
+        let keys = self.keys_of[n1];
+        let pivot = State::pivot_of(keys);
+        let parent = self.parent_of(n1);
+        let n2_keys = { x for x in keys if x >= pivot };
+        let s = self with {
+            is_leaf[n2] = true,
+            keys_of[parent] = self.keys_of[parent] | {pivot},
+            keys_of[n1] = { x for x in keys if x < pivot },
+            keys_of[n2] = n2_keys,
+            child_of[(parent, pivot)] = Some(n1),
+            val_of = self.split_values(n1, n2, n2_keys),
+            state = AddToLeaf,
+            focus = Some(if key_to_insert < pivot { n1 } else { n2 }),
+        };
+        if self.is_last_of_parent(n1) {
+            s with { last_of[parent] = Some(n2) }
+        } else {
+            s with { child_of[(parent, self.parent_key_of(n1))] = Some(n2) }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any key: Key, val: Val {
+                any {
+                    self.insert_req(key, val),
+                    self.update_req(key, val),
+                }
+            },
+            any key: Key { self.get_req(key) },
+            self.get_value(),
+            self.find_leaf_to_add(),
+            self.which_to_split(),
+            self.add_to_leaf(),
+            self.split_leaf(),
+            self.split_root_leaf(),
+            self.split_root_inner(),
+            self.update_leaf(),
+        }
+    }
+
+    fn inners_must_have_last(self) -> Bool {
+        all n: Node { self.is_leaf[n] || self.last_of[n] != None }
+    }
+
+    fn leaves_cant_have_last(self) -> Bool {
+        all n: Node { !self.is_leaf[n] || self.last_of[n] == None }
+    }
+
+    // An inner node's key is above every key of its child for it.
+    fn key_order_preserved(self) -> Bool {
+        all n: Node {
+            !self.is_leaf[n] ==> all k in self.keys_of[n] {
+                match self.child_of[(n, k)] {
+                    Some(child) => all kc in self.keys_of[child] { kc < k },
+                    None => false,
+                }
+            }
+        }
+    }
+
+    fn keys_in_leaves_are_unique(self) -> Bool {
+        all n1: Node, n2: Node {
+            let shared = self.keys_of[n1] & self.keys_of[n2];
+            self.is_leaf[n1] && self.is_leaf[n2] && !shared.is_empty() ==> n1 == n2
+        }
+    }
+
+    // A statement about the model: MAX_NODE was large enough.
+    fn free_nodes_remain(self) -> Bool {
+        any n: Node { self.is_free(n) }
+    }
+}
+
+model mc {
+    type Val = {x, y, z};
+    const MAX_OCCUPANCY = 2;
+    const MAX_NODE = 8;
+    const MAX_KEY = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::inners_must_have_last,
+        State::leaves_cant_have_last,
+        State::key_order_preserved,
+        State::keys_in_leaves_are_unique,
+        State::free_nodes_remain,
+    ];
+}
