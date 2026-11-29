@@ -1,18 +1,30 @@
 # spock
 
-Check your specs in a fraction of the time, and never check the same thing twice.
+A model-checking language: TLA's logic of actions in a small Rust, checked by a compiled,
+multicore engine.
 
-spock is a model checker with TLA+'s semantics and a syntax of its own. `spock import` translates a
-TLA+ spec and its TLC config into `.spock` files that mean the same thing, and `spock check` gives
-TLC's answers for them: the same distinct states, the same verdict, the same shortest
-counterexample. It aims to give them 100x faster, and an unchanged check answers instantly from its
-cache.
+```rust
+type Pc = | Ready | Done
 
-```console
-$ spock import specifications/transaction_commit/TwoPhase.tla
-$ spock check TwoPhase.spock
+struct State { x: Int, procs: Map<Proc, Pc> }
+
+impl State {
+    action step(self, p: Proc) -> State {
+        require self.procs[p] == Ready;
+        self with { x = self.x + 1, procs[p] = Done }
+    }
+}
 ```
 
-Status: prototype. See [RFD0001](docs/rfds/RFD0001-spock-prototype.md) for the design,
-[RFD0004](docs/rfds/RFD0004-compiled-engine.md) for the compiled engine, and
+```console
+$ spock check lost_update.spock --model two_procs
+```
+
+A spec is ordinary data and functions: the state is a struct, an action returns the next state,
+and an invariant is a function to `Bool`. Spock checks the same properties TLA+ does (invariants,
+deadlock, temporal properties under fairness, refinement) and gives the same answers as TLC. An
+external oracle checks that on ports of the TLA+ examples.
+
+Status: being rebuilt around the language. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
+[RFD0004](docs/rfds/RFD0004-compiled-engine.md) for the engine, RFD0003 for the oracle and
 [RFD0002](docs/rfds/RFD0002-never-rerun-unchanged-checks.md) for the cache.

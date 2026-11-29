@@ -1,0 +1,554 @@
+# RFD0001 - Spock, the language
+
+- Feature Name: `spock-language`
+- Status: Draft
+- Author: Leo Ostera
+- Start Date: 2026-11-29
+- Updated: 2026-11-29
+
+## Summary
+
+Spock is a model-checking language: TLA's logic of actions in a small Rust. A spec is
+ordinary data and functions. The state is a struct. An action is a function from a state
+to its next states, an invariant is a function to `Bool`, and a model is a block that
+picks the actions, the properties and the constants. Every declaration writes its type,
+and types look like OCaml's variants and Rust's structs. There is no global mutable state
+and there are no primes: an action returns the new state. Spock checks the questions TLA+
+answers (invariants, deadlock, step properties, temporal properties under fairness) with
+one engine, the compiled one (RFD0004). An external oracle (RFD0003) runs spock and TLC
+on the same model and checks that their answers are equivalent.
+
+This RFD replaces the TLA+ prototype (the earlier RFD0001) and the TLA+-shaped `.spock`
+syntax (the earlier RFD0003). Spock reads no TLA+.
+
+## Motivation
+
+Leo set the direction on 2026-11-29: "we're building the next TLA+, as in the next
+generation model checking language, not the next incremental version of TLA+". Spock has
+to express what TLA's logic of actions expresses and give TLC's answers, but nothing else
+about TLA+ is a constraint: not its syntax, not its values, not TLC's conventions.
+
+TLA+ is hard to write and to read for reasons that come from its notation, not from its
+logic:
+
+- A spec is untyped. `TypeOK` is a convention, and a model may forget to check it.
+- Every variable is global and mutable, through primes. An action that forgets an
+  `UNCHANGED` allows any value for that variable, and TLC finds it only if an invariant
+  happens to look.
+- Strings and records with a `type` field stand in for variants, and `CASE` and `IF`
+  chains stand in for `match`.
+- A model is split between the `.tla` and a `.cfg` with its own grammar.
+- Aligned `/\` and `\/` lists are column-sensitive, and operators are `\in`, `\cup`, `\A`.
+
+Programmers already know how to write state machines in Rust or OCaml. Spock lets them
+write a spec the same way, and checks it as TLA+ would.
+
+## Goals
+
+- **The logic of actions.** Everything a TLA+ spec checked by TLC expresses can be written
+  in spock: nondeterministic initial states and steps, invariants, deadlock, step
+  properties (`[][P]_vars`), state and step constraints, temporal properties
+  (`[]`, `<>`, `~>`) under weak and strong fairness, symmetry and views. Refinement
+  follows (Future possibilities).
+- **Equivalent to TLC.** On a spec ported from TLA+, spock's answers equal TLC's by
+  RFD0003's parity rule: the same verdict, the same distinct states and depth on a
+  complete run, and the same length of the shortest counterexample.
+- **Typed, with nothing inferred.** Every declaration writes its type. The type checker
+  computes an expression's type from its parts and from the declared type it is checked
+  against; there are no type variables and no unification.
+- **No global mutable state.** A state is a value. An action takes it and returns the next
+  ones; what an action doesn't change, it doesn't mention.
+- **One engine.** Spock compiles every model; nothing is interpreted (RFD0004).
+
+## Non-goals
+
+- Reading TLA+, PlusCal or `.cfg` files, or translating them. Ports are written by hand.
+- TLC's conventions: its value order, its `CHOOSE` witness, its order of exploration and
+  its generated-state count (RFD0003).
+- Proofs (TLAPS), unbounded data, and symbolic checking (Apalache) in this RFD.
+- Modules over several files, in the first version (Unresolved questions).
+
+## Guide-level explanation
+
+### A spec
+
+The lost update: two processes each add one to a shared counter, by reading it into a
+register and then writing the register plus one.
+
+```rust
+// lost_update.spock
+
+type Proc;
+
+type Pc = | Read | Write | Done
+
+struct State {
+    x: Int,
+    pc: Map<Proc, Pc>,
+    reg: Map<Proc, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            x: 0,
+            pc: { p -> Read for p: Proc },
+            reg: { p -> 0 for p: Proc },
+        }
+    }
+
+    action read(self, p: Proc) -> State {
+        require self.pc[p] == Read;
+        self with { reg[p] = self.x, pc[p] = Write }
+    }
+
+    action write(self, p: Proc) -> State {
+        require self.pc[p] == Write;
+        self with { x = self.reg[p] + 1, pc[p] = Done }
+    }
+
+    action next(self) -> State {
+        any p: Proc {
+            any { self.read(p), self.write(p) }
+        }
+    }
+
+    fn no_lost_update(self) -> Bool {
+        all p: Proc { self.pc[p] == Done } ==> self.x == self.pc.len()
+    }
+}
+
+model two_procs {
+    type Proc = {a, b};
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_lost_update];
+}
+```
+
+```console
+$ spock check lost_update.spock
+Invariant no_lost_update is violated, after 5 states:
+1: State { x: 0, pc: {a -> Read, b -> Read}, reg: {a -> 0, b -> 0} }
+2: read(a)   x: 0, pc[a]: Write
+3: read(b)   pc[b]: Write
+4: write(a)  x: 1, pc[a]: Done
+5: write(b)  pc[b]: Done
+```
+
+What to notice:
+
+- **`type Proc;`** is an abstract type: a set of atoms the model chooses
+  (`type Proc = {a, b};`). Atoms only compare for equality, so a model can declare their
+  type symmetric.
+- **`type Pc = | Read | Write | Done`** is a variant. Constructors may carry fields:
+  `| Prepared { rm: RM }` or `| Some(Int)`.
+- **The state is a struct**, and `init` returns one. The model's state type is whatever
+  its `init` returns.
+- **An action** returns the next state. `require c;` is a guard: where it is false, the
+  action has no successor. `self with { path = e, .. }` is `self` with those paths
+  replaced; everything else stays.
+- **`any`** is nondeterminism. `any p: Proc { .. }` takes a step for each process, and
+  `any { a, b }` takes either step. The successors are all of theirs.
+- **An invariant** is a function from the state to `Bool`.
+- **A model** picks the constants, the abstract types, the actions and the properties.
+
+### Types
+
+| Type | Values |
+|---|---|
+| `Bool` | `true`, `false` |
+| `Int` | 64-bit signed integers; overflow is an error |
+| `lo..hi`, `lo..=hi` | integers in a range, with constant bounds |
+| `Set<T>` | finite sets |
+| `Map<K, V>` | finite maps: a set of keys and a value for each |
+| `Seq<T>` | finite sequences, indexed from 0 |
+| `(A, B)` | tuples |
+| `Option<T>` | `None` or `Some(x)` |
+| `struct S { .. }` | structs |
+| `type T = \| A \| B { .. }` | variants |
+| `type T;` | atoms, given by the model |
+
+Every declaration writes its type: constants, struct fields, constructor fields, function
+and action parameters and results. A `let` and a binder take the type of what they are
+bound to, which is not inference: that type is already known.
+
+A range is an `Int` with bounds. Arithmetic on ranges gives `Int`, and a range is checked
+where types are checked at run time: on every reached state, the way TLC checks `TypeOK`.
+A state whose `pc: 0..3` holds `4` is a type violation, reported like an invariant.
+
+### Constants
+
+```rust
+const N: Int;                  // the model gives it
+const LAST: Int = N - 1;       // derived
+type Node = 0..N;              // a range type, 0 to N - 1
+```
+
+### Functions and expressions
+
+Functions are pure and may be recursive:
+
+```rust
+fn sum(s: Seq<Int>) -> Int {
+    if s.len() == 0 { 0 } else { s.head() + sum(s.tail()) }
+}
+```
+
+Expressions are Rust's, plus sets, maps and quantifiers:
+
+| Spock | Meaning | TLA+ |
+|---|---|---|
+| `a && b`, `a \|\| b`, `!a`, `a ==> b` | logic | `/\`, `\/`, `~`, `=>` |
+| `a == b`, `a != b` | equality, on any type | `=`, `#` |
+| `x in s` | membership | `\in` |
+| `s \| t`, `s & t`, `s - t`, `s <= t` | union, intersection, difference, subset | `\cup`, `\cap`, `\`, `\subseteq` |
+| `{a, b}`, `{}`, `0..N`, `1..=N` | sets | `{a, b}`, `{}`, `0..N-1`, `1..N` |
+| `{ f(x) for x in s if p(x) }` | set comprehension | `{f(x) : x \in {y \in s : p(y)}}` |
+| `{ k -> v for k in s }`, `{a -> 1}` | maps | `[k \in s \|-> v]`, `a :> 1` |
+| `m[k]`, `m.keys()` | lookup, keys | `m[k]`, `DOMAIN m` |
+| `[a, b]`, `s ++ t`, `s.push(x)` | sequences | `<<a, b>>`, `\o`, `Append` |
+| `all x in s { p }`, `any x: T { p }` | quantifiers | `\A`, `\E` |
+| `choose x in s { p }` | the least `x` with `p` | `CHOOSE` |
+| `s.len()`, `s.subsets()`, `maps(s, t)` | size, powerset, all maps | `Cardinality`, `SUBSET`, `[s -> t]` |
+| `if c { a } else { b }`, `match e { .. }` | conditionals | `IF`, `CASE` |
+| `e with { f = 1, m[k].g = 2 }` | update | `[e EXCEPT !.f = 1, ![k].g = 2]` |
+| `enabled(self.a(x))` | `a` has a successor | `ENABLED` |
+
+### Actions
+
+An action's body is a few statements and then a step:
+
+```rust
+action send(self, m: Msg) -> State {
+    require self.msgs.len() < CAPACITY;      // a guard
+    let msgs = self.msgs | {m};              // a value
+    self with { msgs = msgs }                // the successor
+}
+
+action receive(self) -> State {
+    let m = one_of(self.msgs);               // a branch for each message
+    let s = self.deliver(m);                 // a branch for each successor of deliver
+    s with { msgs = s.msgs - {m} }
+}
+```
+
+- `let x = one_of(s);` branches once for each element of `s`; on an empty set the action
+  has no successor.
+- `let t = self.other(..);` with `other` an action branches once for each of its
+  successors.
+- A step is a state expression, an action call, `any`, `if c { .. } else { .. }` or
+  `match`, whose branches are again statements and a step.
+- An `action` without `self` is an initial-state action, like `init`.
+
+### Properties and fairness
+
+A step property relates a state to its successor, TLA+'s `[][P]_vars`:
+
+```rust
+fn x_grows(self, next: State) -> Bool {
+    next.x >= self.x
+}
+```
+
+A temporal property is a function to `Temporal`. Its predicates are closures over states,
+and quantifiers over constant domains work in it as in any expression:
+
+```rust
+fn termination() -> Temporal {
+    all p: Proc {
+        eventually(|s: State| s.pc[p] == Done)
+    }
+}
+
+fn mutex_progress() -> Temporal {
+    all p: Proc {
+        leads_to(|s: State| s.pc[p] == Wait, |s: State| s.pc[p] == Critical)
+    }
+}
+```
+
+`always`, `eventually`, `leads_to`, `!`, `&&`, `||` and `==>` build temporal formulas.
+Fairness says which actions must eventually happen:
+
+```rust
+model two_procs_live {
+    type Proc = {a, b};
+    init = State::init;
+    next = State::next;
+    fairness = [all p: Proc { weakly_fair(|s: State| s.step(p)) }];
+    properties = [State::termination];
+}
+```
+
+`weakly_fair(a)` and `strongly_fair(a)` are TLA+'s `WF` and `SF` of the action the closure
+calls. A step counts if it changes the state, or, with `changes: |s: State| (s.x, s.y)`,
+if it changes that view.
+
+### Models
+
+```rust
+model name {
+    type Proc = {a, b, c};         // atoms for each abstract type
+    const N = 3;                   // a value for each constant without one
+    init = State::init;
+    next = State::next;
+    invariants = [State::safe, State::no_overflow];
+    step_properties = [State::x_grows];
+    constraints = [State::bounded];          // states outside it aren't reached
+    step_constraints = [State::fair_step];   // steps not taken
+    properties = [State::termination];
+    fairness = [weakly_fair(|s: State| s.next())];
+    symmetry = [Proc];
+    view = State::view;
+    deadlock = false;              // true by default
+}
+```
+
+`spock check spec.spock --model name` checks one model; a file with one model needs no
+`--model`. `--json` prints the report as JSON (RFD0003).
+
+## Reference-level explanation
+
+### Lexical structure
+
+- Whitespace and comments (`// ..` and `/* .. */`, which nest) separate tokens. Newlines
+  mean nothing.
+- Identifiers are `[A-Za-z_][A-Za-z0-9_]*`. Keywords can't be identifiers: `action all
+  any choose const else false fn for if impl in let match model require self Self struct
+  true type with`.
+- Integers are decimal, with optional `_` separators.
+- Punctuation: `{ } ( ) [ ] < > , ; : :: . .. ..= -> => ==> == != <= >= = ! && || | & + ++
+  - * / % _`.
+
+### Grammar
+
+```ebnf
+file        = { item } ;
+item        = const | type | struct | impl | fn | action | model ;
+const       = "const" IDENT ":" type_expr [ "=" expr ] ";" ;
+type        = "type" IDENT ";"                                   (* atoms *)
+            | "type" IDENT "=" [ "|" ] ctor { "|" ctor } [ ";" ] (* variant *)
+            | "type" IDENT "=" type_expr ";" ;                   (* alias *)
+ctor        = IDENT [ "{" fields "}" | "(" type_expr { "," type_expr } ")" ] ;
+struct      = "struct" IDENT "{" fields "}" ;
+fields      = [ field { "," field } [ "," ] ] ;
+field       = IDENT ":" type_expr ;
+impl        = "impl" IDENT "{" { fn | action } "}" ;
+fn          = "fn" IDENT "(" params ")" "->" type_expr block ;
+action      = "action" IDENT "(" params ")" "->" type_expr step_block ;
+params      = [ "self" [ "," ] ] [ param { "," param } [ "," ] ] ;
+param       = IDENT ":" type_expr ;
+type_expr   = path [ "<" type_expr { "," type_expr } ">" ]
+            | "(" type_expr "," type_expr { "," type_expr } ")"
+            | range ;
+range       = sum ( ".." | "..=" ) sum ;                         (* constant bounds *)
+block       = "{" { "let" pattern "=" expr ";" } expr "}" ;
+step_block  = "{" { statement } step "}" ;
+statement   = "require" expr ";" | "let" pattern "=" expr ";" ;
+step        = expr                                (* a state, or an action call *)
+            | "any" "{" step_or_block { "," step_or_block } [ "," ] "}"
+            | "any" binders step_block
+            | "if" expr step_block "else" ( step_block | if_step )
+            | "match" expr "{" { pattern "=>" step_or_block "," } "}" ;
+model       = "model" IDENT "{" { model_item } "}" ;
+model_item  = "type" IDENT "=" "{" IDENT { "," IDENT } "}" ";"
+            | "const" IDENT "=" expr ";"
+            | IDENT "=" expr ";" ;
+binders     = binder { "," binder } ;
+binder      = pattern ( "in" expr | ":" type_expr ) ;
+```
+
+Expressions, from loosest to tightest:
+
+| Level | Operators | Associativity |
+|---|---|---|
+| 1 | `==>` | right |
+| 2 | `\|\|` | left |
+| 3 | `&&` | left |
+| 4 | `== != < <= > >= in` | none |
+| 5 | `\|` | left |
+| 6 | `&` | left |
+| 7 | `..` `..=` | none |
+| 8 | `+ - ++` | left |
+| 9 | `* / %` | left |
+| 10 | `! -` (prefix) | |
+| 11 | `.f` `.0` `.m(..)` `[i]` `(..)` `with { .. }` (postfix) | left |
+
+Primary expressions: literals, paths (`x`, `N`, `Read`, `Pc::Read`, `State::init`),
+`self`, `( e )`, tuples, set, map and sequence literals and comprehensions, struct
+literals `S { f: e, .. }` and `S { f: e, ..base }`, constructor calls `Some(e)` and
+`Prepared { rm }`, blocks, `if`, `match`, `all`/`any`/`choose` with binders and a block,
+and closures `|s: State| e`. As in Rust, a struct literal can't be an `if` or `match`
+scrutinee, or a binder's domain, without parentheses.
+
+### Names
+
+- A file is one module. Types and constructors share a namespace, and so do constants,
+  functions and actions. A constructor is written bare (`Read`) when its name is unique in
+  the module, and qualified (`Pc::Read`) otherwise.
+- `impl S { .. }` puts functions and actions in `S`'s namespace: `State::init`. A method's
+  first parameter is `self: S`, written `self`.
+- Locals shadow everything; a `let` may shadow an earlier one.
+
+### Types and checking
+
+The checker computes each expression's type from its parts, and checks it against the type
+its position declares: a parameter, a field, a result, a `let` with an annotation. Empty
+literals (`{}`, `[]`, `None`) need such a position. Two types are compatible if they are
+equal once ranges are read as `Int`. There are no implicit conversions.
+
+`match` must cover every value of its scrutinee's type; the checker says which
+constructor is missing.
+
+A `fn` may not call an action, except inside `enabled(..)`. An action may call functions
+and actions. `one_of`, `require` and `any` with steps appear only in actions; `always`,
+`eventually`, `leads_to` and closures only in temporal properties and fairness.
+
+### Values and their order
+
+Values are immutable, and two values are equal when they have the same type and the same
+contents. Spock orders the values of each type, which fixes `choose`'s answer, the order
+of a set when it is printed, and which state a report shows when several are equally
+short:
+
+- `false < true`; integers by number;
+- atoms and constructors by their position in the declaration, then a constructor's
+  fields in order;
+- structs and tuples field by field;
+- sets, maps and sequences shorter first, then element by element: a set as its sorted
+  elements, a map as its sorted `(key, value)` pairs.
+
+### Meaning
+
+A model is the TLA formula
+
+```text
+Init /\ [][Next]_state /\ Fairness
+```
+
+where `Init` holds of the states `init` returns, `Next` holds of the steps `(s, t)` with
+`t` a successor of `next(s)`, and `state` is the whole state. So:
+
+- Behaviors can stutter, as in TLA. A step that returns the same state is a stuttering
+  step, and fairness counts only steps that change the state (or the `changes` view).
+- An invariant must hold on every reachable state. A constraint prunes, as TLC's
+  `CONSTRAINT` does: a successor that fails it isn't reached, so it isn't counted, checked
+  or explored. A step constraint removes the steps that fail it in the same way.
+- A deadlock is a reachable state where `next` has no successor at all, before
+  constraints, when `deadlock` is true.
+- `[][P]_state` for a step property `P`: every non-stuttering step satisfies `P`.
+- Temporal properties hold on every behavior that satisfies the fairness.
+- `enabled(a)` is true when `a` has a successor from the current state.
+
+Errors stop the check and are reported with their source location: integer overflow,
+division by zero, a missing map key, a sequence index out of range, `head` or `tail` of
+an empty sequence, `choose` with no element, a map literal with a key twice, and a
+recursion that doesn't end within the engine's limit.
+
+### The IR
+
+The front end lowers a module and one model to `spock_ir::Program`
+(`crates/spock_ir`), the contract with the engine. Its guarantees:
+
+- every name is resolved to an id, and every expression carries its type;
+- the state type's fields, a struct's fields and a variant's constructors are in
+  declared order;
+- abstract types are atom types with the model's atoms, and every constant is bound to an
+  expression of earlier constants;
+- `require`, `any`, `one_of` and action calls become one small step tree (`Yield`,
+  `Stop`, `Let`, `OneOf`, `Any`, `If`, `Match`, `Bind`);
+- closures are lifted into functions, with what they capture as extra parameters;
+- `Option<T>` is a variant with constructors `None` and `Some`.
+
+`Program::validate` checks ids, arities and the model's shapes. The front end owns the
+crate; the engine may change it after telling the front end.
+
+### Crates
+
+| Crate | What | Owner |
+|---|---|---|
+| `spock_syntax` | lexer, parser, syntax tree with spans, diagnostics | front end |
+| `spock_types` | names, type checking, lowering to the IR | front end |
+| `spock_ir` | the IR | front end, shared |
+| `spock_engine` | compiling and checking a `Program` | engine |
+| `spock` | the command | front end |
+| `spock_oracle` | parity with TLC, an external tool | engine |
+
+### Validation
+
+- The parser and the type checker have tests of every construct and every error.
+- Each spec under `specs/` is a port of a TLA+ spec, with the models that check it, and
+  is checked on every `cargo gc test`.
+- The oracle runs each port against TLC on the original spec (RFD0003).
+
+## Drawbacks
+
+- **No TLA+.** Users bring nothing they wrote in TLA+, and every spec in the corpus has
+  to be ported by hand to be checked. The oracle needs ports too.
+- **A new language.** People have to learn it, and editors don't know it yet.
+- **Types everywhere.** Small specs get longer than their TLA+ versions, and some
+  idioms need a declared type (a set of strings becomes a variant).
+- **State as one value.** An action that changes one field still names the state it
+  returns. `self with { .. }` keeps that short, but it is never as short as `x' = x + 1`.
+
+## Rationale and alternatives
+
+- **Keep TLA+'s syntax, or translate it (the earlier RFD0003).** This was the prototype.
+  It kept TLA+'s model of global variables and primes, and every TLC convention, and Leo
+  rejected it as "the next incremental version of TLA+".
+- **Primes (`x' = e`) instead of returning a state.** That is the logic's own notation,
+  and Quint uses it. It brings back the missing-`UNCHANGED` bug, and assignments spread
+  over disjunctions are hard to compile and to read.
+- **Inference.** It makes small specs shorter, but a spec is read more than written, and
+  inference is where a typo becomes a type that nobody wrote.
+- **Strings instead of variants.** TLA+ specs use strings because TLA+ has nothing else.
+  Variants are checked, matchable and compact.
+
+## Prior art
+
+- **TLA+ and TLC:** the logic and the answers spock must give. Lesson: the logic is right,
+  and the notation and the untyped values are what make specs hard.
+- **PlusCal:** imperative algorithms compiled to TLA+, with labels as atomic steps. Spock
+  writes the same atomicity with one action per step and a program counter.
+- **Quint (Informal Systems):** TLA+ with a programming-language syntax and types, still
+  with primes (`x' = e`) and `all { }`/`any { }` blocks. Lesson: the blocks read well,
+  and types catch most mistakes before checking starts.
+- **P (Microsoft):** state machines that send messages, checked by systematic testing.
+  Lesson: programmers model systems readily when the spec looks like code.
+- **Verus and Dafny:** Rust and C#-like languages for proofs, with `==>` and quantifiers
+  in expressions. Lesson: logic fits in a programming language's syntax.
+- **Alloy:** relational specs with a small, typed language and bounded checking. Lesson:
+  a few well-chosen constructs go a long way.
+
+## Unresolved questions
+
+### Before acceptance (for Leo)
+
+1. **Annotations on `let` and binders.** They take the type of what they bind, which is
+   known, so this RFD doesn't require them. Should they be required anyway?
+2. **Strings.** Spock has no `String`, because variants and atoms replace every use the
+   corpus has. Should it have one?
+3. **Several files.** `use other;` for modules in other files, and instances of a module
+   with other constants. This RFD covers one file.
+4. **Division.** `/` and `%` round toward zero, as in Rust. TLA+'s `\div` and `%` round
+   down. Ports use `div_euclid` and `rem_euclid` where it matters. Keep Rust's?
+
+### During implementation
+
+- The exact form of reports and traces, and of `--json` (RFD0003).
+- How deep a recursion may go before it is an error.
+
+### Out of scope
+
+- Refinement, proofs and symbolic checking.
+
+## Future possibilities
+
+- **Refinement.** `fn abs(self) -> high::State` maps a state to a higher-level spec's,
+  and `refines = high::two_phase via State::abs;` checks that every step maps to a step or
+  a stutter of the higher spec, and that its fairness holds.
+- **Several files and instances.** `use`, and a module's constants given at use.
+- **The cache (RFD0002)**, keyed on the IR instead of files.
+- **Unit tests in specs.** Actions and invariants are functions, so `test` blocks can call
+  them on literal states.

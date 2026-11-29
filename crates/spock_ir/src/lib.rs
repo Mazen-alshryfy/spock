@@ -441,10 +441,10 @@ pub struct Model {
     pub invariants: Vec<FnId>,
     /// Must hold for every step `(s, t)`: TLA+'s `[][P]_vars`.
     pub step_properties: Vec<FnId>,
-    /// A reached state that fails one is reported but not explored further (TLC's
-    /// `CONSTRAINT`).
+    /// A successor that fails one isn't reached: not counted, checked or explored (TLC's
+    /// `CONSTRAINT`). A state whose successors all fail is not a deadlock.
     pub constraints: Vec<FnId>,
-    /// A step that fails one isn't taken (TLC's `ACTION_CONSTRAINT`).
+    /// A step that fails one isn't taken, in the same way (TLC's `ACTION_CONSTRAINT`).
     pub step_constraints: Vec<FnId>,
     pub properties: Vec<Property>,
     pub fairness: Vec<Fairness>,
@@ -452,7 +452,7 @@ pub struct Model {
     pub symmetry: Vec<TypeId>,
     /// States with equal views are the same state.
     pub view: Option<FnId>,
-    /// Whether a state without successors is an error.
+    /// Whether a state where `next` has no successor, before constraints, is an error.
     pub deadlock: bool,
     pub span: Span,
 }
