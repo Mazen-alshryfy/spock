@@ -1,0 +1,252 @@
+// A buffered random access file, as a Java class implements it: reads and writes go through
+// a buffer of BUFF_SZ cells that mirrors the file from offset `lo`, and a dirty buffer is
+// flushed before the buffer moves. A port of tlaplus/Examples
+// specifications/braf/BufferedRandomAccessFile.tla with its cfg, without its symmetry of
+// symbols. TypeOK is the declared types and `type_ok`; arrays are sequences, 0-indexed as
+// the spec's arrays are. The refinement of RandomAccessFile (Safety), and the properties
+// that say what each step implies, wait for refinement in spock; of
+// Inv2CanAlwaysBeRestored, the two parts about `enabled` are invariants here.
+
+type Symbol;
+
+const MAX_OFFSET: Int;
+
+const BUFF_SZ: Int;
+
+type Offset = 0..=MAX_OFFSET;
+
+// A symbol, or the spec's ArbitrarySymbol, for a cell whose content doesn't matter.
+type Cell = | Sym(Symbol) | Arbitrary
+
+struct State {
+    dirty: Bool,
+    length: Offset,
+    curr: Offset,
+    lo: Offset,
+    buff: Seq<Cell>,
+    disk_pos: Offset,
+    file_content: Seq<Cell>,
+    file_pointer: Offset,
+}
+
+fn min(a: Int, b: Int) -> Int {
+    if a <= b { a } else { b }
+}
+
+fn max(a: Int, b: Int) -> Int {
+    if a <= b { b } else { a }
+}
+
+fn cells() -> Set<Cell> {
+    { Sym(s) for s: Symbol } | {Arbitrary}
+}
+
+// Every array of n cells.
+fn arrays(n: Int) -> Set<Seq<Cell>> {
+    if n == 0 { {[]} } else { { [c] ++ rest for c in cells(), rest in arrays(n - 1) } }
+}
+
+// TLA+'s ArraySlice: the cells from..to, none if to <= from.
+fn slice(a: Seq<Cell>, from: Int, to: Int) -> Seq<Cell> {
+    if to <= from { [] } else { a.slice(from, to) }
+}
+
+// `a` with arbitrary cells added up to n.
+fn pad(a: Seq<Cell>, n: Int) -> Seq<Cell> {
+    if a.len() >= n { a } else { pad(a.push(Arbitrary), n) }
+}
+
+// TLA+'s WriteToFile: data at offset, with arbitrary cells for a gap after the end.
+fn write_to_file(file: Seq<Cell>, offset: Int, data: Seq<Cell>) -> Seq<Cell> {
+    let end = offset + data.len();
+    pad(slice(file, 0, min(offset, file.len())), offset) ++ data ++ slice(file, end, file.len())
+}
+
+fn truncate_or_extend(file: Seq<Cell>, new_length: Int) -> Seq<Cell> {
+    if new_length > file.len() { pad(file, new_length) } else { slice(file, 0, new_length) }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            dirty: false,
+            length: 0,
+            curr: 0,
+            lo: 0,
+            buff: pad([], BUFF_SZ),
+            disk_pos: 0,
+            file_content: [],
+            file_pointer: 0,
+        }
+    }
+
+    // The file as the program sees it: the disk, with the buffer's relevant cells on top.
+    fn logical_file_content(self) -> Seq<Cell> {
+        let relevant = slice(self.buff, 0, min(BUFF_SZ, self.length - self.lo));
+        if relevant.len() > 0 {
+            write_to_file(self.file_content, self.lo, relevant)
+        } else {
+            self.file_content
+        }
+    }
+
+    fn disk_f(self, i: Int) -> Cell {
+        if i >= 0 && i < self.file_content.len() { self.file_content[i] } else { Arbitrary }
+    }
+
+    fn buffered_indexes(self) -> Set<Int> {
+        self.lo..min(self.lo + BUFF_SZ, self.length)
+    }
+
+    fn inv2(self) -> Bool {
+        self.lo <= self.curr && self.curr < self.lo + BUFF_SZ
+    }
+
+    action flush_buffer(self) -> State {
+        require self.dirty;
+        let len = min(self.length - self.lo, BUFF_SZ);
+        if len > 0 {
+            self with {
+                file_content = write_to_file(self.file_content, self.lo, slice(self.buff, 0, len)),
+                file_pointer = self.lo + len,
+                disk_pos = self.lo + len,
+                dirty = false,
+            }
+        } else {
+            self with { dirty = false }
+        }
+    }
+
+    action seek(self, pos: Offset) -> State {
+        if pos < self.lo || pos >= self.lo + BUFF_SZ {
+            require !self.dirty;
+            // FillBuffer, from the buffer's new start.
+            let lo = (pos / BUFF_SZ) * BUFF_SZ;
+            let len = self.file_content.len();
+            let filled = slice(self.file_content, lo, min(lo + BUFF_SZ, len));
+            self with {
+                curr = pos,
+                lo = lo,
+                buff = pad(filled, BUFF_SZ),
+                file_pointer = min(lo + BUFF_SZ, len),
+                disk_pos = min(lo + BUFF_SZ, len),
+            }
+        } else {
+            self with { curr = pos }
+        }
+    }
+
+    action set_length(self, new_length: Offset) -> State {
+        let truncated = self.file_content.len() > new_length && self.file_pointer > new_length;
+        let pointers = if truncated { {new_length} } else { { o for o: Offset } };
+        let kept = slice(self.buff, 0, min(BUFF_SZ, new_length - self.lo));
+        any fp in pointers {
+            self with {
+                file_content = truncate_or_extend(self.file_content, new_length),
+                file_pointer = fp,
+                length = new_length,
+                disk_pos = fp,
+                curr = min(self.curr, new_length),
+                buff = pad(kept, BUFF_SZ),
+            }
+        }
+    }
+
+    action read1(self, byte: Cell) -> State {
+        require self.inv2() && self.curr < self.length;
+        require byte == self.buff[self.curr - self.lo];
+        self with { curr = self.curr + 1 }
+    }
+
+    action write1(self, byte: Cell) -> State {
+        require self.curr + 1 <= MAX_OFFSET && self.inv2();
+        self with {
+            buff[self.curr - self.lo] = byte,
+            curr = self.curr + 1,
+            dirty = true,
+            length = max(self.length, self.curr + 1),
+        }
+    }
+
+    action read(self, data: Seq<Cell>) -> State {
+        let readable = min(self.lo + BUFF_SZ, self.length) - self.curr;
+        require self.inv2() && readable >= 0;
+        let n = min(data.len(), readable);
+        let off = self.curr - self.lo;
+        require data == slice(self.buff, off, off + n);
+        self with { curr = self.curr + n }
+    }
+
+    action write_at_most(self, data: Seq<Cell>) -> State {
+        let n = min(data.len(), self.lo + BUFF_SZ - self.curr);
+        let off = self.curr - self.lo;
+        require self.inv2() && self.curr + n <= MAX_OFFSET;
+        let rest = slice(self.buff, off + n, self.buff.len());
+        self with {
+            buff = slice(self.buff, 0, off) ++ slice(data, 0, n) ++ rest,
+            dirty = true,
+            curr = self.curr + n,
+            length = max(self.length, self.curr + n),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.flush_buffer(),
+            any offset: Offset { any { self.seek(offset), self.set_length(offset) } },
+            any symbol in cells() { any { self.read1(symbol), self.write1(symbol) } },
+            any len in 1..=MAX_OFFSET, data in arrays(len) {
+                any { self.write_at_most(data), self.read(data) }
+            },
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.buff.len() == BUFF_SZ && self.file_content.len() <= MAX_OFFSET
+    }
+
+    fn inv1(self) -> Bool {
+        self.length == self.logical_file_content().len() && self.disk_pos == self.file_pointer
+    }
+
+    fn inv3(self) -> Bool {
+        let content = self.logical_file_content();
+        all i in self.buffered_indexes() { content[i] == self.buff[i - self.lo] }
+    }
+
+    fn inv4(self) -> Bool {
+        let content = self.logical_file_content();
+        let buffered = self.buffered_indexes();
+        all i in 0..self.length { !(i in buffered) ==> content[i] == self.disk_f(i) }
+    }
+
+    fn inv5(self) -> Bool {
+        any i in self.buffered_indexes() { self.disk_f(i) != self.buff[i - self.lo] }
+            ==> self.dirty
+    }
+
+    fn flush_buffer_possible_when_dirty(self) -> Bool {
+        self.dirty ==> enabled(self.flush_buffer())
+    }
+
+    fn seek_curr_possible_when_not_dirty(self) -> Bool {
+        !self.dirty ==> enabled(self.seek(self.curr))
+    }
+}
+
+model braf {
+    type Symbol = {a, b};
+    const MAX_OFFSET = 3;
+    const BUFF_SZ = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::inv1,
+        State::inv3,
+        State::inv4,
+        State::inv5,
+        State::flush_buffer_possible_when_dirty,
+        State::seek_curr_possible_when_not_dirty,
+    ];
+}
