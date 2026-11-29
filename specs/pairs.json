@@ -49,5 +49,9 @@
   { "spock": "specs/readers_writers.spock", "model": "three",
     "tla": "specifications/ReadersWriters/MC.tla", "cfg": "specifications/ReadersWriters/MC.cfg" },
   { "spock": "specs/chameneos.spock", "model": "four",
-    "tla": "specifications/Chameneos/Chameneos.tla", "cfg": "specifications/Chameneos/Chameneos.cfg" }
+    "tla": "specifications/Chameneos/Chameneos.tla", "cfg": "specifications/Chameneos/Chameneos.cfg" },
+  { "spock": "specs/coffee_can.spock", "model": "hundred_beans",
+    "tla": "specifications/CoffeeCan/CoffeeCan.tla", "cfg": "specifications/CoffeeCan/CoffeeCan100Beans.cfg" },
+  { "spock": "specs/coffee_can.spock", "model": "thousand_beans",
+    "tla": "specifications/CoffeeCan/CoffeeCan.tla", "cfg": "specifications/CoffeeCan/CoffeeCan1000Beans.cfg" }
 ]

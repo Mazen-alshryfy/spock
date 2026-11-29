@@ -1,0 +1,96 @@
+// The coffee can problem (Scholten, via Dijkstra and Gries): take two beans out of a can; if
+// they have the same color put a black one in, and if not put the white one back. What color
+// is the last bean? A port of tlaplus/Examples specifications/CoffeeCan/CoffeeCan.tla with
+// its 100 and 1000 bean configs. TypeInvariant is the declared types.
+
+const MAX_BEAN_COUNT: Int;
+
+struct State {
+    black: 0..=MAX_BEAN_COUNT,
+    white: 0..=MAX_BEAN_COUNT,
+}
+
+impl State {
+    // Every can with at least one bean and at most MAX_BEAN_COUNT.
+    action init() -> State {
+        any black in 0..=MAX_BEAN_COUNT, white in 0..=MAX_BEAN_COUNT {
+            require 1 <= black + white && black + white <= MAX_BEAN_COUNT;
+            State { black, white }
+        }
+    }
+
+    fn bean_count(self) -> Int {
+        self.black + self.white
+    }
+
+    action pick_same_color_black(self) -> State {
+        require self.bean_count() > 1 && self.black >= 2;
+        self with { black = self.black - 1 }
+    }
+
+    action pick_same_color_white(self) -> State {
+        require self.bean_count() > 1 && self.white >= 2;
+        self with { black = self.black + 1, white = self.white - 2 }
+    }
+
+    action pick_different_color(self) -> State {
+        require self.bean_count() > 1 && self.black >= 1 && self.white >= 1;
+        self with { black = self.black - 1 }
+    }
+
+    action termination(self) -> State {
+        require self.bean_count() == 1;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.pick_same_color_white(),
+            self.pick_same_color_black(),
+            self.pick_different_color(),
+            self.termination(),
+        }
+    }
+
+    // Every step takes a bean out.
+    fn monotonic_decrease(self, next: State) -> Bool {
+        next.bean_count() < self.bean_count()
+    }
+
+    // The number of white beans keeps its parity.
+    fn loop_invariant(self, next: State) -> Bool {
+        (self.white % 2 == 0) == (next.white % 2 == 0)
+    }
+
+    fn even_white(self) -> Bool {
+        self.white % 2 == 0
+    }
+
+    fn eventually_terminates() -> Temporal {
+        eventually(|s: State| enabled(s.termination()))
+    }
+
+    // The last bean is white when the number of white beans starts odd, and black otherwise.
+    fn termination_hypothesis() -> Temporal {
+        (State::even_white ==> eventually(|s: State| s.black == 1 && s.white == 0))
+            && (!State::even_white ==> eventually(|s: State| s.black == 0 && s.white == 1))
+    }
+}
+
+model hundred_beans {
+    const MAX_BEAN_COUNT = 100;
+    init = State::init;
+    next = State::next;
+    step_properties = [State::monotonic_decrease, State::loop_invariant];
+    fairness = [weakly_fair(State::next)];
+    properties = [State::eventually_terminates, State::termination_hypothesis];
+}
+
+model thousand_beans {
+    const MAX_BEAN_COUNT = 1000;
+    init = State::init;
+    next = State::next;
+    step_properties = [State::monotonic_decrease, State::loop_invariant];
+    fairness = [weakly_fair(State::next)];
+    properties = [State::eventually_terminates, State::termination_hypothesis];
+}
