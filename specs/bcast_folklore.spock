@@ -1,0 +1,136 @@
+// Reliable broadcast by message diffusion, with crash faults (Chandra and Toueg, 1996): a
+// process that got the message, or received an echo of it, accepts it and echoes it to all,
+// and up to F processes crash. A port of tlaplus/Examples specifications/bcastFolklore with
+// its cfg.
+//
+// ECHO is the only message, so a message is its sender. TypeOK is the declared types and
+// `type_ok`.
+
+const N: Int;
+
+const T: Int;
+
+const F: Int;
+
+type Proc = 1..=N;
+
+const PROCS: Set<Proc> = { p for p: Proc };
+
+type Pc = | V0 | V1 | AC | CR
+
+struct State {
+    // The correct processes, and how many crashed.
+    corr: Set<Proc>,
+    n_crashed: 0..=N,
+    pc: Map<Proc, Pc>,
+    // The echoes each process received, and those the correct processes sent.
+    rcvd: Map<Proc, Set<Proc>>,
+    sent: Set<Proc>,
+}
+
+impl State {
+    // Some processes got the message.
+    action init() -> State {
+        any pc in maps(PROCS, {V0, V1}) {
+            State { corr: PROCS, n_crashed: 0, pc, rcvd: { p -> {} for p: Proc }, sent: {} }
+        }
+    }
+
+    // Process p receives any echoes sent, keeping those it had.
+    action receive(self, p: Proc) -> State {
+        require self.pc[p] != CR;
+        any msgs in self.sent.subsets() {
+            require self.rcvd[p] <= msgs;
+            self with { rcvd[p] = msgs }
+        }
+    }
+
+    action upon_v1(self, p: Proc) -> State {
+        require self.pc[p] == V1;
+        self with { pc[p] = AC, sent = self.sent | {p} }
+    }
+
+    // After a receive: a process that has an echo accepts, and echoes.
+    action upon_accept(self, p: Proc) -> State {
+        require self.pc[p] in {V0, V1} && !self.rcvd[p].is_empty();
+        self with { pc[p] = AC, sent = self.sent | {p} }
+    }
+
+    action upon_crash(self, p: Proc) -> State {
+        require self.n_crashed < F && self.pc[p] != CR;
+        self with { n_crashed = self.n_crashed + 1, pc[p] = CR, corr = self.corr - {p} }
+    }
+
+    // A receive, and then one of the upon steps, or nothing more.
+    action step(self, p: Proc) -> State {
+        let s = self.receive(p);
+        any { s.upon_v1(p), s.upon_accept(p), s.upon_crash(p), s }
+    }
+
+    action next(self) -> State {
+        any p in self.corr { self.step(p) }
+    }
+
+    // The steps fairness covers: those of a step that don't crash.
+    action correct_step(self) -> State {
+        any p in self.corr {
+            let s = self.receive(p);
+            any { s.upon_v1(p), s.upon_accept(p), s }
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.pc.keys() == PROCS && self.rcvd.keys() == PROCS
+    }
+
+    fn unforg(self) -> Bool {
+        all p in self.corr { self.pc[p] != AC }
+    }
+
+    fn all_corr_v0(self) -> Bool {
+        all p in self.corr { self.pc[p] == V0 }
+    }
+
+    fn all_corr_v1(self) -> Bool {
+        all p in self.corr { self.pc[p] == V1 }
+    }
+
+    fn all_corr_ac(self) -> Bool {
+        all p in self.corr { self.pc[p] == AC }
+    }
+
+    fn some_corr_ac(self) -> Bool {
+        any p in self.corr { self.pc[p] == AC }
+    }
+
+    fn unforg_ltl() -> Temporal {
+        State::all_corr_v0 ==> always(State::unforg)
+    }
+
+    fn corr_ltl() -> Temporal {
+        State::all_corr_v1 ==> eventually(State::some_corr_ac)
+    }
+
+    fn relay_ltl() -> Temporal {
+        always(State::some_corr_ac ==> eventually(State::all_corr_ac))
+    }
+
+    // An echo a correct process sent, every correct process eventually always has.
+    fn reliable_chan() -> Temporal {
+        always(any sndr: Proc {
+            (|s: State| sndr in s.sent)
+                ==> eventually(always(|s: State| all p in s.corr { sndr in s.rcvd[p] }))
+        })
+    }
+}
+
+model four {
+    const N = 4;
+    const T = 1;
+    const F = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok];
+    properties = [State::unforg_ltl, State::corr_ltl, State::relay_ltl, State::reliable_chan];
+    fairness = [weakly_fair(State::correct_step)];
+}
