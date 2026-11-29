@@ -177,6 +177,9 @@ pub struct Function {
     pub locals: Vec<Local>,
     pub ret: Ty,
     pub body: Expr,
+    /// Whether the function can call itself, directly or through other functions. Actions
+    /// can't: the front end rejects an action that binds itself.
+    pub recursive: bool,
     pub span: Span,
 }
 

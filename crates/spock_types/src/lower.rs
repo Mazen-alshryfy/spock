@@ -209,7 +209,51 @@ impl<'a> Lowerer<'a> {
         self.define_consts()?;
         self.declare_callables()?;
         self.define_callables()?;
-        self.lower_model()
+        self.lower_model()?;
+        self.mark_recursion()
+    }
+
+    /// Marks the recursive functions, and rejects recursive actions.
+    fn mark_recursion(&mut self) -> R<()> {
+        let calls: Vec<Vec<usize>> = self
+            .program
+            .fns
+            .iter()
+            .map(|f| {
+                let mut callees = Vec::new();
+                f.body.visit(&mut |e| {
+                    if let ir::ExprKind::Call(id, _) = e.kind {
+                        callees.push(id.index());
+                    }
+                });
+                callees
+            })
+            .collect();
+        for (i, recursive) in reaches_itself(&calls).into_iter().enumerate() {
+            self.program.fns[i].recursive = recursive;
+        }
+        let binds: Vec<Vec<usize>> = self
+            .program
+            .actions
+            .iter()
+            .map(|a| {
+                let mut callees = Vec::new();
+                step_binds(&a.body, &mut callees);
+                callees
+            })
+            .collect();
+        if let Some(i) = reaches_itself(&binds).into_iter().position(|r| r) {
+            let action = &self.program.actions[i];
+            let span = Span { lo: action.span.lo, hi: action.span.hi };
+            return err(
+                span,
+                format!(
+                    "action {} takes a step of itself; an action can't be recursive",
+                    action.name
+                ),
+            );
+        }
+        Ok(())
     }
 
     // Types.
@@ -791,6 +835,7 @@ impl<'a> Lowerer<'a> {
                             ty: ret,
                             span: sp(f.span),
                         },
+                        recursive: false,
                         span: sp(f.span),
                     });
                     Callable::Fn { id, params, ret }
@@ -2649,6 +2694,7 @@ impl<'a> Lowerer<'a> {
             locals: inner.locals,
             ret: value.ty,
             body: value,
+            recursive: false,
             span: sp(body.span),
         });
         let args = captures
@@ -2822,6 +2868,44 @@ impl<'a> Lowerer<'a> {
             .map(|(_, id)| self.mk(ir::ExprKind::Local(*id), b.ty(*id), body.span))
             .collect();
         Ok((id, args))
+    }
+}
+
+/// For each node of a graph, whether it can reach itself.
+fn reaches_itself(edges: &[Vec<usize>]) -> Vec<bool> {
+    (0..edges.len())
+        .map(|start| {
+            let mut seen = vec![false; edges.len()];
+            let mut stack: Vec<usize> = edges[start].clone();
+            while let Some(node) = stack.pop() {
+                if node == start {
+                    return true;
+                }
+                if !seen[node] {
+                    seen[node] = true;
+                    stack.extend(&edges[node]);
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+/// The actions a step binds.
+fn step_binds(step: &ir::Step, out: &mut Vec<usize>) {
+    match step {
+        ir::Step::Yield(_) | ir::Step::Stop => {}
+        ir::Step::Let { then, .. } | ir::Step::OneOf { then, .. } => step_binds(then, out),
+        ir::Step::Any(branches) => branches.iter().for_each(|b| step_binds(b, out)),
+        ir::Step::If { then, otherwise, .. } => {
+            step_binds(then, out);
+            step_binds(otherwise, out);
+        }
+        ir::Step::Match { arms, .. } => arms.iter().for_each(|(_, s)| step_binds(s, out)),
+        ir::Step::Bind { action, then, .. } => {
+            out.push(action.index());
+            step_binds(then, out);
+        }
     }
 }
 

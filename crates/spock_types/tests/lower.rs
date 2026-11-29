@@ -115,6 +115,21 @@ fn well_typed_constructs_lower() {
 }
 
 #[test]
+fn recursion_is_marked_on_functions_and_rejected_on_actions() {
+    let source = format!(
+        "{BASE}\nfn sum(n: Int) -> Int {{ if n == 0 {{ 0 }} else {{ n + sum(n - 1) }} }}\nfn twice(n: Int) -> Int {{ n + n }}\nmodel m {{ type Proc = {{a}}; init = State::init; next = State::next; }}"
+    );
+    let program = load("t.spock", &source, None).unwrap();
+    let recursive: Vec<(&str, bool)> =
+        program.fns.iter().map(|f| (f.name.as_str(), f.recursive)).collect();
+    assert_eq!(recursive, [("sum", true), ("twice", false)]);
+    assert_eq!(
+        error("impl State { action again(self) -> State { any { self, self.again() } } }", ""),
+        "action State::again takes a step of itself; an action can't be recursive"
+    );
+}
+
+#[test]
 fn errors_say_what_is_wrong() {
     assert_eq!(
         error("impl State { fn f(self) -> Int { true } }", ""),

@@ -239,6 +239,7 @@ fn lost_update() -> Program {
         locals: vec![self_local, p_local],
         ret: bool_ty,
         body,
+        recursive: false,
         span: Span::default(),
     }];
     b.program.actions = vec![init, read_action, write_action, next];

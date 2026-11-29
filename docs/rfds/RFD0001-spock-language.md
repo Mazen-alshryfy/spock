@@ -402,7 +402,8 @@ equal once ranges are read as `Int`. There are no implicit conversions.
 constructor is missing.
 
 A `fn` may not call an action, except inside `enabled(..)`. An action may call functions
-and actions. `one_of`, `require` and `any` with steps appear only in actions; `always`,
+and actions. Functions may be recursive; actions may not, since a step that takes a step of
+itself has no end. `one_of`, `require` and `any` with steps appear only in actions; `always`,
 `eventually`, `leads_to` and closures only in temporal properties and fairness.
 
 ### Values and their order
@@ -459,6 +460,7 @@ The front end lowers a module and one model to `spock_ir::Program`
 - `require`, `any`, `one_of` and action calls become one small step tree (`Yield`,
   `Stop`, `Let`, `OneOf`, `Any`, `If`, `Match`, `Bind`);
 - closures are lifted into functions, with what they capture as extra parameters;
+- each function says whether it is recursive;
 - `Option<T>` is a variant with constructors `None` and `Some`.
 
 `Program::validate` checks ids, arities and the model's shapes. The front end owns the
@@ -473,7 +475,7 @@ crate; the engine may change it after telling the front end.
 | `spock_ir` | the IR | front end, shared |
 | `spock_engine` | compiling and checking a `Program` | engine |
 | `spock` | the command | front end |
-| `spock_oracle` | parity with TLC, an external tool | engine |
+| `spock_oracle` | parity with TLC, an external tool (RFD0003) | front end |
 
 ### Validation
 
