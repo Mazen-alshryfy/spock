@@ -1,6 +1,8 @@
 // Peterson's mutual exclusion for two processes, as the PlusCal algorithm's steps. A port
-// of tlaplus/Examples specifications/locks_auxiliary_vars/Peterson.tla. Its refinement of
-// Lock (LSpec) waits for refinement in spock.
+// of tlaplus/Examples specifications/locks_auxiliary_vars/Peterson.tla with Peterson.cfg,
+// which checks that it refines Lock (LSpec).
+
+use lock;
 
 type Proc = 1..=2;
 
@@ -50,11 +52,31 @@ impl State {
             }
             && all i: Proc, j: Proc { i != j ==> !(self.lock_cs(i) && self.lock_cs(j)) }
     }
+
+    // L: Lock's label for each process, and the lock taken while a process is in its
+    // critical section or leaving it.
+    fn as_lock(self) -> lock::State {
+        let taken = any p: Proc { self.lock_cs(p) };
+        lock::State {
+            pc: { p -> as_lock_pc(self.pc[p]) for p: Proc },
+            lock: if taken { 0 } else { 1 },
+        }
+    }
 }
 
-// TLC: Peterson.cfg, without LSpec.
+// pc_translation: Lock's label for each of Peterson's.
+fn as_lock_pc(pc: Pc) -> lock::Pc {
+    match pc {
+        A0 => L0,
+        A1 | A2 | A3 => L1,
+        Cs => Cs,
+        A4 => L2,
+    }
+}
+
 model two_procs {
     init = State::init;
     next = State::next;
     invariants = [State::inv];
+    refines = [lock::main via State::as_lock];
 }

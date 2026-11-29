@@ -43,8 +43,13 @@ impl State {
     }
 }
 
-model two_procs {
+// Spec, which peterson.spock refines.
+spec main {
     init = State::init;
     next = State::next;
+}
+
+model two_procs {
+    spec = main;
     invariants = [State::lock_inv];
 }
