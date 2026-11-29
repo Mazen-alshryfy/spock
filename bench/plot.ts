@@ -1,6 +1,7 @@
-// Draws a run of bench/run.ts: one chart per model, wall seconds against workers, spock and
-// TLC on the same linear axes from zero, each point the median with a bar from the fastest to
-// the slowest run. Prints a table of the medians and ranges, with parity.
+// Draws a run of bench/run.ts: one chart per model, wall seconds against workers, spock, its
+// baseline if the run has one, and TLC on the same linear axes from zero, each point the
+// median with a bar from the fastest to the slowest run. Prints a table of the medians and
+// ranges, with parity.
 //
 //   node bench/plot.ts bench/results/RUN.json [OTHER.json...]   # writes bench/results/RUN.svg
 //
@@ -21,7 +22,7 @@ interface Run {
 interface Point {
   model: string;
   spock: string;
-  engine: "spock" | "tlc";
+  engine: "spock" | "baseline" | "tlc";
   workers: number;
   runs: Run[];
 }
@@ -55,14 +56,22 @@ const workers = [...new Set(points.map((p) => p.workers))].sort((a, b) => a - b)
 const find = (spec: string, engine: string, w: number) =>
   points.find((p) => p.spock === spec && p.engine === engine && p.workers === w);
 
-// Parity: spock's answer against TLC's with one worker, whose depth is exact.
+// Parity: spock's answer against TLC's with one worker, whose depth is exact, and against the
+// baseline's, which a change to the engine must not alter.
+const answerOf = (spec: string, engine: string) =>
+  points.find((p) => p.spock === spec && p.engine === engine)?.runs[0]?.answer;
+const same = (a: Answer, b: Answer) =>
+  a.kind === b.kind && a.distinct === b.distinct && a.depth === b.depth;
 const parity = (spec: string): string => {
   const tlc = find(spec, "tlc", 1)?.runs[0]?.answer;
-  const spock = points.find((p) => p.spock === spec && p.engine === "spock")?.runs[0]?.answer;
-  if (!tlc || !spock) return "n/a";
-  const same =
-    tlc.kind === spock.kind && tlc.distinct === spock.distinct && tlc.depth === spock.depth;
-  return same ? "same" : `DIFFERS (spock ${spock.kind} ${spock.distinct}/${spock.depth}, TLC ${tlc.kind} ${tlc.distinct}/${tlc.depth})`;
+  const spock = answerOf(spec, "spock");
+  const baseline = answerOf(spec, "baseline");
+  if (!spock) return "n/a";
+  const show = (a: Answer) => `${a.kind} ${a.distinct}/${a.depth}`;
+  const notes = [];
+  if (tlc) notes.push(same(spock, tlc) ? "same as TLC" : `DIFFERS from TLC (${show(tlc)})`);
+  if (baseline) notes.push(same(spock, baseline) ? "same as baseline" : `DIFFERS from baseline (${show(baseline)})`);
+  return notes.length ? notes.join(", ") : "n/a";
 };
 
 // The table.
@@ -70,16 +79,21 @@ const fmt = (s: number | undefined) => (s === undefined ? "" : s < 10 ? s.toFixe
 const cell = (p: Point | undefined) =>
   p ? `${fmt(wall(p))} (${fmt(fastest(p))}–${fmt(slowest(p))})` : "";
 console.log(`Median wall seconds, with the fastest and slowest runs in parentheses. From ${sources.join(" and ")}.\n`);
-console.log(`| spec | answer | workers | spock (s) | TLC (s) | TLC / spock | parity |`);
-console.log(`|---|---|---|---|---|---|---|`);
+const hasBaseline = points.some((p) => p.engine === "baseline");
+const baselineCommit = (results.baseline?.commit ?? "").slice(0, 7);
+const baseCols = hasBaseline ? ` baseline ${baselineCommit} (s) | baseline / spock |` : "";
+console.log(`| spec | answer | workers | spock (s) |${baseCols} TLC (s) | TLC / spock | parity |`);
+console.log(`|---|---|---|---|${hasBaseline ? "---|---|" : ""}---|---|---|`);
 for (const spec of specs) {
   const a = points.find((p) => p.spock === spec)?.runs[0]?.answer;
   for (const w of workers) {
     const s = find(spec, "spock", w);
+    const b = find(spec, "baseline", w);
     const t = find(spec, "tlc", w);
-    const ratio = s && t ? `${(wall(t) / wall(s)).toFixed(1)}x` : "";
+    const ratio = (x: Point | undefined) => (s && x ? `${(wall(x) / wall(s)).toFixed(2)}x` : "");
     const answer = a ? `${a.kind}, ${a.distinct?.toLocaleString("en")} states, depth ${a.depth}` : "";
-    console.log(`| ${spec} | ${w === workers[0] ? answer : ""} | ${w} | ${cell(s)} | ${cell(t)} | ${ratio} | ${w === workers[0] ? parity(spec) : ""} |`);
+    const base = hasBaseline ? ` ${cell(b)} | ${ratio(b)} |` : "";
+    console.log(`| ${spec} | ${w === workers[0] ? answer : ""} | ${w} | ${cell(s)} |${base} ${cell(t)} | ${ratio(t)} | ${w === workers[0] ? parity(spec) : ""} |`);
   }
 }
 
@@ -87,13 +101,16 @@ for (const spec of specs) {
 const W = 420, H = 300, M = { l: 56, r: 16, t: 36, b: 44 };
 const cols = 2;
 const rows = Math.ceil(specs.length / cols);
-const colors = { spock: "#2563eb", tlc: "#ea580c" };
+const colors = { spock: "#2563eb", baseline: "#9ca3af", tlc: "#ea580c" };
 let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W * cols}" height="${H * rows + 40}" font-family="sans-serif" font-size="12">`;
 svg += `<rect width="100%" height="100%" fill="white"/>`;
-svg += `<text x="16" y="24" font-size="14">Median wall seconds to check, fastest to slowest run as bars, against workers: spock (blue) and TLC (orange). ${results.machine.cpu}. ${sources.join(", ")}${results.dirty ? " (dirty)" : ""}.</text>`;
+const legend = hasBaseline
+  ? `spock (blue), spock at ${baselineCommit} (gray) and TLC (orange)`
+  : "spock (blue) and TLC (orange)";
+svg += `<text x="16" y="24" font-size="14">Median wall seconds to check, fastest to slowest run as bars, against workers: ${legend}. ${results.machine.cpu}. ${sources.join(", ")}${results.dirty ? " (dirty)" : ""}.</text>`;
 specs.forEach((spec, i) => {
   const ox = (i % cols) * W, oy = 40 + Math.floor(i / cols) * H;
-  const series = (["spock", "tlc"] as const).map((engine) => ({
+  const series = (["spock", "baseline", "tlc"] as const).map((engine) => ({
     engine,
     pts: workers.flatMap((w) => {
       const p = find(spec, engine, w);

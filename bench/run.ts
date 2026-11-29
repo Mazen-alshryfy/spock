@@ -1,15 +1,18 @@
 // Benchmarks spock against TLC on the ports in specs/pairs.json (RFD0004).
 //
 // The question: how long do `spock check` and TLC take, on 1 worker and on every core, to
-// check the same models, and do they agree? The baseline is TLC, run as the oracle runs it.
+// check the same models, and do they agree? The baseline is TLC, run as the oracle runs it,
+// and, with --baseline, spock built from an earlier commit, run as spock is.
 // Each point is one engine on one model with one number of workers: a warm-up run, then
-// --repeats measured runs of the whole command, wall clock. Results are saved after every
-// point to bench/results/<run>.json, with provenance; plot.ts draws them.
+// --repeats measured runs of the whole command, wall clock. Spock and its baseline take turns,
+// run by run. Results are saved after every point to bench/results/<run>.json, with
+// provenance; plot.ts draws them.
 //
 //   node bench/run.ts --examples ~/Developer/github.com/tlaplus/Examples/main \
 //     --tlc ~/.cache/spock/tlc-deps/tools/tla2tools.jar --class-path DIR... \
 //     [--models lamport_mutex,bakery] [--workers 1,4,8,12] [--repeats 3] [--engines spock,tlc]
-//     [--tlc-repeats N] [--tlc-warmup yes|no] [--name RUN] [--deadline SECONDS]
+//     [--baseline BIN --baseline-commit SHA] [--tlc-repeats N] [--tlc-warmup yes|no]
+//     [--name RUN] [--deadline SECONDS]
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -19,7 +22,8 @@ import { join, resolve } from "node:path";
 
 const SCHEMA_VERSION = 1;
 
-type Engine = "spock" | "tlc";
+/** `baseline` is spock built from an earlier commit. */
+type Engine = "spock" | "baseline" | "tlc";
 
 interface Pair {
   spock: string;
@@ -66,6 +70,8 @@ interface Point {
 interface Config {
   examples: string;
   spockBin: string;
+  /** Spock built from `baseline.commit`, when the run has a baseline. */
+  baseline: { bin: string; commit: string } | null;
   java: string;
   tlc: string;
   classPath: string[];
@@ -95,14 +101,25 @@ function parseArgs(argv: string[]): Config {
     console.error("usage: node bench/run.ts --examples DIR --tlc tla2tools.jar [options]");
     process.exit(2);
   }
-  const engines = list("--engines", "spock,tlc").map((e) => {
-    if (e !== "spock" && e !== "tlc") throw new Error(`unknown engine ${e}`);
+  const baselineBin = value("--baseline");
+  const baselineCommit = value("--baseline-commit");
+  if (!baselineBin !== !baselineCommit) {
+    throw new Error("--baseline needs --baseline-commit, the commit the binary was built from");
+  }
+  const fallback = baselineBin ? "spock,baseline,tlc" : "spock,tlc";
+  const engines = list("--engines", fallback).map((e) => {
+    if (e !== "spock" && e !== "baseline" && e !== "tlc") throw new Error(`unknown engine ${e}`);
+    if (e === "baseline" && !baselineBin) throw new Error("the baseline engine needs --baseline");
     return e as Engine;
   });
   const commit = git(["rev-parse", "--short", "HEAD"]);
   return {
     examples: resolve(examples),
     spockBin: resolve(value("--spock") ?? "target/release/spock"),
+    baseline:
+      baselineBin && baselineCommit
+        ? { bin: resolve(baselineBin), commit: git(["rev-parse", baselineCommit]) }
+        : null,
     java: value("--java") ?? "/opt/homebrew/opt/openjdk/bin/java",
     tlc: resolve(tlc),
     classPath: all("--class-path").map((p) => resolve(p)),
@@ -129,11 +146,11 @@ const noAnswer = (kind: string): Answer => ({
   depth: null,
 });
 
-function runSpock(config: Config, pair: Pair, workers: number): Run {
+function runSpock(config: Config, bin: string, pair: Pair, workers: number): Run {
   const load = loadavg();
   const started = performance.now();
   const out = spawnSync(
-    config.spockBin,
+    bin,
     ["check", pair.spock, "--model", pair.model, "--workers", String(workers), "--json"],
     { encoding: "utf8", timeout: config.deadlineSeconds * 1000, maxBuffer: 1 << 28 },
   );
@@ -238,6 +255,10 @@ function median(xs: number[]): number {
   return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 }
 
+function sha256(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
 function save(path: string, data: unknown) {
   // Written whole, then moved in place, so an interrupted run leaves the last good file.
   writeFileSync(`${path}.tmp`, JSON.stringify(data, null, 2) + "\n");
@@ -261,7 +282,8 @@ const source = {
   commit: git(["rev-parse", "HEAD"]),
   dirty: dirtyPaths.length > 0,
   dirtyPaths,
-  spockSha256: createHash("sha256").update(readFileSync(config.spockBin)).digest("hex"),
+  spockSha256: sha256(config.spockBin),
+  baseline: config.baseline && { commit: config.baseline.commit, spockSha256: sha256(config.baseline.bin) },
 };
 const path = resolve("bench/results", `${config.name}.json`);
 const points: Point[] = [];
@@ -286,36 +308,52 @@ const results = () => ({
     "With several workers, TLC's depth is an estimate and its counts can differ; parity is " +
       "judged on its 1-worker answer.",
     "The machine is shared: each run records the load averages at its start.",
+    "The baseline engine is spock built from baseline.commit, run as spock is; the two take " +
+      "turns, run by run, after one warm-up run each.",
   ],
   points,
 });
 
+function record(pair: Pair, engine: Engine, workers: number, warmup: Run | null, runs: Run[]) {
+  points.push({
+    model: pair.model,
+    spock: pair.spock,
+    tla: pair.tla,
+    cfg: pair.cfg,
+    symmetry: pair.symmetry !== false,
+    engine,
+    workers,
+    warmup,
+    runs,
+  });
+  save(path, results());
+  const a = (runs[0] ?? warmup)?.answer;
+  const wall = median(runs.map((r) => r.wallSeconds));
+  console.log(
+    `${pair.spock} ${engine} w=${workers}: median ${wall.toFixed(3)} s over ${runs.length}` +
+      ` (${a?.kind}, ${a?.distinct} distinct, depth ${a?.depth}, load ${runs[0]?.load[0].toFixed(1)})`,
+  );
+}
+
+const spocks = config.engines.filter((e) => e !== "tlc");
+const bin = (engine: Engine) =>
+  engine === "baseline" ? (config.baseline?.bin ?? "") : config.spockBin;
 for (const pair of selected) {
-  for (const engine of config.engines) {
+  for (const workers of config.workers) {
+    // Spock and its baseline take turns, so a change in the machine's load touches both.
+    const warmups = spocks.map((e) => runSpock(config, bin(e), pair, workers));
+    const runs: Run[][] = spocks.map(() => []);
+    for (let i = 0; i < config.repeats; i++) {
+      spocks.forEach((e, j) => runs[j].push(runSpock(config, bin(e), pair, workers)));
+    }
+    spocks.forEach((e, j) => record(pair, e, workers, warmups[j], runs[j]));
+  }
+  if (config.engines.includes("tlc")) {
     for (const workers of config.workers) {
-      const run = () => (engine === "spock" ? runSpock : runTlc)(config, pair, workers);
-      const tlc = engine === "tlc";
-      const warmup = !tlc || config.tlcWarmup ? run() : null;
+      const warmup = config.tlcWarmup ? runTlc(config, pair, workers) : null;
       const runs: Run[] = [];
-      for (let i = 0; i < (tlc ? config.tlcRepeats : config.repeats); i++) runs.push(run());
-      points.push({
-        model: pair.model,
-        spock: pair.spock,
-        tla: pair.tla,
-        cfg: pair.cfg,
-        symmetry: pair.symmetry !== false,
-        engine,
-        workers,
-        warmup,
-        runs,
-      });
-      save(path, results());
-      const a = (runs[0] ?? warmup)?.answer;
-      const wall = median(runs.map((r) => r.wallSeconds));
-      console.log(
-        `${pair.spock} ${engine} w=${workers}: median ${wall.toFixed(3)} s over ${runs.length}` +
-          ` (${a?.kind}, ${a?.distinct} distinct, depth ${a?.depth}, load ${runs[0]?.load[0].toFixed(1)})`,
-      );
+      for (let i = 0; i < config.tlcRepeats; i++) runs.push(runTlc(config, pair, workers));
+      record(pair, "tlc", workers, warmup, runs);
     }
   }
 }

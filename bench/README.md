@@ -26,12 +26,19 @@ $ node bench/plot.ts bench/results/RUN.json
 - `--deadline` stops a run after that many seconds (900 by default); it is recorded as a
   timeout.
 - `--name` names the run; by default it is the date and the commit.
+- `--baseline BIN --baseline-commit SHA` adds spock built from an earlier commit as a third
+  engine, `baseline`. Spock and the baseline take turns, run by run, so a change in the
+  machine's load touches both. Build the baseline in its own worktree, never by stashing.
+- `--tlc-repeats` and `--tlc-warmup no` give TLC fewer runs: a long TLC run varies little,
+  and the large models take minutes each.
 
 Results go to `bench/results/RUN.json` after every point, with the commit, whether the tree
 was dirty, the machine, the TLC and Java versions and the full configuration. `plot.ts` draws
 `RUN.svg` from them, the median of each point against workers on linear axes from zero, and
 prints a table of the medians with parity: spock's verdict, distinct states and depth against
-TLC's with one worker, whose depth is exact.
+TLC's with one worker, whose depth is exact, and against the baseline's, which a change to the
+engine must not alter. Points from other result files can be added, so a run of spock alone
+can be drawn against an earlier run of TLC.
 
 Caveats:
 
