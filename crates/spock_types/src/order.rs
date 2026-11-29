@@ -6,7 +6,7 @@
 //! `type Node = 0..N;`, needs that range's bounds before it, and one that calls a function
 //! needs the constants the function uses. This pass sorts the constants so each comes after
 //! the constants it names, the bounds of the types it uses and the constants of the functions
-//! it calls, and renumbers every use. [`Program::validate`] checks the first two.
+//! it calls, and renumbers every use. [`Program::validate`] checks all three.
 
 use std::collections::BTreeSet;
 
