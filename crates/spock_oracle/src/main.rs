@@ -158,9 +158,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         }
     }
     let examples = examples.ok_or("--examples names a checkout of tlaplus/Examples")?;
-    let jar = jar
-        .or_else(|| home(".local/share/tla/tla2tools.jar"))
-        .ok_or("--tlc names tla2tools.jar")?;
+    let jar = jar.or_else(|| home(TLC_JAR)).ok_or(format!(
+        "--tlc names tla2tools.jar; the default, ~/{TLC_JAR}, is missing: \
+         wget -P ~/.cache/spock/tlc-deps/tools {TLC_ROLLING}"
+    ))?;
     Ok(Options {
         examples,
         pairs,
@@ -172,6 +173,13 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         cache,
     })
 }
+
+/// TLC's default jar, relative to the home directory: the rolling build that tlaplus/Examples'
+/// CI downloads, where `bench/` finds it too, so both compare spock with one TLC.
+const TLC_JAR: &str = ".cache/spock/tlc-deps/tools/tla2tools.jar";
+
+const TLC_ROLLING: &str =
+    "https://github.com/tlaplus/tlaplus/releases/download/rolling/tla2tools.jar";
 
 fn home(relative: &str) -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os("HOME")?).join(relative);

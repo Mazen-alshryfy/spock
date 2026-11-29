@@ -49,7 +49,9 @@ PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock did
 
 - `--pairs` names the pairs file, `specs/pairs.json` by default.
 - `--spock` names the spock binary, `target/release/spock` by default.
-- `--tlc` names `tla2tools.jar`, by default `~/.local/share/tla/tla2tools.jar`.
+- `--tlc` names `tla2tools.jar`, by default `~/.cache/spock/tlc-deps/tools/tla2tools.jar`:
+  the rolling build that tlaplus/Examples' CI downloads, where `bench/` finds it too, so the
+  oracle and the benchmarks compare spock with one TLC.
 - `--java` names the JVM, by default `$JAVA_HOME/bin/java`, else Homebrew's OpenJDK, else
   `java`.
 - `--class-path` adds where TLC finds modules it doesn't ship: tlapm's library has `TLAPS`,
