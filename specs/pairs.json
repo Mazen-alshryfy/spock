@@ -278,6 +278,8 @@
     "tla": "specifications/Huang/Huang.tla", "cfg": "specifications/Huang/Huang.cfg" },
   { "spock": "specs/dijkstra_mutex.spock", "model": "three",
     "tla": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.tla", "cfg": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg" },
+  { "spock": "specs/dijkstra_mutex.spock", "model": "four",
+    "tla": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.tla", "cfg": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.cfg" },
   { "spock": "specs/ewd687a.spock", "model": "mc",
     "tla": "specifications/ewd687a/MCEWD687a.tla", "cfg": "specifications/ewd687a/MCEWD687a.cfg" },
   { "spock": "specs/key_value_store.spock", "model": "small",
