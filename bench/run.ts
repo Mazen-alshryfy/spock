@@ -12,6 +12,7 @@
 //     [--name RUN] [--deadline SECONDS]
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, renameSync } from "node:fs";
 import { cpus, loadavg, totalmem, tmpdir, platform, release, arch } from "node:os";
 import { join, resolve } from "node:path";
@@ -219,13 +220,23 @@ const selected = config.models.map((name) => {
   return pair;
 });
 const java = spawnSync(config.java, ["-version"], { encoding: "utf8" }).stderr.split("\n")[0];
+// Provenance, taken once before the first run: the tree the binary was built from, and the
+// binary itself.
+const dirtyPaths = git(["diff", "--name-only", "HEAD"])
+  .split("\n")
+  .filter((path) => path !== "");
+const source = {
+  commit: git(["rev-parse", "HEAD"]),
+  dirty: dirtyPaths.length > 0,
+  dirtyPaths,
+  spockSha256: createHash("sha256").update(readFileSync(config.spockBin)).digest("hex"),
+};
 const path = resolve("bench/results", `${config.name}.json`);
 const points: Point[] = [];
 const results = () => ({
   schemaVersion: SCHEMA_VERSION,
   generatedAt: new Date().toISOString(),
-  commit: git(["rev-parse", "HEAD"]),
-  dirty: git(["status", "--porcelain", "--untracked-files=no"]) !== "",
+  ...source,
   machine: {
     cpu: cpus()[0]?.model ?? "unknown",
     cores: cpus().length,
