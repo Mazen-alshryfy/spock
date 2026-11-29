@@ -196,4 +196,5 @@ model four_replicas {
     invariants = [State::type_ok, State::nontriviality];
     step_properties = [State::consistency];
     fairness = [strongly_fair(State::fast_decide), strongly_fair(State::classic_decide)];
+    symmetry = [Replica, Value];
 }

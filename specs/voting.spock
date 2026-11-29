@@ -117,6 +117,7 @@ model three_acceptors {
     spec = main;
     invariants = [State::inv];
     refines = [consensus::main via State::as_consensus];
+    symmetry = [Acceptor, Value];
     deadlock = false;
 }
 

@@ -290,4 +290,5 @@ model braf {
         State::read_correct,
     ];
     refines = [raf::main via State::as_raf];
+    symmetry = [Symbol];
 }

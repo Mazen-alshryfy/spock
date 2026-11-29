@@ -260,4 +260,5 @@ model two_nodes {
         State::writeback_carries_latest,
     ];
     refines = [german_control::main via State::as_control];
+    symmetry = [Node, Data];
 }

@@ -97,9 +97,10 @@ The oracle exits with 1 if a pair fails.
 
    `tla` and `cfg` are relative to the Examples checkout. `unported` names the config's
    properties the port doesn't check, such as refinements spock can't express yet.
-   `"symmetry": false` says the port leaves out the config's `SYMMETRY`, which the
-   engine doesn't apply yet. TLC then runs on a copy of the config without it, so both
-   check the whole state graph, and the report says `without SYMMETRY`.
+   `"symmetry": false` says the port leaves out the config's `SYMMETRY`. TLC then runs on
+   a copy of the config without it, so both check the whole state graph, and the report
+   says `without SYMMETRY`. No pair needs it since the engine checks symmetry (RFD0007):
+   a port says the config's `SYMMETRY` as `symmetry = [..]`.
    `"action_composition": true` turns on TLC's experimental `\cdot`, as Examples' CI does
    for the models whose manifest lists the feature. `"tlc": false` says one-worker TLC
    takes too long or too much disk on the model: the oracle runs everystate alone on it,

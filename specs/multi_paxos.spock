@@ -476,4 +476,5 @@ model small {
     init = State::init;
     next = State::next;
     invariants = [State::type_ok, State::linearizable];
+    symmetry = [Replica, Write, Read];
 }

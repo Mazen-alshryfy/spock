@@ -204,6 +204,7 @@ model one_acceptor {
     next = State::next;
     invariants = [State::inv2, State::inv3, State::inv4];
     refines = [voting::main via State::as_voting];
+    symmetry = [Acceptor, Value];
 }
 
 // PaxosHowToWinATuringAward's MCPaxosTiny.

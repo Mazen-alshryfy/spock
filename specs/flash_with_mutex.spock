@@ -828,6 +828,7 @@ model mc {
         State::lemma_4,
         State::lemma_5,
     ];
+    symmetry = [Node, Data];
 }
 
 model live {

@@ -326,6 +326,7 @@ model three {
     next = State::next;
     invariants = [State::type_invariant, State::safety_invariant];
     constraints = [State::state_constraint];
+    symmetry = [Node];
 }
 
 model failure {
@@ -337,4 +338,5 @@ model failure {
     next = State::next;
     invariants = [State::type_invariant, State::safety_invariant];
     constraints = [State::state_constraint];
+    symmetry = [Node];
 }

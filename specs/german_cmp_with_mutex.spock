@@ -195,4 +195,5 @@ model two_nodes {
     type Node = {n1, n2};
     spec = main;
     invariants = [State::coherence, State::lemma_1];
+    symmetry = [Node];
 }
