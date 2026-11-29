@@ -13,10 +13,11 @@ the engine doesn't apply yet; the oracle then runs TLC without it too.
 uses, as tlaplus/Examples' CI does.
 
 Every spec here parses and every model lowers on each `cargo gc test`, and the engine's tests
-check each pair's answer. The oracle compares them with TLC itself:
+check a few small ports against TLC's answers. The oracle checks every pair against TLC
+itself, run as tlaplus/Examples' CI runs it; RFD0003 says where it looks for TLC and the
+modules TLC needs, and how to fetch them:
 
 ```console
 $ cargo gc build --release -p spock -p spock_oracle
-$ target/release/spock_oracle --examples <tlaplus/Examples> \
-    --class-path <tlapm>/library --class-path <CommunityModules>/modules
+$ target/release/spock_oracle --examples <tlaplus/Examples>
 ```
