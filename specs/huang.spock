@@ -1,0 +1,189 @@
+// Huang's termination detection: the leader starts with weight one, a process that sends a
+// message gives it half its weight, and an idle process sends its weight back to the leader,
+// which detects termination once it is idle and has all the weight back. Weights are dyadic
+// rationals. A port of tlaplus/Examples specifications/Huang/Huang.tla, with the parts of
+// the community modules' DyadicRationals it uses, and its cfg. TypeOK is the declared types
+// and `type_ok`.
+
+type Proc;
+
+const LEADER: Proc;
+
+const OTHERS: Set<Proc> = { p for p: Proc } - {LEADER};
+
+// A fraction num / den, reduced, whose den is a power of two.
+struct Rational {
+    num: Int,
+    den: Int,
+}
+
+const ZERO: Rational = Rational { num: 0, den: 1 };
+
+const ONE: Rational = Rational { num: 1, den: 1 };
+
+struct State {
+    active: Map<Proc, Bool>,
+    weight: Map<Proc, Rational>,
+    // The weights on their way to each process, in the order they were sent.
+    msgs: Map<Proc, Seq<Rational>>,
+}
+
+fn gcd(n: Int, m: Int) -> Int {
+    if m == 0 { n } else { gcd(m, n % m) }
+}
+
+fn reduce(p: Rational) -> Rational {
+    let g = gcd(p.num, p.den);
+    if g == 1 { p } else { Rational { num: p.num / g, den: p.den / g } }
+}
+
+// DyadicRationals' Add, which leaves q as it is when p is zero.
+fn add(p: Rational, q: Rational) -> Rational {
+    if p == ZERO {
+        q
+    } else {
+        let lcn = if p.den >= q.den { p.den } else { q.den };
+        reduce(Rational { num: q.num * (lcn / q.den) + p.num * (lcn / p.den), den: lcn })
+    }
+}
+
+fn half(p: Rational) -> Rational {
+    reduce(Rational { num: p.num, den: p.den * 2 })
+}
+
+fn is_dyadic_rational(r: Rational) -> Bool {
+    any i in 0..=r.den { pow2(i) == r.den }
+}
+
+fn pow2(i: Int) -> Int {
+    if i == 0 { 1 } else { 2 * pow2(i - 1) }
+}
+
+// The sum of the weights in s, from index i on.
+fn sum_seq(s: Seq<Rational>, i: Int) -> Rational {
+    if i == s.len() { ZERO } else { add(s[i], sum_seq(s, i + 1)) }
+}
+
+// s without its element at index i.
+fn remove_at(s: Seq<Rational>, i: Int) -> Seq<Rational> {
+    s.slice(0, i) ++ s.slice(i + 1, s.len())
+}
+
+impl State {
+    action init() -> State {
+        State {
+            active: { p -> p == LEADER for p: Proc },
+            weight: { p -> if p == LEADER { ONE } else { ZERO } for p: Proc },
+            msgs: { p -> [] for p: Proc },
+        }
+    }
+
+    // An active process sends half its weight to a process, maybe itself.
+    action send_msg(self, p: Proc) -> State {
+        require self.active[p];
+        let w = half(self.weight[p]);
+        any q: Proc {
+            self with { weight[p] = w, msgs[q] = self.msgs[q].push(w) }
+        }
+    }
+
+    action rcv_msg(self, p: Proc) -> State {
+        any i in 0..self.msgs[p].len() {
+            self with {
+                active[p] = true,
+                weight[p] = add(self.weight[p], self.msgs[p][i]),
+                msgs[p] = remove_at(self.msgs[p], i),
+            }
+        }
+    }
+
+    // A process goes idle and sends its weight back to the leader.
+    action idle(self, p: Proc) -> State {
+        require self.active[p];
+        self with {
+            active[p] = false,
+            msgs[LEADER] = self.msgs[LEADER].push(self.weight[p]),
+            weight[p] = ZERO,
+        }
+    }
+
+    action idle_ldr(self) -> State {
+        require self.active[LEADER];
+        self with { active[LEADER] = false }
+    }
+
+    action rcv_ldr(self) -> State {
+        any i in 0..self.msgs[LEADER].len() {
+            self with {
+                weight[LEADER] = add(self.weight[LEADER], self.msgs[LEADER][i]),
+                msgs[LEADER] = remove_at(self.msgs[LEADER], i),
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Proc { self.send_msg(p) },
+            any p in OTHERS {
+                any { self.rcv_msg(p), self.idle(p) }
+            },
+            self.rcv_ldr(),
+            self.idle_ldr(),
+        }
+    }
+
+    // The weights of the processes in procs and of their messages.
+    fn total(self, procs: Set<Proc>) -> Rational {
+        if procs.is_empty() {
+            ZERO
+        } else {
+            let p = choose p in procs { true };
+            add(add(self.weight[p], sum_seq(self.msgs[p], 0)), self.total(procs - {p}))
+        }
+    }
+
+    // Weights are dyadic, and all of them add up to one.
+    fn type_ok(self) -> Bool {
+        all p: Proc {
+            is_dyadic_rational(self.weight[p])
+                && all m in self.msgs[p].elements() { is_dyadic_rational(m) }
+        } && self.total({ p for p: Proc }) == ONE
+    }
+
+    fn state_constraint(self) -> Bool {
+        all p: Proc { self.weight[p].den <= 8 }
+    }
+
+    fn termination_detected(self) -> Bool {
+        !self.active[LEADER] && self.weight[LEADER] == ONE
+    }
+
+    fn terminated(self) -> Bool {
+        all p: Proc { !self.active[p] && self.msgs[p].is_empty() }
+    }
+
+    fn safe() -> Temporal {
+        always(State::termination_detected ==> always(State::terminated))
+    }
+
+    fn live() -> Temporal {
+        leads_to(State::terminated, State::termination_detected)
+    }
+}
+
+model five {
+    type Proc = {p1, p2, p3, p4, l};
+    const LEADER = l;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok];
+    constraints = [State::state_constraint];
+    properties = [State::safe, State::live];
+    fairness = [
+        weakly_fair(State::rcv_ldr),
+        weakly_fair(State::idle_ldr),
+        all p in OTHERS { weakly_fair(|s: State| s.rcv_msg(p)) },
+        all p in OTHERS { weakly_fair(|s: State| s.idle(p)) },
+    ];
+    deadlock = false;
+}

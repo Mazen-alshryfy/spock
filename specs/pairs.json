@@ -263,6 +263,8 @@
     "tla": "specifications/spanning/MC_spanning.tla", "cfg": "specifications/spanning/MC_spanning.cfg" },
   { "spock": "specs/kvstore.spock", "model": "three_keys",
     "tla": "specifications/btree/kvstore.tla", "cfg": "specifications/btree/kvstore.cfg" },
+  { "spock": "specs/huang.spock", "model": "five",
+    "tla": "specifications/Huang/Huang.tla", "cfg": "specifications/Huang/Huang.cfg" },
   { "spock": "specs/dijkstra_mutex.spock", "model": "three",
     "tla": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.tla", "cfg": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg" },
   { "spock": "specs/ewd687a.spock", "model": "mc",
