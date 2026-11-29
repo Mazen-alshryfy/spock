@@ -155,7 +155,7 @@ MultiPaxos_MC_small is checked without its symmetry, by both spock and TLC, so i
    reads the state's fields directly.
 3. **Lay out** (slice 4). Each field of the `State` struct gets slots from its type. A map
    whose keys are few and finite gets a slot per key.
-4. **Generate** (slice 5). The bytecode becomes machine code.
+4. **Generate** (slice 5). The bytecode becomes machine code, through Cranelift.
 5. **Search.** Every worker expands states of the same level, and they all share one seen
    set.
 
@@ -207,7 +207,7 @@ flowchart LR
   C --> L[layouts from declared types]
   L --> B[register bytecode]
   B --> VM[VM]
-  B --> MC[machine code]
+  B --> MC[machine code, by Cranelift]
   VM --> S[parallel search over one seen set]
   MC --> S
   S --> R[Report]
@@ -380,7 +380,7 @@ Still to come in slice 4:
   is named by the innermost action it reaches through tail calls on `self`, as TLC names a
   step by the innermost disjunct it went through. A call on a state another action made is
   part of that action's step: `let s = self.a(n); s.b()` is named by the action it is in,
-  as TLC names `A \cdot B` (decided with the syntax session, 2026-11-29; until then, the
+  as TLC names `A \cdot B` (decided with the syntax session and by Leo, 2026-11-29; until then, the
   action whose body yielded the state named it).
 
 ### The search
@@ -509,10 +509,11 @@ compile time, the layout of each field, and states per second for each level.
 4. **Slice 4, in progress.** Layouts from declared types. Done: a slot per key for maps
    with few, finite keys. Next: bit fields, nested maps, bit sets. Target: within 5x of
    hand-compiled code on one core.
-5. **Slice 5.** Machine code. Target: within 3x of hand-compiled code, and 100x TLC with
-   all cores on the large models.
-6. **Then** symmetry and views. Liveness under fairness, refinement's fairness included,
-   is RFD0006's.
+5. **Slice 5.** Machine code, through Cranelift (The backend). Target: within 3x of
+   hand-compiled code, and 100x TLC with all cores on the large models. The VM stays
+   until machine code gives the same answers on every pair, as the oracle checks.
+6. **Symmetry and views,** from 2026-11-29, before slice 5. Liveness under fairness,
+   refinement's fairness included, is RFD0006's.
 
 Each slice is measured on the ports of the benchmark models against TLC on the originals,
 with 1 and 12 workers, and the raw data is committed. The benchmark models are MCBakery,
@@ -524,8 +525,9 @@ symmetry, as its port is.
 ## Drawbacks
 
 - Interned values aren't freed during a run.
-- Machine code is per architecture. AArch64 and x86-64 are two backends to keep right, and
-  the VM is a third.
+- Cranelift is a large dependency, and its compile time is milliseconds per model, where
+  an emitter of our own would take microseconds.
+- Until machine code replaces it, the VM is a second implementation of the bytecode.
 - Keeping TLC's order costs a position for each state, an atomic minimum when a state is
   found twice in a level, and a sort of each level's new states.
 - With one engine, nothing in the tree checks the engine's meaning but its tests. The
@@ -539,7 +541,7 @@ The prototype kept the interpreter as the oracle and as a fallback. That is a se
 implementation of the meaning to keep right, and every construct had to work in both. TLC
 is now the oracle, from outside (RFD0003), and the engine runs everything.
 
-### The backend (decided: our own emitter)
+### The backend (decided by Leo: Cranelift, 2026-11-29)
 
 | Option | Code | Compile time | Dependencies | Work |
 |---|---|---|---|---|
@@ -548,11 +550,17 @@ is now the oracle, from outside (RFD0003), and the engine runs everything.
 | Generate Rust, run rustc | LLVM's, as in the ceiling program | seconds per spec | a Rust toolchain wherever spock runs | little |
 | The VM only | a dispatch for every instruction | none | none | none |
 
-Decided, 2026-11-28: **our own emitter**, AArch64 first, then x86-64. Leo asked for spock
-to compile to native code at run time, on every core, and for no new dependencies; this is
-the only option that does both. The VM is built anyway, as the portable engine and the
-reference for the emitter. The hot code is simple integer code and calls into the value
-table, which a small emitter handles well.
+Decided by Leo, 2026-11-29: **Cranelift**. It compiles the bytecode to AArch64 and x86-64
+machine code at run time, and does the instruction selection, register allocation and
+encoding that an emitter of our own would have to. On 2026-11-29 Leo allowed a crate
+wherever it makes life easier and isn't core domain: the language's meaning, the engine's
+search and the parity rule are; generating machine code isn't. Its milliseconds of
+compile time are small next to a check.
+
+This replaces the decision of 2026-11-28, **our own emitter**, AArch64 first. That one
+followed from Leo's rule then of no new dependencies, which was the only reason to prefer
+it. The VM stays as the reference for the machine code until the two give the same
+answers.
 
 ### TLC's order (not required, kept for now)
 
@@ -602,6 +610,8 @@ costs expanding the frontier states before it, only on failing runs.
 - **TLC** fingerprints states (`FP64`) and keeps its queues on disk.
 - **Hash-consing.** Filliâtre and Conchon, "Type-safe modular hash-consing" (ML Workshop
   2006).
+- **Cranelift,** the Bytecode Alliance's code generator for Wasmtime and rustc's
+  `cranelift` backend: fast compilation of an SSA IR to AArch64 and x86-64.
 - **Copy-and-patch.** Xu and Kjolstad, "Copy-and-patch compilation" (OOPSLA 2021). It
   emits machine code from templates prepared when the compiler is built, without a code
   generator at run time.

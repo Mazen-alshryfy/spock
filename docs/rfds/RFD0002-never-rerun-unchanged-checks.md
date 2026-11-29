@@ -231,6 +231,9 @@ writing at once each merge into the store as it is on disk when they save.
 
 ## Rationale and alternatives
 
+- **On by default** (decided by Leo, 2026-11-29). A hit can't change an answer, since
+  the key covers everything that decides it, so there is nothing to opt into. `oxfmt`
+  makes its cache opt-in. Timed runs pass `--no-cache`.
 - **Key results on the files a run read** (oxc_cache's `Recorder` and
   `Inputs`, rechecked by `stat`), as this RFD did before the pivot. A hit
   then skips even parsing. But every reader of a file, the front end's `use`
@@ -264,8 +267,6 @@ writing at once each merge into the store as it is on disk when they save.
 
 ### Before acceptance
 
-- Should the cache be on by default? This RFD says yes, because a hit can't
-  change an answer. `oxfmt` makes it opt-in. (Asked of Leo, 2026-11-29.)
 - Is `--link` the right name and grain, or should a `spock.toml` declare each
   model's linked code once? Links matter only once runs read code (trace
   validation, generated constants), so stage 1 has none.

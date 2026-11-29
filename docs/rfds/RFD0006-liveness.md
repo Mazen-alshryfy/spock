@@ -125,7 +125,7 @@ satisfies `Fairness /\ !P`.
   step predicate under neither, such as `p ==> always(q)` with `p` of a step, is an error,
   as TLA+'s level check rejects it: whether the first step satisfies `p` would depend on
   whether it stutters. So every formula is insensitive to stuttering, and a step to the
-  same state is a stutter (decided 2026-11-29). The front end reports the error, and
+  same state is a stutter (decided by Leo, 2026-11-29). The front end reports the error, and
   `Program::validate` makes the rule part of the IR's contract (RFD0001). `leads_to(p, q)`
   puts `p` under `always` and `q` under `eventually`.
 
