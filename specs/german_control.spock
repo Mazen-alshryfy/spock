@@ -1,0 +1,145 @@
+// German's cache coherence protocol, its control part: caches ask a home node for shared or
+// exclusive access over three channels, and the home node invalidates the other copies
+// before it grants exclusive access. A port of tlaplus/Examples
+// specifications/GermanProtocol/GermanControl.tla with MCGermanControl's model. TypeOK is
+// the declared types. Its refinement of GermanCMPWithMutex (Refinement) waits for
+// refinement in spock, and its symmetry for the engine, so the oracle runs TLC without it.
+
+type Node;
+
+type CacheState =
+    | I
+    | S
+    | E;
+
+// What a cache asks the home node for, on channel 1.
+type Request =
+    | ReqS
+    | ReqE;
+
+// What the home node sends a cache, on channel 2.
+type ToCache =
+    | Inv
+    | GntS
+    | GntE;
+
+// What a cache answers an invalidation with, on channel 3.
+type Ack =
+    | InvAck;
+
+struct State {
+    cache: Map<Node, CacheState>,
+    // None is an empty channel.
+    chan1: Map<Node, Option<Request>>,
+    chan2: Map<Node, Option<ToCache>>,
+    chan3: Map<Node, Option<Ack>>,
+    // The caches the home node has still to invalidate, and those that share the line.
+    inv_set: Set<Node>,
+    shr_set: Set<Node>,
+    // Whether a cache holds the line exclusively.
+    ex_gntd: Bool,
+    // The request the home node serves, and whose.
+    cur_cmd: Option<Request>,
+    cur_ptr: Option<Node>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            cache: { i -> I for i: Node },
+            chan1: { i -> None for i: Node },
+            chan2: { i -> None for i: Node },
+            chan3: { i -> None for i: Node },
+            inv_set: {},
+            shr_set: {},
+            ex_gntd: false,
+            cur_cmd: None,
+            cur_ptr: None,
+        }
+    }
+
+    action send_req(self, i: Node) -> State {
+        require self.chan1[i] == None;
+        any c in {ReqS, ReqE} {
+            require self.cache[i] in (if c == ReqS { {I} } else { {I, S} });
+            self with { chan1[i] = Some(c) }
+        }
+    }
+
+    action recv_req(self, i: Node) -> State {
+        require self.cur_cmd == None && self.chan1[i] != None;
+        self with {
+            cur_cmd = self.chan1[i],
+            cur_ptr = Some(i),
+            chan1[i] = None,
+            inv_set = self.shr_set,
+        }
+    }
+
+    action send_inv(self, i: Node) -> State {
+        require self.chan2[i] == None && i in self.inv_set;
+        require self.cur_cmd == Some(ReqE) || (self.cur_cmd == Some(ReqS) && self.ex_gntd);
+        self with { chan2[i] = Some(Inv), inv_set = self.inv_set - {i} }
+    }
+
+    action send_inv_ack(self, i: Node) -> State {
+        require self.chan2[i] == Some(Inv) && self.chan3[i] == None;
+        self with { chan2[i] = None, chan3[i] = Some(InvAck), cache[i] = I }
+    }
+
+    action recv_inv_ack(self, i: Node) -> State {
+        require self.chan3[i] == Some(InvAck) && self.cur_cmd != None;
+        self with { chan3[i] = None, shr_set = self.shr_set - {i}, ex_gntd = false }
+    }
+
+    action send_gnt(self, i: Node) -> State {
+        require self.cur_cmd != None && self.cur_ptr == Some(i);
+        require self.chan2[i] == None && !self.ex_gntd;
+        let exclusive = self.cur_cmd == Some(ReqE);
+        require exclusive ==> self.shr_set.is_empty();
+        self with {
+            chan2[i] = Some(if exclusive { GntE } else { GntS }),
+            shr_set = self.shr_set | {i},
+            ex_gntd = exclusive,
+            cur_cmd = None,
+            cur_ptr = None,
+        }
+    }
+
+    action recv_gnt(self, i: Node) -> State {
+        require self.chan2[i] == Some(GntS) || self.chan2[i] == Some(GntE);
+        self with {
+            cache[i] = if self.chan2[i] == Some(GntS) { S } else { E },
+            chan2[i] = None,
+        }
+    }
+
+    action next(self) -> State {
+        any i: Node {
+            any {
+                self.send_req(i),
+                self.recv_req(i),
+                self.send_inv(i),
+                self.send_inv_ack(i),
+                self.recv_inv_ack(i),
+                self.send_gnt(i),
+                self.recv_gnt(i),
+            }
+        }
+    }
+
+    fn coherence(self) -> Bool {
+        all i: Node, j: Node {
+            i != j
+                ==> (self.cache[i] == E ==> self.cache[j] == I)
+                    && (self.cache[i] == S ==> self.cache[j] in {I, S})
+        }
+    }
+}
+
+model two_nodes {
+    type Node = {n1, n2};
+    init = State::init;
+    next = State::next;
+    invariants = [State::coherence];
+}
