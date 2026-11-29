@@ -442,10 +442,26 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
   after calls, numbered densely. The start of a run goes through the same table.
 - **Registers.** For now they live in the VM's register file, which machine code and the
   runtime share.
-- **What is machine code.** Moves, constants, the state's slots, tests, equality, and the
-  comparisons and sums of small integers.
+- **What is machine code:**
+  - moves, constants, the state's slots, tests and equality
+  - the comparisons and sums of small integers
+  - stepping through a loop: an `Iter` is a flat `repr(C)` struct, a store entry's words
+    or a run of small integers
+  - a loop's cached values
+  - reading, testing and writing the slot of a key in a map field with a slot per key,
+    when the key's index follows from its word: a range, an atom or constructor type, or
+    `Bool`
+  - copying such a field
+  - a tuple's fields, a constructor's payload and its `Ctor` word, read from the store's
+    chunk tables, which never move
+- **The slow paths.** A slot is read in machine code only if the state doesn't hold the
+  field whole and the key is one of the field's keys. Otherwise a helper does it, and
+  reports a missing key.
 - **Helpers.** Everything else calls an `extern "C"` helper that does what the VM's loop
   does, with the VM's own state and the runtime.
+- **Profiles.** With `SPOCK_PERF_MAP=1`, the engine writes where each instruction's machine
+  code is to `/tmp/perf-<pid>.map`, the format profilers read for code made at run time, so
+  a profile names the bytecode instructions that take the time.
 - **Panics.** A helper that panics returns a code instead of unwinding through machine
   code. The run raises the panic again in Rust, so the search reports it as it reports any
   other.

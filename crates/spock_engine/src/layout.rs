@@ -113,7 +113,32 @@ impl Layout {
     }
 }
 
+/// How a key's index follows from its word alone, without the store: the keys machine code
+/// finds slots for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Immediate {
+    /// A small integer: its distance from `lo`.
+    Range { lo: i64 },
+    /// An atom, or a constructor without a payload, of one type: the word's high 32 bits are
+    /// `high`, and its low 32 its index.
+    Named { high: u64 },
+    /// A boolean: `true` is 1.
+    Bool,
+}
+
 impl Domain {
+    /// How the index of a key follows from its word, if it does without the store.
+    pub(crate) fn immediate(&self) -> Option<Immediate> {
+        match self.index {
+            Index::Range { lo } => Some(Immediate::Range { lo }),
+            Index::Named { tag, ty } => {
+                Some(Immediate::Named { high: (tag as u64) << 24 | u64::from(ty) })
+            }
+            Index::Bool => Some(Immediate::Bool),
+            Index::Tuple(_) => None,
+        }
+    }
+
     /// The index of `key` among the keys, if it is one of the key type's values.
     #[inline]
     pub(crate) fn index(&self, store: &Store, key: Word) -> Option<usize> {

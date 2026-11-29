@@ -71,21 +71,33 @@ pub(crate) struct Emitted<'o> {
 /// How deep recursive calls may go before it is an error (RFD0001).
 pub(crate) const MAX_DEPTH: usize = 100_000;
 
-enum Source<'s> {
-    Slice(&'s [Word]),
-    /// Small integers from this one.
-    Range(i64),
-}
-
+/// A loop's place in what it goes over: a store entry's words, or small integers from `lo`.
+/// Machine code steps through it at these offsets ([`native`]).
+#[repr(C)]
 struct Iter<'s> {
-    source: Source<'s>,
-    n: usize,
     pos: usize,
+    n: usize,
+    /// The words gone over, or null for small integers.
+    words: *const Word,
+    /// The first small integer, when `words` is null.
+    lo: i64,
+    _words: std::marker::PhantomData<&'s [Word]>,
 }
 
-impl Iter<'_> {
+impl<'s> Iter<'s> {
     fn empty() -> Self {
-        Iter { source: Source::Range(0), n: 0, pos: 0 }
+        Iter::range(0, 0)
+    }
+
+    fn slice(words: &'s [Word]) -> Self {
+        let _words = std::marker::PhantomData;
+        Iter { pos: 0, n: words.len(), words: words.as_ptr(), lo: 0, _words }
+    }
+
+    /// The `n` small integers from `lo`, every one of which is small.
+    fn range(lo: i64, n: usize) -> Self {
+        let _words = std::marker::PhantomData;
+        Iter { pos: 0, n, words: std::ptr::null(), lo, _words }
     }
 
     #[inline]
@@ -95,9 +107,11 @@ impl Iter<'_> {
         }
         let i = self.pos;
         self.pos += 1;
-        Some(match &self.source {
-            Source::Slice(words) => words[i],
-            Source::Range(lo) => Word::small(lo + i as i64).expect("a small integer"),
+        Some(if self.words.is_null() {
+            Word::small(self.lo + i as i64).expect("a small integer")
+        } else {
+            // SAFETY: `words` holds `n` words of a store entry, which lives as long as `'s`.
+            unsafe { *self.words.add(i) }
         })
     }
 }
@@ -423,21 +437,18 @@ impl<'c, 's> Vm<'c, 's> {
                 Inst::IterStart { it, src } => {
                     self.epochs[it as usize] += 1;
                     let words = heap.store.words(self.regs[src as usize]);
-                    self.iters[it as usize] =
-                        Iter { n: words.len(), source: Source::Slice(words), pos: 0 };
+                    self.iters[it as usize] = Iter::slice(words);
                 }
                 Inst::IterRange { it, lo, hi } => {
                     self.epochs[it as usize] += 1;
                     let (lo, hi) = (self.regs[lo as usize], self.regs[hi as usize]);
                     self.iters[it as usize] = match (lo.as_small(), hi.as_small()) {
                         (Some(l), Some(h)) => {
-                            let n = if h < l { 0 } else { (h - l + 1) as usize };
-                            Iter { source: Source::Range(l), n, pos: 0 }
+                            Iter::range(l, if h < l { 0 } else { (h - l + 1) as usize })
                         }
                         _ => {
                             let set = tri!(heap.range(lo, hi));
-                            let words = heap.store.words(set);
-                            Iter { n: words.len(), source: Source::Slice(words), pos: 0 }
+                            Iter::slice(heap.store.words(set))
                         }
                     };
                 }

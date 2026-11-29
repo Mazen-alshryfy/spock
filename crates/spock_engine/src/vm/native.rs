@@ -24,8 +24,8 @@ use std::{
 use cranelift_codegen::{
     Context,
     ir::{
-        AbiParam, Block, BlockArg, FuncRef, InstBuilder, JumpTableData, MemFlagsData, Value,
-        condcodes::IntCC, types::I64,
+        AbiParam, Block, BlockArg, FuncRef, InstBuilder, JumpTableData, MemFlagsData, SourceLoc,
+        Value, condcodes::IntCC, types::I64,
     },
     settings::{self, Configurable},
 };
@@ -33,13 +33,17 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 
-use super::{Emitted, Frame, Iter, MAX_DEPTH, Sink, Source, Vm, build, op1, op2};
+use super::{Emitted, Frame, Iter, MAX_DEPTH, Sink, Vm, build, op1, op2};
 use crate::{
     code::*,
+    layout::Immediate,
     rt::{Error, Heap, Result},
     split::Enter,
-    word::Word,
+    word::{Tag, Word},
 };
+
+/// `Word::ABSENT`'s bits, as machine code compares them.
+const ABSENT: i64 = Word::ABSENT.raw() as i64;
 
 /// What a run returns: what `exec` returns, or that a helper failed or panicked.
 const RETURNED: i64 = 0;
@@ -54,6 +58,13 @@ struct Ctx {
     regs: *mut Word,
     cur: *const Word,
     next: *mut Word,
+    iters: *mut Iter<'static>,
+    epochs: *const u64,
+    /// Whether the current and the next state may hold a map field whole: then a slot isn't
+    /// where the field's value is ([`Overflow`](super::Overflow)).
+    cur_any: *const bool,
+    next_any: *const bool,
+    tables: *const *const std::sync::atomic::AtomicPtr<u64>,
     cur_len: usize,
     /// The VM, the heap and the sink of the run, with their lifetimes erased: a helper uses
     /// them only while the run lasts.
@@ -69,6 +80,30 @@ struct Ctx {
 const REGS: i32 = 0;
 const CUR: i32 = 8;
 const NEXT: i32 = 16;
+const ITERS: i32 = 24;
+const EPOCHS: i32 = 32;
+const CUR_ANY: i32 = 40;
+const NEXT_ANY: i32 = 48;
+const TABLES: i32 = 56;
+
+// Machine code steps through a loop at these offsets of its `Iter`.
+const ITER_SIZE: i64 = 32;
+const ITER_POS: i32 = 0;
+const ITER_N: i32 = 8;
+const ITER_WORDS: i32 = 16;
+const ITER_LO: i32 = 24;
+const _: () = {
+    assert!(std::mem::size_of::<Iter>() == ITER_SIZE as usize);
+    assert!(std::mem::offset_of!(Iter, pos) == ITER_POS as usize);
+    assert!(std::mem::offset_of!(Iter, n) == ITER_N as usize);
+    assert!(std::mem::offset_of!(Iter, words) == ITER_WORDS as usize);
+    assert!(std::mem::offset_of!(Iter, lo) == ITER_LO as usize);
+    assert!(std::mem::offset_of!(Ctx, iters) == ITERS as usize);
+    assert!(std::mem::offset_of!(Ctx, epochs) == EPOCHS as usize);
+    assert!(std::mem::offset_of!(Ctx, cur_any) == CUR_ANY as usize);
+    assert!(std::mem::offset_of!(Ctx, next_any) == NEXT_ANY as usize);
+    assert!(std::mem::offset_of!(Ctx, tables) == TABLES as usize);
+};
 
 /// A model's machine code.
 pub(crate) struct Native {
@@ -130,6 +165,9 @@ impl Native {
         module.define_function(id, &mut ctx).map_err(|e| format!("{e:?}"))?;
         module.finalize_definitions().map_err(|e| e.to_string())?;
         let code_ptr = module.get_finalized_function(id);
+        if std::env::var_os("SPOCK_PERF_MAP").is_some() {
+            perf_map(code, &ctx, code_ptr);
+        }
         // SAFETY: the function was declared with this signature.
         let func = unsafe {
             std::mem::transmute::<*const u8, extern "C" fn(*mut Ctx, i64) -> i64>(code_ptr)
@@ -153,6 +191,11 @@ impl Native {
             regs: vm.regs.as_mut_ptr(),
             cur: cur.as_ptr(),
             next: vm.next.as_mut_ptr(),
+            iters: vm.iters.as_mut_ptr().cast(),
+            epochs: vm.epochs.as_ptr(),
+            cur_any: &vm.cur_overflow.any,
+            next_any: &vm.next_overflow.any,
+            tables: heap.store.chunk_tables(),
             cur_len: cur.len(),
             vm: std::ptr::from_mut(vm).cast(),
             heap: std::ptr::from_mut(heap).cast(),
@@ -171,6 +214,47 @@ impl Native {
             FAILED => Err(ctx.error.take().expect("a failed helper's error")),
             other => unreachable!("machine code returned {other}"),
         }
+    }
+}
+
+/// Writes where each instruction's machine code is to `/tmp/perf-<pid>.map`, the format
+/// profilers read for code made at run time, so a profile names the instructions that take
+/// the time. Each instruction's code is tagged with its index plus one, as its source
+/// location, while translating.
+fn perf_map(code: &Code, ctx: &Context, start: *const u8) {
+    use std::io::Write;
+    let Some(compiled) = ctx.compiled_code() else { return };
+    let base = ctx.func.params.base_srcloc();
+    let mut lines = String::new();
+    let mut last: Option<(u32, u32, u32)> = None;
+    let flush = |range: (u32, u32, u32), lines: &mut String| {
+        let (from, to, loc) = range;
+        let name = match loc.checked_sub(1) {
+            Some(pc) => format!("spock {pc} {:?}", code.insts[pc as usize]),
+            None => "spock dispatch".to_string(),
+        };
+        let at = start as usize + from as usize;
+        lines.push_str(&format!("{at:x} {:x} {name}\n", to - from));
+    };
+    for src in compiled.buffer.get_srclocs_sorted() {
+        let loc = if src.loc.is_abs() { src.loc.as_abs() } else { src.loc.relocate(base) };
+        let loc = if loc.is_default() { 0 } else { loc.bits() };
+        last = match last {
+            Some((from, to, l)) if l == loc && to == src.start => Some((from, src.end, l)),
+            Some(range) => {
+                flush(range, &mut lines);
+                Some((src.start, src.end, loc))
+            }
+            None => Some((src.start, src.end, loc)),
+        };
+    }
+    if let Some(range) = last {
+        flush(range, &mut lines);
+    }
+    let path = format!("/tmp/perf-{}.map", std::process::id());
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+    if let Ok(mut file) = file {
+        let _ = file.write_all(lines.as_bytes());
     }
 }
 
@@ -237,6 +321,11 @@ struct Gen<'f, 'c> {
     regs: Value,
     cur: Value,
     next: Value,
+    iters: Value,
+    epochs: Value,
+    cur_any: Value,
+    next_any: Value,
+    tables: Value,
     exit: Block,
     dispatch: Block,
     /// Each instruction's dispatch number, or `u32::MAX`.
@@ -269,6 +358,11 @@ fn translate(
     let regs = b.ins().load(I64, flags, ctx_v, REGS);
     let cur = b.ins().load(I64, flags, ctx_v, CUR);
     let next = b.ins().load(I64, flags, ctx_v, NEXT);
+    let iters = b.ins().load(I64, flags, ctx_v, ITERS);
+    let epochs = b.ins().load(I64, flags, ctx_v, EPOCHS);
+    let cur_any = b.ins().load(I64, flags, ctx_v, CUR_ANY);
+    let next_any = b.ins().load(I64, flags, ctx_v, NEXT_ANY);
+    let tables = b.ins().load(I64, flags, ctx_v, TABLES);
     b.ins().jump(dispatch, &[BlockArg::Value(first)]);
     let mut g = Gen {
         b,
@@ -279,6 +373,11 @@ fn translate(
         regs,
         cur,
         next,
+        iters,
+        epochs,
+        cur_any,
+        next_any,
+        tables,
         exit,
         dispatch,
         ids: ids.clone(),
@@ -298,6 +397,7 @@ fn translate(
             // Unreachable: nothing jumps here, and the instruction before doesn't go on.
             continue;
         }
+        g.b.set_srcloc(SourceLoc::new(pc as u32 + 1));
         open = g.inst(pc, *inst);
     }
     if open {
@@ -436,13 +536,52 @@ impl Gen<'_, '_> {
                 self.call(H::Fresh, &[]);
             }
             Inst::GetSlot { dst, src, field, key } => {
+                let (slow, done) = (self.b.create_block(), self.b.create_block());
+                if let Some((addr, off)) = self.slot(src, field, key, slow) {
+                    let w = self.b.ins().load(I64, MemFlagsData::trusted(), addr, off);
+                    let absent = self.b.ins().icmp_imm_s(IntCC::Equal, w, ABSENT);
+                    let found = self.b.create_block();
+                    self.b.ins().brif(absent, slow, &[], found, &[]);
+                    self.b.switch_to_block(found);
+                    self.set(dst, w);
+                    self.b.ins().jump(done, &[]);
+                } else {
+                    self.b.ins().jump(slow, &[]);
+                }
+                self.b.switch_to_block(slow);
                 self.fallible(H::GetSlot, &[r(dst), src as i64, field.into(), r(key), at]);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
             }
             Inst::HasSlot { dst, src, field, key } => {
+                let (slow, done) = (self.b.create_block(), self.b.create_block());
+                if let Some((addr, off)) = self.slot(src, field, key, slow) {
+                    let w = self.b.ins().load(I64, MemFlagsData::trusted(), addr, off);
+                    let has = self.b.ins().icmp_imm_s(IntCC::NotEqual, w, ABSENT);
+                    let has = self.bool_word(has);
+                    self.set(dst, has);
+                    self.b.ins().jump(done, &[]);
+                } else {
+                    self.b.ins().jump(slow, &[]);
+                }
+                self.b.switch_to_block(slow);
                 self.call(H::HasSlot, &[r(dst), src as i64, field.into(), r(key)]);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
             }
             Inst::PutSlot { field, key, src } => {
+                let (slow, done) = (self.b.create_block(), self.b.create_block());
+                if let Some((addr, off)) = self.slot(Src::Next, field, key, slow) {
+                    let v = self.reg(src);
+                    self.b.ins().store(MemFlagsData::trusted(), v, addr, off);
+                    self.b.ins().jump(done, &[]);
+                } else {
+                    self.b.ins().jump(slow, &[]);
+                }
+                self.b.switch_to_block(slow);
                 self.call(H::PutSlot, &[field.into(), r(key), r(src)]);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
             }
             Inst::LoadField { dst, src, field } => {
                 self.call(H::LoadField, &[r(dst), src as i64, field.into()]);
@@ -451,7 +590,17 @@ impl Gen<'_, '_> {
                 self.call(H::StoreField, &[field.into(), r(src)]);
             }
             Inst::CopyField { field } => {
-                self.call(H::CopyField, &[field.into()]);
+                // Slot by slot. The field isn't held whole in the next state: `Fresh` let go
+                // of every field held whole, and a field is copied before anything writes
+                // it (`start_field` in compile.rs).
+                let code = self.code;
+                let layout = &code.layout;
+                let first = layout.fields[field as usize].slot;
+                let width = layout.width(field as usize) as u32;
+                for slot in first..first + width {
+                    let w = self.load(self.cur, slot);
+                    self.b.ins().store(MemFlagsData::trusted(), w, self.next, (slot * 8) as i32);
+                }
             }
             Inst::Jump { to } => {
                 let block = self.block(to.0);
@@ -523,21 +672,48 @@ impl Gen<'_, '_> {
                 self.fallible(H::IterRange, &[it.into(), r(lo), r(hi), at]);
             }
             Inst::IterNext { it, dst, done } => {
-                let s = self.call(H::IterNext, &[it.into(), r(dst)]);
-                let finished = self.b.ins().icmp_imm_s(IntCC::Equal, s, 1);
+                // As `Iter::next`: the next word of a store entry, or the next small integer.
+                let flags = MemFlagsData::trusted();
+                let iter = self.b.ins().iadd_imm_s(self.iters, i64::from(it) * ITER_SIZE);
+                let pos = self.b.ins().load(I64, flags, iter, ITER_POS);
+                let n = self.b.ins().load(I64, flags, iter, ITER_N);
                 let (target, fall) = (self.block(done.0), self.block(pc as u32 + 1));
-                self.b.ins().brif(finished, target, &[], fall, &[]);
+                let (step, slice, range) =
+                    (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                let finished = self.b.ins().icmp(IntCC::Equal, pos, n);
+                self.b.ins().brif(finished, target, &[], step, &[]);
+                self.b.switch_to_block(step);
+                let after = self.b.ins().iadd_imm_s(pos, 1);
+                self.b.ins().store(flags, after, iter, ITER_POS);
+                let words = self.b.ins().load(I64, flags, iter, ITER_WORDS);
+                self.b.ins().brif(words, slice, &[], range, &[]);
+                self.b.switch_to_block(slice);
+                let at = self.b.ins().ishl_imm_u(pos, 3);
+                let at = self.b.ins().iadd(words, at);
+                let w = self.b.ins().load(I64, flags, at, 0);
+                self.set(dst, w);
+                self.b.ins().jump(fall, &[]);
+                self.b.switch_to_block(range);
+                let lo = self.b.ins().load(I64, flags, iter, ITER_LO);
+                let v = self.b.ins().iadd(lo, pos);
+                let w = self.small_word(v);
+                self.set(dst, w);
+                self.b.ins().jump(fall, &[]);
                 return false;
             }
             Inst::Cached { epoch, it, to } => {
-                let s = self.call(H::Cached, &[r(epoch), it.into()]);
-                let hit = self.b.ins().icmp_imm_s(IntCC::Equal, s, 1);
+                let e = self.load(self.epochs, it);
+                let cached = self.reg(epoch);
+                let hit = self.b.ins().icmp(IntCC::Equal, cached, e);
                 let (target, fall) = (self.block(to.0), self.block(pc as u32 + 1));
                 self.b.ins().brif(hit, target, &[], fall, &[]);
                 return false;
             }
             Inst::Cache { dst, src, epoch, it } => {
-                self.call(H::Cache, &[r(dst), r(src), r(epoch), it.into()]);
+                let v = self.reg(src);
+                self.set(dst, v);
+                let e = self.load(self.epochs, it);
+                self.set(epoch, e);
             }
             Inst::BuildStart { b } => {
                 self.call(H::BuildStart, &[b.into()]);
@@ -553,6 +729,22 @@ impl Gen<'_, '_> {
                 let c = self.b.ins().icmp_imm_s(IntCC::NotEqual, v, Word::TRUE.raw() as i64);
                 let w = self.bool_word(c);
                 self.set(dst, w);
+            }
+            Inst::Op1 { op: Op1::CtorOf, dst, a } => {
+                // A constructor's `Ctor` word: the word itself without a payload, the entry's
+                // first word with one.
+                let w = self.reg(a);
+                let (entry, done) = (self.b.create_block(), self.b.create_block());
+                self.b.append_block_param(done, I64);
+                let tag = self.b.ins().ushr_imm_u(w, 56);
+                let bare = self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::Ctor as i64);
+                self.b.ins().brif(bare, done, &[BlockArg::Value(w)], entry, &[]);
+                self.b.switch_to_block(entry);
+                let ctor = self.entry_word(w, 1);
+                self.b.ins().jump(done, &[BlockArg::Value(ctor)]);
+                self.b.switch_to_block(done);
+                let ctor = self.b.block_params(done)[0];
+                self.set(dst, ctor);
             }
             Inst::Op1 { op, dst, a } => {
                 self.fallible(H::Op1, &[op as i64, r(dst), r(a), at]);
@@ -577,13 +769,30 @@ impl Gen<'_, '_> {
                 self.fallible(H::Op3, &[op as i64, r(dst), r(a), r(b), r(c), at]);
             }
             Inst::Field { dst, src, index } => {
-                self.call(H::Field, &[r(dst), r(src), index.into()]);
+                let t = self.reg(src);
+                let w = self.entry_word(t, index + 1);
+                self.set(dst, w);
             }
             Inst::SetField { dst, src, index, value } => {
                 self.call(H::SetField, &[r(dst), r(src), index.into(), r(value)]);
             }
             Inst::Payload { dst, src, index } => {
+                // A constructor with a payload is a store entry: its `Ctor` word, then its
+                // fields. One without has none, and the helper reports it.
+                let w = self.reg(src);
+                let (fast, slow, done) =
+                    (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                let tag = self.b.ins().ushr_imm_u(w, 56);
+                let data = self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::Data as i64);
+                self.b.ins().brif(data, fast, &[], slow, &[]);
+                self.b.switch_to_block(fast);
+                let v = self.entry_word(w, index + 2);
+                self.set(dst, v);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(slow);
                 self.call(H::Payload, &[r(dst), r(src), index.into()]);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
             }
             Inst::CallFn { func, args, dst } => {
                 let ret = self.code_id(pc + 1);
@@ -605,6 +814,84 @@ impl Gen<'_, '_> {
             }
         }
         true
+    }
+
+    /// The small integer word of `v`, an integer that fits a payload.
+    fn small_word(&mut self, v: Value) -> Value {
+        let payload = self.b.ins().band_imm_u(v, ((1u64 << 56) - 1) as i64);
+        self.b.ins().bor_imm_u(payload, (Tag::Int as i64) << 56)
+    }
+
+    /// Word `k` of the store entry of the compound word `w`, counting the entry's header as
+    /// word 0, as [`Store::chunk_tables`](crate::store::Store::chunk_tables) lays it out.
+    fn entry_word(&mut self, w: Value, k: u32) -> Value {
+        use crate::store::{CHUNK_BITS, OFFSET_BITS, WRITER_SHIFT};
+        let flags = MemFlagsData::trusted();
+        let id = self.b.ins().band_imm_u(w, ((1u64 << 56) - 1) as i64);
+        let writer = self.b.ins().ushr_imm_u(id, i64::from(WRITER_SHIFT));
+        let chunk = self.b.ins().ushr_imm_u(id, i64::from(OFFSET_BITS));
+        let chunk = self.b.ins().band_imm_u(chunk, (1i64 << CHUNK_BITS) - 1);
+        let offset = self.b.ins().band_imm_u(id, (1i64 << OFFSET_BITS) - 1);
+        let table = self.b.ins().ishl_imm_u(writer, 3);
+        let table = self.b.ins().iadd(self.tables, table);
+        let table = self.b.ins().load(I64, flags, table, 0);
+        let base = self.b.ins().ishl_imm_u(chunk, 3);
+        let base = self.b.ins().iadd(table, base);
+        let base = self.b.ins().load(I64, flags, base, 0);
+        let at = self.b.ins().ishl_imm_u(offset, 3);
+        let at = self.b.ins().iadd(base, at);
+        self.b.ins().load(I64, flags, at, (k * 8) as i32)
+    }
+
+    /// The address of the slot of key register `key` in the map field `field` of the state
+    /// `src`, and the offset to load or store it at, when the field has a slot per key and a
+    /// key's index follows from its word. The code it makes branches to `slow` when the
+    /// state holds the field whole or the key isn't one of the field's keys, and returns
+    /// `None`, making no code, when the field doesn't have such slots.
+    fn slot(&mut self, src: Src, field: u32, key: Reg, slow: Block) -> Option<(Value, i32)> {
+        let code = self.code;
+        let layout = &code.layout;
+        let f = layout.fields[field as usize];
+        let domain = &layout.domains[f.keys? as usize];
+        let immediate = domain.immediate()?;
+        let len = domain.keys.len() as i64;
+        let (state, any) = match src {
+            Src::Cur => (self.cur, self.cur_any),
+            Src::Next => (self.next, self.next_any),
+        };
+        let flags = MemFlagsData::trusted();
+        let (keyed, found) = (self.b.create_block(), self.b.create_block());
+        let whole = self.b.ins().uload8(I64, flags, any, 0);
+        self.b.ins().brif(whole, slow, &[], keyed, &[]);
+        self.b.switch_to_block(keyed);
+        let k = self.reg(key);
+        let (index, valid) = match immediate {
+            Immediate::Range { lo } => {
+                let int = self.is_small(k);
+                let n = self.small(k);
+                let index = self.b.ins().iadd_imm_s(n, -lo);
+                let within = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, index, len);
+                (index, self.b.ins().band(int, within))
+            }
+            Immediate::Named { high } => {
+                let top = self.b.ins().ushr_imm_u(k, 32);
+                let named = self.b.ins().icmp_imm_u(IntCC::Equal, top, high as i64);
+                let index = self.b.ins().band_imm_u(k, 0xffff_ffff);
+                let within = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, index, len);
+                (index, self.b.ins().band(named, within))
+            }
+            Immediate::Bool => {
+                let t = self.b.ins().icmp_imm_s(IntCC::Equal, k, Word::TRUE.raw() as i64);
+                let index = self.b.ins().uextend(I64, t);
+                let one = self.b.ins().iconst(cranelift_codegen::ir::types::I8, 1);
+                (index, one)
+            }
+        };
+        self.b.ins().brif(valid, found, &[], slow, &[]);
+        self.b.switch_to_block(found);
+        let at = self.b.ins().ishl_imm_u(index, 3);
+        let addr = self.b.ins().iadd(state, at);
+        Some((addr, (f.slot * 8) as i32))
     }
 
     /// The number a return to instruction `pc` dispatches by.
@@ -676,7 +963,6 @@ enum H {
     PutSlot,
     LoadField,
     StoreField,
-    CopyField,
     Push,
     Ret,
     Emit,
@@ -685,16 +971,12 @@ enum H {
     Fail,
     IterStart,
     IterRange,
-    IterNext,
-    Cached,
-    Cache,
     BuildStart,
     BuildPush,
     BuildFinish,
     Op1,
     Op2,
     Op3,
-    Field,
     SetField,
     Payload,
     CallFn,
@@ -712,7 +994,6 @@ const HELPERS: &[Helper] = &[
     ("spock_put_slot", h_put_slot as *const u8, 3),
     ("spock_load_field", h_load_field as *const u8, 3),
     ("spock_store_field", h_store_field as *const u8, 2),
-    ("spock_copy_field", h_copy_field as *const u8, 1),
     ("spock_push", h_push as *const u8, 1),
     ("spock_ret", h_ret as *const u8, 0),
     ("spock_emit", h_emit as *const u8, 3),
@@ -721,16 +1002,12 @@ const HELPERS: &[Helper] = &[
     ("spock_fail", h_fail as *const u8, 2),
     ("spock_iter_start", h_iter_start as *const u8, 2),
     ("spock_iter_range", h_iter_range as *const u8, 4),
-    ("spock_iter_next", h_iter_next as *const u8, 2),
-    ("spock_cached", h_cached as *const u8, 2),
-    ("spock_cache", h_cache as *const u8, 4),
     ("spock_build_start", h_build_start as *const u8, 1),
     ("spock_build_push", h_build_push as *const u8, 2),
     ("spock_build_finish", h_build_finish as *const u8, 4),
     ("spock_op1", h_op1 as *const u8, 4),
     ("spock_op2", h_op2 as *const u8, 5),
     ("spock_op3", h_op3 as *const u8, 6),
-    ("spock_field", h_field as *const u8, 3),
     ("spock_set_field", h_set_field as *const u8, 4),
     ("spock_payload", h_payload as *const u8, 3),
     ("spock_call_fn", h_call_fn as *const u8, 5),
@@ -852,16 +1129,6 @@ extern "C" fn h_store_field(ctx: *mut Ctx, field: i64, src: i64) -> i64 {
     })
 }
 
-extern "C" fn h_copy_field(ctx: *mut Ctx, field: i64) -> i64 {
-    helper(ctx, |r| {
-        let (slots, _) = r.vm.map_field(field as u32);
-        let cur = r.cur();
-        r.vm.next[slots.clone()].copy_from_slice(&cur[slots]);
-        r.vm.next_overflow.set(field as u32, None);
-        0
-    })
-}
-
 extern "C" fn h_push(ctx: *mut Ctx, ret: i64) -> i64 {
     helper(ctx, |r| {
         r.vm.stack.push(ret as u32);
@@ -941,7 +1208,7 @@ extern "C" fn h_iter_start(ctx: *mut Ctx, it: i64, src: i64) -> i64 {
     helper(ctx, |r| {
         r.vm.epochs[it as usize] += 1;
         let words = r.heap.store.words(r.reg(src));
-        r.vm.iters[it as usize] = Iter { n: words.len(), source: Source::Slice(words), pos: 0 };
+        r.vm.iters[it as usize] = Iter::slice(words);
         0
     })
 }
@@ -951,44 +1218,13 @@ extern "C" fn h_iter_range(ctx: *mut Ctx, it: i64, lo: i64, hi: i64, at: i64) ->
         r.vm.epochs[it as usize] += 1;
         let (lo, hi) = (r.reg(lo), r.reg(hi));
         let iter = match (lo.as_small(), hi.as_small()) {
-            (Some(l), Some(h)) => {
-                let n = if h < l { 0 } else { (h - l + 1) as usize };
-                Iter { source: Source::Range(l), n, pos: 0 }
-            }
+            (Some(l), Some(h)) => Iter::range(l, if h < l { 0 } else { (h - l + 1) as usize }),
             _ => match r.heap.range(lo, hi) {
-                Ok(set) => {
-                    let words = r.heap.store.words(set);
-                    Iter { n: words.len(), source: Source::Slice(words), pos: 0 }
-                }
+                Ok(set) => Iter::slice(r.heap.store.words(set)),
                 Err(e) => return r.fail(e, at),
             },
         };
         r.vm.iters[it as usize] = iter;
-        0
-    })
-}
-
-/// 0 with the next element in `dst`, 1 when there is none.
-extern "C" fn h_iter_next(ctx: *mut Ctx, it: i64, dst: i64) -> i64 {
-    helper(ctx, |r| match r.vm.iters[it as usize].next() {
-        Some(w) => {
-            r.set(dst, w);
-            0
-        }
-        None => 1,
-    })
-}
-
-extern "C" fn h_cached(ctx: *mut Ctx, epoch: i64, it: i64) -> i64 {
-    helper(ctx, |r| i64::from(r.reg(epoch) == Word::from_bits(r.vm.epochs[it as usize])))
-}
-
-extern "C" fn h_cache(ctx: *mut Ctx, dst: i64, src: i64, epoch: i64, it: i64) -> i64 {
-    helper(ctx, |r| {
-        let v = r.reg(src);
-        r.set(dst, v);
-        let e = Word::from_bits(r.vm.epochs[it as usize]);
-        r.set(epoch, e);
         0
     })
 }
@@ -1087,14 +1323,6 @@ extern "C" fn h_op3(ctx: *mut Ctx, op: i64, dst: i64, a: i64, b: i64, c: i64, at
             Op3::Slice => r.heap.slice(a, b, c),
         };
         r.tri(w, dst, at)
-    })
-}
-
-extern "C" fn h_field(ctx: *mut Ctx, dst: i64, src: i64, index: i64) -> i64 {
-    helper(ctx, |r| {
-        let w = r.heap.field(r.reg(src), index as u32);
-        r.set(dst, w);
-        0
     })
 }
 

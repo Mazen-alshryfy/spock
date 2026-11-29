@@ -158,7 +158,7 @@ impl Word {
         self.tag() >= Tag::Big
     }
 
-    pub fn raw(self) -> u64 {
+    pub const fn raw(self) -> u64 {
         self.0
     }
 }

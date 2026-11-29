@@ -82,6 +82,38 @@ fn a_state_constraint_reads_a_state_outside_its_types_whole() {
 }
 
 #[test]
+fn a_field_held_whole_is_read_whole_not_from_its_slots() {
+    // The step puts the key 2, outside 0..2, and then 0: the field is held whole from the
+    // first put on, so its slot for 0 keeps the old 0, and a read of m[0] must see 7.
+    let counts = |check: &str, kind: &str| {
+        let source = format!(
+            "struct State {{ m: Map<0..2, Int> }}
+            impl State {{
+                action init() -> State {{ State {{ m: {{0 -> 0}} }} }}
+                action next(self) -> State {{
+                    require self.m.len() == 1;
+                    self with {{ m[2] = 5, m[0] = 7 }}
+                }}
+                {check}
+            }}
+            model m {{ init = State::init; next = State::next; {kind} = [State::c]; }}"
+        );
+        let report = check_capped(&load(&source, "m"), 1_000);
+        let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+            panic!("not a violation: {:?}", report.outcome)
+        };
+        assert_eq!(name, "State.m: Map<0..=1, Int>");
+        assert_eq!(trace.last().map(|s| s.fields.clone()), Some(vec![map(&[(0, 7), (2, 5)])]));
+        report.distinct
+    };
+    // The successor counts only if the constraint sees m[0] as 7, with m[1] still missing.
+    let step = "fn c(self, next: State) -> Bool { next.m[0] == 7 && !next.m.contains_key(1) }";
+    assert_eq!(counts(step, "step_constraints"), 2);
+    let state = "fn c(self) -> Bool { self.m.len() == 1 || self.m[0] == 7 }";
+    assert_eq!(counts(state, "constraints"), 2);
+}
+
+#[test]
 fn an_error_in_a_constraint_comes_before_the_types() {
     // RFD0001: the constraints are evaluated first; m[5] is missing in the third state.
     let report = growing(

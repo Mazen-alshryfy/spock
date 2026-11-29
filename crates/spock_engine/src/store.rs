@@ -56,10 +56,12 @@ impl Kind {
 
 /// Words per chunk. A value longer than a chunk gets a chunk of its own.
 const CHUNK: usize = 1 << 20;
-const OFFSET_BITS: u32 = 20;
-const CHUNK_BITS: u32 = 16;
+/// An id is its writer, its chunk and its offset in the chunk, from the high bits down.
+/// Machine code reads entries by them ([`Store::chunk_tables`]).
+pub(crate) const OFFSET_BITS: u32 = 20;
+pub(crate) const CHUNK_BITS: u32 = 16;
 const CHUNKS: usize = 1 << CHUNK_BITS;
-const WRITER_SHIFT: u32 = OFFSET_BITS + CHUNK_BITS;
+pub(crate) const WRITER_SHIFT: u32 = OFFSET_BITS + CHUNK_BITS;
 const ID_BITS: u32 = 48;
 const ID_MASK: u64 = (1 << ID_BITS) - 1;
 const LEN_MASK: u64 = (1 << 32) - 1;
@@ -78,11 +80,17 @@ pub struct Store {
     /// Replaced only by `grow`, which no other thread may run beside.
     slots: UnsafeCell<Box<[AtomicU64]>>,
     arenas: Box<[Arena]>,
+    /// Each arena's table of chunks, by writer, for machine code to read entries without a
+    /// call: the tables never move.
+    tables: Box<[*const AtomicPtr<u64>]>,
 }
 
-// SAFETY: every field but `slots` is Sync. `slots` is read through shared references, and
-// replaced only by `grow`, whose caller guarantees no other thread uses the store meanwhile.
+// SAFETY: every field but `slots` and `tables` is Sync. `slots` is read through shared
+// references, and replaced only by `grow`, whose caller guarantees no other thread uses the
+// store meanwhile. `tables` points into `arenas`, which are Sync, and is never written.
 unsafe impl Sync for Store {}
+// SAFETY: as above; nothing in the store belongs to a thread.
+unsafe impl Send for Store {}
 
 fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
     let n = 1usize << log2;
@@ -107,8 +115,18 @@ impl Store {
                 count: AtomicUsize::new(0),
                 claimed: AtomicBool::new(false),
             })
-            .collect();
-        Store { slots: UnsafeCell::new(zeroed_slots(log2)), arenas }
+            .collect::<Box<[Arena]>>();
+        let tables = arenas.iter().map(|a| a.chunks.as_ptr()).collect();
+        Store { slots: UnsafeCell::new(zeroed_slots(log2)), arenas, tables }
+    }
+
+    /// Each writer's table of chunks: an entry with id `id` has its header at word
+    /// `id & (2^OFFSET_BITS - 1)` of chunk `(id >> OFFSET_BITS) & (2^CHUNK_BITS - 1)` of
+    /// writer `id >> WRITER_SHIFT`, and its words after the header. A reader that has an
+    /// entry's id may read the chunk's pointer without Acquire: the id came to it after the
+    /// pointer was stored, by a load that did.
+    pub(crate) fn chunk_tables(&self) -> *const *const AtomicPtr<u64> {
+        self.tables.as_ptr()
     }
 
     fn slots(&self) -> &[AtomicU64] {
