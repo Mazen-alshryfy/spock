@@ -34,25 +34,68 @@ impl Path {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
+    Use(UseItem),
     Const(ConstItem),
     Type(TypeItem),
     Struct(StructItem),
     Impl(ImplItem),
     Fn(FnItem),
+    Spec(SpecItem),
     Model(ModelItem),
 }
 
 impl Item {
     pub fn span(&self) -> Span {
         match self {
+            Item::Use(i) => i.span,
             Item::Const(i) => i.span,
             Item::Type(i) => i.span,
             Item::Struct(i) => i.span,
             Item::Impl(i) => i.span,
             Item::Fn(i) => i.span,
+            Item::Spec(i) => i.span,
             Item::Model(i) => i.span,
         }
     }
+}
+
+/// `use consensus { type Value = Value; }` or `use paxos as small { const N = 1; }`: the items
+/// of another file of the same directory, named `consensus::X`, with the types and constants
+/// it leaves to a model given in terms of this file's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UseItem {
+    /// The file, without `.spock`.
+    pub file: Ident,
+    /// `as small`, if written.
+    pub alias: Option<Ident>,
+    pub givens: Vec<Given>,
+    pub span: Span,
+}
+
+impl UseItem {
+    /// The name the file's items are qualified with: the alias, or the file's name.
+    pub fn name(&self) -> &Ident {
+        self.alias.as_ref().unwrap_or(&self.file)
+    }
+}
+
+/// What a `use` gives the used file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Given {
+    /// `type Value = Value;`.
+    Type { name: Ident, ty: TypeExpr, span: Span },
+    /// `const N = N + 1;`.
+    Const { name: Ident, value: Expr, span: Span },
+}
+
+/// `spec main { init = State::init; next = State::next; fairness = [..]; }`: behaviors that
+/// a model can check, or refine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecItem {
+    pub name: Ident,
+    /// [`ModelEntry::Set`]s of `init`, `next` and `fairness`.
+    pub entries: Vec<ModelEntry>,
+    pub span: Span,
 }
 
 /// `const N: Int;` or `const LAST: Int = N - 1;`.
@@ -160,6 +203,19 @@ pub enum ModelEntry {
     Const { name: Ident, value: Expr, span: Span },
     /// `init = State::init;`, `invariants = [..];`, `deadlock = false;`.
     Set { key: Ident, value: Expr, span: Span },
+    /// `spec = main;`: the spec's `init`, `next` and `fairness`.
+    Spec { spec: Path, span: Span },
+    /// `refines = [consensus::main via State::as_consensus];`.
+    Refines { refinements: Vec<Refinement>, span: Span },
+}
+
+/// `consensus::main via State::as_consensus`: the model's behaviors, mapped by the function,
+/// are behaviors of the spec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refinement {
+    pub spec: Path,
+    pub map: Path,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

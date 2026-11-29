@@ -32,6 +32,7 @@ keywords! {
     Action = "action",
     All = "all",
     Any = "any",
+    As = "as",
     Choose = "choose",
     Const = "const",
     Else = "else",
@@ -46,9 +47,11 @@ keywords! {
     Model = "model",
     Require = "require",
     SelfValue = "self",
+    Spec = "spec",
     Struct = "struct",
     True = "true",
     Type = "type",
+    Use = "use",
     With = "with",
 }
 

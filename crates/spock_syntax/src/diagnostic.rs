@@ -26,11 +26,22 @@ pub struct Diagnostic {
     pub message: String,
     pub span: Span,
     pub notes: Vec<(Span, String)>,
+    /// The path of the file the spans point into, if the error says: a file can use another,
+    /// and the error may be in either. Without one, the spans point into the file checked.
+    pub file: Option<String>,
 }
 
 impl Diagnostic {
     pub fn new(span: Span, message: impl Into<String>) -> Diagnostic {
-        Diagnostic { message: message.into(), span, notes: Vec::new() }
+        Diagnostic { message: message.into(), span, notes: Vec::new(), file: None }
+    }
+
+    /// The error, in the file at `path` unless it says another already.
+    pub fn in_file(mut self, path: &str) -> Diagnostic {
+        if self.file.is_none() {
+            self.file = Some(path.to_owned());
+        }
+        self
     }
 
     pub fn note(mut self, span: Span, note: impl Into<String>) -> Diagnostic {

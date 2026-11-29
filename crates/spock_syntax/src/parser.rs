@@ -220,16 +220,86 @@ impl Parser {
 
     fn item(&mut self) -> Result<Item> {
         match self.peek() {
+            Tok::Keyword(Keyword::Use) => self.use_item().map(Item::Use),
             Tok::Keyword(Keyword::Const) => self.const_item().map(Item::Const),
             Tok::Keyword(Keyword::Type) => self.type_item().map(Item::Type),
             Tok::Keyword(Keyword::Struct) => self.struct_item().map(Item::Struct),
             Tok::Keyword(Keyword::Impl) => self.impl_item().map(Item::Impl),
             Tok::Keyword(Keyword::Fn | Keyword::Action) => self.fn_item().map(Item::Fn),
+            Tok::Keyword(Keyword::Spec) => self.spec_item().map(Item::Spec),
             Tok::Keyword(Keyword::Model) => self.model_item().map(Item::Model),
-            _ => {
-                Err(self.unexpected("`const`, `type`, `struct`, `impl`, `fn`, `action` or `model`"))
+            _ => Err(self.unexpected(
+                "`use`, `const`, `type`, `struct`, `impl`, `fn`, `action`, `spec` or `model`",
+            )),
+        }
+    }
+
+    fn use_item(&mut self) -> Result<UseItem> {
+        let start = self.expect_kw(Keyword::Use)?;
+        let file = self.ident("a file's name, without `.spock`")?;
+        let alias = if self.eat_kw(Keyword::As) { Some(self.ident("a name")?) } else { None };
+        let mut givens = Vec::new();
+        if !self.at(Punct::LBrace) {
+            let end = self.expect(Punct::Semi).map_err(|_| self.unexpected("`{` or `;`"))?;
+            return Ok(UseItem { file, alias, givens, span: start.to(end) });
+        }
+        self.bump();
+        {
+            while !self.eat(Punct::RBrace) {
+                let given_start = self.span();
+                if self.eat_kw(Keyword::Type) {
+                    let name = self.ident("a type of the used file")?;
+                    self.expect(Punct::Eq)?;
+                    let ty = self.type_expr()?;
+                    let span = given_start.to(self.expect(Punct::Semi)?);
+                    givens.push(Given::Type { name, ty, span });
+                } else if self.eat_kw(Keyword::Const) {
+                    let name = self.ident("a constant of the used file")?;
+                    self.expect(Punct::Eq)?;
+                    let value = self.expr()?;
+                    let span = given_start.to(self.expect(Punct::Semi)?);
+                    givens.push(Given::Const { name, value, span });
+                } else {
+                    return Err(self.unexpected("`type`, `const` or `}`"));
+                }
             }
         }
+        Ok(UseItem { file, alias, givens, span: start.to(self.prev_span()) })
+    }
+
+    fn spec_item(&mut self) -> Result<SpecItem> {
+        let start = self.expect_kw(Keyword::Spec)?;
+        let name = self.ident("the spec's name")?;
+        self.expect(Punct::LBrace)?;
+        let mut entries = Vec::new();
+        while !self.eat(Punct::RBrace) {
+            let entry_start = self.span();
+            let key = self.ident("`init`, `next`, `fairness` or `}`")?;
+            self.expect(Punct::Eq)?;
+            let value = self.expr()?;
+            let span = entry_start.to(self.expect(Punct::Semi)?);
+            entries.push(ModelEntry::Set { key, value, span });
+        }
+        Ok(SpecItem { name, entries, span: start.to(self.prev_span()) })
+    }
+
+    /// `consensus::main via State::as_consensus`.
+    fn refinement(&mut self) -> Result<Refinement> {
+        let spec = self.path("a spec")?;
+        // `via` is a keyword only here, so that it stays a name elsewhere.
+        match self.peek() {
+            Tok::Ident(word) if word == "via" => {
+                self.bump();
+            }
+            _ => {
+                return Err(
+                    self.unexpected("`via` and the function that maps a state to the spec's")
+                );
+            }
+        }
+        let map = self.path("a function")?;
+        let span = spec.span.to(map.span);
+        Ok(Refinement { spec, map, span })
     }
 
     fn const_item(&mut self) -> Result<ConstItem> {
@@ -396,12 +466,25 @@ impl Parser {
                 let value = self.expr()?;
                 let span = entry_start.to(self.expect(Punct::Semi)?);
                 ModelEntry::Const { name, value, span }
+            } else if self.eat_kw(Keyword::Spec) {
+                self.expect(Punct::Eq)?;
+                let spec = self.path("a spec")?;
+                let span = entry_start.to(self.expect(Punct::Semi)?);
+                ModelEntry::Spec { spec, span }
             } else {
                 let key = self.ident("`type`, `const`, a setting such as `init`, or `}`")?;
                 self.expect(Punct::Eq)?;
-                let value = self.expr()?;
-                let span = entry_start.to(self.expect(Punct::Semi)?);
-                ModelEntry::Set { key, value, span }
+                if key.text == "refines" {
+                    self.expect(Punct::LBracket)?;
+                    let refinements =
+                        self.list(Punct::Comma, Punct::RBracket, |p| p.refinement())?;
+                    let span = entry_start.to(self.expect(Punct::Semi)?);
+                    ModelEntry::Refines { refinements, span }
+                } else {
+                    let value = self.expr()?;
+                    let span = entry_start.to(self.expect(Punct::Semi)?);
+                    ModelEntry::Set { key, value, span }
+                }
             };
             entries.push(entry);
         }

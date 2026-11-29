@@ -227,7 +227,7 @@ fn errors_say_what_to_write() {
     assert_eq!(error("struct S { x: Int y: Int }"), "expected `,` or `}`, found `y`");
     assert_eq!(
         error("let x = 1;"),
-        "expected `const`, `type`, `struct`, `impl`, `fn`, `action` or `model`, found `let`"
+        "expected `use`, `const`, `type`, `struct`, `impl`, `fn`, `action`, `spec` or `model`, found `let`"
     );
     assert_eq!(error("fn f(n: Int) -> Int { let in = 1; in }"), "expected a pattern, found `in`");
 }
