@@ -33,5 +33,8 @@
     "tla": "specifications/GameOfLife/GameOfLife.tla", "cfg": "specifications/GameOfLife/GameOfLife.cfg" },
   { "spock": "specs/paxos.spock", "model": "one_acceptor",
     "tla": "specifications/Paxos/MCPaxos.tla", "cfg": "specifications/Paxos/MCPaxos.cfg",
-    "unported": ["VotingSpecBar"] }
+    "unported": ["VotingSpecBar"] },
+  { "spock": "specs/multi_paxos.spock", "model": "small",
+    "tla": "specifications/MultiPaxos-SMR/MultiPaxos_MC.tla", "cfg": "specifications/MultiPaxos-SMR/MultiPaxos_MC_small.cfg",
+    "symmetry": false }
 ]
