@@ -235,5 +235,7 @@
   { "spock": "specs/spanning.spock", "model": "mc",
     "tla": "specifications/spanning/MC_spanning.tla", "cfg": "specifications/spanning/MC_spanning.cfg" },
   { "spock": "specs/dijkstra_mutex.spock", "model": "three",
-    "tla": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.tla", "cfg": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg" }
+    "tla": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.tla", "cfg": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg" },
+  { "spock": "specs/ewd687a.spock", "model": "mc",
+    "tla": "specifications/ewd687a/MCEWD687a.tla", "cfg": "specifications/ewd687a/MCEWD687a.cfg" }
 ]

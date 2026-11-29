@@ -1,0 +1,199 @@
+// EWD687a, Dijkstra and Scholten's termination detection for diffusing computations: every
+// message is acknowledged, a process that a message makes non-neutral keeps its sender as
+// its parent and acknowledges that message last, and the computation has terminated once
+// the leader is neutral again. A port of tlaplus/Examples specifications/ewd687a/EWD687a.tla
+// with MCEWD687a's model. TypeOK is the declared types and `type_ok`; TreeWithRoot follows
+// parents up to the leader, as the community modules' IsTreeWithRoot asks.
+
+type Proc;
+
+const LEADER: Proc;
+
+const OTHERS: Set<Proc> = { p for p: Proc } - {LEADER};
+
+// A message goes from e.0 to e.1, and its acknowledgement back.
+const EDGES: Set<(Proc, Proc)>;
+
+const MAX_COUNTER: Int;
+
+struct State {
+    active: Map<Proc, Bool>,
+    // For each edge, the messages sent and not yet acknowledged, from either end; the
+    // messages in transit; and the acknowledgements in transit.
+    sent_unacked: Map<(Proc, Proc), Int>,
+    rcvd_unacked: Map<(Proc, Proc), Int>,
+    msgs: Map<(Proc, Proc), Int>,
+    acks: Map<(Proc, Proc), Int>,
+    // Each process's edge from its parent, or None for TLA+'s NotAnEdge.
+    up_edge: Map<Proc, Option<(Proc, Proc)>>,
+}
+
+fn in_edges(p: Proc) -> Set<(Proc, Proc)> {
+    { (q, r) for (q, r) in EDGES if r == p }
+}
+
+fn out_edges(p: Proc) -> Set<(Proc, Proc)> {
+    { (q, r) for (q, r) in EDGES if q == p }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            active: { p -> p == LEADER for p: Proc },
+            sent_unacked: { e -> 0 for e in EDGES },
+            rcvd_unacked: { e -> 0 for e in EDGES },
+            msgs: { e -> 0 for e in EDGES },
+            acks: { e -> 0 for e in EDGES },
+            up_edge: { p -> None for p in OTHERS },
+        }
+    }
+
+    fn neutral(self, p: Proc) -> Bool {
+        !self.active[p]
+            && all e in in_edges(p) { self.rcvd_unacked[e] == 0 }
+            && all e in out_edges(p) { self.sent_unacked[e] == 0 }
+    }
+
+    action send_msg(self, p: Proc) -> State {
+        require self.active[p];
+        any e in out_edges(p) {
+            self with { sent_unacked[e] = self.sent_unacked[e] + 1, msgs[e] = self.msgs[e] + 1 }
+        }
+    }
+
+    action rcv_ack(self, p: Proc) -> State {
+        any e in out_edges(p) {
+            require self.acks[e] > 0;
+            self with { acks[e] = self.acks[e] - 1, sent_unacked[e] = self.sent_unacked[e] - 1 }
+        }
+    }
+
+    // A process acknowledges the message from its parent last, once it would be neutral.
+    action send_ack(self, p: Proc) -> State {
+        any e in in_edges(p) {
+            require self.rcvd_unacked[e] > 0;
+            require Some(e) == self.up_edge[p]
+                ==> self.rcvd_unacked[e] > 1
+                    || (!self.active[p]
+                        && all d in in_edges(p) - {e} { self.rcvd_unacked[d] == 0 }
+                        && all d in out_edges(p) { self.sent_unacked[d] == 0 });
+            let s = self with {
+                rcvd_unacked[e] = self.rcvd_unacked[e] - 1,
+                acks[e] = self.acks[e] + 1,
+            };
+            if s.neutral(p) { s with { up_edge[p] = None } } else { s }
+        }
+    }
+
+    // A message makes a neutral process take its sender as its parent.
+    action rcv_msg(self, p: Proc) -> State {
+        any e in in_edges(p) {
+            require self.msgs[e] > 0;
+            let s = self with {
+                msgs[e] = self.msgs[e] - 1,
+                rcvd_unacked[e] = self.rcvd_unacked[e] + 1,
+                active[p] = true,
+            };
+            if self.neutral(p) { s with { up_edge[p] = Some(e) } } else { s }
+        }
+    }
+
+    action idle(self, p: Proc) -> State {
+        require self.active[p];
+        self with { active[p] = false }
+    }
+
+    action next(self) -> State {
+        any p: Proc {
+            any {
+                self.send_msg(p),
+                self.send_ack(p),
+                self.rcv_msg(p),
+                self.rcv_ack(p),
+                self.idle(p),
+            }
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all e in EDGES {
+            self.msgs[e] >= 0
+                && self.acks[e] >= 0
+                && self.sent_unacked[e] >= 0
+                && self.rcvd_unacked[e] >= 0
+        } && all p in OTHERS {
+            match self.up_edge[p] {
+                None => true,
+                Some((q, r)) => (q, r) in EDGES && r == p,
+            }
+        }
+    }
+
+    fn state_constraint(self) -> Bool {
+        all e in EDGES {
+            self.msgs[e] < MAX_COUNTER
+                && self.acks[e] < MAX_COUNTER
+                && self.sent_unacked[e] < MAX_COUNTER
+                && self.rcvd_unacked[e] < MAX_COUNTER
+        }
+    }
+
+    fn counters_consistent(self) -> Bool {
+        all e in EDGES {
+            self.sent_unacked[e] == self.rcvd_unacked[e] + self.acks[e] + self.msgs[e]
+        }
+    }
+
+    // Following parents from p reaches the leader within the given number of steps.
+    fn reaches_leader(self, p: Proc, steps: Int) -> Bool {
+        if p == LEADER {
+            true
+        } else if steps == 0 {
+            false
+        } else {
+            match self.up_edge[p] {
+                None => false,
+                Some((q, r)) => self.reaches_leader(q, steps - 1),
+            }
+        }
+    }
+
+    // The processes with parents form a tree rooted in the leader, and none is neutral.
+    fn tree_with_root(self) -> Bool {
+        let nodes = { p for p in OTHERS if self.up_edge[p] != None } | {LEADER};
+        all n in nodes { self.reaches_leader(n, nodes.len()) }
+            && all n in nodes - {LEADER} { !self.neutral(n) }
+    }
+
+    fn dt1_inv(self) -> Bool {
+        self.neutral(LEADER) ==> all p in OTHERS { self.neutral(p) }
+    }
+
+    fn terminated(self) -> Bool {
+        all p: Proc { !self.active[p] } && all e in EDGES { self.msgs[e] == 0 }
+    }
+
+    fn dt2() -> Temporal {
+        leads_to(State::terminated, |s: State| s.neutral(LEADER))
+    }
+}
+
+model mc {
+    type Proc = {leader, p1, p2, p3};
+    const LEADER = leader;
+    // MCEdges lists <<P1, P2>> twice.
+    const EDGES = {(leader, p1), (p1, p2), (p1, p2), (p2, p1), (p2, p3)};
+    const MAX_COUNTER = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::counters_consistent,
+        State::tree_with_root,
+        State::dt1_inv,
+    ];
+    constraints = [State::state_constraint];
+    properties = [State::dt2];
+    fairness = [weakly_fair(State::next)];
+    deadlock = false;
+}
