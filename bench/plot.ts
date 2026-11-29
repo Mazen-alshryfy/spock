@@ -102,15 +102,18 @@ const W = 420, H = 300, M = { l: 56, r: 16, t: 36, b: 44 };
 const cols = 2;
 const rows = Math.ceil(specs.length / cols);
 const colors = { spock: "#2563eb", baseline: "#9ca3af", tlc: "#ea580c" };
-let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W * cols}" height="${H * rows + 40}" font-family="sans-serif" font-size="12">`;
+const HEAD = 56;
+let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W * cols}" height="${H * rows + HEAD}" font-family="sans-serif" font-size="12">`;
 svg += `<rect width="100%" height="100%" fill="white"/>`;
 const legend = hasBaseline
   ? `spock (blue), spock at ${baselineCommit} (gray) and TLC (orange)`
   : "spock (blue) and TLC (orange)";
-svg += `<text x="16" y="24" font-size="14">Median wall seconds to check, fastest to slowest run as bars, against workers: ${legend}. ${results.machine.cpu}. ${sources.join(", ")}${results.dirty ? " (dirty)" : ""}.</text>`;
+svg += `<text x="16" y="22" font-size="14">Median wall seconds to check against workers, with bars from the fastest to the slowest run.</text>`;
+svg += `<text x="16" y="42" font-size="12" fill="#555">${legend}. ${results.machine.cpu}. ${sources.join(", ")}${results.dirty ? " (dirty)" : ""}.</text>`;
 specs.forEach((spec, i) => {
-  const ox = (i % cols) * W, oy = 40 + Math.floor(i / cols) * H;
-  const series = (["spock", "baseline", "tlc"] as const).map((engine) => ({
+  const ox = (i % cols) * W, oy = HEAD + Math.floor(i / cols) * H;
+  // The baseline first, so spock is drawn over it where the two agree.
+  const series = (["baseline", "spock", "tlc"] as const).map((engine) => ({
     engine,
     pts: workers.flatMap((w) => {
       const p = find(spec, engine, w);
