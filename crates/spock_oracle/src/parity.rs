@@ -1,0 +1,149 @@
+//! RFD0003's parity rule: when spock's answer is TLC's.
+
+use crate::answer::{Answer, Kind};
+
+pub enum Verdict {
+    Pass(String),
+    Fail(String),
+    /// Nothing to compare: TLC didn't answer, or answered about what the port leaves out.
+    Skip(String),
+}
+
+impl Verdict {
+    pub fn why(&self) -> &str {
+        match self {
+            Verdict::Pass(why) | Verdict::Fail(why) | Verdict::Skip(why) => why,
+        }
+    }
+}
+
+fn safety(kind: Kind) -> bool {
+    matches!(kind, Kind::Invariant | Kind::StepProperty | Kind::Deadlock)
+}
+
+/// Whether `spock` is equivalent to `tlc`:
+/// - a complete run explores the same distinct states to the same depth;
+/// - a run that stops at a safety problem finds one with a counterexample as short;
+/// - a temporal violation is found by both, without comparing the lassos.
+///
+/// Generated states aren't compared: that count depends on the order of exploration.
+pub fn compare(spock: &Answer, tlc: &Answer, unported: &[String]) -> Verdict {
+    if matches!(tlc.kind, Kind::NotRun | Kind::Error) {
+        return Verdict::Skip(format!("TLC: {}", tlc.describe()));
+    }
+    if matches!(spock.kind, Kind::NotRun | Kind::Error) {
+        return Verdict::Fail(format!("spock: {}", spock.describe()));
+    }
+    if !unported.is_empty()
+        && spock.kind == Kind::Ok
+        && matches!(tlc.kind, Kind::Temporal | Kind::StepProperty)
+    {
+        let named = tlc.name.as_ref().is_none_or(|n| unported.contains(n));
+        if named {
+            return Verdict::Skip(format!(
+                "TLC finds a violation, possibly of {}, which the port doesn't check",
+                unported.join(", ")
+            ));
+        }
+    }
+    match (spock.kind, tlc.kind) {
+        (Kind::Ok, Kind::Ok) => {
+            if spock.distinct == tlc.distinct && spock.depth == tlc.depth {
+                Verdict::Pass("the same distinct states and depth".to_owned())
+            } else {
+                Verdict::Fail(format!(
+                    "distinct {} and depth {}, TLC's {} and {}",
+                    show(spock.distinct),
+                    show(spock.depth),
+                    show(tlc.distinct),
+                    show(tlc.depth)
+                ))
+            }
+        }
+        (a, b) if safety(a) && safety(b) => {
+            if spock.trace != tlc.trace {
+                Verdict::Fail(format!(
+                    "a counterexample of {} states, TLC's of {}",
+                    show(spock.trace),
+                    show(tlc.trace)
+                ))
+            } else if a == b {
+                Verdict::Pass(format!("the same problem, after {} states", show(tlc.trace)))
+            } else {
+                Verdict::Pass(format!(
+                    "a different problem at the same depth, after {} states",
+                    show(tlc.trace)
+                ))
+            }
+        }
+        (Kind::Temporal, Kind::Temporal) => {
+            Verdict::Pass("both find a temporal property violated".to_owned())
+        }
+        (Kind::Assumption, Kind::Assumption) => {
+            Verdict::Pass("both find an assumption false".to_owned())
+        }
+        _ => Verdict::Fail(format!("spock: {}; TLC: {}", spock.describe(), tlc.describe())),
+    }
+}
+
+fn show(n: Option<u64>) -> String {
+    n.map_or_else(|| "?".to_owned(), |n| n.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(kind: Kind, distinct: u64, depth: u64, trace: Option<u64>) -> Answer {
+        Answer {
+            kind,
+            name: None,
+            message: None,
+            distinct: Some(distinct),
+            generated: Some(0),
+            depth: Some(depth),
+            trace,
+        }
+    }
+
+    #[test]
+    fn complete_runs_compare_distinct_states_and_depth() {
+        let tlc = answer(Kind::Ok, 288, 11, None);
+        assert!(matches!(compare(&answer(Kind::Ok, 288, 11, None), &tlc, &[]), Verdict::Pass(_)));
+        assert!(matches!(compare(&answer(Kind::Ok, 287, 11, None), &tlc, &[]), Verdict::Fail(_)));
+    }
+
+    #[test]
+    fn violations_compare_counterexample_lengths() {
+        let tlc = answer(Kind::Invariant, 14, 7, Some(7));
+        // Counts at a violation depend on the order of exploration, so they aren't compared.
+        assert!(matches!(
+            compare(&answer(Kind::Invariant, 20, 7, Some(7)), &tlc, &[]),
+            Verdict::Pass(_)
+        ));
+        assert!(matches!(
+            compare(&answer(Kind::Deadlock, 20, 7, Some(7)), &tlc, &[]),
+            Verdict::Pass(_)
+        ));
+        assert!(matches!(
+            compare(&answer(Kind::Invariant, 20, 8, Some(8)), &tlc, &[]),
+            Verdict::Fail(_)
+        ));
+        assert!(matches!(compare(&answer(Kind::Ok, 20, 8, None), &tlc, &[]), Verdict::Fail(_)));
+    }
+
+    #[test]
+    fn unported_properties_and_tlc_errors_skip() {
+        let temporal = Answer { name: None, ..answer(Kind::Temporal, 302, 10, None) };
+        assert!(matches!(
+            compare(&answer(Kind::Ok, 302, 10, None), &temporal, &["TDSpec".into()]),
+            Verdict::Skip(_)
+        ));
+        assert!(matches!(
+            compare(&answer(Kind::Ok, 302, 10, None), &temporal, &[]),
+            Verdict::Fail(_)
+        ));
+        let error = Answer::not_run("no java".into());
+        assert!(matches!(compare(&answer(Kind::Ok, 1, 1, None), &error, &[]), Verdict::Skip(_)));
+    }
+}

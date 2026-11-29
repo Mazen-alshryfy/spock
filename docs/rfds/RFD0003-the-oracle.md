@@ -1,0 +1,185 @@
+# RFD0003 - The oracle
+
+- Feature Name: `spock-oracle`
+- Status: Draft
+- Author: Leo Ostera
+- Start Date: 2026-11-29
+- Updated: 2026-11-29
+
+## Summary
+
+Spock's answers must be equivalent to TLC's (RFD0001). The oracle checks that from the
+outside: for each spec ported from TLA+, it runs `spock check --json` on the port and TLC on
+the original, and compares their answers by a parity rule. It links no spock crate, so it
+tests what users run. This RFD specifies the parity rule, the JSON report `spock check
+--json` prints, the pairs file that lists the ports, and how the oracle runs TLC.
+
+## Motivation
+
+Leo decided on 2026-11-29 that spock reads no TLA+, and that "conformance should be an
+external oracle that runs a Spock command and a TLC command and verifies the outputs". The
+earlier conformance runner linked spock's interpreter and compared it with numbers in the
+corpus manifests. It went with the interpreter. Its lessons stay:
+
+- The manifests' depths come from multi-worker TLC runs, where the depth is an estimate:
+  EWD840's manifest says 10, and one-worker TLC says 9. The oracle runs TLC itself, with one
+  worker.
+- A run without a bound can take minutes and gigabytes. The ports are small models.
+- Generated-state counts depend on the order of exploration, which spock doesn't share.
+
+## Guide-level explanation
+
+```console
+$ cargo gc build --release -p spock -p spock_oracle
+$ target/release/spock_oracle --examples ~/src/tlaplus/Examples \
+    --class-path ~/src/tlaplus/tlapm/library
+PASS specs/two_phase.spock three_rms: the same distinct states and depth
+       spock: no error, 288 distinct, 1146 generated, depth 11
+       TLC:   no error, 288 distinct, 1146 generated, depth 11
+PASS specs/die_hard.spock die_hard: the same problem, after 7 states
+...
+6 pairs: 6 pass, 0 fail, 0 skipped
+```
+
+- `--pairs` names the pairs file, `specs/pairs.json` by default.
+- `--spock` names the spock binary, `target/release/spock` by default.
+- `--tlc` names `tla2tools.jar`, by default `~/.local/share/tla/tla2tools.jar`.
+- `--java` names the JVM, by default `$JAVA_HOME/bin/java`, else Homebrew's OpenJDK, else
+  `java`.
+- `--class-path` adds where TLC finds modules it doesn't ship, such as tlapm's `TLAPS` or
+  the community modules.
+- `--filter TEXT` checks the pairs whose paths contain `TEXT`.
+- `--tlc-only` prints TLC's answers, filling the cache, and checks nothing.
+
+The oracle exits with 1 if a pair fails.
+
+### Adding a port
+
+1. Write the port in `specs/`, with one model for each TLC config it covers.
+2. Add an entry to `specs/pairs.json`:
+
+   ```json
+   { "spock": "specs/ewd840.spock", "model": "ring_of_3",
+     "tla": "specifications/ewd840/EWD840.tla", "cfg": "specifications/ewd840/EWD840.cfg",
+     "unported": ["TDSpec"] }
+   ```
+
+   `tla` and `cfg` are relative to the Examples checkout. `unported` names the config's
+   properties the port doesn't check, such as refinements spock can't express yet.
+3. Run the oracle with `--filter` on it.
+
+## Reference-level explanation
+
+### The parity rule
+
+An answer is a kind (no error, an invariant, a step property, a temporal property, a
+deadlock, an assumption, or an error), with the distinct and generated states, the depth,
+and the counterexample's length when there is one. Spock's answer is equivalent to TLC's
+when:
+
+- **Both explore everything:** the same distinct states and the same depth.
+- **Both stop at a safety problem** (an invariant, a step property or a deadlock): the
+  counterexamples have the same length. The problems may differ: when several problems
+  are equally shallow, which one a checker reports depends on its order (RFD0004).
+- **Both find a temporal property violated.** The lassos aren't compared, since neither
+  checker promises a shortest one.
+- **Both find an assumption false.**
+
+Generated states are never compared, and nor are the counts of a run that stops early:
+both depend on the order of exploration. The oracle skips a pair, without failing it, when
+TLC gives no answer, or when TLC finds a temporal or step-property violation that may be of
+an `unported` property while spock finds none. A spock error, or no report, fails the pair.
+
+### The report
+
+`spock check --json` prints one JSON object, and keeps TLC's exit codes (0 no error, 10 an
+assumption, 11 a deadlock, 12 an invariant, 13 a property, 150 an error):
+
+```json
+{
+  "version": 1,
+  "spec": "specs/die_hard.spock",
+  "model": "die_hard",
+  "outcome": { "kind": "invariant", "name": "State::not_solved" },
+  "distinct": 14,
+  "generated": 73,
+  "depth": 7,
+  "seconds": 0.01,
+  "trace": [
+    { "action": null, "state": { "big": 0, "small": 0 } },
+    { "action": "State::next", "state": { "big": 5, "small": 0 } }
+  ]
+}
+```
+
+- `outcome.kind` is `ok`, `invariant`, `step_property`, `property` (temporal), `deadlock`,
+  `assumption` or `error`. A violation has a `name`: the function's, such as
+  `State::not_solved`. An error has a `message` and a `location`
+  (`{ "file", "line", "column" }`).
+- `trace` is the counterexample, a shortest one for a safety problem, from an initial state.
+  Each entry has the state and the action that reached it (`null` for the first).
+- Values follow serde's conventions for Rust types: a `Bool` or an `Int` is a JSON boolean or
+  number, a struct an object of its fields, a tuple, sequence or set an array (a set's in
+  spock's value order), a map an array of `[key, value]` pairs, an atom its name, and a
+  constructor its name without fields, `{ "Name": { fields } }` with named fields, or
+  `{ "Name": [values] }` with positional ones.
+- `version` changes when a field changes meaning; new fields don't change it.
+
+### Running TLC
+
+The oracle runs `java -XX:+UseParallelGC -cp <jar and class path> tlc2.TLC -workers 1
+-lncheck final -cleanup -noGenerateSpecTE -metadir <scratch> -config <cfg> <tla>` in a
+scratch directory. With one worker, TLC's depth is exact and its counterexamples are
+shortest. `-noGenerateSpecTE` keeps TLC from writing trace specs into the Examples checkout.
+It reads TLC's answer from its output: the final state counts, the depth, its `Error:`
+lines, and the `State N:` lines of the trace.
+
+TLC's answers are cached in `target/spock-oracle/tlc.json`. The key is a digest of the spec
+and config paths, the contents of every `.tla` and `.cfg` file in the spec's directory, and
+the jar's and class path's sizes and times. An answer that isn't one (TLC didn't run) isn't
+cached. `--no-cache` ignores the cache.
+
+### Ownership
+
+The front end owns the oracle, the ports in `specs/` and the report's schema. The engine
+owns what the report says: its `spock_engine::Report`.
+
+## Drawbacks
+
+- **Ports by hand.** The oracle compares only what someone ported. A port can be wrong in a
+  way that agrees with TLC by accident; the counts make that unlikely for any model with
+  more than a few states.
+- **TLC is slow.** One worker makes large models slow to check. The cache answers each
+  model once, and ports stay small.
+- **Temporal violations are compared only by kind.**
+
+## Rationale and alternatives
+
+- **Compare with the corpus manifests' numbers.** They need no TLC run, but their depths are
+  multi-worker estimates and many models have no counts.
+- **Link spock and compare in-process.** Faster, but it tests a library, not the command
+  users run, and it ties the oracle to spock's internals.
+- **Translate TLA+ to spock automatically.** That was `spock import`, which went with TLA+
+  support. Hand ports are spock as people write it.
+
+## Prior art
+
+- **TLC's own test suite** compares TLC with expected outputs of the same specs.
+- **Differential testing** of compilers (Csmith) and SMT solvers: two implementations, one
+  input, compared outputs. The oracle is the same idea across two languages, with a port as
+  the translation.
+
+## Unresolved questions
+
+### Before acceptance
+
+- Whether temporal violations should compare more than their kind, such as which property.
+
+### During implementation
+
+- Bounds for TLC runs (time, states), once ports get large.
+- Running pairs in parallel.
+
+### Out of scope
+
+- Comparing traces state by state: the two checkers' values differ in form.

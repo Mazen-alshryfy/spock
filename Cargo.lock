@@ -436,6 +436,14 @@ name = "spock_ir"
 version = "0.0.1"
 
 [[package]]
+name = "spock_oracle"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "spock_syntax"
 version = "0.0.1"
 
