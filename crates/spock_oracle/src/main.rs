@@ -7,6 +7,10 @@
 //!     [--class-path DIR_OR_JAR]... [--workers N] [--filter TEXT] [--tlc-only] [--no-cache]
 //! ```
 //!
+//! TLC's jar and class path default to where tlaplus/Examples' CI puts them, under
+//! `~/.cache/spock/tlc-deps`, so the oracle checks the ports against the TLC that checks the
+//! Examples.
+//!
 //! It links no spock crate: spock is a command it runs, like TLC. TLC's answers are cached by
 //! the contents of the spec's directory, the config and the jar, in
 //! `target/spock-oracle/tlc.json`, since TLC is the slow side.
@@ -36,6 +40,10 @@ struct Pair {
     /// yet. TLC then runs without it, and both check the whole state graph.
     #[serde(default = "keep")]
     symmetry: bool,
+    /// True when the config uses TLA+'s action composition, `\cdot`, which TLC checks only
+    /// with an experimental flag that Examples' CI sets for such models.
+    #[serde(default)]
+    action_composition: bool,
 }
 
 fn keep() -> bool {
@@ -92,6 +100,7 @@ fn main() -> ExitCode {
             tla: options.examples.join(&pair.tla),
             cfg: options.examples.join(&pair.cfg),
             symmetry: pair.symmetry,
+            action_composition: pair.action_composition,
         };
         let tlc = cache.answer(&options.tlc, &model);
         let how = if pair.symmetry { "" } else { ", without SYMMETRY" };
@@ -162,6 +171,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         "--tlc names tla2tools.jar; the default, ~/{TLC_JAR}, is missing: \
          wget -P ~/.cache/spock/tlc-deps/tools {TLC_ROLLING}"
     ))?;
+    let class_path = if class_path.is_empty() { default_class_path()? } else { class_path };
     Ok(Options {
         examples,
         pairs,
@@ -180,6 +190,33 @@ const TLC_JAR: &str = ".cache/spock/tlc-deps/tools/tla2tools.jar";
 
 const TLC_ROLLING: &str =
     "https://github.com/tlaplus/tlaplus/releases/download/rolling/tla2tools.jar";
+
+/// TLC's default class path, relative to the home directory, with the command that fetches
+/// each entry: the community modules' jar, whose Java overrides some specs need (YoYoAllGraphs
+/// calls UndirectedGraphs' IsStronglyConnected), and tlapm's library, which has `TLAPS`.
+const CLASS_PATH: [(&str, &str); 2] = [
+    (
+        ".cache/spock/tlc-deps/community/modules.jar",
+        "curl -L --create-dirs -o ~/.cache/spock/tlc-deps/community/modules.jar \
+         https://github.com/tlaplus/CommunityModules/releases/latest/download/CommunityModules-deps.jar",
+    ),
+    (
+        ".cache/spock/tlc-deps/tlapm/library",
+        "git clone --depth 1 https://github.com/tlaplus/tlapm ~/.cache/spock/tlc-deps/tlapm",
+    ),
+];
+
+fn default_class_path() -> Result<Vec<PathBuf>, String> {
+    CLASS_PATH
+        .iter()
+        .map(|(path, fetch)| {
+            home(path).ok_or(format!(
+                "--class-path adds where TLC finds modules; the default, ~/{path}, is missing: \
+                 {fetch}"
+            ))
+        })
+        .collect()
+}
 
 fn home(relative: &str) -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os("HOME")?).join(relative);

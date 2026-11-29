@@ -34,8 +34,7 @@ corpus manifests. It went with the interpreter. Its lessons stay:
 
 ```console
 $ cargo gc build --release -p spock -p spock_oracle
-$ target/release/spock_oracle --examples ~/src/tlaplus/Examples \
-    --class-path ~/src/tlaplus/tlapm/library --class-path ~/src/tlaplus/CommunityModules/modules
+$ target/release/spock_oracle --examples ~/src/tlaplus/Examples
 PASS specs/die_hard.spock die_hard: the same problem, after 7 states
        spock: invariant State::not_solved violated, after 7 states, 14 distinct, 73 generated, depth 7
        TLC:   invariant NotSolved violated, after 7 states, 14 distinct, 73 generated, depth 7
@@ -54,9 +53,11 @@ PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock did
   oracle and the benchmarks compare spock with one TLC.
 - `--java` names the JVM, by default `$JAVA_HOME/bin/java`, else Homebrew's OpenJDK, else
   `java`.
-- `--class-path` adds where TLC finds modules it doesn't ship: tlapm's library has `TLAPS`,
-  which EWD840, Peterson and Paxos use, and its `FiniteSetTheorems` needs the community
-  modules' `Functions`.
+- `--class-path` adds where TLC finds modules it doesn't ship. Without it, the oracle uses
+  what tlaplus/Examples' CI does: the community modules' jar,
+  `~/.cache/spock/tlc-deps/community/modules.jar`, with the Java overrides that
+  YoYoAllGraphs needs, and tlapm's library, `~/.cache/spock/tlc-deps/tlapm/library`, with
+  `TLAPS`, which EWD840, Peterson and Paxos use. It says how to fetch whichever is missing.
 - `--filter TEXT` checks the pairs whose paths contain `TEXT`.
 - `--tlc-only` prints TLC's answers, filling the cache, and checks nothing.
 
@@ -78,6 +79,8 @@ The oracle exits with 1 if a pair fails.
    `"symmetry": false` says the port leaves out the config's `SYMMETRY`, which the
    engine doesn't apply yet. TLC then runs on a copy of the config without it, so both
    check the whole state graph, and the report says `without SYMMETRY`.
+   `"action_composition": true` turns on TLC's experimental `\cdot`, as Examples' CI does
+   for the models whose manifest lists the feature.
 3. Run the oracle with `--filter` on it.
 
 ## Reference-level explanation

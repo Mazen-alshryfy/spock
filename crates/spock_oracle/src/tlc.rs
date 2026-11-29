@@ -15,7 +15,13 @@ pub struct Model {
     /// False to drop the config's SYMMETRY, so that TLC checks the whole state graph, as
     /// spock does for a port whose symmetry the engine doesn't apply yet.
     pub symmetry: bool,
+    /// True to turn on TLC's action composition, `\cdot`, as Examples' CI does for the
+    /// models that use it.
+    pub action_composition: bool,
 }
+
+/// The Java system property that turns on TLC's action composition.
+const ACTION_COMPOSITION: &str = "-Dtlc2.tool.impl.Tool.cdot=true";
 
 pub struct Tlc {
     pub jar: PathBuf,
@@ -52,6 +58,7 @@ impl Tlc {
         let output = std::process::Command::new(&self.java)
             .current_dir(&scratch)
             .arg("-XX:+UseParallelGC")
+            .args(model.action_composition.then_some(ACTION_COMPOSITION))
             .arg("-cp")
             .arg(class_path)
             .arg("tlc2.TLC")
@@ -186,8 +193,8 @@ impl Cache {
     }
 }
 
-/// What TLC's answer depends on: the modules and configs next to the spec, the config and
-/// whether its symmetry is kept, and the jar and class path.
+/// What TLC's answer depends on: the modules and configs next to the spec, the config,
+/// whether its symmetry is kept and action composition on, and the jar and class path.
 fn key(tlc: &Tlc, model: &Model) -> Option<String> {
     let mut hasher = DefaultHasher::new();
     model.tla.hash(&mut hasher);
@@ -195,6 +202,9 @@ fn key(tlc: &Tlc, model: &Model) -> Option<String> {
     std::fs::read(&model.cfg).ok()?.hash(&mut hasher);
     if !model.symmetry {
         "without symmetry".hash(&mut hasher);
+    }
+    if model.action_composition {
+        ACTION_COMPOSITION.hash(&mut hasher);
     }
     let dir = model.tla.parent()?;
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
