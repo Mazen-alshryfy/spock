@@ -1,0 +1,47 @@
+// A 40-pound stone broken into four pieces that weigh every whole weight up to 40 on a
+// balance. A port of tlaplus/Examples specifications/Stones/Stones.tla with Stones.cfg, W =
+// 40 and N = 4, whose second ASSUME prints a solution, or "No solution", and so holds either
+// way. Spock has no printing, so here the assumption is that a solution exists, which is
+// what TLC prints. The model has no behavior: it checks only its assumptions.
+
+const W: Int;
+
+const N: Int;
+
+fn sizes_are_sane() -> Bool {
+    W >= 0 && 1 <= N && N <= W
+}
+
+// The ways to finish seq, a partition of part of the weight, into N pieces that weigh wt
+// more, each piece at most the one before it.
+fn partitions(seq: Seq<Int>, wt: Int) -> Set<Seq<Int>> {
+    if seq.len() == N {
+        {seq}
+    } else {
+        let r = N - seq.len();
+        let most = if seq.is_empty() { wt } else { seq.head() };
+        let next = { x for x in 1..=most if r - 1 <= wt - x && wt <= x * r };
+        { partitions([x] ++ seq, wt - x) for x in next }.flatten()
+    }
+}
+
+// SeqSum([i \in 1..N |-> coef[i] * seq[i]]), from the i-th piece on: spock has no sequence
+// comprehension.
+fn weighed(seq: Seq<Int>, coef: Map<Int, Int>, i: Int) -> Int {
+    if i > N { 0 } else { coef[i] * seq[i - 1] + weighed(seq, coef, i + 1) }
+}
+
+// Whether pieces seq weigh wt, each on one side of the balance or off it.
+fn weighs(seq: Seq<Int>, wt: Int) -> Bool {
+    any coef in maps({ i for i in 1..=N }, {-1, 0, 1}) { weighed(seq, coef, 1) == wt }
+}
+
+fn a_solution_exists() -> Bool {
+    any p in partitions([], W) { all wt in 1..=W { weighs(p, wt) } }
+}
+
+model forty_pounds {
+    const W = 40;
+    const N = 4;
+    assumptions = [sizes_are_sane, a_solution_exists];
+}

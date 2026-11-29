@@ -372,5 +372,7 @@
   { "spock": "specs/simple_math.spock", "model": "seven_values",
     "tla": "specifications/SpecifyingSystems/SimpleMath/SimpleMath.tla", "cfg": "specifications/SpecifyingSystems/SimpleMath/SimpleMath.cfg" },
   { "spock": "specs/transitive_closure.spock", "model": "up_to_three",
-    "tla": "specifications/TransitiveClosure/TransitiveClosure.tla", "cfg": "specifications/TransitiveClosure/TransitiveClosure.cfg" }
+    "tla": "specifications/TransitiveClosure/TransitiveClosure.tla", "cfg": "specifications/TransitiveClosure/TransitiveClosure.cfg" },
+  { "spock": "specs/stones.spock", "model": "forty_pounds",
+    "tla": "specifications/Stones/Stones.tla", "cfg": "specifications/Stones/Stones.cfg" }
 ]
