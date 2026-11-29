@@ -60,21 +60,48 @@ pub(crate) struct Graph {
 const STUTTER: u32 = u32::MAX;
 
 impl Graph {
-    /// The graph of `states` steps, numbered `0..states`, given as pairs.
-    pub fn new(states: usize, mut steps: Vec<(u32, u32)>) -> Graph {
-        steps.retain(|(s, t)| s != t);
-        steps.sort_unstable();
-        steps.dedup();
-        let mut start = Vec::with_capacity(states + 1);
-        let mut at = 0;
-        for s in 0..states as u32 {
-            start.push(at as u32);
-            while at < steps.len() && steps[at].0 == s {
-                at += 1;
+    /// The graph of `states` states, numbered `0..states`, and `steps` between them, given
+    /// as pairs in any order, with repeats and stutters.
+    ///
+    /// The steps are bucketed by their source, a counting sort, and then each state's few
+    /// successors are sorted, so it takes time linear in the steps rather than a sort of
+    /// them all.
+    pub fn new(states: usize, steps: &[(u32, u32)]) -> Graph {
+        let mut start = vec![0u32; states + 1];
+        for &(s, t) in steps {
+            if s != t {
+                start[s as usize + 1] += 1;
             }
         }
-        start.push(at as u32);
-        Graph { start, succ: steps.into_iter().map(|(_, t)| t).collect() }
+        for s in 0..states {
+            start[s + 1] += start[s];
+        }
+        let mut fill = start.clone();
+        let mut succ = vec![0u32; start[states] as usize];
+        for &(s, t) in steps {
+            if s != t {
+                succ[fill[s as usize] as usize] = t;
+                fill[s as usize] += 1;
+            }
+        }
+        // Sorts and dedups each state's successors, packing them down: `at` never passes `k`,
+        // and `start[s + 1]` is read before it is rewritten.
+        let mut at = 0;
+        for s in 0..states {
+            let (lo, hi) = (start[s] as usize, start[s + 1] as usize);
+            succ[lo..hi].sort_unstable();
+            let first = at;
+            start[s] = first as u32;
+            for k in lo..hi {
+                if at == first || succ[at - 1] != succ[k] {
+                    succ[at] = succ[k];
+                    at += 1;
+                }
+            }
+        }
+        start[states] = at as u32;
+        succ.truncate(at);
+        Graph { start, succ }
     }
 
     pub fn states(&self) -> usize {
@@ -95,6 +122,47 @@ impl Graph {
             .map(step)
             .chain(std::iter::once((s, STUTTER)))
             .chain((at..edges.end).map(step))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Graph;
+
+    /// The graph `Graph::new` should build: every state's successors sorted and unique,
+    /// without the state itself.
+    fn obvious(states: usize, steps: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
+        let mut start = vec![0];
+        let mut succ = Vec::new();
+        for s in 0..states as u32 {
+            let mut next: Vec<u32> =
+                steps.iter().filter(|(a, b)| *a == s && *b != s).map(|(_, b)| *b).collect();
+            next.sort_unstable();
+            next.dedup();
+            succ.extend(next);
+            start.push(succ.len() as u32);
+        }
+        (start, succ)
+    }
+
+    #[test]
+    fn a_graph_has_each_states_successors_sorted_once_without_stutters() {
+        // A small generator, so the steps come in every order, with repeats and stutters,
+        // and some states have none.
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % n) as u32
+        };
+        for states in [1, 2, 5, 40] {
+            for _ in 0..50 {
+                let count = next(4 * states as u64 + 1) as usize;
+                let steps: Vec<(u32, u32)> =
+                    (0..count).map(|_| (next(states as u64), next(states as u64))).collect();
+                let graph = Graph::new(states, &steps);
+                assert_eq!((graph.start, graph.succ), obvious(states, &steps), "{steps:?}");
+            }
+        }
     }
 }
 

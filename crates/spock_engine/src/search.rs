@@ -16,7 +16,6 @@
 //! violation doesn't cut the level then; the first problem is chosen after it.
 
 use std::{
-    collections::HashMap,
     panic::AssertUnwindSafe,
     sync::{
         Arc, Barrier, Condvar, Mutex,
@@ -757,10 +756,23 @@ impl Search<'_, '_> {
         let vars = shared.compiled.vars;
         let ids: Arc<[StateId]> = self.frontiers.iter().flat_map(|f| f.iter().copied()).collect();
         let graph = {
-            let number: HashMap<StateId, u32> =
-                ids.iter().enumerate().map(|(n, id)| (*id, n as u32)).collect();
+            // Each state's number, by the worker that stored it and its place in that worker's
+            // arena, which are dense: a table, not a map.
+            let mut number: Vec<Vec<u32>> = Vec::new();
+            for (n, id) in ids.iter().enumerate() {
+                if number.len() <= id.worker() {
+                    number.resize_with(id.worker() + 1, Vec::new);
+                }
+                let at = &mut number[id.worker()];
+                if at.len() <= id.index() {
+                    at.resize(id.index() + 1, u32::MAX);
+                }
+                at[id.index()] = n as u32;
+            }
+            let of = |id: &StateId| number[id.worker()][id.index()];
             let steps = std::mem::take(&mut self.steps);
-            live::Graph::new(ids.len(), steps.iter().map(|(s, t)| (number[s], number[t])).collect())
+            let steps: Vec<(u32, u32)> = steps.iter().map(|(s, t)| (of(s), of(t))).collect();
+            live::Graph::new(ids.len(), &steps)
         };
         // SAFETY: every id here came from this set, and the workers wait.
         let any = as_words(unsafe { shared.seen.get(ids[0]) })[..vars].to_vec();
