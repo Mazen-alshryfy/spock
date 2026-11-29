@@ -1,4 +1,6 @@
-//! Tokens of a `.spock` file (RFD0001, Lexical structure).
+//! Tokens of a `.spock` file (RFD0001, Lexical structure), lexed by Logos.
+
+use logos::{FilterResult, Lexer, Logos};
 
 use crate::{Diagnostic, Span};
 
@@ -55,6 +57,9 @@ keywords! {
     With = "with",
 }
 
+/// The punctuation, and what Logos matches: a word (a name or a keyword), a number, a
+/// punctuation or a block comment, the longest that fits. Whitespace and line comments
+/// are skipped.
 macro_rules! puncts {
     ($($variant:ident = $text:literal),* $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,21 +71,22 @@ macro_rules! puncts {
             }
         }
 
-        /// Every punctuation, longest first, so the lexer takes the longest match.
-        const PUNCTS: &[(&str, Punct)] = &{
-            let mut all = [$(($text, Punct::$variant)),*];
-            // Sort by length, longest first (a const-friendly insertion sort).
-            let mut i = 1;
-            while i < all.len() {
-                let mut j = i;
-                while j > 0 && all[j - 1].0.len() < all[j].0.len() {
-                    all.swap(j - 1, j);
-                    j -= 1;
-                }
-                i += 1;
-            }
-            all
-        };
+        #[derive(Logos, Clone, Copy, Debug, PartialEq)]
+        #[logos(error = Problem)]
+        #[logos(skip r"[ \t\n\x0C\r]+")]
+        // A line comment runs to the end of its line, which is what "greedy" warns of.
+        #[logos(skip(r"//[^\n]*", allow_greedy = true))]
+        enum Lexeme {
+            /// `_` alone is a punctuation.
+            #[regex("[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+")]
+            Word,
+            #[regex("[0-9][0-9_]*", number)]
+            Int(i64),
+            #[token("/*", block_comment)]
+            BlockComment,
+            $(#[token($text, |_| Punct::$variant)])*
+            Punct(Punct),
+        }
     };
 }
 
@@ -122,6 +128,53 @@ puncts! {
     Underscore = "_",
 }
 
+/// Why a file doesn't lex.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Problem {
+    /// A character no token starts with.
+    #[default]
+    Unknown,
+    CommentNeverEnds,
+    IntTooBig,
+    NumberRunsIntoName,
+}
+
+/// An integer, with `_` between digits for legibility. A letter right after it is an error
+/// that takes it in, so the message points at both.
+fn number(lexer: &mut Lexer<Lexeme>) -> Result<i64, Problem> {
+    let digits: String = lexer.slice().chars().filter(|c| *c != '_').collect();
+    let value = digits.parse::<i64>().map_err(|_| Problem::IntTooBig)?;
+    if lexer.remainder().starts_with(|c: char| c.is_ascii_alphabetic()) {
+        lexer.bump(1);
+        return Err(Problem::NumberRunsIntoName);
+    }
+    Ok(value)
+}
+
+/// Skips a `/* */` comment, which may hold others. One that never ends is an error at its
+/// `/*`.
+fn block_comment(lexer: &mut Lexer<Lexeme>) -> FilterResult<(), Problem> {
+    let rest = lexer.remainder();
+    let mut depth = 1;
+    let mut i = 0;
+    while depth > 0 {
+        if i >= rest.len() {
+            return FilterResult::Error(Problem::CommentNeverEnds);
+        }
+        if rest[i..].starts_with("/*") {
+            depth += 1;
+            i += 2;
+        } else if rest[i..].starts_with("*/") {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += rest[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    lexer.bump(i);
+    FilterResult::Skip
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub tok: Tok,
@@ -130,91 +183,39 @@ pub struct Token {
 
 /// The tokens of `source`, ending with [`Tok::Eof`].
 pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
-    let bytes = source.as_bytes();
+    let mut lexer = Lexeme::lexer(source);
     let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if source[i..].starts_with("//") {
-            i = source[i..].find('\n').map_or(bytes.len(), |n| i + n);
-            continue;
-        }
-        if source[i..].starts_with("/*") {
-            let start = i;
-            let mut depth = 0;
-            loop {
-                if i >= bytes.len() {
-                    return Err(Diagnostic::new(
-                        Span::new(start, start + 2),
-                        "this comment never ends",
-                    ));
-                }
-                if source[i..].starts_with("/*") {
-                    depth += 1;
-                    i += 2;
-                } else if source[i..].starts_with("*/") {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        let start = i;
-        if c.is_ascii_alphabetic() || c == b'_' {
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let text = &source[start..i];
-            let tok = if text == "_" {
-                Tok::Punct(Punct::Underscore)
-            } else if let Some(keyword) = Keyword::from_text(text) {
-                Tok::Keyword(keyword)
-            } else {
-                Tok::Ident(text.to_owned())
-            };
-            tokens.push(Token { tok, span: Span::new(start, i) });
-            continue;
-        }
-        if c.is_ascii_digit() {
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let span = Span::new(start, i);
-            let digits: String = source[start..i].chars().filter(|c| *c != '_').collect();
-            let value = digits
-                .parse::<i64>()
-                .map_err(|_| Diagnostic::new(span, "this integer doesn't fit in 64 bits"))?;
-            if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-                return Err(Diagnostic::new(
-                    Span::new(start, i + 1),
-                    "a number can't run into a name",
-                ));
-            }
-            tokens.push(Token { tok: Tok::Int(value), span });
-            continue;
-        }
-        let Some((text, punct)) = PUNCTS.iter().find(|(text, _)| source[i..].starts_with(text))
-        else {
-            let ch = source[i..].chars().next().unwrap_or('?');
-            return Err(Diagnostic::new(
-                Span::new(i, i + ch.len_utf8()),
-                format!("spock has no `{ch}`"),
-            ));
+    while let Some(lexeme) = lexer.next() {
+        let range = lexer.span();
+        let tok = match lexeme {
+            Ok(Lexeme::Word) => match Keyword::from_text(lexer.slice()) {
+                Some(keyword) => Tok::Keyword(keyword),
+                None => Tok::Ident(lexer.slice().to_owned()),
+            },
+            Ok(Lexeme::Int(value)) => Tok::Int(value),
+            Ok(Lexeme::Punct(punct)) => Tok::Punct(punct),
+            // A block comment is skipped, or is an error.
+            Ok(Lexeme::BlockComment) => continue,
+            Err(problem) => return Err(diagnostic(source, range, problem)),
         };
-        i += text.len();
-        tokens.push(Token { tok: Tok::Punct(*punct), span: Span::new(start, i) });
+        tokens.push(Token { tok, span: Span::new(range.start, range.end) });
     }
-    tokens.push(Token { tok: Tok::Eof, span: Span::new(bytes.len(), bytes.len()) });
+    tokens.push(Token { tok: Tok::Eof, span: Span::new(source.len(), source.len()) });
     Ok(tokens)
+}
+
+fn diagnostic(source: &str, range: std::ops::Range<usize>, problem: Problem) -> Diagnostic {
+    let span = Span::new(range.start, range.end);
+    match problem {
+        Problem::Unknown => {
+            let ch = source[range.start..].chars().next().unwrap_or('?');
+            let span = Span::new(range.start, range.start + ch.len_utf8());
+            Diagnostic::new(span, format!("spock has no `{ch}`"))
+        }
+        Problem::CommentNeverEnds => Diagnostic::new(span, "this comment never ends"),
+        Problem::IntTooBig => Diagnostic::new(span, "this integer doesn't fit in 64 bits"),
+        Problem::NumberRunsIntoName => Diagnostic::new(span, "a number can't run into a name"),
+    }
 }
 
 impl Tok {
@@ -262,12 +263,38 @@ mod tests {
     }
 
     #[test]
+    fn words_are_names_keywords_or_an_underscore() {
+        assert_eq!(
+            toks("_ _x x_1 actions action"),
+            vec![
+                Tok::Punct(Punct::Underscore),
+                Tok::Ident("_x".into()),
+                Tok::Ident("x_1".into()),
+                Tok::Ident("actions".into()),
+                Tok::Keyword(Keyword::Action),
+                Tok::Eof
+            ]
+        );
+    }
+
+    #[test]
     fn errors_point_at_the_problem() {
         assert_eq!(lex("x $ y").unwrap_err().span, Span::new(2, 3));
-        assert_eq!(lex("/* open").unwrap_err().message, "this comment never ends");
+        assert_eq!(lex("x é").unwrap_err().message, "spock has no `é`");
+        assert_eq!(lex("x é").unwrap_err().span, Span::new(2, 4));
+        let open = lex("x /* open /* */").unwrap_err();
+        assert_eq!(
+            (open.message.as_str(), open.span),
+            ("this comment never ends", Span::new(2, 4))
+        );
         assert_eq!(
             lex("99999999999999999999").unwrap_err().message,
             "this integer doesn't fit in 64 bits"
+        );
+        let into = lex("x 12ab").unwrap_err();
+        assert_eq!(
+            (into.message.as_str(), into.span),
+            ("a number can't run into a name", Span::new(2, 5))
         );
     }
 }
