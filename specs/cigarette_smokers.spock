@@ -1,0 +1,67 @@
+// The cigarette smokers problem (Suhas Patil, 1971): a dealer puts two of three ingredients on
+// the table, the smoker who has the third smokes, and when that smoker stops the dealer deals
+// again. A port of tlaplus/Examples specifications/CigaretteSmokers/CigaretteSmokers.tla with
+// its model. TypeOK is the declared types and `type_ok`.
+
+type Ingredient;
+
+// Each offer lacks one ingredient.
+const OFFERS: Set<Set<Ingredient>>;
+
+struct Smoker {
+    smoking: Bool,
+}
+
+struct State {
+    // Each smoker, by the ingredient it has an infinite supply of.
+    smokers: Map<Ingredient, Smoker>,
+    // The ingredients on the table: an offer, or none.
+    dealer: Set<Ingredient>,
+}
+
+impl State {
+    action init() -> State {
+        any dealer in OFFERS {
+            State { smokers: { r -> Smoker { smoking: false } for r: Ingredient }, dealer }
+        }
+    }
+
+    action start_smoking(self) -> State {
+        require !self.dealer.is_empty();
+        let ingredients = { r for r: Ingredient };
+        State {
+            smokers: { r -> Smoker { smoking: ({r} | self.dealer) == ingredients } for r: Ingredient },
+            dealer: {},
+        }
+    }
+
+    action stop_smoking(self) -> State {
+        require self.dealer.is_empty();
+        // TLA+'s ChooseOne: the one smoker who smokes.
+        let r = choose x: Ingredient {
+            self.smokers[x].smoking && all y: Ingredient { self.smokers[y].smoking ==> y == x }
+        };
+        any dealer in OFFERS { self with { smokers[r].smoking = false, dealer = dealer } }
+    }
+
+    action next(self) -> State {
+        any { self.start_smoking(), self.stop_smoking() }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.dealer in OFFERS || self.dealer.is_empty()
+    }
+
+    // At most one smoker smokes at a time.
+    fn at_most_one(self) -> Bool {
+        { r for r: Ingredient if self.smokers[r].smoking }.len() <= 1
+    }
+}
+
+model three_ingredients {
+    type Ingredient = {matches, paper, tobacco};
+    const OFFERS = {{matches, paper}, {matches, tobacco}, {paper, tobacco}};
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::at_most_one];
+}

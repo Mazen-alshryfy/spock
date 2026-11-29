@@ -98,5 +98,7 @@
   { "spock": "specs/span_tree.spock", "model": "five_nodes",
     "tla": "specifications/SpanningTree/SpanTree.tla", "cfg": "specifications/SpanningTree/SpanTree.cfg" },
   { "spock": "specs/two_phase_btm.spock", "model": "three_rms",
-    "tla": "specifications/transaction_commit/2PCwithBTM.tla", "cfg": "specifications/transaction_commit/2PCwithBTM.cfg" }
+    "tla": "specifications/transaction_commit/2PCwithBTM.tla", "cfg": "specifications/transaction_commit/2PCwithBTM.cfg" },
+  { "spock": "specs/cigarette_smokers.spock", "model": "three_ingredients",
+    "tla": "specifications/CigaretteSmokers/CigaretteSmokers.tla", "cfg": "specifications/CigaretteSmokers/CigaretteSmokers.cfg" }
 ]
