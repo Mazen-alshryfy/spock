@@ -1,0 +1,93 @@
+// Non-blocking atomic commitment with a failure detector (Raynal 1997): each process votes
+// YES or NO, and commits once it has every process's YES while its failure detector suspects
+// no one, or aborts. Processes may crash. A port of tlaplus/Examples
+// specifications/nbacc_ray97/nbacc_ray97.tla with its cfg. TypeOK is the declared types. Its
+// Spec's fairness matters only to NonTriv, which the spec leaves in a comment, so the port
+// leaves it out.
+
+const N: Int;
+
+type Proc = 1..=N;
+
+const PROCS: Set<Proc> = { p for p: Proc };
+
+type Pc = | Yes | No | Sent | Abort | Commit | Crash
+
+// TLA+'s <<p, "YES">> and <<p, "NO">>.
+type Msg = | YesFrom(Proc) | NoFrom(Proc)
+
+struct State {
+    pc: Map<Proc, Pc>,
+    rcvd: Map<Proc, Set<Msg>>,
+    sent: Set<Msg>,
+    // Whether each process's failure detector suspects that some process has crashed.
+    fd: Map<Proc, Bool>,
+}
+
+impl State {
+    action init() -> State {
+        any pc in maps(PROCS, {Yes, No}), fd in maps(PROCS, {false, true}) {
+            State { pc, rcvd: { p -> {} for p: Proc }, sent: {}, fd }
+        }
+    }
+
+    action upon_crash(self, p: Proc) -> State {
+        require self.pc[p] != Crash;
+        self with { pc[p] = Crash }
+    }
+
+    action upon_yes(self, p: Proc) -> State {
+        require self.pc[p] == Yes;
+        self with { pc[p] = Sent, sent = self.sent | {YesFrom(p)} }
+    }
+
+    action upon_no(self, p: Proc) -> State {
+        require self.pc[p] == No;
+        self with { pc[p] = Sent, sent = self.sent | {NoFrom(p)} }
+    }
+
+    // Abort on a suspicion, or on a NO among the messages p had before this step.
+    action sent_abort(self, p: Proc, before: Set<Msg>) -> State {
+        require self.fd[p] || any q: Proc { NoFrom(q) in before };
+        self with { pc[p] = Abort }
+    }
+
+    action sent_commit(self, p: Proc) -> State {
+        require !self.fd[p] && all q: Proc { YesFrom(q) in self.rcvd[p] };
+        self with { pc[p] = Commit }
+    }
+
+    action upon_sent(self, p: Proc, before: Set<Msg>) -> State {
+        require self.pc[p] == Sent;
+        any { self.sent_abort(p, before), self.sent_commit(p) }
+    }
+
+    // Process p receives some of the messages sent, its failure detector changes its mind or
+    // not, and p acts, or does nothing.
+    action step(self, p: Proc) -> State {
+        any more in (self.sent - self.rcvd[p]).subsets(), fd in {false, true} {
+            let s = self with { rcvd[p] = self.rcvd[p] | more, fd[p] = fd };
+            any {
+                s.upon_yes(p),
+                s.upon_no(p),
+                s.upon_crash(p),
+                s.upon_sent(p, self.rcvd[p]),
+                s,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any p: Proc { self.step(p) }
+    }
+
+    fn validity(self) -> Bool {
+        all p: Proc { self.pc[p] == Yes } || all p: Proc { self.pc[p] != Commit }
+    }
+}
+
+model two {
+    const N = 2;
+    init = State::init;
+    next = State::next;
+}
