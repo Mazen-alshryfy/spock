@@ -1,0 +1,102 @@
+// The voting algorithm that Paxos and Byzantine Paxos implement (Lamport): acceptors join
+// higher ballots and vote, at most once per ballot, for values that are safe at it. A port of
+// tlaplus/Examples specifications/byzpaxos/VoteProof.tla with VoteProof.cfg. TypeOK is the
+// declared types. The refinement of Consensus (Refines) waits for refinement in spock.
+
+type Value;
+
+type Acceptor;
+
+// Every two quorums share an acceptor.
+const QUORUMS: Set<Set<Acceptor>>;
+
+const MAX_BALLOT: Int;
+
+type Ballot = 0..=MAX_BALLOT;
+
+struct State {
+    // The ballots and values of each acceptor's votes.
+    votes: Map<Acceptor, Set<(Ballot, Value)>>,
+    // The highest ballot each acceptor has joined, or -1.
+    max_bal: Map<Acceptor, -1..=MAX_BALLOT>,
+}
+
+impl State {
+    action init() -> State {
+        State { votes: { a -> {} for a: Acceptor }, max_bal: { a -> -1 for a: Acceptor } }
+    }
+
+    fn voted_for(self, a: Acceptor, b: Int, v: Value) -> Bool {
+        (b, v) in self.votes[a]
+    }
+
+    fn did_not_vote_in(self, a: Acceptor, b: Int) -> Bool {
+        all v: Value { !self.voted_for(a, b, v) }
+    }
+
+    // No value other than v has been or can be chosen in a ballot below b: TLA+'s SA[b].
+    fn safe_at(self, b: Int, v: Value) -> Bool {
+        b == 0
+            || any q in QUORUMS {
+                all a in q { self.max_bal[a] >= b }
+                    && any c in -1..b {
+                        (c != -1
+                            ==> self.safe_at(c, v)
+                                && all a in q, w: Value { self.voted_for(a, c, w) ==> w == v })
+                            && all d in c + 1..b, a in q { self.did_not_vote_in(a, d) }
+                    }
+            }
+    }
+
+    action increase_max_bal(self, a: Acceptor, b: Ballot) -> State {
+        require b > self.max_bal[a];
+        self with { max_bal[a] = b }
+    }
+
+    action vote_for(self, a: Acceptor, b: Ballot, v: Value) -> State {
+        require self.max_bal[a] <= b && self.did_not_vote_in(a, b);
+        require all p: Acceptor, w: Value { p != a && self.voted_for(p, b, w) ==> w == v };
+        require self.safe_at(b, v);
+        self with { votes[a] = self.votes[a] | {(b, v)}, max_bal[a] = b }
+    }
+
+    action next(self) -> State {
+        any a: Acceptor, b: Ballot {
+            any {
+                self.increase_max_bal(a, b),
+                any v: Value { self.vote_for(a, b, v) },
+            }
+        }
+    }
+
+    fn vinv1(self) -> Bool {
+        all a: Acceptor, b: Ballot, v: Value, w: Value {
+            self.voted_for(a, b, v) && self.voted_for(a, b, w) ==> v == w
+        }
+    }
+
+    fn vinv2(self) -> Bool {
+        all a: Acceptor, b: Ballot, v: Value { self.voted_for(a, b, v) ==> self.safe_at(b, v) }
+    }
+
+    fn vinv3(self) -> Bool {
+        all a1: Acceptor, a2: Acceptor, b: Ballot, v1: Value, v2: Value {
+            self.voted_for(a1, b, v1) && self.voted_for(a2, b, v2) ==> v1 == v2
+        }
+    }
+
+    fn vinv4(self) -> Bool {
+        all a: Acceptor, b: Ballot { self.max_bal[a] < b ==> self.did_not_vote_in(a, b) }
+    }
+}
+
+model three_acceptors {
+    type Value = {v1, v2};
+    type Acceptor = {a1, a2, a3};
+    const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}, {a1, a2, a3}};
+    const MAX_BALLOT = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::vinv1, State::vinv2, State::vinv3, State::vinv4];
+    deadlock = false;
+}
