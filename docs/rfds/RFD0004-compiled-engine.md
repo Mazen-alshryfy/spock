@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-28
-- Updated: 2026-11-29
+- Updated: 2026-11-29 (slice 3 done)
 
 ## Summary
 
@@ -160,18 +160,21 @@ pub struct Report {
     pub depth: u32,
     pub elapsed: Duration,
     pub outcome: Outcome,
+    /// The model's temporal properties, which the engine doesn't check yet.
+    pub unchecked: Vec<String>,
 }
 
 pub enum Outcome {
     Ok,
-    InvariantViolated { name: String, trace: Vec<Step> },
-    PropertyViolated { name: String, trace: Vec<Step> },
-    Deadlock { trace: Vec<Step> },
-    Error { message: String, span: Option<Span>, trace: Vec<Step> },
+    InvariantViolated { name: String, trace: Vec<State> },
+    PropertyViolated { name: String, trace: Vec<State> },
+    Deadlock { trace: Vec<State> },
+    Error { message: String, span: Option<Span>, trace: Vec<State> },
 }
 
-/// A state in a trace, and the action of `next` that reached it (none for an initial one).
-pub struct Step { pub action: Option<ActionId>, pub state: Vec<Value> }
+/// A state in a trace, and the action whose body yielded it, with its arguments after
+/// `self`. An initial state has neither.
+pub struct State { pub action: Option<ActionId>, pub args: Vec<Value>, pub fields: Vec<Value> }
 
 /// A value, decoded from words, to be printed with the program's names.
 pub enum Value {
@@ -182,11 +185,15 @@ pub enum Value {
 ```
 
 `Value` mirrors the IR's literals, so the command prints a trace the way the source writes
-values. The command owns printing; the oracle owns `--json` (RFD0003).
+values. `Outcome::exit_code` gives TLC's exit codes: 0, 11 for a deadlock, 12 for an
+invariant, 13 for a property and 150 for an error. The command owns printing and `--json`
+(RFD0003). A range violation is an invariant violation named after the field and its type,
+`State.pc: 0..=2`.
 
-Modules: `word`, `store` and `order` (values); `rt` (operations on them); `code` and
-`compile` (the bytecode and the compiler); `vm`; `seen` and `search`; `report`. Still to
-come: `layout` (slice 4) and `native` (slice 5).
+Modules: `word`, `store` and `order` (values); `rt` (operations on them); `types` (range
+checks); `code` and `compile` (the bytecode and the compiler); `vm`; `seen`, `search` and
+`split` (the search, and `init` split among workers); `report`. Still to come: `layout`
+(slice 4) and `native` (slice 5).
 
 ### Values are words
 
@@ -225,8 +232,13 @@ Slice 4 lays fields out from their declared types:
 - **Bit sets.** A `Set<T>` of a finite `T` with at most 64 values.
 - **One generic word** for anything else, such as `Int` and `Seq<T>`.
 
-A range field's bounds are checked on every reached state (RFD0001), before it is packed.
-A value out of range is reported as that violation.
+Range types are checked on every state found, from slice 3 on (RFD0001). From the declared
+types the engine plans what to check in each field: only the parts of its value that can
+hold a range, at any depth, through named types, which can be recursive. A field whose type
+holds no range is never looked at. The checks run before the invariants, in field order, and
+a violation is reported as an invariant named `State.f: T`. A constant outside its range
+type is an error at its declaration, before anything runs. Slice 4 checks a range before it
+packs the field.
 
 ### Compiling
 
@@ -248,39 +260,50 @@ A value out of range is reported as that violation.
 - **Domains.** `Domain::Type` enumerates the type's values in order, once, when compiling.
   `choose` takes the first element of its domain, in order, for which its body holds.
 - **`enabled(a)`** runs `a` and stops at its first yield.
+- **Emit sites.** Each place a state is emitted records the action whose body yields it,
+  and where that action's arguments are: a register, or the current or next state. Actions
+  are inlined and registers aren't reused, so the arguments are still there at the emit.
 
 ### The search
 
 The search goes breadth first, one level at a time:
 
 - **Levels.** Workers claim chunks of the frontier, and expand each state with the
-  compiled `next`. A successor that fails a constraint or a step constraint isn't reached.
-  Every other successor goes into the shared seen set. A new state has its invariants
-  checked, and every step that changes the state has the step properties checked. A state
-  whose `next` yields nothing, before constraints, is a deadlock when the model checks for
+  compiled `next`. A successor that fails a constraint or a step constraint isn't counted
+  or explored, but it is checked, as TLC does (RFD0001): its types, the invariants, and the
+  step properties of the step into it. Every other successor goes into the shared seen
+  set, and a new one has its types and invariants checked. Every step that changes the
+  state has the step properties checked, into new, seen or excluded states. A state whose
+  `next` yields nothing, before constraints, is a deadlock when the model checks for
   deadlocks.
-- **Initial states** are found on one thread. Splitting `init`'s first `OneOf` across
-  workers is still to do.
+- **Initial states** are found on every worker. Each runs `init` whole, and its split
+  points are units, each run by the one worker that claims it from a shared counter. A
+  split point is an iteration of an outermost `one_of` of `init` (also in the actions it
+  calls), or an emit outside any. Workers reach the same split points in the same order,
+  since `init` reads only constants. A loop with a choice inside and fewer than 64
+  iterations per worker, counting the loops around it, isn't split; its inner choice is.
 - **Growing.** The seen set and the value table double between levels. Within a level, a
   worker that finds either more than half full asks for growth. Every worker parks, and
   the last one grows the tables.
 
-Reports are deterministic:
+Reports are deterministic, and in TLC's order:
 
+- **Positions.** Each state found has a position: its parent's place in the frontier and
+  its place among the parent's successors. An initial state's position is its unit and its
+  place in the unit. The seen set keeps the least position of a state found more than once,
+  and each level's new states are sorted by it, so the frontier is in the order one worker
+  would find it, whatever the number of workers.
 - **A complete run** reports the distinct states, the depth, and the states generated:
   the initial states plus every successor `next` yielded from a reached state. None of
   these depends on order.
-- **A run that meets a problem** finishes the level it met it in, so every state of that
-  level counts. It then reports one problem by a fixed rule, and its trace is rebuilt the
-  same way every time.
-- **The rule, proposed.** The problem with the shortest trace comes first. Among those,
-  invariants come first, in the model's order, then step properties, deadlocks and errors.
-  Then comes the least state in RFD0001's order. Walking back from that state, each
-  predecessor is the least state of the level before that has it as a successor. Building
-  the trace re-expands the levels it crosses, once for each failing run.
-
-Slice 2 kept TLC's order: a position for each state, a sort of each level, and a level cut
-at its first problem. Parity doesn't need it (Rationale), and slice 3 removes it.
+- **A run that meets a problem** cuts the level at the problem's parent: states after it
+  aren't expanded, those before it are. It reports the problem with the least position,
+  and the counts up to it, as TLC's single worker would. The depth is that of the deepest
+  state counted, as TLC's: a new state that breaks an invariant counts; a state the
+  constraints exclude, or a step into a state already seen, doesn't.
+- **Traces** walk back through each state's parent. Each step names its action: the
+  engine runs `next` on the parent again, stops at the successor's place, and reads the
+  emit site's action and arguments.
 
 ### Errors
 
@@ -314,11 +337,14 @@ compile time, the layout of each field, and states per second for each level.
    variable, the VM, and the parallel search, compiled from the prototype's TLA+ IR. Its
    results are under Motivation. Its compiler went with the TLA+ front end (decided by
    Leo, 2026-11-29).
-3. **Slice 3.** Compile `spock_ir` for safety: `init`, `next`, invariants, step
-   properties, constraints, step constraints and deadlock. Spock's values and order,
-   errors with spans, typed traces, and deterministic reports. It is validated by engine
-   tests on hand-built programs, by the ports in `specs/` through `spock check`, and by
-   the oracle.
+3. **Slice 3, done.** Compile `spock_ir` for safety: `init`, `next`, invariants, step
+   properties, constraints, step constraints, range types and deadlock. Spock's values and
+   order, errors with spans, traces naming each step's action and arguments, reports in
+   TLC's order, and initial states on every core. A model's temporal properties are listed
+   as unchecked, and the rest of it is checked. The engine's tests check small `.spock`
+   specs and hand-built programs against brute-force enumerations and TLC's answers, with 1
+   and 4 workers, and mutation checks show they catch the faults they are for. The oracle
+   compares the engine's answers with TLC's on every pair in `specs/pairs.json` (RFD0003).
 4. **Slice 4.** Layouts from declared types. Target: within 5x of hand-compiled code on
    one core.
 5. **Slice 5.** Machine code. Target: within 3x of hand-compiled code, and 100x TLC with
@@ -335,7 +361,8 @@ cf1s_folklore, SlushMedium and MCBoulanger.
 - Interned values aren't freed during a run.
 - Machine code is per architecture. AArch64 and x86-64 are two backends to keep right, and
   the VM is a third.
-- Deterministic traces cost a re-expansion of the levels a trace crosses, on failing runs.
+- Keeping TLC's order costs a position for each state, an atomic minimum when a state is
+  found twice in a level, and a sort of each level's new states.
 - With one engine, nothing in the tree checks the engine's meaning but its tests. The
   oracle compares it with TLC on the ports, and the engine tests pin RFD0001's rules.
 
@@ -362,19 +389,31 @@ the only option that does both. The VM is built anyway, as the portable engine a
 reference for the emitter. The hot code is simple integer code and calls into the value
 table, which a small emitter handles well.
 
-### TLC's order (decided: not required)
+### TLC's order (not required, kept)
 
 Decided by Leo, 2026-11-29: spock must give results equivalent to TLC's, and it may give
 up TLC's order to get there, as long as it is just as correct. RFD0003's parity rule says
-what must match. Keeping TLC's order cost a position for each state and a sort of each
-level.
+what must match. Slice 3 keeps TLC's order anyway:
+
+- **It is deterministic.** Positions come from the frontier's order and each state's
+  successors, not from scheduling, so the report is the same with any number of workers,
+  and the cache (RFD0002) keeps the same answer.
+- **The engine needs positions anyway.** Traces name each step's action by re-running
+  `next` to the successor's place, and the initial states found by several workers are put
+  in order by them.
+- **It matches more than parity asks.** Spock reports the problem TLC reports, with TLC's
+  counts up to it, so the oracle sees the same counterexample.
+
+The alternative, a fixed rule over the whole level (the shortest trace, then the kind of
+problem, then the least state), costs finishing the level and re-expanding the levels a
+trace crosses, and can report a different problem than TLC from the same level.
 
 ### Deterministic reports, not the first problem found
 
 Reporting the first problem a worker finds is cheaper, but which one is first depends on
 scheduling. The report would change between runs and with the number of workers, and the
-cache (RFD0002) would keep whichever came first. Finishing the level costs at most one
-level's work, and rebuilding the trace costs a re-expansion, both only on failing runs.
+cache (RFD0002) would keep whichever came first. Cutting the level at the problem's parent
+costs expanding the frontier states before it, only on failing runs.
 
 ### Other alternatives considered
 
@@ -403,16 +442,13 @@ level's work, and rebuilding the trace costs a re-expansion, both only on failin
 
 ### Before acceptance (for Leo)
 
-- **The rule for reporting problems**, proposed under The search. Two answers depend on
-  order when a level holds several problems: TLC reports whichever its order meets first.
-  With a fixed rule, spock can report a different problem than TLC from the same level.
-  Both are correct, but the verdicts differ, and the oracle must know when to accept that
-  (RFD0003).
+- **The rule for reporting problems.** Slice 3 reports the first problem in TLC's order
+  (The search, and Rationale). The fixed rule proposed before is the alternative. Keep
+  TLC's order?
 
 ### During implementation
 
-- How deep a recursion may go before it is an error (RFD0001).
-- Finding initial states on every core.
+- How deep a recursion may go before it is an error: 100,000 calls (RFD0001).
 
 ### Out of scope
 
