@@ -127,6 +127,22 @@ impl Word {
         self.0 & PAYLOAD
     }
 
+    /// How far `self` lies after `first` in their type's order, when both are immediate
+    /// words of one kind: two integers, two booleans, or two atoms or two constructors of
+    /// one type. A sorted, gapless run of such keys holds `self` that far after `first`.
+    pub fn distance(self, first: Word) -> Option<i64> {
+        match (self.tag(), first.tag()) {
+            (Tag::Int, Tag::Int) => Some(self.as_small()? - first.as_small()?),
+            (Tag::Bool, Tag::Bool) => Some(self.0 as i64 - first.0 as i64),
+            (Tag::Atom, Tag::Atom) | (Tag::Ctor, Tag::Ctor)
+                if self.type_id() == first.type_id() =>
+            {
+                Some(i64::from(self.index()) - i64::from(first.index()))
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_compound(self) -> bool {
         self.tag() >= Tag::Big
     }
@@ -179,5 +195,19 @@ mod tests {
         assert!(!a.is_compound() && !c.is_compound());
         assert_eq!(Word::TRUE.as_bool(), Some(true));
         assert_eq!(Word::bool(false), Word::FALSE);
+    }
+
+    #[test]
+    fn a_distance_is_between_immediate_words_of_one_kind() {
+        let int = |n| Word::small(n).unwrap();
+        assert_eq!(int(5).distance(int(1)), Some(4));
+        assert_eq!(int(-3).distance(int(2)), Some(-5));
+        assert_eq!(int(SMALL_MAX).distance(int(SMALL_MIN)), Some(SMALL_MAX - SMALL_MIN));
+        assert_eq!(Word::TRUE.distance(Word::FALSE), Some(1));
+        assert_eq!(Word::atom(3, 7).distance(Word::atom(3, 2)), Some(5));
+        assert_eq!(Word::ctor(4, 0).distance(Word::ctor(4, 2)), Some(-2));
+        assert_eq!(Word::atom(3, 7).distance(Word::atom(4, 2)), None);
+        assert_eq!(Word::atom(3, 7).distance(Word::ctor(3, 2)), None);
+        assert_eq!(int(1).distance(Word::TRUE), None);
     }
 }

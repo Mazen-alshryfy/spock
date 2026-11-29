@@ -79,6 +79,15 @@ pub(crate) struct Heap<'s> {
     scratch: Vec<Word>,
 }
 
+/// Where `key` is among `items`, sorted by key, if the guess is right: as far from the first
+/// key as its distance from it. Maps and sets over a range, an atom type or an enumeration
+/// often hold every value in it, and then the guess is always right.
+fn guess<T>(items: &[T], key: Word, key_of: impl Fn(&T) -> Word) -> Option<usize> {
+    let first = key_of(items.first()?);
+    let i = usize::try_from(key.distance(first)?).ok()?;
+    (key_of(items.get(i)?) == key).then_some(i)
+}
+
 impl<'s> Heap<'s> {
     pub fn new(writer: StoreWriter<'s>) -> Heap<'s> {
         Heap { store: writer.store(), writer, scratch: Vec::new() }
@@ -164,7 +173,9 @@ impl<'s> Heap<'s> {
 
     pub fn contains(&self, s: Word, x: Word) -> bool {
         let store = self.store;
-        store.words(s).binary_search_by(|e| cmp(store, *e, x)).is_ok()
+        let elements = store.words(s);
+        guess(elements, x, |e| *e).is_some()
+            || elements.binary_search_by(|e| cmp(store, *e, x)).is_ok()
     }
 
     /// Whether every element of `a` is in `b`.
@@ -360,7 +371,11 @@ impl<'s> Heap<'s> {
 
     fn find(&self, m: Word, k: Word) -> std::result::Result<usize, usize> {
         let store = self.store;
-        store.words(m).as_chunks::<2>().0.binary_search_by(|p| cmp(store, p[0], k))
+        let pairs = store.words(m).as_chunks::<2>().0;
+        match guess(pairs, k, |p| p[0]) {
+            Some(i) => Ok(i),
+            None => pairs.binary_search_by(|p| cmp(store, p[0], k)),
+        }
     }
 
     pub fn get(&self, m: Word, k: Word) -> Result<Word> {
@@ -542,5 +557,47 @@ impl<'s> Heap<'s> {
     /// Field `i` of a constructor's payload.
     pub fn payload(&self, w: Word, i: u32) -> Word {
         data_of(self.store, w).1[i as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn int(n: i32) -> Word {
+        Word::int(n)
+    }
+
+    #[test]
+    fn a_map_with_gaps_finds_each_key_and_no_other() {
+        let store = Store::new(8, 1);
+        let mut heap = Heap::new(store.writer(0));
+        // Key 3 is where a gapless run would hold 4, and 4 lies past the end of the run.
+        let m = heap.map(&mut [(int(4), int(40)), (int(1), int(10)), (int(3), int(30))]).unwrap();
+        assert_eq!(heap.get(m, int(1)).unwrap(), int(10));
+        assert_eq!(heap.get(m, int(3)).unwrap(), int(30));
+        assert_eq!(heap.get(m, int(4)).unwrap(), int(40));
+        for absent in [0, 2, 5, -1] {
+            assert!(!heap.has_key(m, int(absent)), "{absent} isn't a key");
+        }
+        let m = heap.put(m, int(3), int(33));
+        assert_eq!(heap.get(m, int(3)).unwrap(), int(33));
+        assert_eq!(heap.get(m, int(4)).unwrap(), int(40));
+        let m = heap.remove(m, int(1));
+        assert!(!heap.has_key(m, int(1)));
+        assert_eq!(heap.get(m, int(4)).unwrap(), int(40));
+    }
+
+    #[test]
+    fn a_set_with_gaps_holds_its_elements_and_no_other() {
+        let store = Store::new(8, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let atom = |i| Word::atom(2, i);
+        let s = heap.set(&mut vec![atom(0), atom(2), atom(3)]);
+        for (i, held) in [(0, true), (1, false), (2, true), (3, true), (4, false)] {
+            assert_eq!(heap.contains(s, atom(i)), held, "atom {i}");
+        }
+        assert!(!heap.contains(s, Word::atom(3, 2)), "an atom of another type");
     }
 }
