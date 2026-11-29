@@ -173,5 +173,10 @@
   { "spock": "specs/consensus.spock", "model": "live",
     "tla": "specifications/byzpaxos/Consensus.tla", "cfg": "specifications/byzpaxos/Consensus.cfg" },
   { "spock": "specs/two_phase_handshake.spock", "model": "mc",
-    "tla": "specifications/TwoPhase/MCTwoPhase.tla", "cfg": "specifications/TwoPhase/MCTwoPhase.cfg" }
+    "tla": "specifications/TwoPhase/MCTwoPhase.tla", "cfg": "specifications/TwoPhase/MCTwoPhase.cfg" },
+  { "spock": "specs/increment_abstract.spock", "model": "two_threads",
+    "tla": "specifications/SpecificationRefinement/abstract.tla", "cfg": "specifications/SpecificationRefinement/abstract.cfg" },
+  { "spock": "specs/increment_locked.spock", "model": "two_threads",
+    "tla": "specifications/SpecificationRefinement/good.tla", "cfg": "specifications/SpecificationRefinement/good.cfg",
+    "unported": ["Refinement", "RefinesBad"] }
 ]
