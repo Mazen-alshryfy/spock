@@ -88,6 +88,41 @@ fn guess<T>(items: &[T], key: Word, key_of: impl Fn(&T) -> Word) -> Option<usize
     (key_of(items.get(i)?) == key).then_some(i)
 }
 
+/// The most items [`search_compound`] scans.
+const SCAN_MAX: usize = 128;
+
+/// Where the compound `key` is among `items`, sorted by key, or where it would go. Among a
+/// few items it is found by its word: equal values have equal words, and comparing words is
+/// cheaper than comparing compound values in order, which reads them from the store. Kept
+/// out of line, so the search for an immediate key stays small.
+#[inline(never)]
+fn search_compound<T>(
+    store: &Store,
+    items: &[T],
+    key: Word,
+    key_of: impl Fn(&T) -> Word,
+    position: Position,
+) -> std::result::Result<usize, usize> {
+    if items.len() <= SCAN_MAX {
+        match items.iter().position(|item| key_of(item) == key) {
+            Some(i) => return Ok(i),
+            // Only an insertion needs to know where the key would go.
+            None if position == Position::Found => return Err(0),
+            None => {}
+        }
+    }
+    items.binary_search_by(|item| cmp(store, key_of(item), key))
+}
+
+/// What a search must say about a key that isn't there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Position {
+    /// Only that it isn't there.
+    Found,
+    /// Where it would go.
+    Insert,
+}
+
 impl<'s> Heap<'s> {
     pub fn new(writer: StoreWriter<'s>) -> Heap<'s> {
         Heap { store: writer.store(), writer, scratch: Vec::new() }
@@ -174,8 +209,13 @@ impl<'s> Heap<'s> {
     pub fn contains(&self, s: Word, x: Word) -> bool {
         let store = self.store;
         let elements = store.words(s);
-        guess(elements, x, |e| *e).is_some()
-            || elements.binary_search_by(|e| cmp(store, *e, x)).is_ok()
+        if guess(elements, x, |e| *e).is_some() {
+            return true;
+        }
+        if x.is_compound() {
+            return search_compound(store, elements, x, |e| *e, Position::Found).is_ok();
+        }
+        elements.binary_search_by(|e| cmp(store, *e, x)).is_ok()
     }
 
     /// Whether every element of `a` is in `b`.
@@ -369,24 +409,43 @@ impl<'s> Heap<'s> {
         Ok(self.intern_scratch(Kind::Map, out))
     }
 
-    fn find(&self, m: Word, k: Word) -> std::result::Result<usize, usize> {
+    /// Where the key `k` is among the map `m`'s pairs, or, with `Position::Insert`, where it
+    /// would go.
+    #[inline]
+    fn search(&self, m: Word, k: Word, position: Position) -> std::result::Result<usize, usize> {
         let store = self.store;
         let pairs = store.words(m).as_chunks::<2>().0;
-        match guess(pairs, k, |p| p[0]) {
-            Some(i) => Ok(i),
-            None => pairs.binary_search_by(|p| cmp(store, p[0], k)),
+        // A compound key has no distance, so the guess misses it at once.
+        if let Some(i) = guess(pairs, k, |p| p[0]) {
+            return Ok(i);
         }
+        if k.is_compound() {
+            return search_compound(store, pairs, k, |p| p[0], position);
+        }
+        pairs.binary_search_by(|p| cmp(store, p[0], k))
+    }
+
+    /// Where the key `k` is among the map `m`'s pairs, or where it would go.
+    #[inline]
+    fn find(&self, m: Word, k: Word) -> std::result::Result<usize, usize> {
+        self.search(m, k, Position::Insert)
+    }
+
+    /// Where the key `k` is among the map `m`'s pairs, if it is there.
+    #[inline]
+    fn lookup(&self, m: Word, k: Word) -> Option<usize> {
+        self.search(m, k, Position::Found).ok()
     }
 
     pub fn get(&self, m: Word, k: Word) -> Result<Word> {
-        match self.find(m, k) {
-            Ok(i) => Ok(self.store.words(m)[2 * i + 1]),
-            Err(_) => err("the key isn't in the map"),
+        match self.lookup(m, k) {
+            Some(i) => Ok(self.store.words(m)[2 * i + 1]),
+            None => err("the key isn't in the map"),
         }
     }
 
     pub fn has_key(&self, m: Word, k: Word) -> bool {
-        self.find(m, k).is_ok()
+        self.lookup(m, k).is_some()
     }
 
     pub fn keys(&mut self, m: Word) -> Word {
@@ -418,7 +477,7 @@ impl<'s> Heap<'s> {
 
     /// `m` without the key `k`; `m` itself if `k` isn't a key.
     pub fn remove(&mut self, m: Word, k: Word) -> Word {
-        let Ok(i) = self.find(m, k) else {
+        let Some(i) = self.lookup(m, k) else {
             return m;
         };
         let store = self.store;
@@ -599,5 +658,50 @@ mod tests {
             assert_eq!(heap.contains(s, atom(i)), held, "atom {i}");
         }
         assert!(!heap.contains(s, Word::atom(3, 2)), "an atom of another type");
+    }
+
+    #[test]
+    fn compound_elements_are_found_in_sets_both_short_and_long() {
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        // Short sets are scanned for the element's word, long ones searched in order.
+        for n in [3, SCAN_MAX as i32, SCAN_MAX as i32 + 1, 3 * SCAN_MAX as i32] {
+            let pair = |heap: &mut Heap, i: i32| heap.tuple(&[int(i), int(-i)]);
+            let mut elements: Vec<Word> = (0..n).map(|i| pair(&mut heap, 2 * i)).collect();
+            let s = heap.set(&mut elements);
+            for i in [0, 1, n - 1, n, 2 * n - 2, 2 * n - 1, -2] {
+                let held = i >= 0 && i % 2 == 0 && i < 2 * n;
+                let x = pair(&mut heap, i);
+                assert_eq!(heap.contains(s, x), held, "({i}, {}) in {n}", -i);
+            }
+        }
+    }
+
+    #[test]
+    fn compound_keys_are_found_in_maps_both_short_and_long() {
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        for n in [3, SCAN_MAX as i32, SCAN_MAX as i32 + 1, 3 * SCAN_MAX as i32] {
+            let key = |heap: &mut Heap, i: i32| heap.tuple(&[int(i), int(i % 3)]);
+            let mut pairs: Vec<(Word, Word)> =
+                (0..n).map(|i| (key(&mut heap, 2 * i), int(i))).collect();
+            let m = heap.map(&mut pairs.clone()).unwrap();
+            for i in 0..n {
+                let k = key(&mut heap, 2 * i);
+                assert_eq!(heap.get(m, k).unwrap(), int(i), "key {} of {n}", 2 * i);
+                let absent = key(&mut heap, 2 * i + 1);
+                assert!(!heap.has_key(m, absent), "key {} of {n}", 2 * i + 1);
+                assert_eq!(heap.remove(m, absent), m, "removing key {} of {n}", 2 * i + 1);
+            }
+            // A new key goes where its order puts it: the map is the one built with it.
+            let (new, last) = (key(&mut heap, 5), key(&mut heap, 2 * (n - 1)));
+            let grown = heap.put(m, new, int(-5));
+            pairs.push((new, int(-5)));
+            assert_eq!(grown, heap.map(&mut pairs.clone()).unwrap(), "inserting into {n}");
+            let replaced = heap.put(grown, last, int(-1));
+            assert_eq!(heap.get(replaced, last).unwrap(), int(-1));
+            let removed = heap.remove(replaced, new);
+            assert!(!heap.has_key(removed, new) && heap.has_key(removed, last));
+        }
     }
 }
