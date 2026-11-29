@@ -68,7 +68,7 @@ fn main() -> ExitCode {
         }
     };
     let mut cache = options.cache.as_deref().map(tlc::Cache::load).unwrap_or_default();
-    let mut tally = [0usize; 3];
+    let mut tally = [0usize; 4];
     let selected: Vec<&Pair> = pairs
         .iter()
         .filter(|p| {
@@ -94,8 +94,9 @@ fn main() -> ExitCode {
         let verdict = parity::compare(&spock, &tlc, &pair.unported);
         let (index, word) = match verdict {
             Verdict::Pass(_) => (0, "PASS"),
-            Verdict::Fail(_) => (1, "FAIL"),
-            Verdict::Skip(_) => (2, "SKIP"),
+            Verdict::Partial(_) => (1, "PART"),
+            Verdict::Fail(_) => (2, "FAIL"),
+            Verdict::Skip(_) => (3, "SKIP"),
         };
         tally[index] += 1;
         println!("{word} {label}: {}", verdict.why());
@@ -104,14 +105,15 @@ fn main() -> ExitCode {
     }
     if !options.tlc_only {
         println!(
-            "{} pairs: {} pass, {} fail, {} skipped",
+            "{} pairs: {} pass, {} partial, {} fail, {} skipped",
             selected.len(),
             tally[0],
             tally[1],
-            tally[2]
+            tally[2],
+            tally[3]
         );
     }
-    if tally[1] > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if tally[2] > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String> {

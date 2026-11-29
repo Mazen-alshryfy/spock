@@ -4,6 +4,9 @@ use crate::answer::{Answer, Kind};
 
 pub enum Verdict {
     Pass(String),
+    /// The same answer, but spock didn't check some of what TLC did: properties the engine
+    /// doesn't check yet, or that the port leaves out.
+    Partial(String),
     Fail(String),
     /// Nothing to compare: TLC didn't answer, or answered about what the port leaves out.
     Skip(String),
@@ -12,7 +15,10 @@ pub enum Verdict {
 impl Verdict {
     pub fn why(&self) -> &str {
         match self {
-            Verdict::Pass(why) | Verdict::Fail(why) | Verdict::Skip(why) => why,
+            Verdict::Pass(why)
+            | Verdict::Partial(why)
+            | Verdict::Fail(why)
+            | Verdict::Skip(why) => why,
         }
     }
 }
@@ -54,15 +60,14 @@ pub fn compare(spock: &Answer, tlc: &Answer, unported: &[String]) -> Verdict {
     }
     match (spock.kind, tlc.kind) {
         (Kind::Ok, Kind::Ok) => {
-            if spock.distinct == tlc.distinct
-                && spock.depth == tlc.depth
-                && spock.unchecked.is_empty()
-            {
+            let missing: Vec<&str> =
+                spock.unchecked.iter().chain(unported).map(String::as_str).collect();
+            if spock.distinct == tlc.distinct && spock.depth == tlc.depth && missing.is_empty() {
                 Verdict::Pass("the same distinct states and depth".to_owned())
             } else if spock.distinct == tlc.distinct && spock.depth == tlc.depth {
-                Verdict::Pass(format!(
+                Verdict::Partial(format!(
                     "the same distinct states and depth; spock didn't check {}",
-                    spock.unchecked.join(", ")
+                    missing.join(", ")
                 ))
             } else {
                 Verdict::Fail(format!(
@@ -160,8 +165,10 @@ mod tests {
         assert!(matches!(compare(&unchecked, &temporal, &[]), Verdict::Skip(_)));
         let ok = answer(Kind::Ok, 302, 10, None);
         assert!(
-            matches!(compare(&unchecked, &ok, &[]), Verdict::Pass(why) if why.contains("didn't check"))
+            matches!(compare(&unchecked, &ok, &[]), Verdict::Partial(why) if why.contains("State::liveness"))
         );
+        let unported = compare(&ok, &ok, &["LSpec".into()]);
+        assert!(matches!(unported, Verdict::Partial(why) if why.ends_with("didn't check LSpec")));
         let error = Answer::not_run("no java".into());
         assert!(matches!(compare(&answer(Kind::Ok, 1, 1, None), &error, &[]), Verdict::Skip(_)));
     }

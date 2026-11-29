@@ -37,11 +37,11 @@ PASS specs/die_hard.spock die_hard: the same problem, after 7 states
        spock: invariant State::not_solved violated, after 7 states, 14 distinct, 73 generated, depth 7
        TLC:   invariant NotSolved violated, after 7 states, 14 distinct, 73 generated, depth 7
 ...
-PASS specs/ewd840.spock ring_of_3: the same distinct states and depth; spock didn't check State::liveness
+PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock didn't check State::liveness, TDSpec
        spock: no error, 302 distinct, 1817 generated, depth 9
        TLC:   no error, 302 distinct, 2001 generated, depth 9
 ...
-6 pairs: 6 pass, 0 fail, 0 skipped
+14 pairs: 9 pass, 5 partial, 0 fail, 0 skipped
 ```
 
 - `--pairs` names the pairs file, `specs/pairs.json` by default.
@@ -91,8 +91,10 @@ Generated states are never compared, and nor are the counts of a run that stops 
 both depend on the order of exploration. The oracle skips a pair, without failing it, when
 TLC gives no answer, when TLC finds a temporal or step-property violation that may be of an
 `unported` property while spock finds none, or when TLC finds a temporal property violated
-and spock's report lists properties it didn't check. A pass says which properties spock
-didn't check. A spock error, or no report, fails the pair.
+and spock's report lists properties it didn't check. A pass where spock didn't check some
+of the config's properties, because the engine doesn't check them yet or the port leaves
+them out, is a partial pass (`PART`), which names them. A spock error, or no report, fails
+the pair.
 
 ### The report
 
