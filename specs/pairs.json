@@ -53,5 +53,8 @@
   { "spock": "specs/coffee_can.spock", "model": "hundred_beans",
     "tla": "specifications/CoffeeCan/CoffeeCan.tla", "cfg": "specifications/CoffeeCan/CoffeeCan100Beans.cfg" },
   { "spock": "specs/coffee_can.spock", "model": "thousand_beans",
-    "tla": "specifications/CoffeeCan/CoffeeCan.tla", "cfg": "specifications/CoffeeCan/CoffeeCan1000Beans.cfg" }
+    "tla": "specifications/CoffeeCan/CoffeeCan.tla", "cfg": "specifications/CoffeeCan/CoffeeCan1000Beans.cfg" },
+  { "spock": "specs/voting.spock", "model": "three_acceptors",
+    "tla": "specifications/Paxos/MCVoting.tla", "cfg": "specifications/Paxos/MCVoting.cfg",
+    "unported": ["ConsensusSpecBar"], "symmetry": false }
 ]
