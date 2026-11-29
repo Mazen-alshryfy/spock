@@ -349,6 +349,8 @@
     "tla": "specifications/byzpaxos/PConProof.tla", "cfg": "specifications/byzpaxos/PConProof.cfg" },
   { "spock": "specs/elevator.spock", "model": "safety_medium",
     "tla": "specifications/MultiCarElevator/Elevator.tla", "cfg": "specifications/MultiCarElevator/ElevatorSafetyMedium.cfg" },
+  { "spock": "specs/elevator.spock", "model": "safety_large",
+    "tla": "specifications/MultiCarElevator/Elevator.tla", "cfg": "specifications/MultiCarElevator/ElevatorSafetyLarge.cfg" },
   { "spock": "specs/real_time_hour_clock.spock", "model": "mc",
     "tla": "specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.tla", "cfg": "specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg" },
   { "spock": "specs/braf.spock", "model": "braf",
