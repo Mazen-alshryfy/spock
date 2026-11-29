@@ -138,6 +138,17 @@ fn well_typed_constructs_lower() {
          fn last(m: Map<Proc, Option<Small>>, p: Proc) -> Option<Small> { m[p] }",
         "const N = 3;",
     );
+    // A map keyed by tuples of its binders, with a domain that uses an earlier binder.
+    ok(
+        "impl State {
+            fn pairs(self) -> Map<(Proc, Int), Bool> {
+                { (p, i) -> i < self.n for p: Proc, i in 0..self.n }
+            }
+            fn swapped(self) -> Map<(Int, Int), Int> { { (a, b) -> a - b for (a, b) in {(1, 2)} } }
+            fn busy(self, p: Proc) -> Bool { self.pairs()[(p, 0)] || self.swapped()[(1, 2)] < 0 }
+        }",
+        "",
+    );
     // A closure's own binders aren't its parameters.
     ok(
         "impl State {
@@ -239,6 +250,19 @@ fn errors_say_what_is_wrong() {
         error("impl State { fn f(self) -> Bool { all Some(x) in {Some(1)} { x > 0 } } }", ""),
         "a binder is a name or a tuple of names"
     );
+    let key = "a map comprehension's key is its binder, `{ k -> v for k in s }`, or its \
+               binders' names in a tuple, `{ (a, b) -> v for a: A, b: B }`";
+    for map in [
+        "{ p -> 0 for q: Proc }",
+        "{ (q, p) -> 0 for p: Proc, q: Proc }",
+        "{ (p, 1) -> 0 for p: Proc }",
+    ] {
+        assert_eq!(
+            error(&format!("fn f() -> Map<(Proc, Int), Int> {{ {map} }}"), ""),
+            key,
+            "{map}"
+        );
+    }
     assert_eq!(
         error("impl State { fn f(self) -> Int { true } }", ""),
         "expected `Int`, found `Bool`"

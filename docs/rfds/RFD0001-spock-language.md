@@ -227,6 +227,7 @@ Expressions are Rust's, plus sets, maps and quantifiers:
 | `{a, b}`, `{}`, `0..N`, `1..=N` | sets | `{a, b}`, `{}`, `0..N-1`, `1..N` |
 | `{ f(x) for x in s if p(x) }` | set comprehension | `{f(x) : x \in {y \in s : p(y)}}` |
 | `{ k -> v for k in s }`, `{a -> 1}` | maps | `[k \in s \|-> v]`, `a :> 1` |
+| `{ (a, b) -> v for a: A, b: B }` | a map keyed by tuples | `[a \in A, b \in B \|-> v]` |
 | `m[k]`, `m.keys()` | lookup, keys | `m[k]`, `DOMAIN m` |
 | `[a, b]`, `s ++ t`, `s.push(x)` | sequences | `<<a, b>>`, `\o`, `Append` |
 | `all x in s { p }`, `any x: T { p }` | quantifiers | `\A`, `\E` |
@@ -238,7 +239,8 @@ Expressions are Rust's, plus sets, maps and quantifiers:
 
 A binder is a name, or a tuple of names that takes each element apart:
 `{ v for (b, v) in votes if b > 0 }`. A later binder's domain can't use those names, and
-the binders of temporal formulas and fairness are names.
+the binders of temporal formulas and fairness are names. A map comprehension's key is its
+binder, or its binders' names in a tuple.
 
 ### Actions
 

@@ -24,9 +24,6 @@ type Args = | NoArgs | KeyOnly(Key) | KeyVal(Key, Val)
 // TLA+'s ret: NIL, a value, "ok", "error" or MISSING.
 type Ret = | NoRet | Value(Val) | Ok | Error | Missing
 
-// The domain of child_of and val_of.
-const SLOTS: Set<(Node, Key)> = { (n, k) for n: Node, k: Key };
-
 type Phase =
     | Ready
     | GetValue
@@ -65,9 +62,9 @@ impl State {
             root: 1,
             is_leaf: { n -> true for n: Node },
             keys_of: { n -> {} for n: Node },
-            child_of: { slot -> None for slot in SLOTS },
+            child_of: { (n, k) -> None for n: Node, k: Key },
             last_of: { n -> None for n: Node },
-            val_of: { slot -> None for slot in SLOTS },
+            val_of: { (n, k) -> None for n: Node, k: Key },
             focus: None,
             to_split: [],
             op: None,
@@ -232,17 +229,15 @@ impl State {
 
     // A leaf's keys from the pivot up, and their values, move to n2.
     fn split_values(self, n1: Node, n2: Node, up: Set<Key>) -> Map<(Node, Key), Option<Val>> {
-        { slot -> self.split_value(n1, n2, up, slot) for slot in SLOTS }
-    }
-
-    fn split_value(self, n1: Node, n2: Node, up: Set<Key>, slot: (Node, Key)) -> Option<Val> {
-        let (n, k) = slot;
-        if n == n1 && k in up {
-            None
-        } else if n == n2 && k in up {
-            self.val_of[(n1, k)]
-        } else {
-            self.val_of[slot]
+        {
+            (n, k) -> if n == n1 && k in up {
+                None
+            } else if n == n2 && k in up {
+                self.val_of[(n1, k)]
+            } else {
+                self.val_of[(n, k)]
+            }
+            for n: Node, k: Key
         }
     }
 
@@ -270,29 +265,6 @@ impl State {
         }
     }
 
-    // A child after the root splits: n1's children above the pivot move to n2, and the new
-    // root's child for the pivot is n1.
-    fn split_root_child(
-        self,
-        new_root: Node,
-        n1: Node,
-        n2: Node,
-        pivot: Key,
-        n2_keys: Set<Key>,
-        slot: (Node, Key),
-    ) -> Option<Node> {
-        let (n, k) = slot;
-        if n == new_root && k == pivot {
-            Some(n1)
-        } else if n == n1 && k in n2_keys {
-            None
-        } else if n == n2 && k in n2_keys {
-            self.child_of[(n1, k)]
-        } else {
-            self.child_of[slot]
-        }
-    }
-
     // The pivot moves up to the new root, and n1's children above it move to n2.
     action split_root_inner(self) -> State {
         require self.state == SplitRootInner;
@@ -310,9 +282,19 @@ impl State {
             keys_of[new_root] = {pivot},
             keys_of[n1] = n1_keys,
             keys_of[n2] = n2_keys,
+            // n1's children above the pivot move to n2, and the new root's child for the
+            // pivot is n1.
             child_of = {
-                slot -> self.split_root_child(new_root, n1, n2, pivot, n2_keys, slot)
-                for slot in SLOTS
+                (n, k) -> if n == new_root && k == pivot {
+                    Some(n1)
+                } else if n == n1 && k in n2_keys {
+                    None
+                } else if n == n2 && k in n2_keys {
+                    self.child_of[(n1, k)]
+                } else {
+                    self.child_of[(n, k)]
+                }
+                for n: Node, k: Key
             },
             last_of[new_root] = Some(n2),
             last_of[n1] = self.child_of[(n1, pivot)],

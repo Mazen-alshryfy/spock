@@ -1025,40 +1025,7 @@ impl<'a> Lowerer<'a> {
                 result
             }
             ExprKind::MapOf { key, value, binders } => {
-                let [binder] = binders.as_slice() else {
-                    return err(span, "a map comprehension takes one binder");
-                };
-                let key_name = match (&key.kind, &binder.pattern.kind) {
-                    (ExprKind::Path(k), PatternKind::Path(p))
-                        if k.segments.len() == 1 && k.text() == p.text() =>
-                    {
-                        k.text()
-                    }
-                    _ => {
-                        return err(
-                            key.span,
-                            "a map comprehension's key is its binder: `{ k -> v for k in s }`",
-                        );
-                    }
-                };
-                b.enter();
-                let result = (|| {
-                    let (domain, key_ty) = self.domain(b, &binder.domain)?;
-                    let local = b.bind(&key_name, key_ty, binder.pattern.span);
-                    let vw = match want.map(|w| self.program.ty(w).clone()) {
-                        Some(Type::Map(_, v)) => Some(v),
-                        _ => None,
-                    };
-                    let value = self.expr(b, value, vw)?;
-                    let ty = self.intern(Type::Map(key_ty, value.ty));
-                    Ok(self.mk(
-                        K::MapOf { local, domain: Box::new(domain), value: Box::new(value) },
-                        ty,
-                        span,
-                    ))
-                })();
-                b.leave();
-                result
+                self.map_of(b, key, value, binders, want, span)
             }
             ExprKind::Struct { path, fields, base } => {
                 self.struct_expr(b, path, fields, base.as_deref(), want, span)
@@ -1950,6 +1917,92 @@ impl<'a> Lowerer<'a> {
             }
         }
         Ok(out)
+    }
+
+    /// `{ key -> value for binders }`. The key is the binder, `{ k -> v for k in s }`, or the
+    /// binders' names in a tuple, `{ (a, b) -> v for a: A, b: B }`, whose keys are the set
+    /// `{ (a, b) for a: A, b: B }` and whose value takes each key apart.
+    fn map_of(
+        &mut self,
+        b: &mut Body,
+        key: &ast::Expr,
+        value: &ast::Expr,
+        binders: &[ast::Binder],
+        want: Option<Ty>,
+        span: Span,
+    ) -> R<ir::Expr> {
+        use ir::ExprKind as K;
+        let value_want = match want.map(|w| self.program.ty(w).clone()) {
+            Some(Type::Map(_, v)) => Some(v),
+            _ => None,
+        };
+        if let [binder] = binders
+            && let (ExprKind::Path(k), PatternKind::Path(p)) = (&key.kind, &binder.pattern.kind)
+            && k.segments.len() == 1
+            && k.text() == p.text()
+        {
+            b.enter();
+            let result = (|| {
+                let (domain, key_ty) = self.domain(b, &binder.domain)?;
+                let local = b.bind(&k.text(), key_ty, binder.pattern.span);
+                let value = self.expr(b, value, value_want)?;
+                let ty = self.intern(Type::Map(key_ty, value.ty));
+                let kind = K::MapOf { local, domain: Box::new(domain), value: Box::new(value) };
+                Ok(self.mk(kind, ty, span))
+            })();
+            b.leave();
+            return result;
+        }
+        let bound: Vec<String> = binders.iter().flat_map(|x| pattern_names(&x.pattern)).collect();
+        let key_names: Option<Vec<(String, Span)>> = match &key.kind {
+            ExprKind::Tuple(items) => items
+                .iter()
+                .map(|item| match &item.kind {
+                    ExprKind::Path(p) if p.segments.len() == 1 => Some((p.text(), item.span)),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        };
+        let Some(key_names) = key_names.filter(|names| {
+            names.len() == bound.len() && names.iter().zip(&bound).all(|((n, _), m)| n == m)
+        }) else {
+            return err(
+                key.span,
+                "a map comprehension's key is its binder, `{ k -> v for k in s }`, or its \
+                 binders' names in a tuple, `{ (a, b) -> v for a: A, b: B }`",
+            );
+        };
+        b.enter();
+        let result = (|| {
+            b.enter();
+            let keys = (|| {
+                let Bound { binders, parts } = self.binders(b, binders)?;
+                let lowered = with_lets(&parts, self.expr(b, key, None)?);
+                let key_ty = lowered.ty;
+                let ty = self.intern(Type::Set(key_ty));
+                let kind = K::SetOf { binders, filter: None, value: Box::new(lowered) };
+                Ok((self.mk(kind, ty, key.span), key_ty))
+            })();
+            b.leave();
+            let (keys, key_ty) = keys?;
+            let Type::Tuple(parts_ty) = self.program.ty(key_ty).clone() else {
+                unreachable!("a tuple of names lowers to a tuple")
+            };
+            let whole = b.bind("(key)", key_ty, key.span);
+            let mut parts = Vec::new();
+            for (i, ((name, name_span), part_ty)) in key_names.iter().zip(parts_ty).enumerate() {
+                let local = b.bind(name, part_ty, *name_span);
+                let whole = Box::new(self.mk(K::Local(whole), key_ty, *name_span));
+                parts.push((local, self.mk(K::Component(whole, i as u32), part_ty, *name_span)));
+            }
+            let value = with_lets(&parts, self.expr(b, value, value_want)?);
+            let ty = self.intern(Type::Map(key_ty, value.ty));
+            let domain = Box::new(ir::Domain::Set(keys));
+            Ok(self.mk(K::MapOf { local: whole, domain, value: Box::new(value) }, ty, span))
+        })();
+        b.leave();
+        result
     }
 
     /// Binders that are names, where there is no body for the `let`s of a tuple's parts.
@@ -2907,6 +2960,15 @@ impl<'a> Lowerer<'a> {
 struct Bound {
     binders: Vec<(LocalId, ir::Domain)>,
     parts: Vec<(LocalId, ir::Expr)>,
+}
+
+/// The names a binder's pattern binds, in order.
+fn pattern_names(p: &ast::Pattern) -> Vec<String> {
+    match &p.kind {
+        PatternKind::Path(path) if path.segments.len() == 1 => vec![path.text()],
+        PatternKind::Tuple(items) => items.iter().flat_map(pattern_names).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// `body` inside `let`s, the first outermost.
