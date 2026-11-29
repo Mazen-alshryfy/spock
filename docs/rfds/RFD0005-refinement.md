@@ -295,7 +295,7 @@ State::as_consensus`, and the temporal properties `.. : initial states` and `.. 
 fairness`. The engine checks the steps on every step, the initial states on every initial
 state, and the fairness as liveness (RFD0006).
 
-The front end implements this RFD. 27 models of 23 ports refine another port's spec, as
+The front end implements this RFD. 28 models of 24 ports refine another port's spec, as
 their TLC configs check: SpecificationRefinement, the allocators, the vouchers, Misra's
 reachability, EWD840, EWD998 and its PlusCal and channel versions, Peterson, the
 alternating bit, the barriers, the PCR stages, German's protocol, the write-through cache,
@@ -303,10 +303,13 @@ Paxos, Voting and VoteProof down to Consensus, TLCMC, which refines MCReachabili
 for it and not paired, and braf, which refines RandomAccessFile, a module of its own file
 ported as `random_access_file.spock`. braf also checks that each of its steps is
 RandomAccessFile's step of the same kind, with `steps_to`:
-`steps_to(self.seek(o), next) ==> steps_to(self.as_raf().seek(o), next.as_raf())`. Each
-refinement holds, its fairness included, but for `increment_racy.spock`'s, which gives
-TLC's answer for bad.cfg: 12 distinct states, and a step that loses an increment after 5
-states.
+`steps_to(self.seek(o), next) ==> steps_to(self.as_raf().seek(o), next.as_raf())`.
+LockHS refines both Lock and Peterson with two auxiliary variables, which are fields of
+its `State` like any other: a history variable, the turn Peterson's would have given, and
+a stuttering variable, which adds the two steps Peterson's takes after Lock's one to its
+critical section. Each refinement holds, its fairness included, but for
+`increment_racy.spock`'s, which gives TLC's answer for bad.cfg: 12 distinct states, and a
+step that loses an increment after 5 states.
 
 ## Drawbacks
 
@@ -353,9 +356,9 @@ states.
 
 ## Unresolved questions
 
-1. **Auxiliary variables.** Some refinements need a history or prophecy variable that the
-   refining spec adds only for the mapping (Peterson's LockHS, `locks_auxiliary_vars`).
-   A history variable is a field of the refining `State`; prophecy is out of scope.
+1. **Prophecy variables.** A history or stuttering variable is a field of the refining
+   `State`, as LockHS shows. A prophecy variable guesses the future and needs its guesses
+   to come true; no config in tlaplus/Examples needs one, so it is out of scope.
 2. **Naming specs.** TLA+ names its formulas `Spec`, `FairSpec` and `LiveSpec`. This RFD
    writes `spec main`; should one name be the convention, or should a file's only spec
    need no name, as a file's only model needs no `--model`?
