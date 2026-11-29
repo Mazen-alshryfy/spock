@@ -120,10 +120,19 @@ impl TypeChecks {
         }
     }
 
-    /// The name of the first of `state`'s fields that holds a value outside its type.
-    pub(crate) fn failing(&self, store: &Store, state: &[Word]) -> Option<&str> {
+    /// The name of the first of `state`'s fields that holds a value outside its type. With a
+    /// `parent`, a state the search explores and so within its types, a slot that holds the
+    /// parent's word holds the parent's value, and isn't checked again.
+    pub(crate) fn failing(
+        &self,
+        store: &Store,
+        state: &[Word],
+        parent: Option<&[Word]>,
+    ) -> Option<&str> {
         let mut fields = self.fields.iter();
-        fields.find(|(_, _, check)| !self.passes(store, state, check)).map(|(_, name, _)| &**name)
+        fields
+            .find(|(_, _, check)| !self.passes(store, state, parent, check))
+            .map(|(_, name, _)| &**name)
     }
 
     /// The name of the first field that holds a value outside its type, in a state whose map
@@ -136,21 +145,28 @@ impl TypeChecks {
     ) -> Option<&str> {
         let mut fields = self.fields.iter();
         fields
-            .find(|(i, _, check)| overflow[*i].is_some() || !self.passes(store, state, check))
+            .find(|(i, _, check)| overflow[*i].is_some() || !self.passes(store, state, None, check))
             .map(|(_, name, _)| &**name)
     }
 
-    fn passes(&self, store: &Store, state: &[Word], check: &Check) -> bool {
+    fn passes(
+        &self,
+        store: &Store,
+        state: &[Word],
+        parent: Option<&[Word]>,
+        check: &Check,
+    ) -> bool {
+        let changed = |slot: usize| parent.is_none_or(|parent| parent[slot] != state[slot]);
         match check {
-            Check::Slot(slot, plan) => self.holds(store, state[*slot], plan),
+            Check::Slot(slot, plan) => !changed(*slot) || self.holds(store, state[*slot], plan),
             Check::Slots(slots, values) => values.as_ref().is_none_or(|plan| {
-                let mut held = state[slots.clone()].iter().filter(|w| **w != Word::ABSENT);
+                let mut held = slots.clone().filter(|j| changed(*j) && state[*j] != Word::ABSENT);
                 match plan {
-                    Plan::Range(lo, hi) => held.all(|w| match w.as_small() {
+                    Plan::Range(lo, hi) => held.all(|j| match state[j].as_small() {
                         Some(n) => (*lo..=*hi).contains(&n),
-                        None => self.holds(store, *w, plan),
+                        None => self.holds(store, state[j], plan),
                     }),
-                    _ => held.all(|w| self.holds(store, *w, plan)),
+                    _ => held.all(|j| self.holds(store, state[j], plan)),
                 }
             }),
         }

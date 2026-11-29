@@ -207,14 +207,16 @@ fn failing<'s>(
     Ok(None)
 }
 
-/// The name of the first check `state` fails: its types (RFD0001), then the invariants.
+/// The name of the first check `state` fails: its types (RFD0001), then the invariants. Its
+/// `parent`, if it has one, is a state the search explores, within its types.
 fn violated<'s>(
     vm: &mut Vm<'_, 's>,
     heap: &mut Heap<'s>,
     compiled: &Compiled,
     state: &[Word],
+    parent: Option<&[Word]>,
 ) -> Result<Option<String>, Error> {
-    if let Some(name) = compiled.types.failing(heap.store, state) {
+    if let Some(name) = compiled.types.failing(heap.store, state, parent) {
         return Ok(Some(name.to_owned()));
     }
     failing(vm, heap, &compiled.invariants, state, None)
@@ -743,7 +745,7 @@ fn find_initial<'c, 's>(
         let in_model = failing(checks, heap, &compiled.constraints, state, None)?.is_none();
         if !in_model {
             // RFD0001, as TLC: a state the constraints exclude is still checked.
-            if let Some(name) = violated(checks, heap, compiled, state)? {
+            if let Some(name) = violated(checks, heap, compiled, state, None)? {
                 let fields = shared.fields(heap.store, state);
                 found.event = Some((emit.pos, Problem::Invariant(name, fields)));
                 cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
@@ -755,7 +757,7 @@ fn find_initial<'c, 's>(
         match writer.insert(words, hash::words(words), emit.pos) {
             Inserted::New(id) => {
                 found.new.push(id);
-                let checked = violated(checks, heap, compiled, state);
+                let checked = violated(checks, heap, compiled, state, None);
                 if !matches!(checked, Ok(None)) {
                     found.violations.push((id, checked.map(|v| v.expect("a violation"))));
                     cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
@@ -828,7 +830,8 @@ fn expand_level<'s>(
                         .is_none();
                 // RFD0001, as TLC: a successor the constraints exclude is checked, and so is
                 // the step to it, below, but it isn't counted or explored.
-                if !in_model && let Some(name) = violated(checks, heap, compiled, succ)? {
+                if !in_model && let Some(name) = violated(checks, heap, compiled, succ, Some(cur))?
+                {
                     event = Some((at, Problem::Invariant(name, shared.fields(heap.store, succ))));
                     return Ok(false);
                 }
@@ -838,7 +841,7 @@ fn expand_level<'s>(
                     match writer.insert(words, hash::words(words), pos) {
                         Inserted::New(id) => {
                             found.new.push(id);
-                            let checked = violated(checks, heap, compiled, succ);
+                            let checked = violated(checks, heap, compiled, succ, Some(cur));
                             if !matches!(checked, Ok(None)) {
                                 found
                                     .violations
