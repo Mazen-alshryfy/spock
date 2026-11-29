@@ -1,4 +1,9 @@
-//! Runs compiled code (RFD0004): a register machine over words.
+//! Runs compiled code (RFD0004): a register machine over words, or the machine code
+//! Cranelift makes of it ([`native`]).
+
+mod native;
+
+pub(crate) use native::Native;
 
 use crate::{
     code::*,
@@ -161,7 +166,12 @@ impl<'c, 's> Vm<'c, 's> {
         emit: Sink<'_, 's>,
     ) -> Result<bool> {
         let base = self.stack.len();
-        let r = self.exec(heap, self.code.pos(entry.at), cur, emit, base);
+        let code = self.code;
+        let pc = code.pos(entry.at);
+        let r = match &code.native {
+            Some(native) => native.run(self, heap, pc, cur, emit, base),
+            None => self.exec(heap, pc, cur, emit, base),
+        };
         self.stack.truncate(base);
         self.frames.clear();
         r

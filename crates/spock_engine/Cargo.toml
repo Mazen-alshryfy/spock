@@ -7,6 +7,12 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Machine code for the compiled bytecode, at run time (RFD0004, slice 5).
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-jit = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-native = { workspace = true }
 # Reports serialize, so a cache can keep them (RFD0002).
 serde = { workspace = true }
 spock_ir = { workspace = true }

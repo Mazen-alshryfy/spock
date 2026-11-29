@@ -22,6 +22,7 @@ use crate::{
     rt::{Error, Heap, MAX_ELEMENTS},
     symmetry::Symmetry,
     types::TypeChecks,
+    vm::Native,
     vm::Vm,
     word::Word,
 };
@@ -195,6 +196,20 @@ pub(crate) fn compile(
     }
     c.functions()?;
     c.code.resolve();
+    // Every entry the search, the checks and the liveness check run. `SPOCK_VM` keeps the
+    // VM, to compare the two while machine code replaces it (RFD0004, slice 5).
+    if std::env::var_os("SPOCK_VM").is_none() {
+        let predicates = [&invariants, &initial, &step_properties, &constraints, &step_constraints];
+        let entries = [init, next]
+            .into_iter()
+            .chain(predicates.into_iter().flatten().map(|p| p.entry))
+            .chain(params.values().map(|p| p.entry))
+            .map(|e| c.code.pos(e.at))
+            .collect::<Vec<_>>();
+        let native = Native::compile(&c.code, &entries)
+            .map_err(|e| Error::new(format!("the engine couldn't make machine code: {e}")))?;
+        c.code.native = Some(native);
+    }
     let vars = c.code.layout.slots;
     Ok(Compiled {
         code: c.code,

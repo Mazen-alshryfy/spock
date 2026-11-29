@@ -19,6 +19,11 @@ spock_types = { path = "crates/spock_types" }
 annotate-snippets = "0.12.18"
 blake3 = "1.8.2"
 clap = { version = "4.6.10", features = ["derive"] }
+cranelift-codegen = "0.138.0"
+cranelift-frontend = "0.138.0"
+cranelift-jit = "0.138.0"
+cranelift-module = "0.138.0"
+cranelift-native = "0.138.0"
 humantime = "2"
 libc = "0.2.186"
 logos = "0.16.1"
