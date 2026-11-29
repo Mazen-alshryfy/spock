@@ -31,7 +31,10 @@ struct State {
 
 impl State {
     action init() -> State {
-        State { bank_of_boat: East, who_is_on_bank: { East -> CANNIBALS | MISSIONARIES, West -> {} } }
+        State {
+            bank_of_boat: East,
+            who_is_on_bank: { East -> CANNIBALS | MISSIONARIES, West -> {} },
+        }
     }
 
     // The people s cross from bank b.

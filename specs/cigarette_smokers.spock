@@ -30,7 +30,10 @@ impl State {
         require !self.dealer.is_empty();
         let ingredients = { r for r: Ingredient };
         State {
-            smokers: { r -> Smoker { smoking: ({r} | self.dealer) == ingredients } for r: Ingredient },
+            smokers: {
+                r -> Smoker { smoking: ({r} | self.dealer) == ingredients }
+                for r: Ingredient
+            },
             dealer: {},
         }
     }

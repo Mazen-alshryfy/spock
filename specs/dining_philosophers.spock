@@ -75,7 +75,9 @@ impl State {
     }
 
     fn fairness() -> Fairness {
-        [all p: P { strongly_fair(|s: State| any { s.take_left(p), s.take_right(p), s.release(p) }) }]
+        [all p: P {
+            strongly_fair(|s: State| any { s.take_left(p), s.take_right(p), s.release(p) })
+        }]
     }
 }
 

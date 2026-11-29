@@ -29,6 +29,16 @@ fn every_model_of_every_spec_lowers() {
 }
 
 #[test]
+fn every_spec_line_fits_in_100_columns() {
+    for (path, source) in specs() {
+        for (i, line) in source.lines().enumerate() {
+            let width = line.chars().count();
+            assert!(width <= 100, "{path}:{}: {width} columns", i + 1);
+        }
+    }
+}
+
+#[test]
 fn the_lost_update_lowers_to_its_parts() {
     let (path, source) =
         specs().into_iter().find(|(p, _)| p.ends_with("lost_update.spock")).unwrap();

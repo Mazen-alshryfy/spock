@@ -45,7 +45,9 @@ impl State {
 
     fn inv(self) -> Bool {
         all p: Proc { self.c[p] == (self.pc[p] in {A2, A3, Cs, A4}) }
-            && all p: Proc { self.lock_cs(p) ==> (self.turn == p || self.pc[other(p)] in {A0, A1, A2}) }
+            && all p: Proc {
+                self.lock_cs(p) ==> (self.turn == p || self.pc[other(p)] in {A0, A1, A2})
+            }
             && all i: Proc, j: Proc { i != j ==> !(self.lock_cs(i) && self.lock_cs(j)) }
     }
 }

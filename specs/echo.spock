@@ -46,7 +46,12 @@ fn send(net: Map<Node, Set<Msg>>, p: Node, q: Node, kind: Kind) -> Map<Node, Set
 }
 
 // The network once p sends a message of this kind to every node in dest.
-fn multicast(net: Map<Node, Set<Msg>>, p: Node, dest: Set<Node>, kind: Kind) -> Map<Node, Set<Msg>> {
+fn multicast(
+    net: Map<Node, Set<Msg>>,
+    p: Node,
+    dest: Set<Node>,
+    kind: Kind,
+) -> Map<Node, Set<Msg>> {
     { m -> if m in dest { net[m] | {Msg { kind, sndr: p }} } else { net[m] } for m: Node }
 }
 

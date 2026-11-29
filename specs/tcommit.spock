@@ -34,7 +34,7 @@ impl State {
                 self with { rm_state[rm] = Committed }
             },
             {
-                require (self.rm_state[rm] == Working || self.rm_state[rm] == Prepared) && self.not_committed();
+                require self.rm_state[rm] in {Working, Prepared} && self.not_committed();
                 self with { rm_state[rm] = Aborted }
             },
         }

@@ -44,11 +44,15 @@ impl State {
     }
 
     fn clients_will_return() -> Temporal {
-        all c: Client { leads_to(|s: State| s.unsat[c].is_empty(), |s: State| s.alloc[c].is_empty()) }
+        all c: Client {
+            leads_to(|s: State| s.unsat[c].is_empty(), |s: State| s.alloc[c].is_empty())
+        }
     }
 
     fn clients_will_obtain() -> Temporal {
-        all c: Client, r: Resource { leads_to(|s: State| r in s.unsat[c], |s: State| r in s.alloc[c]) }
+        all c: Client, r: Resource {
+            leads_to(|s: State| r in s.unsat[c], |s: State| r in s.alloc[c])
+        }
     }
 
     fn inf_often_satisfied() -> Temporal {
@@ -70,6 +74,10 @@ model three_clients {
     init = State::init;
     next = State::next;
     invariants = [State::resource_mutex];
-    properties = [State::clients_will_return, State::clients_will_obtain, State::inf_often_satisfied];
+    properties = [
+        State::clients_will_return,
+        State::clients_will_obtain,
+        State::inf_often_satisfied,
+    ];
     fairness = State::fairness;
 }

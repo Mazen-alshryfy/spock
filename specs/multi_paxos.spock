@@ -147,11 +147,14 @@ fn votes(n: Node) -> Map<Slot, Vote> {
 
 // A new ballot's slots: those accepting are preparing again.
 fn preparing(insts: Map<Slot, Inst>) -> Map<Slot, Inst> {
-    let insts = {
-        s -> if insts[s].status == Accepting { insts[s] with { status = Preparing } } else { insts[s] }
+    {
+        s -> if insts[s].status == Accepting {
+            insts[s] with { status = Preparing }
+        } else {
+            insts[s]
+        }
         for s: Slot
-    };
-    insts
+    }
 }
 
 // The command of the vote in the highest ballot the replies report for slot s, if any.
