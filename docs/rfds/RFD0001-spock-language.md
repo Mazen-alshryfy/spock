@@ -303,6 +303,15 @@ fn mutex_progress() -> Temporal {
 ```
 
 `always`, `eventually`, `leads_to`, `!`, `&&`, `||` and `==>` build temporal formulas.
+A predicate may also be of a step, a closure over a state and its successor. TLA+'s
+`[]<><<HCnxt>>_hr`, that infinitely many steps are `HCnxt` steps that change `hr`, is:
+
+```rust
+fn always_tick() -> Temporal {
+    always(eventually(|s: State, next: State| s.hc_nxt(next) && next.hr != s.hr))
+}
+```
+
 Fairness says which actions must eventually happen:
 
 ```rust
