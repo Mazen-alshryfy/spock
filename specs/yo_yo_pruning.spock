@@ -1,0 +1,273 @@
+// Yo-Yo leader election with pruning: as in yo_yo.spock, but a sink with one incoming edge
+// leaves, and of several edges that brought a node the same value it keeps one, until the
+// least id is the only node left, a leader without edges. A port of tlaplus/Examples
+// specifications/YoYo/YoYoPruning.tla with MCYoYoPruning's five node graph, and of
+// YoYoAllGraphs.tla, which starts from every connected graph on five nodes. Each mailbox is
+// one set per kind of message.
+
+const NODES: Set<Int>;
+
+// Each edge is the set of its two ends.
+const EDGES: Set<Set<Int>>;
+
+fn neighbors(n: Int) -> Set<Int> {
+    { m for m in NODES if {m, n} in EDGES }
+}
+
+// The nodes that edges connect to those in seen.
+fn reach(edges: Set<Set<Int>>, seen: Set<Int>) -> Set<Int> {
+    let more = seen | { m for m in NODES, n in seen if {m, n} in edges };
+    if more == seen { seen } else { reach(edges, more) }
+}
+
+// TLA+'s IsStronglyConnected of the graph of the nodes and edges.
+fn connected(edges: Set<Set<Int>>) -> Bool {
+    reach(edges, {NODES.min()}) == NODES
+}
+
+type Phase = | Down | Up
+
+type Kind = | Leader | Source | Sink | Internal
+
+type Reply = | Yes | No
+
+// A source's id or a minimum, on its way down.
+struct DownMsg {
+    sndr: Int,
+    val: Int,
+}
+
+// Whether the least value a node received came from this neighbor, and whether the edge
+// between them goes.
+struct UpMsg {
+    sndr: Int,
+    reply: Reply,
+    prune: Bool,
+}
+
+struct State {
+    active: Map<Int, Bool>,
+    phase: Map<Int, Phase>,
+    incoming: Map<Int, Set<Int>>,
+    outgoing: Map<Int, Set<Int>>,
+    downs: Map<Int, Set<DownMsg>>,
+    ups: Map<Int, Set<UpMsg>>,
+}
+
+// The first state on the graph of edges: each edge points to its larger end.
+fn start(edges: Set<Set<Int>>) -> State {
+    State {
+        active: { n -> true for n in NODES },
+        phase: { n -> Down for n in NODES },
+        incoming: { n -> { m for m in NODES if {m, n} in edges && m < n } for n in NODES },
+        outgoing: { n -> { m for m in NODES if {m, n} in edges && m > n } for n in NODES },
+        downs: { n -> {} for n in NODES },
+        ups: { n -> {} for n in NODES },
+    }
+}
+
+impl State {
+    action init() -> State {
+        start(EDGES)
+    }
+
+    // YoYoAllGraphs' Init: any connected graph of some of the edges.
+    action init_any_graph() -> State {
+        any edges in EDGES.subsets() {
+            require connected(edges);
+            start(edges)
+        }
+    }
+
+    fn kind(self, n: Int) -> Kind {
+        if self.incoming[n].is_empty() && self.outgoing[n].is_empty() {
+            Leader
+        } else if self.incoming[n].is_empty() {
+            Source
+        } else if self.outgoing[n].is_empty() {
+            Sink
+        } else {
+            Internal
+        }
+    }
+
+    // The down mailboxes after n sends val down its outgoing edges.
+    fn send_down(self, n: Int, val: Int) -> Map<Int, Set<DownMsg>> {
+        let msg = DownMsg { sndr: n, val };
+        {
+            m -> if m in self.outgoing[n] { self.downs[m] | {msg} } else { self.downs[m] }
+            for m in NODES
+        }
+    }
+
+    action down_source(self, n: Int) -> State {
+        require self.active[n];
+        require self.kind(n) == Source;
+        require self.phase[n] == Down;
+        self with { downs = self.send_down(n, n), phase[n] = Up }
+    }
+
+    action down_other(self, n: Int) -> State {
+        require self.active[n];
+        require self.kind(n) in {Internal, Sink};
+        require self.phase[n] == Down;
+        let msgs = self.downs[n];
+        require { msg.sndr for msg in msgs } == self.incoming[n];
+        let min = { msg.val for msg in msgs }.min();
+        self with { downs = self.send_down(n, min), phase[n] = Up }
+    }
+
+    action up_source(self, n: Int) -> State {
+        require self.active[n];
+        require self.kind(n) == Source;
+        require self.phase[n] == Up;
+        let msgs = self.ups[n];
+        let no_sndrs = { msg.sndr for msg in msgs if msg.reply == No };
+        let pruned = { msg.sndr for msg in msgs if msg.prune };
+        require { msg.sndr for msg in msgs } == self.outgoing[n];
+        self with {
+            ups[n] = {},
+            incoming[n] = no_sndrs - pruned,
+            outgoing[n] = self.outgoing[n] - (no_sndrs | pruned),
+            phase[n] = Down,
+        }
+    }
+
+    // The up mailboxes after n answers each incoming neighbor m with reply(m) and prune(m),
+    // and takes the up messages it got out of its own.
+    fn send_up(self, n: Int, yes: Set<Int>, pruned: Set<Int>) -> Map<Int, Set<UpMsg>> {
+        {
+            m -> if m in self.incoming[n] {
+                let reply = if m in yes { Yes } else { No };
+                self.ups[m] | {UpMsg { sndr: n, reply, prune: m in pruned }}
+            } else if m == n {
+                {}
+            } else {
+                self.ups[m]
+            }
+            for m in NODES
+        }
+    }
+
+    action up_other(self, n: Int) -> State {
+        require self.active[n];
+        require self.kind(n) in {Internal, Sink};
+        require self.phase[n] == Up;
+        let msgs = self.ups[n];
+        let no_sndrs = { msg.sndr for msg in msgs if msg.reply == No };
+        let pruned = { msg.sndr for msg in msgs if msg.prune };
+        let down_msgs = { msg for msg in self.downs[n] if msg.sndr in self.incoming[n] };
+        let vals_rcvd = { msg.val for msg in down_msgs };
+        let lone_sink = self.kind(n) == Sink && self.incoming[n].len() == 1;
+        require { msg.sndr for msg in msgs } == self.outgoing[n];
+        // For each value received, the one edge that brought it that stays.
+        any keep in maps(vals_rcvd, self.incoming[n]) {
+            require all v in vals_rcvd { DownMsg { sndr: keep[v], val: v } in down_msgs };
+            // The edges to prune: those whose value another edge keeps.
+            let dropped = {
+                m
+                for m in self.incoming[n]
+                if m != keep[(choose msg in down_msgs { msg.sndr == m }).val]
+            };
+            let s = self with {
+                downs[n] = self.downs[n] - down_msgs,
+                active[n] = !lone_sink,
+                phase[n] = Down,
+            };
+            if no_sndrs.is_empty() {
+                let min = vals_rcvd.min();
+                let min_sndrs = { msg.sndr for msg in down_msgs if msg.val == min };
+                let prune = if lone_sink { self.incoming[n] } else { dropped };
+                s with {
+                    ups = self.send_up(n, min_sndrs, prune),
+                    incoming[n] = if lone_sink { {} } else { {keep[min]} },
+                    outgoing[n] = (self.outgoing[n] - pruned)
+                        | { keep[v] for v in vals_rcvd if v != min },
+                }
+            } else {
+                s with {
+                    ups = self.send_up(n, {}, dropped),
+                    incoming[n] = no_sndrs - pruned,
+                    outgoing[n] = (self.outgoing[n] - (no_sndrs | pruned))
+                        | { keep[v] for v in vals_rcvd },
+                }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any n in NODES {
+            any { self.down_source(n), self.down_other(n), self.up_source(n), self.up_other(n) }
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all n in NODES {
+            self.incoming[n] <= neighbors(n)
+                && self.outgoing[n] <= neighbors(n)
+                && all msg in self.downs[n] {
+                    n in self.outgoing[msg.sndr]
+                        && all mm in self.downs[n] { mm.sndr == msg.sndr ==> mm == msg }
+                }
+                && all msg in self.ups[n] {
+                    msg.sndr in self.outgoing[n]
+                        && all mm in self.ups[n] { mm.sndr == msg.sndr ==> mm == msg }
+                }
+        }
+    }
+
+    fn neighbor_inv(self) -> Bool {
+        all m in NODES, n in NODES {
+            (m in self.outgoing[n])
+                == (n in self.incoming[m]
+                    || n in self.outgoing[m]
+                        && (UpMsg { sndr: n, reply: No, prune: false } in self.ups[m]
+                            || UpMsg { sndr: m, reply: No, prune: false } in self.ups[n])
+                    || !(n in self.incoming[m] | self.outgoing[m])
+                        && any r in {Yes, No} {
+                            UpMsg { sndr: m, reply: r, prune: true } in self.ups[n]
+                        })
+        }
+    }
+
+    // The least id is the leader, every other node is inactive, and no message is left.
+    fn termination(self) -> Bool {
+        let leader = NODES.min();
+        all n in NODES {
+            (if n == leader { self.kind(n) == Leader } else { !self.active[n] })
+                && self.downs[n].is_empty()
+                && self.ups[n].is_empty()
+        }
+    }
+
+    // The algorithm stops only when it has terminated.
+    fn finish_iff_terminated(self) -> Bool {
+        !enabled(self.next()) == self.termination()
+    }
+
+    fn liveness() -> Temporal {
+        eventually(State::termination)
+    }
+}
+
+model five_nodes {
+    const NODES = 1..=5;
+    const EDGES = {{1, 2}, {1, 5}, {3, 4}, {3, 5}, {4, 5}};
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::neighbor_inv, State::finish_iff_terminated];
+    properties = [State::liveness];
+    fairness = [weakly_fair(State::next)];
+    deadlock = false;
+}
+
+model all_graphs {
+    const NODES = 1..=5;
+    const EDGES = { {m, n} for m in NODES, n in NODES if m != n };
+    init = State::init_any_graph;
+    next = State::next;
+    invariants = [State::type_ok, State::neighbor_inv, State::finish_iff_terminated];
+    properties = [State::liveness];
+    fairness = [weakly_fair(State::next)];
+    deadlock = false;
+}

@@ -149,5 +149,9 @@
   { "spock": "specs/yo_yo.spock", "model": "five_nodes",
     "tla": "specifications/YoYo/MCYoYoNoPruning.tla", "cfg": "specifications/YoYo/MCYoYoNoPruning.cfg" },
   { "spock": "specs/sync_termination_detection.spock", "model": "seven",
-    "tla": "specifications/ewd840/SyncTerminationDetection.tla", "cfg": "specifications/ewd840/SyncTerminationDetection.cfg" }
+    "tla": "specifications/ewd840/SyncTerminationDetection.tla", "cfg": "specifications/ewd840/SyncTerminationDetection.cfg" },
+  { "spock": "specs/yo_yo_pruning.spock", "model": "five_nodes",
+    "tla": "specifications/YoYo/MCYoYoPruning.tla", "cfg": "specifications/YoYo/MCYoYoPruning.cfg" },
+  { "spock": "specs/yo_yo_pruning.spock", "model": "all_graphs",
+    "tla": "specifications/YoYo/YoYoAllGraphs.tla", "cfg": "specifications/YoYo/YoYoAllGraphs.cfg" }
 ]
