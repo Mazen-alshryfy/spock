@@ -1,0 +1,287 @@
+// Slush, the simplest of the Avalanche family of probabilistic consensus protocols (Andrew
+// Helwer's spec): a client colors nodes red or blue, and each node repeatedly samples others
+// and takes the color enough of its sample reply with. A port of tlaplus/Examples
+// specifications/SlushProtocol/Slush.tla with SlushMedium.cfg.
+//
+// Each host runs a loop process, which samples, and a query process, which answers. TLA+ keeps
+// one set of records with a `type` field; here each kind of message has its own set, which
+// determines the same state graph. NoColor is None. TypeInvariant is the declared types and
+// type_invariant.
+
+type Node;
+
+type Loop;
+
+type Query;
+
+// Each host's node, loop process and query process.
+const HOSTS: Set<(Node, Loop, Query)>;
+
+const ITERATIONS: Int;
+
+const SAMPLE_SIZE: Int;
+
+const FLIP_THRESHOLD: Int;
+
+type Color =
+    | Red
+    | Blue;
+
+struct QueryMsg {
+    src: Loop,
+    dst: Query,
+    color: Option<Color>,
+}
+
+struct ReplyMsg {
+    src: Query,
+    dst: Loop,
+    color: Option<Color>,
+}
+
+type QueryPc =
+    | QueryReplyLoop
+    | WaitForQueryMessageOrTermination
+    | RespondToQueryMessage
+    | Done;
+
+type LoopPc =
+    | RequireColorAssignment
+    | ExecuteSlushLoop
+    | QuerySampleSet
+    | TallyQueryReplies
+    | SlushLoopTermination
+    | Done;
+
+type ClientPc =
+    | ClientRequestLoop
+    | AssignColorToNode
+    | Done;
+
+struct State {
+    pick: Map<Node, Option<Color>>,
+    // The messages in flight; a termination message is the loop process that sent it.
+    queries: Set<QueryMsg>,
+    replies: Set<ReplyMsg>,
+    terminations: Set<Loop>,
+    query_pc: Map<Query, QueryPc>,
+    loop_pc: Map<Loop, LoopPc>,
+    client_pc: ClientPc,
+    sample_set: Map<Loop, Set<Query>>,
+    loop_variant: Map<Loop, 0..=ITERATIONS>,
+}
+
+fn loop_host(l: Loop) -> Node {
+    choose n: Node { any h in HOSTS { h.0 == n && h.1 == l } }
+}
+
+fn query_host(q: Query) -> Node {
+    choose n: Node { any h in HOSTS { h.0 == n && h.2 == q } }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            pick: { n -> None for n: Node },
+            queries: {},
+            replies: {},
+            terminations: {},
+            query_pc: { q -> QueryReplyLoop for q: Query },
+            loop_pc: { l -> RequireColorAssignment for l: Loop },
+            client_pc: ClientRequestLoop,
+            sample_set: { l -> {} for l: Loop },
+            loop_variant: { l -> 0 for l: Loop },
+        }
+    }
+
+    // Every loop process has terminated and every other message is answered.
+    fn terminate(self) -> Bool {
+        self.queries.is_empty()
+            && self.replies.is_empty()
+            && self.terminations == { l for l: Loop }
+    }
+
+    fn pending_queries(self, q: Query) -> Set<QueryMsg> {
+        { m for m in self.queries if m.dst == q }
+    }
+
+    fn pending_replies(self, l: Loop) -> Set<ReplyMsg> {
+        { m for m in self.replies if m.dst == l }
+    }
+
+    action query_reply_loop(self, q: Query) -> State {
+        require self.query_pc[q] == QueryReplyLoop;
+        if !self.terminate() {
+            self with { query_pc[q] = WaitForQueryMessageOrTermination }
+        } else {
+            self with { query_pc[q] = QueryPc::Done }
+        }
+    }
+
+    action wait_for_query_message_or_termination(self, q: Query) -> State {
+        require self.query_pc[q] == WaitForQueryMessageOrTermination;
+        require !self.pending_queries(q).is_empty() || self.terminate();
+        if self.terminate() {
+            self with { query_pc[q] = QueryReplyLoop }
+        } else {
+            self with { query_pc[q] = RespondToQueryMessage }
+        }
+    }
+
+    // A query process answers with its node's color, which it takes from the query if its node
+    // has none yet.
+    action respond_to_query_message(self, q: Query) -> State {
+        require self.query_pc[q] == RespondToQueryMessage;
+        any msg in self.pending_queries(q) {
+            let own = self.pick[query_host(q)];
+            let color = if own == None { msg.color } else { own };
+            self with {
+                pick[query_host(q)] = color,
+                queries = self.queries - {msg},
+                replies = self.replies | {ReplyMsg { src: q, dst: msg.src, color }},
+                query_pc[q] = QueryReplyLoop,
+            }
+        }
+    }
+
+    action require_color_assignment(self, l: Loop) -> State {
+        require self.loop_pc[l] == RequireColorAssignment && self.pick[loop_host(l)] != None;
+        self with { loop_pc[l] = ExecuteSlushLoop }
+    }
+
+    action execute_slush_loop(self, l: Loop) -> State {
+        require self.loop_pc[l] == ExecuteSlushLoop;
+        if self.loop_variant[l] < ITERATIONS {
+            self with { loop_pc[l] = QuerySampleSet }
+        } else {
+            self with { loop_pc[l] = SlushLoopTermination }
+        }
+    }
+
+    // A loop process queries a sample of the other hosts' query processes.
+    action query_sample_set(self, l: Loop) -> State {
+        require self.loop_pc[l] == QuerySampleSet;
+        let others = { q for q: Query if query_host(q) != loop_host(l) };
+        let samples = { s for s in others.subsets() if s.len() == SAMPLE_SIZE };
+        any sample in samples {
+            let color = self.pick[loop_host(l)];
+            self with {
+                sample_set[l] = sample,
+                queries = self.queries | { QueryMsg { src: l, dst: q, color } for q in sample },
+                loop_pc[l] = TallyQueryReplies,
+            }
+        }
+    }
+
+    // Once its whole sample replied, a loop process takes red or blue if enough replies say
+    // so, red first.
+    action tally_query_replies(self, l: Loop) -> State {
+        require self.loop_pc[l] == TallyQueryReplies;
+        let pending = self.pending_replies(l);
+        let sample = self.sample_set[l];
+        require all q in sample { any m in pending { m.src == q } };
+        let red = { m for m in pending if m.src in sample && m.color == Some(Red) }.len();
+        let blue = { m for m in pending if m.src in sample && m.color == Some(Blue) }.len();
+        let host = loop_host(l);
+        let pick = if red >= FLIP_THRESHOLD {
+            Some(Red)
+        } else if blue >= FLIP_THRESHOLD {
+            Some(Blue)
+        } else {
+            self.pick[host]
+        };
+        self with {
+            pick[host] = pick,
+            replies = self.replies - { m for m in self.replies if m.src in sample && m.dst == l },
+            sample_set[l] = {},
+            loop_variant[l] = self.loop_variant[l] + 1,
+            loop_pc[l] = ExecuteSlushLoop,
+        }
+    }
+
+    action slush_loop_termination(self, l: Loop) -> State {
+        require self.loop_pc[l] == SlushLoopTermination;
+        self with { terminations = self.terminations | {l}, loop_pc[l] = LoopPc::Done }
+    }
+
+    action client_request_loop(self) -> State {
+        require self.client_pc == ClientRequestLoop;
+        if any n: Node { self.pick[n] == None } {
+            self with { client_pc = AssignColorToNode }
+        } else {
+            self with { client_pc = ClientPc::Done }
+        }
+    }
+
+    // The client colors a node, unless it has a color already.
+    action assign_color_to_node(self) -> State {
+        require self.client_pc == AssignColorToNode;
+        any node: Node, color: Color {
+            let pick = if self.pick[node] == None { Some(color) } else { self.pick[node] };
+            self with { pick[node] = pick, client_pc = ClientRequestLoop }
+        }
+    }
+
+    // Once every process is done, the state stutters rather than deadlock.
+    action terminating(self) -> State {
+        require self.client_pc == ClientPc::Done
+            && all q: Query { self.query_pc[q] == QueryPc::Done }
+            && all l: Loop { self.loop_pc[l] == LoopPc::Done };
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.client_request_loop(),
+            self.assign_color_to_node(),
+            any q: Query {
+                any {
+                    self.query_reply_loop(q),
+                    self.wait_for_query_message_or_termination(q),
+                    self.respond_to_query_message(q),
+                }
+            },
+            any l: Loop {
+                any {
+                    self.require_color_assignment(l),
+                    self.execute_slush_loop(l),
+                    self.query_sample_set(l),
+                    self.tally_query_replies(l),
+                    self.slush_loop_termination(l),
+                }
+            },
+            self.terminating(),
+        }
+    }
+
+    // TypeInvariant beyond the declared types: messages carry colors.
+    fn type_invariant(self) -> Bool {
+        all m in self.queries { m.color != None } && all m in self.replies { m.color != None }
+    }
+}
+
+model small {
+    type Node = {n1, n2, n3};
+    type Loop = {l1, l2, l3};
+    type Query = {q1, q2, q3};
+    const HOSTS = {(n1, l1, q1), (n2, l2, q2), (n3, l3, q3)};
+    const ITERATIONS = 1;
+    const SAMPLE_SIZE = 2;
+    const FLIP_THRESHOLD = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_invariant];
+}
+
+model medium {
+    type Node = {n1, n2, n3};
+    type Loop = {l1, l2, l3};
+    type Query = {q1, q2, q3};
+    const HOSTS = {(n1, l1, q1), (n2, l2, q2), (n3, l3, q3)};
+    const ITERATIONS = 4;
+    const SAMPLE_SIZE = 1;
+    const FLIP_THRESHOLD = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_invariant];
+}
