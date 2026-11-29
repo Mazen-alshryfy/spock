@@ -56,10 +56,15 @@ impl State {
     }
 }
 
-model three_vouchers {
-    type Voucher = {v1, v2, v3};
+// VSpec, which voucher_transaction.spock's issue refines.
+spec main {
     init = State::init;
     next = State::next;
+}
+
+model three_vouchers {
+    type Voucher = {v1, v2, v3};
+    spec = main;
     invariants = [State::consistent];
     deadlock = false;
 }

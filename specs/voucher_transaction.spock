@@ -10,8 +10,8 @@
 // the collectors C or the destination holders DH; its participants' states are Start
 // ("waiting", or "holding" for a holder that has the voucher), Prepared, Finished ("holding",
 // "issued", "transferred", "redeemed" or "cancelled") and Aborted. VTPTypeOK is the declared
-// types and `type_ok`. The refinement of VoucherLifeCycle (VSpec), which VoucherIssue's cfg
-// checks, waits for refinement in spock.
+// types and `type_ok`. VoucherIssue's cfg checks that it refines VoucherLifeCycle (VSpec):
+// the voucher's states are the life cycle's.
 
 type Voucher;
 
@@ -19,9 +19,11 @@ type Holder;
 
 type Counterparty;
 
-type VState = | Phantom | Valid | Redeemed | Cancelled
+use voucher_life_cycle { type Voucher = Voucher; }
 
-type VlcState = | Init | Working | Done
+type VState = voucher_life_cycle::VState;
+
+type VlcState = voucher_life_cycle::VlcState;
 
 // The voucher's states before and after the transaction.
 const BEFORE: VState;
@@ -178,6 +180,11 @@ impl State {
                 && !(self.h_state[h] == Aborted && self.c_state[c] == Finished)
         }
     }
+
+    // VoucherIssue's INSTANCE VoucherLifeCycle: the voucher's states are the life cycle's.
+    fn as_life_cycle(self) -> voucher_life_cycle::State {
+        voucher_life_cycle::State { v_state: self.v_state, vlc_state: self.vlc_state }
+    }
 }
 
 model issue {
@@ -191,6 +198,7 @@ model issue {
     init = State::init;
     next = State::next;
     invariants = [State::type_ok, State::consistent];
+    refines = [voucher_life_cycle::main via State::as_life_cycle];
     deadlock = false;
 }
 
