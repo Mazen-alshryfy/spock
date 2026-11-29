@@ -1,5 +1,6 @@
 // Draws a run of bench/run.ts: one chart per model, wall seconds against workers, spock and
-// TLC on the same linear axes from zero, and prints a table of the medians with parity.
+// TLC on the same linear axes from zero, each point the median with a bar from the fastest to
+// the slowest run. Prints a table of the medians and ranges, with parity.
 //
 //   node bench/plot.ts bench/results/RUN.json   # writes bench/results/RUN.svg
 
@@ -35,6 +36,8 @@ const median = (xs: number[]): number => {
   return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 };
 const wall = (p: Point) => median(p.runs.map((r) => r.wallSeconds));
+const fastest = (p: Point) => Math.min(...p.runs.map((r) => r.wallSeconds));
+const slowest = (p: Point) => Math.max(...p.runs.map((r) => r.wallSeconds));
 const specs = [...new Set(points.map((p) => p.spock))];
 const workers = [...new Set(points.map((p) => p.workers))].sort((a, b) => a - b);
 const find = (spec: string, engine: string, w: number) =>
@@ -52,6 +55,9 @@ const parity = (spec: string): string => {
 
 // The table.
 const fmt = (s: number | undefined) => (s === undefined ? "" : s < 10 ? s.toFixed(2) : s.toFixed(1));
+const cell = (p: Point | undefined) =>
+  p ? `${fmt(wall(p))} (${fmt(fastest(p))}–${fmt(slowest(p))})` : "";
+console.log(`Median wall seconds, with the fastest and slowest runs in parentheses.\n`);
 console.log(`| spec | answer | workers | spock (s) | TLC (s) | TLC / spock | parity |`);
 console.log(`|---|---|---|---|---|---|---|`);
 for (const spec of specs) {
@@ -61,7 +67,7 @@ for (const spec of specs) {
     const t = find(spec, "tlc", w);
     const ratio = s && t ? `${(wall(t) / wall(s)).toFixed(1)}x` : "";
     const answer = a ? `${a.kind}, ${a.distinct?.toLocaleString("en")} states, depth ${a.depth}` : "";
-    console.log(`| ${spec} | ${w === workers[0] ? answer : ""} | ${w} | ${fmt(s && wall(s))} | ${fmt(t && wall(t))} | ${ratio} | ${w === workers[0] ? parity(spec) : ""} |`);
+    console.log(`| ${spec} | ${w === workers[0] ? answer : ""} | ${w} | ${cell(s)} | ${cell(t)} | ${ratio} | ${w === workers[0] ? parity(spec) : ""} |`);
   }
 }
 
@@ -72,19 +78,19 @@ const rows = Math.ceil(specs.length / cols);
 const colors = { spock: "#2563eb", tlc: "#ea580c" };
 let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W * cols}" height="${H * rows + 40}" font-family="sans-serif" font-size="12">`;
 svg += `<rect width="100%" height="100%" fill="white"/>`;
-svg += `<text x="16" y="24" font-size="14">Wall seconds to check, against workers: spock (blue) and TLC (orange). ${results.machine.cpu}, commit ${results.commit.slice(0, 7)}${results.dirty ? " (dirty)" : ""}.</text>`;
+svg += `<text x="16" y="24" font-size="14">Median wall seconds to check, fastest to slowest run as bars, against workers: spock (blue) and TLC (orange). ${results.machine.cpu}, commit ${results.commit.slice(0, 7)}${results.dirty ? " (dirty)" : ""}.</text>`;
 specs.forEach((spec, i) => {
   const ox = (i % cols) * W, oy = 40 + Math.floor(i / cols) * H;
   const series = (["spock", "tlc"] as const).map((engine) => ({
     engine,
     pts: workers.flatMap((w) => {
       const p = find(spec, engine, w);
-      return p ? [{ w, s: wall(p) }] : [];
+      return p ? [{ w, s: wall(p), lo: fastest(p), hi: slowest(p) }] : [];
     }),
   }));
   // A nice step (1, 2 or 5 times a power of ten) for about four ticks, and the axis to the
   // first tick above the highest point.
-  const top = Math.max(...series.flatMap((s) => s.pts.map((p) => p.s)), 0.001);
+  const top = Math.max(...series.flatMap((s) => s.pts.map((p) => p.hi)), 0.001);
   const raw = top / 4;
   const mag = 10 ** Math.floor(Math.log10(raw));
   const step = [1, 2, 5, 10].map((m) => m * mag).find((v) => v >= raw) ?? 10 * mag;
@@ -107,7 +113,9 @@ specs.forEach((spec, i) => {
     const d = pts.map((p, k) => `${k ? "L" : "M"}${x(workers.indexOf(p.w)).toFixed(1)},${y(p.s).toFixed(1)}`).join(" ");
     svg += `<path d="${d}" fill="none" stroke="${colors[engine]}" stroke-width="2"/>`;
     for (const p of pts) {
-      svg += `<circle cx="${x(workers.indexOf(p.w)).toFixed(1)}" cy="${y(p.s).toFixed(1)}" r="3" fill="${colors[engine]}"/>`;
+      const cx = x(workers.indexOf(p.w)).toFixed(1);
+      svg += `<line x1="${cx}" y1="${y(p.lo).toFixed(1)}" x2="${cx}" y2="${y(p.hi).toFixed(1)}" stroke="${colors[engine]}" stroke-width="1.5"/>`;
+      svg += `<circle cx="${cx}" cy="${y(p.s).toFixed(1)}" r="3" fill="${colors[engine]}"/>`;
     }
   }
 });
