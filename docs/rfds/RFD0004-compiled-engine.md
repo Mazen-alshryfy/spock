@@ -99,8 +99,12 @@ runs after a warm-up. TLC's are one run each. In wall seconds:
 MultiPaxos_MC_small is checked without its symmetry, by both spock and TLC, so it has
 2,062,561 states rather than 343,796. All three give the same answers on every model.
 
-- **Against TLC**, spock is 2.8 to 42 times faster on one worker, and 3.5 to 58 times on 12.
-  MCPaxos is left out: its 0.6 s in TLC is the JVM starting.
+- **Against TLC**, spock is 2.8 to 15.6 times faster on one worker, and 3.5 to 11.6 times on
+  12, on the eight models where both check the same things. On VoteProof and cf1s_folklore,
+  TLC also checks properties spock reports as unchecked: VoteProof's refinement, and
+  cf1s_folklore's two liveness properties. So their times, 42 and 28 times spock's on one
+  worker, aren't a comparison. MCPaxos is left out: its 0.6 s in TLC is the JVM starting, and
+  TLC also checks its refinement.
 - **Against slice 3**, the slots make MCLamportMutex 1.22 times faster, GameOfLife 1.17,
   MCBoulanger 1.09 (1.15 on 12 workers) and SlushMedium 1.05. cf1s_folklore is 2% slower
   on one worker and 3% on 12, and MultiPaxos_MC_small 1% slower on one worker. Their states
@@ -109,8 +113,8 @@ MultiPaxos_MC_small is checked without its symmetry, by both spock and TLC, so i
 - **Against the goals.** MCLamportMutex takes 0.41 s on 12 workers. On one core it takes
   2.38 s, 15 times the hand-compiled 0.157 s, where slice 4's target is 5 times. On the
   models with a million states or more, 12 workers are 5.9 to 7.6 times faster than one.
-  With all cores, spock is 3.5 to 26.5 times faster than TLC with all cores on the models
-  TLC takes 10 s or more to check, short of 100 times.
+  On the six of the eight that take TLC 10 s or more on one worker, spock with all cores is
+  3.5 to 11.4 times faster than TLC with all cores, short of 100 times.
 - **TLCSailfish1** is furthest from the goals, at 2.8 times TLC on one worker. Its time
   probably goes to set operations and recursion over values, such as a set of edges
   filtered vertex by vertex, rather than to its state. It is the next to profile.
