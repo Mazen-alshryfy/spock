@@ -3,6 +3,10 @@
 // each participant in turn, and anyone may crash on the way. A port of tlaplus/Examples
 // specifications/acp/ACP_SB.tla with ACP_SB_TLC's model, which checks no properties. TypeInv
 // is the declared types.
+//
+// ACP_SB_TLC.cfg lists properties to check in comments, each a model here: the safety and
+// liveness properties and those used in proofs, which hold, and three invalid ones, "to
+// check that TLC does its job". AC5, termination, is the one this algorithm lacks.
 
 type Participant;
 
@@ -178,15 +182,135 @@ impl State {
             self.coord_prog_b(),
         }
     }
+
+    // AC1: all participants that decide reach the same decision.
+    fn ac1(self) -> Bool {
+        all i: Participant, j: Participant {
+            self.participant[i].decision != Some(Commit)
+                || self.participant[j].decision != Some(Abort)
+        }
+    }
+
+    // AC2: a participant decides commit only if every participant voted yes.
+    fn ac2(self) -> Bool {
+        any i: Participant { self.participant[i].decision == Some(Commit) }
+            ==> all j: Participant { self.participant[j].vote == Yes }
+    }
+
+    // AC3_1: a participant decides abort only if a participant voted no, or someone crashed.
+    fn ac3_1(self) -> Bool {
+        any i: Participant { self.participant[i].decision == Some(Abort) }
+            ==> any j: Participant { self.participant[j].vote == No }
+                || any j: Participant { self.participant[j].faulty }
+                || self.coordinator.faulty
+    }
+
+    // AC3_2: eventually every participant decides, or someone crashes.
+    fn ac3_2() -> Temporal {
+        eventually(|s: State| (
+            all i: Participant { s.participant[i].decision != None }
+                || any j: Participant { s.participant[j].faulty }
+                || s.coordinator.faulty
+        ))
+    }
+
+    // StrongerAC2: a participant decides commit only if every participant voted yes, and the
+    // coordinator decided commit.
+    fn stronger_ac2(self) -> Bool {
+        any i: Participant { self.participant[i].decision == Some(Commit) }
+            ==> all j: Participant { self.participant[j].vote == Yes }
+                && self.coordinator.decision == Some(Commit)
+    }
+
+    // StrongerAC3_1: a participant decides abort only if a participant voted no, or a
+    // participant crashed and the coordinator decided abort, or the coordinator crashed
+    // undecided.
+    fn stronger_ac3_1(self) -> Bool {
+        any i: Participant { self.participant[i].decision == Some(Abort) }
+            ==> any j: Participant { self.participant[j].vote == No }
+                || any j: Participant { self.participant[j].faulty }
+                    && self.coordinator.decision == Some(Abort)
+                || self.coordinator.faulty && self.coordinator.decision == None
+    }
+
+    // NoRecovery: whoever crashed stays down.
+    fn no_recovery(self) -> Bool {
+        all i: Participant { self.participant[i].alive == !self.participant[i].faulty }
+            && self.coordinator.alive == !self.coordinator.faulty
+    }
+
+    // DecisionReachedNoFault, invalid: while every participant is alive, every participant
+    // eventually decides.
+    fn decision_reached_no_fault() -> Temporal {
+        leads_to(
+            |s: State| all i: Participant { s.participant[i].alive },
+            |s: State| all k: Participant { s.participant[k].decision != None },
+        )
+    }
+
+    // AbortImpliesNoVote, invalid: a participant decides abort only if a participant voted no.
+    fn abort_implies_no_vote(self) -> Bool {
+        any i: Participant { self.participant[i].decision == Some(Abort) }
+            ==> any j: Participant { self.participant[j].vote == No }
+    }
+
+    // AC5, which this algorithm lacks: every participant eventually decides or crashes.
+    fn ac5() -> Temporal {
+        eventually(|s: State| all i: Participant {
+            s.participant[i].decision != None || s.participant[i].faulty
+        })
+    }
 }
 
-model three_participants {
-    type Participant = {p0, p1, p2};
+// The participants' steps and the coordinator's are weakly fair.
+spec main {
     init = State::init;
     next = State::next;
     fairness = [
         all i: Participant { weakly_fair(|s: State| s.par_prog(i)) },
         weakly_fair(State::coord_prog_b),
     ];
+}
+
+model three_participants {
+    type Participant = {p0, p1, p2};
+    spec = main;
+    deadlock = false;
+}
+
+// AC1, AC2, AC3_1 and AC3_2, and the invariants used in proofs.
+model valid {
+    type Participant = {p0, p1, p2};
+    spec = main;
+    invariants = [
+        State::ac1,
+        State::ac2,
+        State::ac3_1,
+        State::stronger_ac2,
+        State::stronger_ac3_1,
+        State::no_recovery,
+    ];
+    properties = [State::ac3_2];
+    deadlock = false;
+}
+
+model decision_reached_no_fault {
+    type Participant = {p0, p1, p2};
+    spec = main;
+    properties = [State::decision_reached_no_fault];
+    deadlock = false;
+}
+
+model abort_implies_no_vote {
+    type Participant = {p0, p1, p2};
+    spec = main;
+    invariants = [State::abort_implies_no_vote];
+    deadlock = false;
+}
+
+model ac5 {
+    type Participant = {p0, p1, p2};
+    spec = main;
+    properties = [State::ac5];
     deadlock = false;
 }

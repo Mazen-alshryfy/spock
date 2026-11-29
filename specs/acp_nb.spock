@@ -3,6 +3,10 @@
 // before it decides, so the live participants can decide even when the coordinator crashes.
 // A port of tlaplus/Examples specifications/acp/ACP_NB.tla, which extends ACP_SB.tla, with
 // ACP_NB_TLC's model. TypeInvNB is the declared types.
+//
+// ACP_NB_TLC.cfg lists invalid properties in comments, "to check that TLC does its job",
+// each a model here: that every participant commits, or aborts; that a decision follows
+// while everyone is alive; and two that say less can cause an abort than does.
 
 type Participant;
 
@@ -265,20 +269,104 @@ impl State {
             s.participant[i].decision != None || s.participant[i].faulty
         })
     }
+
+    // AllCommit, invalid: every participant eventually commits or crashes.
+    fn all_commit() -> Temporal {
+        all i: Participant {
+            eventually(|s: State| (
+                s.participant[i].decision == Some(Commit) || s.participant[i].faulty
+            ))
+        }
+    }
+
+    // AllAbort, invalid: every participant eventually aborts or crashes.
+    fn all_abort() -> Temporal {
+        all i: Participant {
+            eventually(|s: State| (
+                s.participant[i].decision == Some(Abort) || s.participant[i].faulty
+            ))
+        }
+    }
+
+    // DecisionReachedNoFault, invalid: while every participant is alive, every participant
+    // eventually decides.
+    fn decision_reached_no_fault() -> Temporal {
+        leads_to(
+            |s: State| all i: Participant { s.participant[i].alive },
+            |s: State| all k: Participant { s.participant[k].decision != None },
+        )
+    }
+
+    // AbortImpliesNoVote, invalid: a participant decides abort only if a participant voted no.
+    fn abort_implies_no_vote(self) -> Bool {
+        any i: Participant { self.participant[i].decision == Some(Abort) }
+            ==> any j: Participant { self.participant[j].vote == No }
+    }
+
+    // StrongerAC3_1, invalid here: a participant decides abort only if a participant voted
+    // no, or a participant crashed and the coordinator decided abort, or the coordinator
+    // crashed undecided.
+    fn stronger_ac3_1(self) -> Bool {
+        any i: Participant { self.participant[i].decision == Some(Abort) }
+            ==> any j: Participant { self.participant[j].vote == No }
+                || any j: Participant { self.participant[j].faulty }
+                    && self.coordinator.decision == Some(Abort)
+                || self.coordinator.faulty && self.coordinator.decision == None
+    }
 }
 
-model two_participants {
-    type Participant = {p0, p1};
+// SpecNB: each participant's steps and the coordinator's are weakly fair.
+spec main {
     init = State::init;
     next = State::next;
-    invariants = [State::ac1, State::ac2, State::ac3_1];
-    step_properties = [State::ac4_alt];
-    properties = [State::ac3_2, State::ac5];
     fairness = [
         all i: Participant {
             weakly_fair(|s: State| any j: Participant { s.par_prog_nb(i, j) })
         },
         weakly_fair(State::coord_prog_b),
     ];
+}
+
+model two_participants {
+    type Participant = {p0, p1};
+    spec = main;
+    invariants = [State::ac1, State::ac2, State::ac3_1];
+    step_properties = [State::ac4_alt];
+    properties = [State::ac3_2, State::ac5];
+    deadlock = false;
+}
+
+model all_commit {
+    type Participant = {p0, p1};
+    spec = main;
+    properties = [State::all_commit];
+    deadlock = false;
+}
+
+model all_abort {
+    type Participant = {p0, p1};
+    spec = main;
+    properties = [State::all_abort];
+    deadlock = false;
+}
+
+model decision_reached_no_fault {
+    type Participant = {p0, p1};
+    spec = main;
+    properties = [State::decision_reached_no_fault];
+    deadlock = false;
+}
+
+model abort_implies_no_vote {
+    type Participant = {p0, p1};
+    spec = main;
+    invariants = [State::abort_implies_no_vote];
+    deadlock = false;
+}
+
+model stronger_ac3_1 {
+    type Participant = {p0, p1};
+    spec = main;
+    invariants = [State::stronger_ac3_1];
     deadlock = false;
 }
