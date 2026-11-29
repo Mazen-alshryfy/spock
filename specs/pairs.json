@@ -88,5 +88,7 @@
   { "spock": "specs/acp_nb_wrong.spock", "model": "two_participants",
     "tla": "specifications/acp/ACP_NB_WRONG_TLC.tla", "cfg": "specifications/acp/ACP_NB_WRONG_TLC.cfg" },
   { "spock": "specs/tcp.spock", "model": "two_peers",
-    "tla": "specifications/tcp/MCtcp.tla", "cfg": "specifications/tcp/MCtcp.cfg" }
+    "tla": "specifications/tcp/MCtcp.tla", "cfg": "specifications/tcp/MCtcp.cfg" },
+  { "spock": "specs/span_tree.spock", "model": "five_nodes",
+    "tla": "specifications/SpanningTree/SpanTree.tla", "cfg": "specifications/SpanningTree/SpanTree.cfg" }
 ]

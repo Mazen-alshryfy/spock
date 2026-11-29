@@ -1,0 +1,78 @@
+// A spanning tree of an undirected graph (Lamport): each node lowers its distance from the
+// root below a neighbour's distance plus one, to any value in between, and takes that
+// neighbour as its mom. A port of tlaplus/Examples specifications/SpanningTree/SpanTree.tla
+// with SpanTree.cfg. TypeOK is the declared types and `type_ok`.
+
+type Node;
+
+// Each edge is the set of the two nodes it joins.
+const EDGES: Set<Set<Node>>;
+
+const ROOT: Node;
+
+// At least the number of nodes; it stands for infinity.
+const MAX_CARDINALITY: Int;
+
+struct State {
+    mom: Map<Node, Node>,
+    dist: Map<Node, Int>,
+}
+
+fn nbrs(n: Node) -> Set<Node> {
+    { m for m: Node if {m, n} in EDGES }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            mom: { n -> n for n: Node },
+            dist: { n -> if n == ROOT { 0 } else { MAX_CARDINALITY } for n: Node },
+        }
+    }
+
+    action next(self) -> State {
+        any n: Node, m in nbrs(n) {
+            require self.dist[m] < 1 + self.dist[n];
+            any d in self.dist[m] + 1..self.dist[n] { self with { dist[n] = d, mom[n] = m } }
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all n: Node { self.dist[n] >= 0 }
+    }
+
+    // When the algorithm ends, mom is a spanning tree of the nodes that reach the root.
+    fn post_condition(self) -> Bool {
+        all n: Node {
+            (n == ROOT && self.dist[n] == 0 && self.mom[n] == n)
+                || (self.dist[n] == MAX_CARDINALITY
+                    && self.mom[n] == n
+                    && all m in nbrs(n) { self.dist[m] == MAX_CARDINALITY })
+                || (self.dist[n] in 1..MAX_CARDINALITY
+                    && self.mom[n] in nbrs(n)
+                    && self.dist[n] == self.dist[self.mom[n]] + 1)
+        }
+    }
+
+    fn safety(self) -> Bool {
+        !enabled(self.next()) ==> self.post_condition()
+    }
+
+    // The algorithm ends.
+    fn liveness() -> Temporal {
+        eventually(|s: State| !enabled(s.next()))
+    }
+}
+
+model five_nodes {
+    type Node = {n1, n2, n3, n4, n5};
+    const EDGES = {{n1, n2}, {n1, n3}, {n2, n3}, {n2, n4}, {n3, n4}, {n3, n5}, {n4, n5}};
+    const MAX_CARDINALITY = 6;
+    const ROOT = n1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety];
+    properties = [State::liveness];
+    fairness = [weakly_fair(State::next)];
+    deadlock = false;
+}
