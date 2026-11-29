@@ -619,4 +619,7 @@ crate; the engine may change it after telling the front end.
 - **Several files and instances.** `use`, and a module's constants given at use.
 - **The cache (RFD0002)**, keyed on the IR instead of files.
 - **Unit tests in specs.** Actions and invariants are functions, so `test` blocks can call
-  them on literal states.
+  them on literal states. Ten tlaplus/Examples models only check ASSUMEs about their
+  constants, such as CarTalkPuzzle, Stones, TransitiveClosure and sums_even; a model of
+  tests, checked before any state, would port them, for the oracle to pair with TLC's
+  assumptions.
