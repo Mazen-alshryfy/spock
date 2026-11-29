@@ -1,0 +1,64 @@
+// Missionaries and cannibals cross a river in a boat for two, and cannibals may never
+// outnumber missionaries on a bank that has any. The invariant that someone is still on the
+// east bank breaks with a shortest crossing. A port of tlaplus/Examples
+// specifications/MissionariesAndCannibals/MissionariesAndCannibals.tla. TypeOK is the
+// declared types.
+
+type Person;
+
+const MISSIONARIES: Set<Person>;
+
+const CANNIBALS: Set<Person>;
+
+type Bank = | East | West
+
+fn other(b: Bank) -> Bank {
+    match b {
+        East => West,
+        West => East,
+    }
+}
+
+// Nobody on a bank is eaten: there are only cannibals, or no more of them than missionaries.
+fn is_safe(s: Set<Person>) -> Bool {
+    s <= CANNIBALS || (s & CANNIBALS).len() <= (s & MISSIONARIES).len()
+}
+
+struct State {
+    bank_of_boat: Bank,
+    who_is_on_bank: Map<Bank, Set<Person>>,
+}
+
+impl State {
+    action init() -> State {
+        State { bank_of_boat: East, who_is_on_bank: { East -> CANNIBALS | MISSIONARIES, West -> {} } }
+    }
+
+    // The people s cross from bank b.
+    action cross(self, s: Set<Person>, b: Bank) -> State {
+        require s.len() in {1, 2};
+        let this_bank = self.who_is_on_bank[b] - s;
+        let other_bank = self.who_is_on_bank[other(b)] | s;
+        require is_safe(this_bank) && is_safe(other_bank);
+        State { bank_of_boat: other(b), who_is_on_bank: { b -> this_bank, other(b) -> other_bank } }
+    }
+
+    action next(self) -> State {
+        any s in self.who_is_on_bank[self.bank_of_boat].subsets() {
+            self.cross(s, self.bank_of_boat)
+        }
+    }
+
+    fn solution(self) -> Bool {
+        !self.who_is_on_bank[East].is_empty()
+    }
+}
+
+model three_each {
+    type Person = {m1, m2, m3, c1, c2, c3};
+    const MISSIONARIES = {m1, m2, m3};
+    const CANNIBALS = {c1, c2, c3};
+    init = State::init;
+    next = State::next;
+    invariants = [State::solution];
+}

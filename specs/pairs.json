@@ -22,5 +22,11 @@
   { "spock": "specs/dining_philosophers.spock", "model": "five",
     "tla": "specifications/DiningPhilosophers/DiningPhilosophers.tla", "cfg": "specifications/DiningPhilosophers/DiningPhilosophers.cfg" },
   { "spock": "specs/chang_roberts.spock", "model": "three",
-    "tla": "specifications/chang_roberts/MCChangRoberts.tla", "cfg": "specifications/chang_roberts/MCChangRoberts.cfg" }
+    "tla": "specifications/chang_roberts/MCChangRoberts.tla", "cfg": "specifications/chang_roberts/MCChangRoberts.cfg" },
+  { "spock": "specs/missionaries_and_cannibals.spock", "model": "three_each",
+    "tla": "specifications/MissionariesAndCannibals/MissionariesAndCannibals.tla", "cfg": "specifications/MissionariesAndCannibals/MissionariesAndCannibals.cfg" },
+  { "spock": "specs/hanoi.spock", "model": "five_disks",
+    "tla": "specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.tla", "cfg": "specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.cfg" },
+  { "spock": "specs/queens.spock", "model": "four",
+    "tla": "specifications/N-Queens/Queens.toolbox/FourQueens/MC.tla", "cfg": "specifications/N-Queens/Queens.toolbox/FourQueens/MC.cfg" }
 ]

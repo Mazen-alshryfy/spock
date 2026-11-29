@@ -1,0 +1,50 @@
+// The towers of Hanoi with D disks on N towers: the invariant that the last tower isn't full
+// breaks with a shortest solution, 2^D - 1 moves. A port of tlaplus/Examples
+// specifications/tower_of_hanoi/Hanoi.tla with its Model_1, which keeps a tower as the bits
+// of its disks; here a tower is the set of its disks, the smallest on top.
+
+const D: Int;
+
+const N: Int;
+
+type Disk = 1..=D;
+
+type Tower = 1..=N;
+
+struct State {
+    towers: Map<Tower, Set<Disk>>,
+}
+
+impl State {
+    action init() -> State {
+        State { towers: { t -> if t == 1 { { d for d: Disk } } else { {} } for t: Tower } }
+    }
+
+    // The top disk of one tower moves onto an empty tower or a larger disk.
+    action move_disk(self, from: Tower, to: Tower) -> State {
+        let pile = self.towers[from];
+        require !pile.is_empty();
+        let disk = pile.min();
+        require self.towers[to].is_empty() || disk < self.towers[to].min();
+        self with { towers[from] = pile - {disk}, towers[to] = self.towers[to] | {disk} }
+    }
+
+    action next(self) -> State {
+        any from: Tower, to: Tower {
+            require from != to;
+            self.move_disk(from, to)
+        }
+    }
+
+    fn not_solved(self) -> Bool {
+        self.towers[N].len() != D
+    }
+}
+
+model five_disks {
+    const D = 5;
+    const N = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_solved];
+}
