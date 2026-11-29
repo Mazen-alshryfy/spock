@@ -12,14 +12,15 @@ checked as a property. `"symmetry": false` marks a port that leaves out the conf
 A port that refines another, as its config's `PROPERTY H!Spec` checks, uses the other's file
 and names its `spec` in `refines` (RFD0005).
 `"action_composition": true` turns on TLC's experimental `\cdot`, which the config's spec
-uses, as tlaplus/Examples' CI does.
+uses, as tlaplus/Examples' CI does. `"tlc": false` marks a model that one-worker TLC takes too
+long or too much disk on; the oracle holds the port to everystate's answer instead.
 
 Every spec here parses and every model lowers on each `cargo gc test`, and the engine's tests
 check a few small ports against TLC's answers. The oracle checks every pair against TLC
-itself, run as tlaplus/Examples' CI runs it; RFD0003 says where it looks for TLC and the
-modules TLC needs, and how to fetch them:
+itself, run as tlaplus/Examples' CI runs it, and against everystate (`crates/everystate`);
+RFD0003 says where it looks for TLC and the modules TLC needs, and how to fetch them:
 
 ```console
-$ cargo gc build --release -p spock -p spock_oracle
+$ cargo gc build --release -p spock -p spock_oracle -p everystate
 $ target/release/spock_oracle --examples <tlaplus/Examples>
 ```

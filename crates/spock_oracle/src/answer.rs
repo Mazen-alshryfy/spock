@@ -1,4 +1,4 @@
-//! What a checker answered, in terms both spock and TLC give.
+//! What a checker answered, in terms spock, TLC and everystate all give.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +13,7 @@ pub enum Kind {
     /// A temporal property.
     Temporal,
     Deadlock,
-    /// TLC's `ASSUME`: spock has no assumptions.
+    /// TLA+'s `ASSUME`: spock has no assumptions.
     Assumption,
     /// The checker stopped with an error in the spec.
     Error,
@@ -49,6 +49,11 @@ impl Answer {
             trace: None,
             unchecked: Vec::new(),
         }
+    }
+
+    /// Whether the checker gave a verdict, rather than an error or nothing.
+    pub fn answered(&self) -> bool {
+        !matches!(self.kind, Kind::Error | Kind::NotRun)
     }
 
     pub fn describe(&self) -> String {

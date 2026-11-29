@@ -1,12 +1,13 @@
 [package]
 name = "spock_oracle"
-description = "The oracle: runs spock and TLC on the same model and checks their answers are equivalent"
+description = "The oracle: runs spock, TLC and everystate on the same model and checks their answers are equivalent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# The oracle links no spock crate: it runs `spock check --json` as a command, as it runs TLC.
+# The oracle links no spock crate: it runs `spock check --json` as a command, as it runs TLC and
+# everystate.
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

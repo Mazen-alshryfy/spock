@@ -1,12 +1,18 @@
-//! The oracle (RFD0003): runs `spock check --json` on each port in a pairs file and TLC on the
-//! TLA+ spec it was ported from, and checks that their answers are equivalent.
+//! The oracle (RFD0003): runs `spock check --json` on each port in a pairs file, and TLC and
+//! everystate on the TLA+ spec it was ported from, and checks that spock's answers are
+//! equivalent to TLC's.
 //!
 //! ```text
 //! spock_oracle --examples <tlaplus/Examples checkout> [--pairs specs/pairs.json]
 //!     [--spock target/release/spock] [--tlc tla2tools.jar] [--java java]
-//!     [--class-path DIR_OR_JAR]... [--workers N] [--filter TEXT] [--tlc-only] [--no-cache]
+//!     [--class-path DIR_OR_JAR]... [--everystate target/release/everystate] [--no-everystate]
+//!     [--workers N] [--filter TEXT] [--tlc-only] [--no-cache]
 //! spock_oracle --baseline <another spock> [--pairs ..] [--spock ..] [--workers N] [--filter ..]
 //! ```
+//!
+//! everystate, vendored in `crates/everystate`, is a second TLA+ checker. Its answer is shown
+//! beside TLC's, and held to TLC's by the same rule. Where TLC gives no answer, because it
+//! failed or because the pair says it takes too long, spock is held to everystate's instead.
 //!
 //! With `--baseline`, it checks spock against another build of spock instead of TLC, on every
 //! pair's model, so that a change shows it changes no answer before it merges.
@@ -15,12 +21,15 @@
 //! `~/.cache/spock/tlc-deps`, so the oracle checks the ports against the TLC that checks the
 //! Examples.
 //!
-//! It links no spock crate: spock is a command it runs, like TLC. What TLC prints is cached by
-//! the contents of the spec's directory, the config and the jar, in
-//! `target/spock-oracle/tlc.json`, since TLC is the slow side.
+//! It links no spock crate: spock is a command it runs, like TLC and everystate. What TLC and
+//! everystate print is cached by the contents of the spec's directory, the config and the
+//! checker's files, in `target/spock-oracle/tlc.json` and `everystate.json`, since they are
+//! the slow side.
 
 mod answer;
+mod everystate;
 mod parity;
+mod tla;
 mod tlc;
 
 use std::{
@@ -29,7 +38,8 @@ use std::{
 };
 
 use answer::Answer;
-use parity::Verdict;
+use everystate::Everystate;
+use parity::{Named, Verdict};
 
 #[derive(serde::Deserialize, Clone)]
 struct Pair {
@@ -48,6 +58,10 @@ struct Pair {
     /// with an experimental flag that Examples' CI sets for such models.
     #[serde(default)]
     action_composition: bool,
+    /// False when one-worker TLC takes too long or too much disk on the model. The oracle
+    /// then holds spock to everystate's answer.
+    #[serde(default = "keep")]
+    tlc: bool,
 }
 
 fn keep() -> bool {
@@ -64,12 +78,14 @@ struct Options {
 
 /// What the oracle checks spock's answers against.
 enum Against {
-    /// TLC, on the TLA+ spec each port was ported from.
-    Tlc {
+    /// TLC and everystate, on the TLA+ spec each port was ported from.
+    Tla {
         examples: PathBuf,
         tlc: tlc::Tlc,
+        everystate: Option<Everystate>,
+        /// The directory of TLC's and everystate's caches.
         cache: Option<PathBuf>,
-        /// Print TLC's answers, filling the cache, and check nothing.
+        /// Print TLC's answers, filling its cache, and check nothing.
         only: bool,
     },
     /// Another build of spock, on the same port.
@@ -77,8 +93,9 @@ enum Against {
 }
 
 const USAGE: &str = "usage: spock_oracle --examples <tlaplus/Examples checkout> [--pairs specs/pairs.json] \
-[--spock target/release/spock] [--tlc tla2tools.jar] [--java java] [--class-path PATH]... [--workers N] \
-[--filter TEXT] [--tlc-only] [--no-cache]
+[--spock target/release/spock] [--tlc tla2tools.jar] [--java java] [--class-path PATH]... \
+[--everystate target/release/everystate] [--no-everystate] [--workers N] [--filter TEXT] [--tlc-only] \
+[--no-cache]
        spock_oracle --baseline <another spock> [--pairs ..] [--spock ..] [--workers N] [--filter TEXT]";
 
 fn main() -> ExitCode {
@@ -109,42 +126,68 @@ fn main() -> ExitCode {
         })
         .collect();
     match &options.against {
-        Against::Tlc { examples, tlc, cache, only } => {
-            against_tlc(&options, &selected, examples, tlc, cache.as_deref(), *only)
+        Against::Tla { examples, tlc, everystate, cache, only } => {
+            let checkers = Checkers { tlc, everystate: everystate.as_ref() };
+            against_tla(&options, &selected, examples, checkers, cache.as_deref(), *only)
         }
         Against::Baseline(baseline) => against_baseline(&options, &selected, baseline),
     }
 }
 
-fn against_tlc(
+/// The TLA+ checkers the oracle runs.
+#[derive(Clone, Copy)]
+struct Checkers<'a> {
+    tlc: &'a tlc::Tlc,
+    everystate: Option<&'a Everystate>,
+}
+
+fn against_tla(
     options: &Options,
     selected: &[&Pair],
     examples: &Path,
-    tlc: &tlc::Tlc,
-    cache_path: Option<&Path>,
+    checkers: Checkers,
+    cache_dir: Option<&Path>,
     only: bool,
 ) -> ExitCode {
-    let mut cache = cache_path.map(tlc::Cache::load).unwrap_or_default();
+    let tlc_cache = cache_dir.map(|dir| dir.join("tlc.json"));
+    let everystate_cache = cache_dir.map(|dir| dir.join("everystate.json"));
+    let mut tlc_runs = tlc_cache.as_deref().map(tla::Cache::load).unwrap_or_default();
+    let mut everystate_runs = everystate_cache.as_deref().map(tla::Cache::load).unwrap_or_default();
     let mut tally = [0usize; 4];
+    let (mut stood_in, mut disagreed) = (0, 0);
     for pair in selected {
         let label = format!("{} {}", pair.spock, pair.model);
-        let model = tlc::Model {
+        let model = tla::Model {
             tla: examples.join(&pair.tla),
             cfg: examples.join(&pair.cfg),
             symmetry: pair.symmetry,
             action_composition: pair.action_composition,
         };
-        let tlc = cache.answer(tlc, &model);
         let how = if pair.symmetry { "" } else { ", without SYMMETRY" };
-        if let Some(path) = cache_path {
-            cache.save(path);
-        }
+        let tlc = if pair.tlc {
+            let answer = tlc_runs.answer(checkers.tlc, &model);
+            if let Some(path) = &tlc_cache {
+                tlc_runs.save(path);
+            }
+            answer
+        } else {
+            Answer::not_run("the pair runs no TLC, which takes too long on it".to_owned())
+        };
         if only {
             println!("TLC  {label}: {}{how}", tlc.describe());
             continue;
         }
+        let everystate = checkers.everystate.map(|everystate| {
+            let answer = everystate_runs.answer(everystate, &model);
+            if let Some(path) = &everystate_cache {
+                everystate_runs.save(path);
+            }
+            answer
+        });
         let spock = run_spock(&options.spock, options.workers, pair);
-        let verdict = parity::compare(&spock, &tlc, &pair.unported);
+        let reference = parity::reference(&tlc, everystate.as_ref());
+        let checked = Named { checker: "spock", answer: &spock };
+        let verdict = parity::compare(checked, reference, &pair.unported);
         let (index, word) = match verdict {
             Verdict::Pass(_) => (0, "PASS"),
             Verdict::Partial(_) => (1, "PART"),
@@ -152,12 +195,27 @@ fn against_tlc(
             Verdict::Skip(_) => (3, "SKIP"),
         };
         tally[index] += 1;
-        println!("{word} {label}: {}", verdict.why());
-        println!("       spock: {}", spock.describe());
-        println!("       TLC:   {}{how}", tlc.describe());
+        let by = if reference.checker == "TLC" {
+            ""
+        } else {
+            stood_in += 1;
+            "; held to everystate's answer, as TLC gave none"
+        };
+        println!("{word} {label}: {}{by}", verdict.why());
+        println!("       spock:      {}", spock.describe());
+        println!("       TLC:        {}{how}", tlc.describe());
+        if let Some(everystate) = &everystate {
+            println!("       everystate: {}{how}", everystate.describe());
+            let everystate = Named { checker: "everystate", answer: everystate };
+            let tlc = Named { checker: "TLC", answer: &tlc };
+            if let Verdict::Fail(why) = parity::compare(everystate, tlc, &[]) {
+                disagreed += 1;
+                println!("       everystate disagrees with TLC: {why}");
+            }
+        }
     }
     if !only {
-        println!(
+        let mut summary = format!(
             "{} pairs: {} pass, {} partial, {} fail, {} skipped",
             selected.len(),
             tally[0],
@@ -165,6 +223,13 @@ fn against_tlc(
             tally[2],
             tally[3]
         );
+        if checkers.everystate.is_some() {
+            summary.push_str(&format!(
+                "; {stood_in} held to everystate, as TLC gave no answer; everystate disagrees \
+                 with TLC on {disagreed}"
+            ));
+        }
+        println!("{summary}");
     }
     if tally[2] > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
@@ -203,7 +268,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
     let mut workers = 4;
     let mut filter = None;
     let mut tlc_only = false;
-    let mut cache = Some(PathBuf::from("target/spock-oracle/tlc.json"));
+    let mut everystate = None;
+    let mut no_everystate = false;
+    let mut cache = Some(PathBuf::from("target/spock-oracle"));
     let mut baseline = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} takes a value"));
@@ -214,6 +281,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             "--tlc" => jar = Some(PathBuf::from(value()?)),
             "--java" => java = Some(PathBuf::from(value()?)),
             "--class-path" => class_path.push(PathBuf::from(value()?)),
+            "--everystate" => everystate = Some(PathBuf::from(value()?)),
+            "--no-everystate" => no_everystate = true,
             "--workers" => {
                 workers = value()?.parse().map_err(|_| "--workers takes a number".to_string())?
             }
@@ -225,8 +294,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         }
     }
     if let Some(baseline) = baseline {
-        if examples.is_some() || jar.is_some() || java.is_some() || !class_path.is_empty() {
-            return Err("--baseline checks spock against spock, without TLC".into());
+        let tla = examples.is_some() || jar.is_some() || java.is_some() || !class_path.is_empty();
+        if tla || everystate.is_some() || no_everystate {
+            return Err("--baseline checks spock against spock, without TLC or everystate".into());
         }
         if tlc_only {
             return Err("--tlc-only runs TLC, and --baseline doesn't".into());
@@ -241,9 +311,26 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
     ))?;
     let class_path = if class_path.is_empty() { default_class_path()? } else { class_path };
     let tlc = tlc::Tlc { jar, java: java.unwrap_or_else(find_java), class_path };
-    let against = Against::Tlc { examples, tlc, cache, only: tlc_only };
+    let everystate = if no_everystate {
+        None
+    } else {
+        let binary = everystate.unwrap_or_else(|| PathBuf::from(EVERYSTATE));
+        // Absolute, since everystate runs in a scratch directory.
+        let Ok(binary) = std::fs::canonicalize(&binary) else {
+            return Err(format!(
+                "--everystate names everystate's binary, and {} is missing: \
+                 cargo gc build --release -p everystate",
+                binary.display()
+            ));
+        };
+        Some(Everystate { binary })
+    };
+    let against = Against::Tla { examples, tlc, everystate, cache, only: tlc_only };
     Ok(Options { pairs, spock, workers, filter, against })
 }
+
+/// everystate's default binary, which `cargo gc build --release -p everystate` builds.
+const EVERYSTATE: &str = "target/release/everystate";
 
 /// TLC's default jar, relative to the home directory: the rolling build that tlaplus/Examples'
 /// CI downloads, where `bench/` finds it too, so both compare spock with one TLC.

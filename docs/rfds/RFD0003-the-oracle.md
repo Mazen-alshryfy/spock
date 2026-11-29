@@ -9,10 +9,11 @@
 ## Summary
 
 Spock's answers must be equivalent to TLC's (RFD0001). The oracle checks that from the
-outside: for each spec ported from TLA+, it runs `spock check --json` on the port and TLC on
-the original, and compares their answers by a parity rule. It links no spock crate, so it
-tests what users run. This RFD specifies the parity rule, the JSON report `spock check
---json` prints, the pairs file that lists the ports, and how the oracle runs TLC.
+outside: for each spec ported from TLA+, it runs `spock check --json` on the port, and TLC
+and everystate, a second TLA+ checker, on the original, and compares their answers by a
+parity rule. It links no spock crate, so it tests what users run. This RFD specifies the
+parity rule, the JSON report `spock check --json` prints, the pairs file that lists the
+ports, and how the oracle runs TLC and everystate.
 
 ## Motivation
 
@@ -30,20 +31,29 @@ corpus manifests. It went with the interpreter. Its lessons stay:
   participant that voted no. And a run that stops at a problem has generated whatever its
   order of exploration reached.
 
+Leo also decided that the oracle runs
+[everystate](https://github.com/mattzcarey/everystate), a TLA+ checker in Rust that gives
+TLC's answers, vendored in `crates/everystate`. One-worker TLC can't check every model:
+bcast_folklore's run filled the disk, and others take hours. everystate keeps its states in
+memory and is faster, so it answers where TLC can't, and its answers beside TLC's check
+both.
+
 ## Guide-level explanation
 
 ```console
-$ cargo gc build --release -p spock -p spock_oracle
+$ cargo gc build --release -p spock -p spock_oracle -p everystate
 $ target/release/spock_oracle --examples ~/src/tlaplus/Examples
 PASS specs/die_hard.spock die_hard: the same problem, after 7 states
-       spock: invariant State::not_solved violated, after 7 states, 14 distinct, 73 generated, depth 7
-       TLC:   invariant NotSolved violated, after 7 states, 14 distinct, 73 generated, depth 7
+       spock:      invariant State::not_solved violated, after 7 states, 14 distinct, 73 generated, depth 7
+       TLC:        invariant NotSolved violated, after 7 states, 14 distinct, 73 generated, depth 7
+       everystate: invariant NotSolved violated, after 7 states, 14 distinct, 73 generated, depth 7
 ...
 PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock didn't check State::liveness, TDSpec
-       spock: no error, 302 distinct, 1817 generated, depth 9
-       TLC:   no error, 302 distinct, 2001 generated, depth 9
+       spock:      no error, 302 distinct, 1817 generated, depth 9
+       TLC:        no error, 302 distinct, 2001 generated, depth 9
+       everystate: no error, 302 distinct, 2001 generated, depth 9
 ...
-71 pairs: 36 pass, 35 partial, 0 fail, 0 skipped
+71 pairs: 36 pass, 35 partial, 0 fail, 0 skipped; 0 held to everystate, as TLC gave no answer; everystate disagrees with TLC on 0
 ```
 
 - `--pairs` names the pairs file, `specs/pairs.json` by default.
@@ -58,6 +68,8 @@ PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock did
   `~/.cache/spock/tlc-deps/community/modules.jar`, with the Java overrides that
   YoYoAllGraphs needs, and tlapm's library, `~/.cache/spock/tlc-deps/tlapm/library`, with
   `TLAPS`, which EWD840, Peterson and Paxos use. It says how to fetch whichever is missing.
+- `--everystate` names everystate's binary, `target/release/everystate` by default, which
+  `cargo gc build --release -p everystate` builds. `--no-everystate` runs TLC alone.
 - `--filter TEXT` checks the pairs whose paths contain `TEXT`.
 - `--tlc-only` prints TLC's answers, filling the cache, and checks nothing.
 - `--baseline SPOCK` checks spock against another build of spock instead of TLC, on each
@@ -85,7 +97,9 @@ The oracle exits with 1 if a pair fails.
    engine doesn't apply yet. TLC then runs on a copy of the config without it, so both
    check the whole state graph, and the report says `without SYMMETRY`.
    `"action_composition": true` turns on TLC's experimental `\cdot`, as Examples' CI does
-   for the models whose manifest lists the feature.
+   for the models whose manifest lists the feature. `"tlc": false` says one-worker TLC
+   takes too long or too much disk on the model: the oracle runs everystate alone on it,
+   and holds spock to everystate's answer.
 3. Run the oracle with `--filter` on it.
 
 ## Reference-level explanation
@@ -106,12 +120,22 @@ equivalent to TLC's when:
 
 Generated states are never compared, and nor are the counts of a run that stops early:
 both depend on the order of exploration. The oracle skips a pair, without failing it, when
-TLC gives no answer, when TLC finds a temporal or step-property violation that may be of an
-`unported` property while spock finds none, or when TLC finds a temporal property violated
-and spock's report lists properties it didn't check. A pass where spock didn't check some
-of the config's properties, because the engine doesn't check them yet or the port leaves
-them out, is a partial pass (`PART`), which names them. A spock error, or no report, fails
-the pair.
+neither TLC nor everystate gives an answer, when the reference finds a temporal or
+step-property violation that may be of an `unported` property while spock finds none, or
+when the reference finds a temporal property violated and spock's report lists properties
+it didn't check. A violation may be of an `unported` property when the checker names it by
+that property, or by no property: TLC names a part of a formula by its place, and
+everystate by the definition the property expands to, such as `Mapping!Spec` for
+`Refinement == Mapping!Spec`. A pass where spock didn't check some of the config's
+properties, because the engine doesn't check them yet or the port leaves them out, is a
+partial pass (`PART`), which names them. A spock error, or no report, fails the pair.
+
+The reference is TLC's answer. Where TLC gives none, because it failed or the pair says
+`"tlc": false`, spock is held to everystate's, and the verdict says so: "held to
+everystate's answer, as TLC gave none". Where both answer, everystate is held to TLC's by
+the same rule. A disagreement gets its own line, "everystate disagrees with TLC: ...", and
+a count in the tally, but fails no pair: it's a question about one of the two checkers, not
+about spock.
 
 ### The report
 
@@ -171,6 +195,24 @@ spec's directory, whether the config's symmetry is dropped and action compositio
 and the jar's and class path's sizes and times. A run without a verdict (TLC didn't run, or
 didn't finish) isn't cached. `--no-cache` ignores the cache.
 
+### Running everystate
+
+The oracle runs `everystate -json -workers 1 -config <cfg> <tla>` in a scratch directory,
+with `-cdot` for action composition, and on the same copy of the config without its
+SYMMETRY as TLC. everystate gives the same answer with any number of workers; one keeps its
+run comparable with TLC's. It prints one JSON object, whose `status` gives the kind: `ok`;
+`invariant` and `invariant-init` an invariant; `action-property` a step property;
+`liveness`, and `implied-init` for a property false of an initial state, a temporal
+property; `deadlock`; `assumption`; `incomplete` no answer; and anything else an error. Its
+`trace` gives the counterexample's length.
+
+What everystate prints is cached in `target/spock-oracle/everystate.json`, keyed as TLC's
+is, with the binary's size and time for the jar's.
+
+`crates/everystate` is everystate 0.4.1 (upstream commit `875466d`, MIT), and its README
+lists the local changes. It builds with the workspace, and spock links none of it: it is a
+program the oracle runs, as TLC is.
+
 ### Ownership
 
 The front end owns the oracle, the ports in `specs/` and the report's schema. The engine
@@ -182,7 +224,10 @@ owns what the report says: its `spock_engine::Report`.
   way that agrees with TLC by accident; the counts make that unlikely for any model with
   more than a few states.
 - **TLC is slow.** One worker makes large models slow to check. The cache answers each
-  model once, and ports stay small.
+  model once, ports stay small, and everystate answers the models TLC can't.
+- **everystate is 31,000 lines of vendored Rust** that the workspace builds and nobody here
+  maintains. Its answers are only a stand-in for TLC's, and checked against TLC's
+  everywhere both run.
 - **Temporal violations are compared only by kind.**
 
 ## Rationale and alternatives
@@ -193,6 +238,10 @@ owns what the report says: its `spock_engine::Report`.
   users run, and it ties the oracle to spock's internals.
 - **Translate TLA+ to spock automatically.** That was `spock import`, which went with TLA+
   support. Hand ports are spock as people write it.
+- **everystate from crates.io, or from a checkout.** Vendoring pins the checker the answers
+  come from, builds it with the oracle, and lets the repo patch it.
+- **everystate alone.** It's faster, but TLC is what TLA+ users trust, and the parity rule
+  is with TLC.
 
 ## Prior art
 

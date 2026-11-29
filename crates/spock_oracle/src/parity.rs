@@ -23,82 +23,109 @@ impl Verdict {
     }
 }
 
+/// An answer, with the checker that gave it, which a verdict names.
+#[derive(Clone, Copy)]
+pub struct Named<'a> {
+    pub checker: &'a str,
+    pub answer: &'a Answer,
+}
+
+/// The answer spock is held to: TLC's, or everystate's where TLC gave none, as when TLC
+/// failed or the pair runs no TLC.
+pub fn reference<'a>(tlc: &'a Answer, everystate: Option<&'a Answer>) -> Named<'a> {
+    match everystate {
+        Some(everystate) if !tlc.answered() && everystate.answered() => {
+            Named { checker: "everystate", answer: everystate }
+        }
+        _ => Named { checker: "TLC", answer: tlc },
+    }
+}
+
 fn safety(kind: Kind) -> bool {
     matches!(kind, Kind::Invariant | Kind::StepProperty | Kind::Deadlock)
 }
 
-/// Whether `spock` is equivalent to `tlc`:
+/// Whether `checked`'s answer is equivalent to `reference`'s, as spock's to TLC's:
 /// - a complete run explores the same distinct states to the same depth;
 /// - a run that stops at a safety problem finds one with a counterexample as short;
 /// - a temporal violation is found by both, without comparing the lassos.
 ///
 /// Generated states aren't compared: that count depends on the order of exploration.
-pub fn compare(spock: &Answer, tlc: &Answer, unported: &[String]) -> Verdict {
-    if matches!(tlc.kind, Kind::NotRun | Kind::Error) {
-        return Verdict::Skip(format!("TLC: {}", tlc.describe()));
+pub fn compare(checked: Named, reference: Named, unported: &[String]) -> Verdict {
+    let (answer, expected) = (checked.answer, reference.answer);
+    let (who, by) = (checked.checker, reference.checker);
+    if !expected.answered() {
+        return Verdict::Skip(format!("{by}: {}", expected.describe()));
     }
-    if matches!(spock.kind, Kind::NotRun | Kind::Error) {
-        return Verdict::Fail(format!("spock: {}", spock.describe()));
+    if !answer.answered() {
+        return Verdict::Fail(format!("{who}: {}", answer.describe()));
     }
-    if !spock.unchecked.is_empty() && spock.kind == Kind::Ok && tlc.kind == Kind::Temporal {
+    if !answer.unchecked.is_empty() && answer.kind == Kind::Ok && expected.kind == Kind::Temporal {
         return Verdict::Skip(format!(
-            "TLC finds a temporal property violated, and spock didn't check {}",
-            spock.unchecked.join(", ")
+            "{by} finds a temporal property violated, and {who} didn't check {}",
+            answer.unchecked.join(", ")
         ));
     }
     if !unported.is_empty()
-        && spock.kind == Kind::Ok
-        && matches!(tlc.kind, Kind::Temporal | Kind::StepProperty)
+        && answer.kind == Kind::Ok
+        && matches!(expected.kind, Kind::Temporal | Kind::StepProperty)
     {
-        let named = tlc.name.as_ref().is_none_or(|n| unported.contains(n));
-        if named {
+        // A config names a property by an identifier. A checker may name what's violated
+        // otherwise: TLC by its place, everystate by the definition the property expands to,
+        // such as `Mapping!Spec` for `Refinement == Mapping!Spec`. Either may be unported.
+        let unported_or_unnamed =
+            expected.name.as_ref().is_none_or(|n| n.contains('!') || unported.contains(n));
+        if unported_or_unnamed {
             return Verdict::Skip(format!(
-                "TLC finds a violation, possibly of {}, which the port doesn't check",
+                "{by} finds a violation, possibly of {}, which the port doesn't check",
                 unported.join(", ")
             ));
         }
     }
-    match (spock.kind, tlc.kind) {
+    match (answer.kind, expected.kind) {
         (Kind::Ok, Kind::Ok) => {
             let missing: Vec<&str> =
-                spock.unchecked.iter().chain(unported).map(String::as_str).collect();
-            if spock.distinct == tlc.distinct && spock.depth == tlc.depth && missing.is_empty() {
+                answer.unchecked.iter().chain(unported).map(String::as_str).collect();
+            if answer.distinct == expected.distinct
+                && answer.depth == expected.depth
+                && missing.is_empty()
+            {
                 Verdict::Pass("the same distinct states and depth".to_owned())
-            } else if spock.distinct == tlc.distinct && spock.depth == tlc.depth {
+            } else if answer.distinct == expected.distinct && answer.depth == expected.depth {
                 Verdict::Partial(format!(
-                    "the same distinct states and depth; spock didn't check {}",
+                    "the same distinct states and depth; {who} didn't check {}",
                     missing.join(", ")
                 ))
             } else {
                 Verdict::Fail(format!(
-                    "distinct {} and depth {}, TLC's {} and {}",
-                    show(spock.distinct),
-                    show(spock.depth),
-                    show(tlc.distinct),
-                    show(tlc.depth)
+                    "distinct {} and depth {}, {by}'s {} and {}",
+                    show(answer.distinct),
+                    show(answer.depth),
+                    show(expected.distinct),
+                    show(expected.depth)
                 ))
             }
         }
         (a, b) if safety(a) && safety(b) => {
-            if spock.trace != tlc.trace {
+            if answer.trace != expected.trace {
                 Verdict::Fail(format!(
-                    "a counterexample of {} states, TLC's of {}",
-                    show(spock.trace),
-                    show(tlc.trace)
+                    "a counterexample of {} states, {by}'s of {}",
+                    show(answer.trace),
+                    show(expected.trace)
                 ))
             } else if a == b {
-                Verdict::Pass(format!("the same problem, after {} states", show(tlc.trace)))
+                Verdict::Pass(format!("the same problem, after {} states", show(expected.trace)))
             } else {
                 Verdict::Pass(format!(
                     "a different problem at the same depth, after {} states",
-                    show(tlc.trace)
+                    show(expected.trace)
                 ))
             }
         }
         (Kind::Temporal, Kind::Temporal) => {
             Verdict::Pass("both find a temporal property violated".to_owned())
         }
-        _ => Verdict::Fail(format!("spock: {}; TLC: {}", spock.describe(), tlc.describe())),
+        _ => Verdict::Fail(format!("{who}: {}; {by}: {}", answer.describe(), expected.describe())),
     }
 }
 
@@ -129,6 +156,12 @@ fn show(n: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spock's answer against TLC's.
+    fn compare(spock: &Answer, tlc: &Answer, unported: &[String]) -> Verdict {
+        let spock = Named { checker: "spock", answer: spock };
+        super::compare(spock, Named { checker: "TLC", answer: tlc }, unported)
+    }
 
     fn answer(kind: Kind, distinct: u64, depth: u64, trace: Option<u64>) -> Answer {
         Answer {
@@ -198,6 +231,17 @@ mod tests {
             compare(&answer(Kind::Ok, 13, 5, None), &refinement, &["Refinement".into()]),
             Verdict::Skip(_)
         ));
+        // everystate names it by the definition the property expands to.
+        let expanded = Answer { name: Some("Mapping!Spec".into()), ..refinement.clone() };
+        assert!(matches!(
+            compare(&answer(Kind::Ok, 13, 5, None), &expanded, &["Refinement".into()]),
+            Verdict::Skip(_)
+        ));
+        let other = Answer { name: Some("NoSkip".into()), ..refinement.clone() };
+        assert!(matches!(
+            compare(&answer(Kind::Ok, 13, 5, None), &other, &["Refinement".into()]),
+            Verdict::Fail(_)
+        ));
         let unchecked =
             Answer { unchecked: vec!["State::liveness".into()], ..answer(Kind::Ok, 302, 10, None) };
         assert!(matches!(compare(&unchecked, &temporal, &[]), Verdict::Skip(_)));
@@ -209,5 +253,23 @@ mod tests {
         assert!(matches!(unported, Verdict::Partial(why) if why.ends_with("didn't check LSpec")));
         let error = Answer::not_run("no java".into());
         assert!(matches!(compare(&answer(Kind::Ok, 1, 1, None), &error, &[]), Verdict::Skip(_)));
+    }
+
+    #[test]
+    fn everystate_answers_where_tlc_gives_no_answer() {
+        let ok = answer(Kind::Ok, 302, 10, None);
+        let none = Answer::not_run("the pair runs no TLC".into());
+        assert_eq!(reference(&ok, Some(&ok)).checker, "TLC");
+        assert_eq!(reference(&none, Some(&ok)).checker, "everystate");
+        assert_eq!(reference(&none, None).checker, "TLC");
+        let failed = Answer { kind: Kind::Error, ..Answer::not_run("parse error".into()) };
+        assert_eq!(reference(&none, Some(&failed)).checker, "TLC");
+        // A verdict names the checkers it compares.
+        let deeper = answer(Kind::Ok, 302, 11, None);
+        let everystate = Named { checker: "everystate", answer: &deeper };
+        let verdict = super::compare(everystate, Named { checker: "TLC", answer: &ok }, &[]);
+        assert!(
+            matches!(verdict, Verdict::Fail(why) if why == "distinct 302 and depth 11, TLC's 302 and 10")
+        );
     }
 }
