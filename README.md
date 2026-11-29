@@ -45,11 +45,12 @@ and an invariant is a function to `Bool`. Spock checks the same properties TLA+ 
 deadlock, temporal properties under fairness, refinement) and gives the same answers as TLC. An
 external oracle checks that on ports of the TLA+ examples.
 
-Status: spock checks invariants, step properties, deadlock and a refinement's steps. Next are
-temporal properties, which also check a refinement's initial states and fairness, then
-symmetry and views. [`specs/`](specs/) has 115 ports of tlaplus/Examples; the oracle checks 151
-of their models against TLC, and spock agrees with TLC on every one, short of the temporal
-properties it doesn't check yet. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
+Status: spock checks invariants, step properties, deadlock, the safety parts of temporal
+properties, and a refinement's steps and initial states. Next is liveness under fairness,
+which also checks a refinement's fairness, then symmetry and views. [`specs/`](specs/) has 117
+ports of tlaplus/Examples; the oracle checks 152 of their models against TLC, or everystate
+where TLC takes too long, and spock agrees on every one, short of the liveness it doesn't
+check yet. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
 [RFD0004](docs/rfds/RFD0004-compiled-engine.md) for the engine, [RFD0003](docs/rfds/RFD0003-the-oracle.md) for the oracle,
-[RFD0002](docs/rfds/RFD0002-never-rerun-unchanged-checks.md) for the cache and [RFD0005](docs/rfds/RFD0005-refinement.md), a draft, for
-refinement and specs in several files.
+[RFD0002](docs/rfds/RFD0002-never-rerun-unchanged-checks.md) for the cache, and the drafts [RFD0005](docs/rfds/RFD0005-refinement.md) for
+refinement and specs in several files and [RFD0006](docs/rfds/RFD0006-liveness.md) for liveness.
