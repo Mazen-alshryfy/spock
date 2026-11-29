@@ -311,6 +311,8 @@
     "tla": "specifications/DiningPhilosophers/DiningPhilosophers_anim.tla", "cfg": "specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg" },
   { "spock": "specs/reachable.spock", "model": "mc",
     "tla": "specifications/MisraReachability/MCReachable.tla", "cfg": "specifications/MisraReachability/MCReachable.cfg" },
+  { "spock": "specs/inner_serial.spock", "model": "mc",
+    "tla": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.tla", "cfg": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.cfg" },
   { "spock": "specs/real_time_hour_clock.spock", "model": "mc",
     "tla": "specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.tla", "cfg": "specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg" },
   { "spock": "specs/braf.spock", "model": "braf",
