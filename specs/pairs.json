@@ -189,6 +189,8 @@
   { "spock": "specs/internal_memory.spock", "model": "live",
     "tla": "specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.tla", "cfg": "specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.cfg",
     "unported": ["Liveness"] },
+  { "spock": "specs/async_termination_detection.spock", "model": "four",
+    "tla": "specifications/ewd998/AsyncTerminationDetection.tla", "cfg": "specifications/ewd998/AsyncTerminationDetection.cfg" },
   { "spock": "specs/write_through_cache.spock", "model": "live",
     "tla": "specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.tla", "cfg": "specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.cfg",
     "unported": ["LM_Inner_LISpec", "LM_Inner_Liveness"] },

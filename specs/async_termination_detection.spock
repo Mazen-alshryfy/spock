@@ -1,0 +1,97 @@
+// Termination detection with asynchronous messages: active nodes send messages, a message
+// wakes its receiver, and termination may be detected only once every node is idle and no
+// message is pending. A port of tlaplus/Examples
+// specifications/ewd998/AsyncTerminationDetection.tla with its cfg. TypeOK is the declared
+// types and `type_ok`.
+
+const N: Int;
+
+type Node = 0..N;
+
+const NODES: Set<Node> = { n for n: Node };
+
+struct State {
+    active: Map<Node, Bool>,
+    // The messages on their way to each node.
+    pending: Map<Node, Int>,
+    termination_detected: Bool,
+}
+
+impl State {
+    fn terminated(self) -> Bool {
+        all n: Node { !self.active[n] && self.pending[n] == 0 }
+    }
+
+    action init() -> State {
+        any active in maps(NODES, {false, true}) {
+            let s = State { active, pending: { n -> 0 for n: Node }, termination_detected: false };
+            any termination_detected in {false, s.terminated()} {
+                s with { termination_detected = termination_detected }
+            }
+        }
+    }
+
+    action terminate(self, i: Node) -> State {
+        require self.active[i];
+        let s = self with { active[i] = false };
+        any termination_detected in {self.termination_detected, s.terminated()} {
+            s with { termination_detected = termination_detected }
+        }
+    }
+
+    // Node i sends node j a message.
+    action send_msg(self, i: Node, j: Node) -> State {
+        require self.active[i];
+        self with { pending[j] = self.pending[j] + 1 }
+    }
+
+    action rcv_msg(self, i: Node) -> State {
+        require self.pending[i] > 0;
+        self with { active[i] = true, pending[i] = self.pending[i] - 1 }
+    }
+
+    action detect_termination(self) -> State {
+        require self.terminated();
+        self with { termination_detected = true }
+    }
+
+    action next(self) -> State {
+        any {
+            any i: Node {
+                any { self.rcv_msg(i), self.terminate(i) }
+            },
+            any i: Node, j: Node { self.send_msg(i, j) },
+            self.detect_termination(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all n: Node { self.pending[n] >= 0 }
+    }
+
+    fn state_constraint(self) -> Bool {
+        all n: Node { self.pending[n] <= 3 }
+    }
+
+    fn safe(self) -> Bool {
+        self.termination_detected ==> self.terminated()
+    }
+
+    fn quiescence() -> Temporal {
+        always(State::terminated ==> always(State::terminated))
+    }
+
+    fn live() -> Temporal {
+        leads_to(State::terminated, |s: State| s.termination_detected)
+    }
+}
+
+model four {
+    const N = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safe];
+    constraints = [State::state_constraint];
+    properties = [State::quiescence, State::live];
+    fairness = [weakly_fair(State::detect_termination)];
+}
