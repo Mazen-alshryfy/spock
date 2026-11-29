@@ -1,0 +1,235 @@
+// TLC's breadth-first search, as a PlusCal algorithm that explores a graph given as a constant
+// and stops at the first violating state, then walks back to an initial state for a
+// counterexample. A port of tlaplus/Examples specifications/TLC/TLCMC.tla, with the TestGraphs
+// harness's cfg: graph 7 of StateGraphs.tla, one worker, and a Constraint that holds of every
+// state, so the port leaves it out. TLA+'s S, C, T and L are `unexplored`, `explored`, `tree`
+// and `level`, and `i` counts from 0. Of the assertions, the one that can fail is the invariant
+// `initials_explored`; the others hold by construction. Refinement, of MCReachability, waits
+// for refinement in spock.
+
+const N: Int;
+
+type Vertex = 1..=N;
+
+const INITIALS: Set<Vertex>;
+
+// Each vertex's successors: TLA+'s G.actions.
+const ACTIONS: Map<Vertex, Set<Vertex>>;
+
+const VIOLATIONS: Set<Vertex>;
+
+// The counterexamples the search may find.
+const COUNTEREXAMPLES: Set<Seq<Vertex>>;
+
+// Workers: the search takes any of the first K unexplored vertices.
+const K: Int;
+
+type Pc = | Init | InitPost | Scsr | Each | Trc | Done
+
+struct State {
+    pc: Pc,
+    unexplored: Seq<Vertex>,
+    explored: Set<Vertex>,
+    state: Option<Vertex>,
+    successors: Set<Vertex>,
+    i: Int,
+    counterexample: Seq<Vertex>,
+    tree: Seq<(Vertex, Vertex)>,
+    level: Map<Vertex, Int>,
+}
+
+fn min(a: Int, b: Int) -> Int {
+    if a < b { a } else { b }
+}
+
+// Every order of the vertices of `vs`.
+fn permutations(vs: Set<Vertex>) -> Set<Seq<Vertex>> {
+    if vs.is_empty() {
+        {[]}
+    } else {
+        { { [v] ++ rest for rest in permutations(vs - {v}) } for v in vs }.flatten()
+    }
+}
+
+fn successors_of(v: Vertex) -> Set<Vertex> {
+    ACTIONS[v] - {v}
+}
+
+fn remove_at(s: Seq<Vertex>, idx: Int) -> Seq<Vertex> {
+    s.slice(0, idx) ++ s.slice(idx + 1, s.len())
+}
+
+// The vertex the search reached v from: the first in the tree.
+fn predecessor(tree: Seq<(Vertex, Vertex)>, v: Vertex) -> Vertex {
+    if tree.head().1 == v { tree.head().0 } else { predecessor(tree.tail(), v) }
+}
+
+impl State {
+    action init() -> State {
+        any unexplored in permutations(INITIALS) {
+            State {
+                pc: Init,
+                unexplored,
+                explored: {},
+                state: None,
+                successors: {},
+                i: 0,
+                counterexample: [],
+                tree: [],
+                level: {},
+            }
+        }
+    }
+
+    // Marks the initial vertices explored, one at a time.
+    action init_step(self) -> State {
+        require self.pc == Init;
+        if self.i < self.unexplored.len() {
+            let v = self.unexplored[self.i];
+            let s = self with {
+                state = Some(v),
+                explored = self.explored | {v},
+                level[v] = 0,
+                i = self.i + 1,
+            };
+            if v in VIOLATIONS { s with { counterexample = [v], pc = Trc } } else { s }
+        } else {
+            self with { pc = InitPost }
+        }
+    }
+
+    action init_post(self) -> State {
+        require self.pc == InitPost;
+        self with { pc = Scsr }
+    }
+
+    // Takes the next vertex to explore; one without successors is a deadlock.
+    action scsr(self) -> State {
+        require self.pc == Scsr;
+        if self.unexplored.is_empty() {
+            self with { pc = Done }
+        } else {
+            any idx in 0..min(K, self.unexplored.len()) {
+                let v = self.unexplored[idx];
+                let s = self with {
+                    state = Some(v),
+                    unexplored = remove_at(self.unexplored, idx),
+                    successors = successors_of(v) - self.explored,
+                };
+                if successors_of(v).is_empty() {
+                    s with { counterexample = [v], pc = Trc }
+                } else {
+                    s with { pc = Each }
+                }
+            }
+        }
+    }
+
+    // Explores one successor of the current vertex.
+    action each(self) -> State {
+        require self.pc == Each;
+        require let Some(state) = self.state;
+        if self.successors.is_empty() {
+            self with { pc = Scsr }
+        } else {
+            any succ in self.successors {
+                let s = self with {
+                    successors = self.successors - {succ},
+                    explored = self.explored | {succ},
+                    unexplored = self.unexplored.push(succ),
+                    tree = self.tree.push((state, succ)),
+                    level[succ] = self.level[state] + 1,
+                };
+                if succ in VIOLATIONS {
+                    s with { counterexample = [state, succ], pc = Trc }
+                } else {
+                    s
+                }
+            }
+        }
+    }
+
+    // Walks the tree back from the violation to an initial vertex.
+    action trc(self) -> State {
+        require self.pc == Trc;
+        let first = self.counterexample.head();
+        if !(first in INITIALS) {
+            self with { counterexample = [predecessor(self.tree, first)] ++ self.counterexample }
+        } else {
+            self with { pc = Done }
+        }
+    }
+
+    action terminating(self) -> State {
+        require self.pc == Done;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.init_step(),
+            self.init_post(),
+            self.scsr(),
+            self.each(),
+            self.trc(),
+            self.terminating(),
+        }
+    }
+
+    fn initials_explored(self) -> Bool {
+        self.pc == InitPost ==> self.explored == self.unexplored.elements()
+    }
+
+    // The counterexample, if there are violations, is a known one and, with one worker, a
+    // shortest.
+    fn found_a_counterexample(self) -> Bool {
+        let shortest = { cx.len() for cx in COUNTEREXAMPLES }.min();
+        VIOLATIONS.is_empty()
+            || self.counterexample in COUNTEREXAMPLES
+                && (K == 1 ==> self.counterexample.len() == shortest)
+    }
+
+    fn termination() -> Temporal {
+        eventually(|s: State| s.pc == Done)
+    }
+
+    fn live() -> Temporal {
+        eventually(always(|s: State| s.found_a_counterexample()))
+    }
+
+    fn fairness() -> Fairness {
+        [weakly_fair(|s: State| s.next())]
+    }
+}
+
+model graph_7 {
+    const N = 50;
+    const INITIALS = {1};
+    const ACTIONS = {
+        1 -> {8, 35}, 2 -> {15, 46, 22, 23, 50}, 3 -> {20, 26, 34}, 4 -> {5, 18, 28, 37, 43},
+        5 -> {18, 28}, 6 -> {44}, 7 -> {14, 29}, 8 -> {42, 45}, 9 -> {20, 49},
+        10 -> {10, 12, 31, 47}, 11 -> {1, 8, 29, 30, 35, 42}, 12 -> {22, 31},
+        13 -> {10, 12, 22, 27}, 14 -> {23, 24, 48}, 15 -> {9, 22, 49}, 16 -> {9, 35, 50},
+        17 -> {10}, 18 -> {21, 25, 39}, 19 -> {7, 29, 33, 43}, 20 -> {16, 41}, 21 -> {},
+        22 -> {4, 36, 39, 47}, 23 -> {7}, 24 -> {12, 22, 23}, 25 -> {5, 6, 39, 44}, 26 -> {3, 35},
+        27 -> {10, 13, 17}, 28 -> {6, 25, 33, 32, 43}, 29 -> {23, 30, 40, 45}, 30 -> {23, 50},
+        31 -> {24, 38}, 32 -> {19, 33}, 33 -> {6, 7, 14, 38, 48}, 34 -> {3, 9, 20},
+        35 -> {3, 20, 41}, 36 -> {10, 38, 47}, 37 -> {21, 43}, 38 -> {6, 10, 36, 48},
+        39 -> {36, 38, 39}, 40 -> {19, 43}, 41 -> {16}, 42 -> {29, 45}, 43 -> {32}, 44 -> {38, 39},
+        45 -> {40}, 46 -> {9, 15, 16, 50}, 47 -> {17}, 48 -> {24, 31}, 49 -> {13, 22, 34},
+        50 -> {35, 23, 50}
+    };
+    const VIOLATIONS = {50};
+    const COUNTEREXAMPLES = {
+        [1, 35, 20, 16, 50],
+        [1, 35, 41, 16, 50],
+        [1, 8, 42, 29, 30, 50],
+        [1, 8, 45, 40, 19, 29, 30, 50],
+    };
+    const K = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::initials_explored];
+    properties = [State::termination, State::live];
+    fairness = State::fairness;
+}

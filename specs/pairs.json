@@ -310,5 +310,8 @@
     "tla": "specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.tla", "cfg": "specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg" },
   { "spock": "specs/braf.spock", "model": "braf",
     "tla": "specifications/braf/BufferedRandomAccessFile.tla", "cfg": "specifications/braf/BufferedRandomAccessFile.cfg",
-    "unported": ["Inv2CanAlwaysBeRestored", "Safety", "FlushBufferCorrect", "SeekCorrect", "SeekEstablishesInv2", "Write1Correct", "Read1Correct", "WriteAtMostCorrect", "ReadCorrect"], "symmetry": false }
+    "unported": ["Inv2CanAlwaysBeRestored", "Safety", "FlushBufferCorrect", "SeekCorrect", "SeekEstablishesInv2", "Write1Correct", "Read1Correct", "WriteAtMostCorrect", "ReadCorrect"], "symmetry": false },
+  { "spock": "specs/tlcmc.spock", "model": "graph_7",
+    "tla": "specifications/TLC/TestGraphs.tla", "cfg": "specifications/TLC/TestGraphs.cfg",
+    "unported": ["Refinement"] }
 ]
