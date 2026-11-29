@@ -36,13 +36,13 @@ fn violation(report: &Report) -> (&str, usize) {
 fn a_field_outside_its_range_is_a_violation() {
     let report = spec("", "x: 0..3", "x: 0", "self with { x = self.x + 1 }");
     // 0, 1, 2, then 3, which isn't in 0..3.
-    assert_eq!(violation(&report), ("State.x in 0..=2", 4));
+    assert_eq!(violation(&report), ("State.x: 0..=2", 4));
 }
 
 #[test]
 fn an_initial_state_outside_its_range_is_a_violation() {
     let report = spec("", "x: 0..3", "x: 5", "self");
-    assert_eq!(violation(&report), ("State.x in 0..=2", 1));
+    assert_eq!(violation(&report), ("State.x: 0..=2", 1));
 }
 
 #[test]
@@ -68,15 +68,15 @@ fn ranges_are_checked_in_map_values_and_keys() {
     assert_eq!(violation(&values).1, 3, "{{A -> 2}} is the third state");
     let keys =
         spec("", "m: Map<0..2, Bool>", "m: {0 -> true}", "self with { m[self.m.len()] = true }");
-    assert_eq!(violation(&keys), ("State.m in Map<0..=1, Bool>", 3));
+    assert_eq!(violation(&keys), ("State.m: Map<0..=1, Bool>", 3));
 }
 
 #[test]
 fn ranges_are_checked_in_sets_and_sequences() {
     let set = spec("", "s: Set<0..2>", "s: {0}", "self with { s = self.s | {self.s.len()} }");
-    assert_eq!(violation(&set), ("State.s in Set<0..=1>", 3));
+    assert_eq!(violation(&set), ("State.s: Set<0..=1>", 3));
     let seq = spec("", "q: Seq<0..2>", "q: [0]", "self with { q = self.q.push(self.q.len()) }");
-    assert_eq!(violation(&seq), ("State.q in Seq<0..=1>", 3));
+    assert_eq!(violation(&seq), ("State.q: Seq<0..=1>", 3));
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn ranges_are_checked_in_structs_tuples_and_payloads() {
         "p: Point { x: 0, y: false }",
         "self with { p.x = self.p.x + 1 }",
     );
-    assert_eq!(violation(&point), ("State.p in Point", 3));
+    assert_eq!(violation(&point), ("State.p: Point", 3));
     // Line holds a range only through Point, declared after it.
     let line = spec(
         "struct Line { from: Point, to: Point } struct Point { x: 0..2, y: Bool }",
@@ -95,7 +95,7 @@ fn ranges_are_checked_in_structs_tuples_and_payloads() {
         "l: Line { from: Point { x: 0, y: false }, to: Point { x: 0, y: false } }",
         "self with { l.to.x = self.l.to.x + 1 }",
     );
-    assert_eq!(violation(&line), ("State.l in Line", 3));
+    assert_eq!(violation(&line), ("State.l: Line", 3));
     let tuple =
         spec("", "t: (0..2, Bool)", "t: (0, false)", "self with { t = (self.t.0 + 1, true) }");
     assert_eq!(violation(&tuple).1, 3);
@@ -118,7 +118,7 @@ fn ranges_are_checked_in_recursive_types() {
         "self with { l = Cons { head: self.n, tail: self.l }, n = self.n + 1 }",
     );
     // Nil, then lists with heads 0, 1 and 2.
-    assert_eq!(violation(&report), ("State.l in List", 4));
+    assert_eq!(violation(&report), ("State.l: List", 4));
 }
 
 #[test]
