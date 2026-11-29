@@ -53,11 +53,8 @@ pub enum Outcome {
     InvariantViolated { name: String, trace: Vec<State> },
     /// A step property is violated by the trace's last step.
     PropertyViolated { name: String, trace: Vec<State> },
-    /// A temporal property is false of a behavior: `trace`, whose last state steps back to
-    /// `trace[back_to]` forever, a stutter if it is the last (RFD0006). Without `back_to`, it
-    /// is false of every behavior that starts with `trace`, an initial state that fails a part
-    /// of the property about the first state.
-    TemporalViolated { name: String, trace: Vec<State>, back_to: Option<usize> },
+    /// A temporal property is false of a behavior: `trace`, then as `ending` says (RFD0006).
+    TemporalViolated { name: String, trace: Vec<State>, ending: Ending },
     /// The trace's last state has no successor.
     Deadlock { trace: Vec<State> },
     /// Evaluation failed, at `span` if the engine knows where. `trace` leads to the state
@@ -90,6 +87,30 @@ impl Outcome {
             | Outcome::TemporalViolated { trace, .. }
             | Outcome::Deadlock { trace }
             | Outcome::Error { trace, .. } => trace,
+        }
+    }
+}
+
+/// How a behavior that violates a temporal property goes on after its trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ending {
+    /// However it goes on: the trace is an initial state that fails a part of the property
+    /// about the first state.
+    Prefix,
+    /// Its last state stutters forever.
+    Stutters,
+    /// Its last state steps back to `trace[to]`, by `step`, and it loops forever.
+    Back { to: usize, step: State },
+}
+
+impl Ending {
+    /// The index in a trace of `len` states of the state its last steps back to forever: the
+    /// last when it stutters.
+    pub fn back_to(&self, len: usize) -> Option<usize> {
+        match self {
+            Ending::Prefix => None,
+            Ending::Stutters => Some(len - 1),
+            Ending::Back { to, .. } => Some(*to),
         }
     }
 }

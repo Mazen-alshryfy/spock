@@ -189,12 +189,15 @@ The states' words are already in the seen set, so predicates run on them directl
 ### Reports
 
 - The counts don't change: the graph is the safety search's.
-- `Outcome::TemporalViolated { name, trace }` gains `back_to: Option<usize>`: the index in
-  `trace` the last state steps back to, forever. `None` is a violation by an initial state,
-  as today. A stutter is a step back to the last state.
-- `--json` (RFD0003) adds `back_to` next to `trace`, left out when there is none. The CLI
-  prints "then back to state N forever", N counted from 1, or "then stutters forever"
-  (agreed with the syntax session, 2026-11-29).
+- `Outcome::TemporalViolated { name, trace }` gains `ending`: `Ending::Prefix` for a
+  violation by an initial state, as before, `Ending::Stutters` when the last state stutters
+  forever, and `Ending::Back { to, step }` when it steps back to `trace[to]` and loops, with
+  `step` that step as a trace entry: the action and arguments that yield `trace[to]`.
+- `--json` (RFD0003) adds `back_to` next to `trace`, the last index when the behavior ends
+  stuttering and left out when there is none, and `back_step`, the step's action and
+  arguments, only for a loop back. The CLI prints "then back to state N forever", N counted
+  from 1, or "then stutters forever", and ends a loop's trace with `back to N: action(args)`,
+  as TLC's "Back to state N" (agreed with the syntax session, 2026-11-29).
 - A safety violation found by the search is reported, and liveness isn't checked, as TLC
   does.
 - `--max-distinct` stops before liveness, and the properties stay unchecked.

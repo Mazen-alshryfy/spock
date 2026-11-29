@@ -7,7 +7,7 @@
 
 mod common;
 
-use spock_engine::{Outcome, Report, Value};
+use spock_engine::{Ending, Outcome, Report, Value};
 
 use common::{check_both, load};
 
@@ -137,7 +137,7 @@ fn a_property_violated_in_its_safety_part_leaves_its_liveness_unchecked() {
     // Its liveness is checked when the safety parts hold: without fairness, the counter may
     // stop at 0, and so never reach 4.
     let stops = spec("{0}", "self", "properties = [State::bounded_and_done];");
-    assert!(matches!(stops.outcome, Outcome::TemporalViolated { back_to: Some(0), .. }));
+    assert!(matches!(stops.outcome, Outcome::TemporalViolated { ending: Ending::Stutters, .. }));
     assert_eq!(xs(&stops), [0]);
     assert!(stops.unchecked.is_empty());
     let fair = "fairness = [weakly_fair(State::inc)]; properties = [State::bounded_and_done];";
@@ -151,7 +151,7 @@ fn an_implication_is_checked_as_liveness() {
     // TLC checks `zero ==> always(small)` with its liveness checker, as a formula of the whole
     // behavior, and so does spock: the counter from 0 reaches 3, which isn't small.
     let report = spec("{0}", "self", "properties = [State::zero_then_small];");
-    assert!(matches!(report.outcome, Outcome::TemporalViolated { back_to: Some(3), .. }));
+    assert!(matches!(report.outcome, Outcome::TemporalViolated { ending: Ending::Stutters, .. }));
     assert_eq!(xs(&report), [0, 1, 2, 3]);
     assert!(report.unchecked.is_empty());
     let report = spec("{1}", "self", "properties = [State::zero_then_small];");

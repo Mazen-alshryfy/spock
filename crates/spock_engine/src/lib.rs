@@ -21,7 +21,7 @@ pub(crate) mod split;
 pub(crate) mod types;
 pub(crate) mod vm;
 
-pub use report::{Options, Outcome, Report, State, Value};
+pub use report::{Ending, Options, Outcome, Report, State, Value};
 
 /// Checks `program` on `options.workers` cores. Everything the engine can't do, from a
 /// construct it doesn't compile yet to an error while checking, is an [`Outcome::Error`].

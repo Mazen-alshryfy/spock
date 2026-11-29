@@ -164,6 +164,7 @@ fn a_temporal_property_false_of_an_initial_state_is_reported_as_a_property() {
     assert_eq!(report["trace"], json!([{ "action": null, "args": [], "state": { "x": 1 } }]));
     assert_eq!(report["unchecked"], json!([]));
     assert_eq!(report.get("back_to"), None);
+    assert_eq!(report.get("back_step"), None);
     let run = spock(&["check", "crates/spock/tests/fixtures/property.spock"]);
     let expected = "\
 error: temporal property State::starts_at_zero is violated
@@ -184,6 +185,7 @@ fn a_liveness_violation_is_a_behavior_that_ends_in_a_loop() {
     assert_eq!(report["outcome"], json!({ "kind": "property", "name": "State::ticks" }));
     assert_eq!(report["trace"], json!([{ "action": null, "args": [], "state": { "hr": 1 } }]));
     assert_eq!(report["back_to"], json!(0));
+    assert_eq!(report.get("back_step"), None);
     let run = spock(&["check", fixture, "--model", "unfair"]);
     assert!(
         run.stdout.contains("a behavior that violates it, 1 state, then stutters forever:\n"),
@@ -197,11 +199,17 @@ fn a_liveness_violation_is_a_behavior_that_ends_in_a_loop() {
         report["trace"].as_array().unwrap().iter().map(|s| &s["state"]["hr"]).collect();
     assert_eq!(hours, [&json!(1), &json!(2), &json!(3)]);
     assert_eq!(report["back_to"], json!(0));
+    assert_eq!(report["back_step"], json!({ "action": "State::next", "args": [] }));
     assert_eq!(report["unchecked"], json!([]));
     let run = spock(&["check", fixture, "--model", "fair"]);
     assert!(
         run.stdout
             .contains("a behavior that violates it, 3 states, then back to state 1 forever:\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("       hr = 3\n  back to 1: State::next\nfair: "),
         "{}",
         run.stdout
     );

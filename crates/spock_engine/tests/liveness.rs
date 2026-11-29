@@ -1,11 +1,12 @@
 //! Liveness under fairness (RFD0006): a property is violated when some behavior, a path
 //! through the states found where every state may also stutter, satisfies the fairness and
 //! not the property. The report is the shortest way to a loop that does, as a trace whose
-//! last state steps back to `trace[back_to]` forever. Every verdict and lasso here is by hand.
+//! last state stutters, or steps back to an earlier one, forever. Every verdict and lasso here
+//! is by hand.
 
 mod common;
 
-use spock_engine::{Outcome, Report, Value};
+use spock_engine::{Ending, Outcome, Report, Value};
 use spock_ir::ActionId;
 
 use common::{check_both, load};
@@ -55,14 +56,15 @@ fn clock(model: &str) -> Report {
 
 /// The hours of a report's trace, and the index the last steps back to.
 fn lasso(report: &Report) -> (Vec<i64>, usize) {
-    let Outcome::TemporalViolated { trace, back_to: Some(back_to), .. } = &report.outcome else {
-        panic!("not a lasso: {:?}", report.outcome);
+    let Outcome::TemporalViolated { trace, ending, .. } = &report.outcome else {
+        panic!("not a violation: {:?}", report.outcome);
     };
+    let back_to = ending.back_to(trace.len()).expect("a lasso");
     let hour = |fields: &[Value]| match fields {
         [Value::Int(x)] => *x,
         fields => panic!("not a clock: {fields:?}"),
     };
-    (trace.iter().map(|s| hour(&s.fields)).collect(), *back_to)
+    (trace.iter().map(|s| hour(&s.fields)).collect(), back_to)
 }
 
 const FAIR: &str = "fairness = [weakly_fair(State::next)];";
@@ -94,10 +96,18 @@ fn with_weak_fairness_the_clock_goes_round() {
 fn a_loop_that_goes_round_violates_eventually_always() {
     let report = clock(&format!("{FAIR} properties = [State::stops_at_three];"));
     assert_eq!(lasso(&report), (vec![1, 2, 3], 0));
-    // The steps of the loop are the clock's.
-    let trace = report.outcome.trace();
+    // The steps of the loop are the clock's, the step back from 3 to 1 too.
+    let Outcome::TemporalViolated { trace, ending: Ending::Back { to: 0, step }, .. } =
+        &report.outcome
+    else {
+        panic!("not a loop back to the first state: {:?}", report.outcome);
+    };
     assert_eq!(trace[0].action, None);
     assert!(trace[1..].iter().all(|s| s.action == Some(ActionId(1))), "{trace:?}");
+    assert_eq!((step.action, &step.fields), (Some(ActionId(1)), &vec![Value::Int(1)]));
+    // A behavior that stops ends stuttering, with no step back.
+    let report = clock("properties = [State::sees_three];");
+    assert!(matches!(report.outcome, Outcome::TemporalViolated { ending: Ending::Stutters, .. }));
     // Going round never stops at any hour, with fairness or without.
     let report = clock(&format!("{FAIR} properties = [State::stops_somewhere];"));
     assert_eq!(lasso(&report), (vec![1, 2, 3], 0));
@@ -207,14 +217,14 @@ fn switch(fairness: &str) -> Report {
 }
 
 fn xs(report: &Report) -> (Vec<(i64, bool)>, Option<usize>) {
-    let Outcome::TemporalViolated { trace, back_to, .. } = &report.outcome else {
+    let Outcome::TemporalViolated { trace, ending, .. } = &report.outcome else {
         panic!("not a violation: {:?}", report.outcome);
     };
     let state = |fields: &[Value]| match fields {
         [Value::Int(x), Value::Bool(done)] => (*x, *done),
         fields => panic!("not a switch: {fields:?}"),
     };
-    (trace.iter().map(|s| state(&s.fields)).collect(), *back_to)
+    (trace.iter().map(|s| state(&s.fields)).collect(), ending.back_to(trace.len()))
 }
 
 #[test]
@@ -278,10 +288,15 @@ fn fairness_for_each_process_makes_each_finish() {
     assert_eq!(report.outcome, Outcome::Ok);
     // Ticking forever is fair to `next`.
     let report = procs("weakly_fair(State::next)");
-    let Outcome::TemporalViolated { trace, back_to, .. } = &report.outcome else {
-        panic!("not a violation: {:?}", report.outcome);
+    let Outcome::TemporalViolated { trace, ending: Ending::Back { to: 0, step }, .. } =
+        &report.outcome
+    else {
+        panic!("not a loop back to the first state: {:?}", report.outcome);
     };
-    assert_eq!((trace.len(), *back_to), (2, Some(0)));
+    assert_eq!(trace.len(), 2);
+    // The tick back to 0, with neither done.
+    assert_eq!(step.fields, trace[0].fields);
+    assert_eq!(step.action, trace[1].action);
 }
 
 /// A token that moves from 0 to 1 or 2 and back, unless it's taken at 1, `detour` with the way
@@ -320,14 +335,14 @@ fn token(detour: bool, fairness: &str) -> Report {
 }
 
 fn ats(report: &Report) -> (Vec<i64>, Option<usize>) {
-    let Outcome::TemporalViolated { trace, back_to, .. } = &report.outcome else {
+    let Outcome::TemporalViolated { trace, ending, .. } = &report.outcome else {
         panic!("not a violation: {:?}", report.outcome);
     };
     let at = |fields: &[Value]| match fields {
         [Value::Int(at), Value::Bool(false)] => *at,
         fields => panic!("not a token: {fields:?}"),
     };
-    (trace.iter().map(|s| at(&s.fields)).collect(), *back_to)
+    (trace.iter().map(|s| at(&s.fields)).collect(), ending.back_to(trace.len()))
 }
 
 #[test]

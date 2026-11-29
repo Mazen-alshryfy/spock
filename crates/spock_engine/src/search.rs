@@ -27,7 +27,7 @@ use crate::{
     hash, live,
     properties::{self, Live},
     report::{
-        ENGINE_FAILED, Options, Outcome, Report, State, Value, decode, decode_fields,
+        ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode, decode_fields,
         decode_overflowing, decode_state,
     },
     rt::{Error, Heap},
@@ -257,7 +257,7 @@ impl Violation {
         match self {
             Violation::Invariant(name) => Outcome::InvariantViolated { name: name.clone(), trace },
             Violation::Initial(name) => {
-                Outcome::TemporalViolated { name: name.clone(), trace, back_to: None }
+                Outcome::TemporalViolated { name: name.clone(), trace, ending: Ending::Prefix }
             }
         }
     }
@@ -673,7 +673,12 @@ impl Search<'_, '_> {
         for step in states.windows(2) {
             trace.push(self.step_into(step[0], step[1]));
         }
-        Outcome::TemporalViolated { name: lasso.name, trace, back_to: Some(lasso.back_to) }
+        let last = *states.last().expect("a state");
+        let ending = match lasso.back_to {
+            to if to + 1 == states.len() => Ending::Stutters,
+            to => Ending::Back { to, step: self.step_into(last, states[to]) },
+        };
+        Outcome::TemporalViolated { name: lasso.name, trace, ending }
     }
 
     fn progress(&mut self, depth: u32) {

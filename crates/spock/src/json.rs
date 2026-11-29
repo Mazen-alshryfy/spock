@@ -2,7 +2,7 @@
 //! a state's fields are in the order the state struct declares them.
 
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
-use spock_engine::{Outcome, Report, State, Value};
+use spock_engine::{Ending, Outcome, Report, State, Value};
 use spock_ir::{Field, Program, TypeDefKind};
 
 use crate::show::positional;
@@ -31,6 +31,9 @@ struct Json<'a> {
     /// the last state steps back to forever.
     #[serde(skip_serializing_if = "Option::is_none")]
     back_to: Option<usize>,
+    /// The action and arguments of that step, unless it is a stutter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    back_step: Option<BackStep<'a>>,
 }
 
 #[derive(Serialize)]
@@ -69,9 +72,15 @@ pub fn report(
         Outcome::Deadlock { .. } => Kind::Deadlock,
         Outcome::Error { message, .. } => Kind::Error { message, location },
     };
-    let back_to = match &report.outcome {
-        Outcome::TemporalViolated { back_to, .. } => *back_to,
-        _ => None,
+    let (back_to, back_step) = match &report.outcome {
+        Outcome::TemporalViolated { trace, ending, .. } => {
+            let step = match ending {
+                Ending::Back { step, .. } => Some(BackStep { program, state: step }),
+                Ending::Prefix | Ending::Stutters => None,
+            };
+            (ending.back_to(trace.len()), step)
+        }
+        _ => (None, None),
     };
     let json = Json {
         version: 1,
@@ -85,6 +94,7 @@ pub fn report(
         unchecked: &report.unchecked,
         trace: report.outcome.trace().iter().map(|state| Step { program, state }).collect(),
         back_to,
+        back_step,
     };
     to_string(&json)
 }
@@ -119,8 +129,27 @@ pub fn spec_error(
         unchecked: &[],
         trace: Vec::new(),
         back_to: None,
+        back_step: None,
     };
     to_string(&json)
+}
+
+/// The step back of a behavior that loops: its action and arguments.
+struct BackStep<'a> {
+    program: &'a Program,
+    state: &'a State,
+}
+
+impl Serialize for BackStep<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let program = self.program;
+        let action = self.state.action.map(|id| program.actions[id.index()].name.as_str());
+        let args: Vec<JsonValue> = each(program, &self.state.args).collect();
+        let mut map = s.serialize_map(Some(2))?;
+        map.serialize_entry("action", &action)?;
+        map.serialize_entry("args", &args)?;
+        map.end()
+    }
 }
 
 /// A state of a trace, and the action that reached it.

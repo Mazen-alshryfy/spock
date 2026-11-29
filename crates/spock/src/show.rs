@@ -178,6 +178,16 @@ pub fn trace(program: &Program, trace: &[State]) -> String {
     out
 }
 
+/// The last line of a behavior that loops: `  back to 2: State::execute(n3)`, with `to`
+/// counted from 0 and shown from 1, as the trace's states are.
+pub fn back(program: &Program, to: usize, step: &State) -> String {
+    let action = match step.action {
+        Some(id) => call(program, &program.actions[id.index()].name, &step.args),
+        None => "a step".to_owned(),
+    };
+    format!("  back to {}: {action}\n", to + 1)
+}
+
 /// An action with its arguments after `self`: `State::read(a)`, or `State::next` without any.
 fn call(program: &Program, name: &str, args: &[Value]) -> String {
     if args.is_empty() {

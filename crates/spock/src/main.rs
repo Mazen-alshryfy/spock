@@ -18,7 +18,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser as _;
 use spock_check::Cache;
-use spock_engine::{Options, Outcome, Report};
+use spock_engine::{Ending, Options, Outcome, Report};
 use spock_ir::Program;
 use spock_syntax::{Diagnostic, Span, line_col};
 
@@ -247,11 +247,15 @@ fn text(files: &Files, report: &Report) -> String {
             files.error(format!("step property {name} is violated"), files.function(name))
                 + &behavior("a shortest behavior whose last step violates it", trace)
         }
-        Outcome::TemporalViolated { name, trace, back_to } => {
-            let then = match back_to {
-                None => String::new(),
-                Some(k) if k + 1 == trace.len() => ", then stutters forever".to_owned(),
-                Some(k) => format!(", then back to state {} forever", k + 1),
+        Outcome::TemporalViolated { name, trace, ending } => {
+            let then = match ending {
+                Ending::Prefix => String::new(),
+                Ending::Stutters => ", then stutters forever".to_owned(),
+                Ending::Back { to, .. } => format!(", then back to state {} forever", to + 1),
+            };
+            let back = match ending {
+                Ending::Back { to, step } => show::back(program, *to, step),
+                Ending::Prefix | Ending::Stutters => String::new(),
             };
             let states = if trace.len() == 1 {
                 "1 state".to_owned()
@@ -260,7 +264,7 @@ fn text(files: &Files, report: &Report) -> String {
             };
             files.error(format!("temporal property {name} is violated"), files.function(name))
                 + &format!(
-                    "a behavior that violates it, {states}{then}:\n{}",
+                    "a behavior that violates it, {states}{then}:\n{}{back}",
                     show::trace(program, trace)
                 )
         }

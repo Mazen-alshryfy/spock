@@ -175,6 +175,9 @@ invariant, 13 a property, 150 an error.
 - `back_to`, for a temporal property's violation, is the index in `trace` of the state the
   last state steps back to forever: the last index when the behavior ends stuttering. A
   violation by an initial state has none, and the key is left out.
+- `back_step` is that step's `action` and `args`, as a trace entry has them, when the
+  behavior loops back to an earlier state. It is left out when the behavior ends stuttering
+  or has no `back_to`.
 - `trace` is the counterexample, a shortest one for a safety problem, from an initial state.
   Each entry has the state, its fields in declared order, the action that reached it
   (`null` for an initial state or when the engine doesn't say), and the action's arguments
