@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-28
-- Updated: 2026-11-29 (slice 4: a slot per key)
+- Updated: 2026-11-29 (slice 4: a slot per key; checks of what a step changed)
 
 ## Summary
 
@@ -371,6 +371,14 @@ The search goes breadth first, one level at a time:
   state has the step properties checked, into new, seen or excluded states. A state whose
   `next` yields nothing, before constraints, is a deadlock when the model checks for
   deadlocks.
+- **Checks of what a step changed.** A state the search explores is within its types and
+  holds every invariant and constraint, since one that doesn't is reported or excluded. So
+  a successor is checked only where its step changed it. Its types are checked in the
+  slots whose words differ from its parent's. An invariant or a constraint runs again only
+  if the step changed a field it reads. The compiler notes the fields each predicate of one
+  state reads, from the code's loads of fields and of keys; a predicate that uses the state
+  as a value, or passes it to a recursive function, reads every field. Step properties and
+  step constraints run on every step. Initial states are checked whole.
 - **Initial states** are found on every worker. Each runs `init` whole, and its split
   points are units, each run by the one worker that claims it from a shared counter. A
   split point is an iteration of an outermost `one_of` of `init` (also in the actions it
@@ -413,6 +421,9 @@ support yet is an error at compile time, with its span.
 - **One word per value.** Two values are equal exactly when their words are.
 - **One array of slots per state.** Two states are equal exactly when their slots are. A
   state outside its types is reported, never stored.
+- **Every read of the state is noted.** A predicate of one state reads only the fields the
+  compiler noted for it, so in a successor that changes none of them it holds as it did in
+  the parent. `tests/reads.rs` reads a field in each way the code can.
 - **Each state once.** The seen set stores each state once.
 - **TLC's answers** on every port, by the oracle (RFD0003).
 
