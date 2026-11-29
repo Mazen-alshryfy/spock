@@ -17,6 +17,7 @@ fn err<T>(span: Span, message: impl Into<String>) -> R<T> {
     Err(Diagnostic::new(span, message))
 }
 
+mod make;
 mod refine;
 
 /// Lowers `model` (or the file's only model) and everything it uses to a program, or gives
@@ -77,6 +78,7 @@ fn lower_files(
         options: HashMap::new(),
         option_inner: HashMap::new(),
         closures: 0,
+        steps_to: HashMap::new(),
     };
     lowerer.run()?;
     let program = &mut lowerer.program;
@@ -254,6 +256,9 @@ struct Lowerer<'a> {
     options: HashMap<Ty, TypeId>,
     option_inner: HashMap<TypeId, Ty>,
     closures: u32,
+    /// The action made for each action a refinement asks about, which steps to a given state
+    /// (`make.rs`).
+    steps_to: HashMap<ActionId, ActionId>,
 }
 
 /// What a body is: what it may contain and what `self` is.
