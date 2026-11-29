@@ -432,6 +432,7 @@ name = "spock_engine"
 version = "0.0.1"
 dependencies = [
  "spock_ir",
+ "spock_types",
 ]
 
 [[package]]
