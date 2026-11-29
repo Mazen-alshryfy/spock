@@ -1,10 +1,12 @@
 // The alternating bit protocol, from Lamport's Specifying Systems: a sender and a receiver
 // exchange values over two lossy queues, telling new values from resent ones by a bit that
 // alternates. A port of tlaplus/Examples specifications/SpecifyingSystems/TLC/
-// AlternatingBit.tla with MCAlternatingBit's model. ABTypeInv is the declared types. Its
-// refinement of ABCorrectness (ABCSpec) waits for refinement in spock.
+// AlternatingBit.tla with MCAlternatingBit's model, which checks that it refines
+// ABCorrectness (ABCSpec). ABTypeInv is the declared types.
 
 type Data;
+
+use ab_correctness { type Data = Data; }
 
 // The longest queues the search explores.
 const MSG_Q_LEN: Int;
@@ -95,6 +97,18 @@ impl State {
             leads_to(|s: State| s.sent == d && s.s_bit != s.s_ack, |s: State| s.rcvd == d)
         }
     }
+
+    // MCAlternatingBit's INSTANCE ABCorrectness: the variables of the same names, without
+    // the queues.
+    fn as_correctness(self) -> ab_correctness::State {
+        ab_correctness::State {
+            s_bit: self.s_bit,
+            s_ack: self.s_ack,
+            r_bit: self.r_bit,
+            sent: self.sent,
+            rcvd: self.rcvd,
+        }
+    }
 }
 
 model two_data {
@@ -111,4 +125,5 @@ model two_data {
         strongly_fair(State::rcv_ack),
     ];
     properties = [State::sent_leads_to_rcvd];
+    refines = [ab_correctness::main via State::as_correctness];
 }

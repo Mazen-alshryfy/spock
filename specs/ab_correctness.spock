@@ -46,9 +46,14 @@ impl State {
     }
 }
 
-model two_data {
-    type Data = {d1, d2};
+// ABCSpec, which alternating_bit.spock refines.
+spec main {
     init = State::init;
     next = State::next;
     fairness = [weakly_fair(State::c_rcv_msg), weakly_fair(State::c_rcv_ack)];
+}
+
+model two_data {
+    type Data = {d1, d2};
+    spec = main;
 }
