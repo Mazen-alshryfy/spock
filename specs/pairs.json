@@ -48,6 +48,8 @@
     "tla": "specifications/SlushProtocol/Slush.tla", "cfg": "specifications/SlushProtocol/SlushMedium.cfg" },
   { "spock": "specs/slush.spock", "model": "small",
     "tla": "specifications/SlushProtocol/Slush.tla", "cfg": "specifications/SlushProtocol/SlushSmall.cfg" },
+  { "spock": "specs/boulanger.spock", "model": "three_procs",
+    "tla": "specifications/Bakery-Boulangerie/MCBoulanger.tla", "cfg": "specifications/Bakery-Boulangerie/MCBoulanger.cfg" },
   { "spock": "specs/token_ring.spock", "model": "six",
     "tla": "specifications/ewd426/TokenRing.tla", "cfg": "specifications/ewd426/TokenRing.cfg" },
   { "spock": "specs/readers_writers.spock", "model": "three",
