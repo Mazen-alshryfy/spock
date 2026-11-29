@@ -884,6 +884,21 @@ impl<'a> Lowerer<'a> {
     fn expr(&mut self, b: &mut Body, e: &Expr, want: Option<Ty>) -> R<ir::Expr> {
         let lowered = self.expr_inner(b, e, want)?;
         if let Some(want) = want {
+            if let ExprKind::Set(items) = &e.kind
+                && items.len() == 1
+                && !self.compatible(lowered.ty, want)
+                && !matches!(self.program.ty(want), Type::Set(_))
+            {
+                return err(
+                    e.span,
+                    format!(
+                        "expected {}, found {}: braces around one value make a set; group \
+                         with parentheses",
+                        self.show(want),
+                        self.show(lowered.ty)
+                    ),
+                );
+            }
             self.expect_ty(lowered.ty, want, e.span)?;
         }
         Ok(lowered)

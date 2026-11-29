@@ -250,6 +250,13 @@ fn errors_say_what_is_wrong() {
         "this pattern matches every value, so it guards nothing; write `let`"
     );
     assert_eq!(
+        error(
+            "impl State { fn f() -> Temporal { eventually(|s: State| { s.n > 0 }) } }",
+            "properties = [State::f];"
+        ),
+        "expected `Bool`, found `Set<Bool>`: braces around one value make a set; group with parentheses"
+    );
+    assert_eq!(
         error("", "colour = 3;"),
         "a model has no setting colour; it has init, next, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock"
     );
