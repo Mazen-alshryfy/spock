@@ -77,6 +77,44 @@ more, some runs taking twice the median. The machine was shared, and each level 
 barrier, so a worker that loses its core holds up the rest; that is probably why. Slices 4
 and 5 are for the gap on one core.
 
+Slice 4 so far gives map fields with few, finite keys a slot per key (States). The run in
+`bench/results/2026-11-29-cf38bef.json` times all ten benchmark models and PaxosCommit, on a
+quiet machine, against TLC and against slice 3 (bbd64c0). Spock's times are medians of 3
+runs after a warm-up. TLC's are one run each. In wall seconds:
+
+| Model | Distinct, depth | spock, 1 | slice 3, 1 | TLC, 1 | spock, 12 | slice 3, 12 | TLC, 12 |
+|---|---|---|---|---|---|---|---|
+| MCLamportMutex | 724,274, 61 | 2.38 | 2.91 | 13.5 | 0.41 | 0.50 | 3.61 |
+| MCBakery | 655,200, 1 | 2.73 | 2.80 | 8.49 | 0.45 | 0.45 | 5.25 |
+| GameOfLife | 65,536, 1 | 1.67 | 1.95 | 9.63 | 0.28 | 0.31 | 2.41 |
+| PaxosCommit | 1,321,761, 28 | 9.77 | 9.79 | 152.7 | 1.64 | 1.74 | 18.8 |
+| VoteProof | 6,962, 14 | 0.23 | 0.24 | 9.70 | 0.04 | 0.04 | 2.52 |
+| MCPaxos | 25, 9 | 0.004 | 0.004 | 0.60 | 0.007 | 0.007 | 0.61 |
+| TLCSailfish1 | 109,604, 16 | 13.5 | 13.5 | 37.4 | 1.96 | 1.98 | 6.78 |
+| cf1s_folklore | 2,057,174, 25 | 6.43 | 6.32 | 181.2 | 1.08 | 1.06 | 28.7 |
+| MultiPaxos_MC_small | 2,062,561, 28 | 18.3 | 18.1 | 96.4 | 2.66 | 2.71 | 15.7 |
+| SlushMedium | 9,886,336, 90 | 41.9 | 44.1 | 221.5 | 6.19 | 6.28 | 35.5 |
+| MCBoulanger | 7,866,982, 84 | 60.8 | 66.2 | 197.7 | 7.97 | 9.16 | 33.5 |
+
+MultiPaxos_MC_small is checked without its symmetry, by both spock and TLC, so it has
+2,062,561 states rather than 343,796. All three give the same answers on every model.
+
+- **Against TLC**, spock is 2.8 to 42 times faster on one worker, and 3.5 to 58 times on 12.
+  MCPaxos is left out: its 0.6 s in TLC is the JVM starting.
+- **Against slice 3**, the slots make MCLamportMutex 1.22 times faster, GameOfLife 1.17,
+  MCBoulanger 1.09 (1.15 on 12 workers) and SlushMedium 1.05. cf1s_folklore is 2% slower
+  on one worker and 3% on 12, and MultiPaxos_MC_small 1% slower on one worker. Their states
+  grow, cf1s_folklore's from 8 words to 17 and MultiPaxos_MC_small's from 9 to 13. Bit
+  fields are for that.
+- **Against the goals.** MCLamportMutex takes 0.41 s on 12 workers. On one core it takes
+  2.38 s, 15 times the hand-compiled 0.157 s, where slice 4's target is 5 times. On the
+  models with a million states or more, 12 workers are 5.9 to 7.6 times faster than one.
+  With all cores, spock is 3.5 to 26.5 times faster than TLC with all cores on the models
+  TLC takes 10 s or more to check, short of 100 times.
+- **TLCSailfish1** is furthest from the goals, at 2.8 times TLC on one worker. Its time
+  probably goes to set operations and recursion over values, such as a set of edges
+  filtered vertex by vertex, rather than to its state. It is the next to profile.
+
 ## Goals
 
 - **Every model compiles.** There is no interpreter and no fallback. A construct the
