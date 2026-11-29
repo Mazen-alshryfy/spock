@@ -3,8 +3,10 @@
 // FiniteMonotonic/CRDT.tla with MCCRDT's model, whose next-state relation may follow a step
 // with a reduction that subtracts the least entry from all, TLA+'s action composition
 // (`\cdot`), to keep the state space finite. TypeOK is the declared types and `type_ok`.
-// Convergence waits for a fairness that is neither weak nor strong: FairSpec asks that
-// eventually every step be a gossip, `<>[][\E n, o \in Node : Gossip(n, o)]_vars`.
+//
+// FairSpec's fairness has a conjunct that is neither weak nor strong: from some point on,
+// every step is a gossip, `<>[][\E n, o \in Node : Gossip(n, o)]_vars`. Convergence, which
+// holds of FairSpec, then assumes it.
 
 type Node;
 
@@ -78,6 +80,25 @@ impl State {
     fn constraint(self) -> Bool {
         all n: Node { self.counter[n][n] <= 3 }
     }
+
+    fn in_sync(self) -> Bool {
+        all n: Node, o: Node { self.counter[n] == self.counter[o] }
+    }
+
+    // [\E n, o \in Node : Gossip(n, o)]_vars: the step is a gossip, or changes nothing.
+    fn gossips(self, next: State) -> Bool {
+        next == self || any n: Node, o: Node { steps_to(self.gossip(n, o), next) }
+    }
+
+    // From some point on, every step is a gossip.
+    fn only_gossips_eventually() -> Temporal {
+        eventually(always(State::gossips))
+    }
+
+    // Repeatedly, the counters at all nodes are in sync, under FairSpec's fairness.
+    fn convergence() -> Temporal {
+        State::only_gossips_eventually() ==> always(eventually(State::in_sync))
+    }
 }
 
 model mc {
@@ -86,4 +107,6 @@ model mc {
     next = State::reduction_next;
     invariants = [State::type_ok, State::safety];
     constraints = [State::constraint];
+    properties = [State::convergence];
+    fairness = [all n: Node, o: Node { weakly_fair(|s: State| s.gossip(n, o)) }];
 }
