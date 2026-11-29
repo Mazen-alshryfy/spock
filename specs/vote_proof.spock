@@ -1,11 +1,13 @@
 // The voting algorithm that Paxos and Byzantine Paxos implement (Lamport): acceptors join
 // higher ballots and vote, at most once per ballot, for values that are safe at it. A port of
-// tlaplus/Examples specifications/byzpaxos/VoteProof.tla with VoteProof.cfg. TypeOK is the
-// declared types. The refinement of Consensus (Refines) waits for refinement in spock.
+// tlaplus/Examples specifications/byzpaxos/VoteProof.tla with VoteProof.cfg, which checks
+// that it refines Consensus (Refines). TypeOK is the declared types.
 
 type Value;
 
 type Acceptor;
+
+use consensus { type Value = Value; }
 
 // Every two quorums share an acceptor.
 const QUORUMS: Set<Set<Acceptor>>;
@@ -69,6 +71,20 @@ impl State {
         }
     }
 
+    // A quorum voted for v in ballot b.
+    fn chosen_in(self, b: Int, v: Value) -> Bool {
+        any q in QUORUMS { all a in q { self.voted_for(a, b, v) } }
+    }
+
+    fn chosen(self) -> Set<Value> {
+        { v for v: Value if any b: Ballot { self.chosen_in(b, v) } }
+    }
+
+    // C: Consensus's chosen values are those chosen in a ballot.
+    fn as_consensus(self) -> consensus::State {
+        consensus::State { chosen: self.chosen() }
+    }
+
     fn vinv1(self) -> Bool {
         all a: Acceptor, b: Ballot, v: Value, w: Value {
             self.voted_for(a, b, v) && self.voted_for(a, b, w) ==> v == w
@@ -98,5 +114,6 @@ model three_acceptors {
     init = State::init;
     next = State::next;
     invariants = [State::vinv1, State::vinv2, State::vinv3, State::vinv4];
+    refines = [consensus::main via State::as_consensus];
     deadlock = false;
 }

@@ -38,6 +38,12 @@ impl State {
     }
 }
 
+// Spec, which voting.spock and vote_proof.spock refine.
+spec main {
+    init = State::init;
+    next = State::next;
+}
+
 model inductive {
     type Value = {a, b, c};
     init = State::init_inv;
@@ -48,8 +54,7 @@ model inductive {
 
 model three_values {
     type Value = {a, b, c};
-    init = State::init;
-    next = State::next;
+    spec = main;
     invariants = [State::inv];
     deadlock = false;
 }

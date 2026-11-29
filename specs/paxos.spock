@@ -6,9 +6,9 @@
 //
 // TLA+ keeps one set of records with a `type` field; here each kind of message has its own
 // set, which determines the same state graph. Inv's conjuncts are TypeOK, the declared types,
-// and inv2 to inv4, with Voting's definitions over the votes the 2b messages record. The
-// refinement of Voting (VotingSpecBar) waits for refinement in spock. MCPaxos's symmetry
-// permutes one acceptor and one value, so the port leaves it out.
+// and inv2 to inv4, with Voting's definitions over the votes the 2b messages record. Each
+// model checks that it refines Voting (VotingSpecBar, V!Spec). MCPaxos's symmetry permutes
+// one acceptor and one value, so the port leaves it out.
 
 type Acceptor;
 
@@ -18,6 +18,13 @@ type Value;
 const QUORUMS: Set<Set<Acceptor>>;
 
 const MAX_BALLOT: Int;
+
+use voting {
+    type Acceptor = Acceptor;
+    type Value = Value;
+    const QUORUMS = QUORUMS;
+    const MAX_BALLOT = MAX_BALLOT;
+}
 
 type Ballot = 0..=MAX_BALLOT;
 
@@ -140,6 +147,14 @@ impl State {
     }
 
     // An acceptor's last vote is one of its votes.
+    // V: Voting's votes are the 2b messages each acceptor sent, and its max_bal is Paxos's.
+    fn as_voting(self) -> voting::State {
+        voting::State {
+            votes: { a -> { (m.bal, m.val) for m in self.phase2b if m.acc == a } for a: Acceptor },
+            max_bal: self.max_bal,
+        }
+    }
+
     fn inv2(self) -> Bool {
         all a: Acceptor {
             match self.max_val[a] {
@@ -188,6 +203,7 @@ model one_acceptor {
     init = State::init;
     next = State::next;
     invariants = [State::inv2, State::inv3, State::inv4];
+    refines = [voting::main via State::as_voting];
 }
 
 // PaxosHowToWinATuringAward's MCPaxosTiny.
@@ -199,6 +215,7 @@ model three_acceptors {
     init = State::init;
     next = State::next;
     invariants = [State::inv1, State::inv2, State::inv3, State::inv5];
+    refines = [voting::main via State::as_voting];
 }
 
 // PaxosHowToWinATuringAward's MCPaxosSmall.
@@ -210,4 +227,5 @@ model three_ballots {
     init = State::init;
     next = State::next;
     invariants = [State::inv1, State::inv2, State::inv3, State::inv5];
+    refines = [voting::main via State::as_voting];
 }

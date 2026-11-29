@@ -1,14 +1,15 @@
 // The voting algorithm that Paxos refines (Lamport): acceptors join ballots and vote in them,
 // for values a quorum shows to be safe. A port of tlaplus/Examples
 // specifications/Paxos/Voting.tla with MCVoting's model, and of
-// PaxosHowToWinATuringAward/Voting.tla, the same spec, with that directory's MCVoting. TypeOK
-// is the declared types. The refinement of Consensus (ConsensusSpecBar, C!Spec) waits for
-// refinement in spock, and MCVoting's symmetry for the engine, so the oracle runs TLC without
-// it.
+// PaxosHowToWinATuringAward/Voting.tla, the same spec, with that directory's MCVoting. Both
+// MCVotings check that it refines Consensus (ConsensusSpecBar, C!Spec). TypeOK is the
+// declared types. MCVoting's symmetry waits for the engine, so the oracle runs TLC without it.
 
 type Acceptor;
 
 type Value;
+
+use consensus { type Value = Value; }
 
 // Every two quorums share an acceptor.
 const QUORUMS: Set<Set<Acceptor>>;
@@ -79,6 +80,20 @@ impl State {
         }
     }
 
+    // A quorum voted for v in ballot b.
+    fn chosen_at(self, b: Int, v: Value) -> Bool {
+        any q in QUORUMS { all a in q { self.voted_for(a, b, v) } }
+    }
+
+    fn chosen(self) -> Set<Value> {
+        { v for v: Value if any b: Ballot { self.chosen_at(b, v) } }
+    }
+
+    // C: Consensus's chosen values are those chosen in a ballot.
+    fn as_consensus(self) -> consensus::State {
+        consensus::State { chosen: self.chosen() }
+    }
+
     // Inv without TypeOK: votes are safe, and a ballot has one value.
     fn inv(self) -> Bool {
         all a: Acceptor, b: Ballot, v: Value { self.voted_for(a, b, v) ==> self.safe_at(b, v) }
@@ -88,14 +103,20 @@ impl State {
     }
 }
 
+// Spec, which paxos.spock refines.
+spec main {
+    init = State::init;
+    next = State::next;
+}
+
 model three_acceptors {
     type Acceptor = {a1, a2, a3};
     type Value = {v1, v2};
     const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}};
     const MAX_BALLOT = 1;
-    init = State::init;
-    next = State::next;
+    spec = main;
     invariants = [State::inv];
+    refines = [consensus::main via State::as_consensus];
     deadlock = false;
 }
 
@@ -105,8 +126,8 @@ model three_ballots {
     type Value = {v1, v2};
     const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}};
     const MAX_BALLOT = 2;
-    init = State::init;
-    next = State::next;
+    spec = main;
     invariants = [State::inv];
+    refines = [consensus::main via State::as_consensus];
     deadlock = false;
 }
