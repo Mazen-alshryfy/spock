@@ -131,6 +131,10 @@ pub fn parse(stdout: &str) -> Answer {
             trace = trace.max(1);
         } else if line.starts_with("Error: Temporal properties were violated") {
             answer.kind = Kind::Temporal;
+        } else if let Some(rest) = line.strip_prefix("Error: Temporal property ") {
+            // One property violated: "Temporal property ErrorTemporal was violated."
+            answer.kind = Kind::Temporal;
+            answer.name = property_name(rest);
         } else if line == "Error: Deadlock reached." {
             answer.kind = Kind::Deadlock;
         } else if line.starts_with("Error: Assumption ") {
@@ -352,6 +356,8 @@ mod tests {
              the initial state:\nx = 1\n\n1 states generated, 1 distinct states found.\n",
         );
         assert_eq!((init.kind, init.name, init.trace), (Kind::Temporal, None, Some(1)));
+        let one = parse("Error: Temporal property ErrorTemporal was violated.\n");
+        assert_eq!((one.kind, one.name.as_deref()), (Kind::Temporal, Some("ErrorTemporal")));
     }
 
     #[test]
