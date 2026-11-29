@@ -76,5 +76,7 @@
   { "spock": "specs/internal_memory.spock", "model": "two_procs",
     "tla": "specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.tla", "cfg": "specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.cfg" },
   { "spock": "specs/write_through_cache.spock", "model": "two_procs",
-    "tla": "specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.tla", "cfg": "specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg", "unported": ["LM_Inner_ISpec"] }
+    "tla": "specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.tla", "cfg": "specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg", "unported": ["LM_Inner_ISpec"] },
+  { "spock": "specs/echo.spock", "model": "three_nodes",
+    "tla": "specifications/echo/MCEcho.tla", "cfg": "specifications/echo/MCEcho.cfg" }
 ]
