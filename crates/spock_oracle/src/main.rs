@@ -124,7 +124,7 @@ struct Cli {
     /// spock's workers. TLC and everystate run with one.
     #[arg(long, value_name = "N", default_value_t = 4, value_parser = clap::value_parser!(u64).range(1..))]
     workers: u64,
-    /// Check the pairs whose paths contain TEXT.
+    /// Check the pairs whose paths, or spec and model, contain TEXT.
     #[arg(long, value_name = "TEXT")]
     filter: Option<String>,
     /// Print TLC's answers, filling its cache, and check nothing.
@@ -164,10 +164,10 @@ fn main() -> ExitCode {
     let selected: Vec<&Pair> = pairs
         .iter()
         .filter(|p| {
-            options
-                .filter
-                .as_ref()
-                .is_none_or(|f| p.spock.contains(f.as_str()) || p.tla.contains(f.as_str()))
+            options.filter.as_ref().is_none_or(|f| {
+                format!("{} {}", p.spock, p.model).contains(f.as_str())
+                    || p.tla.contains(f.as_str())
+            })
         })
         .collect();
     match &options.against {

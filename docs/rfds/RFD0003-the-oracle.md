@@ -70,7 +70,8 @@ PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock did
   `TLAPS`, which EWD840, Peterson and Paxos use. It says how to fetch whichever is missing.
 - `--everystate` names everystate's binary, `target/release/everystate` by default, which
   `cargo gc build --release -p everystate` builds. `--no-everystate` runs TLC alone.
-- `--filter TEXT` checks the pairs whose paths contain `TEXT`.
+- `--filter TEXT` checks the pairs whose paths, or spec and model, contain `TEXT`:
+  `--filter "acp_sb.spock ac5"`.
 - `--tlc-only` prints TLC's answers, filling the cache, and checks nothing.
 - `--baseline SPOCK` checks spock against another build of spock instead of TLC, on each
   pair's model once: the same outcome and unchecked properties, the same distinct states and
