@@ -513,11 +513,14 @@ the only option that does both. The VM is built anyway, as the portable engine a
 reference for the emitter. The hot code is simple integer code and calls into the value
 table, which a small emitter handles well.
 
-### TLC's order (not required, kept)
+### TLC's order (not required, kept for now)
 
 Decided by Leo, 2026-11-29: spock must give results equivalent to TLC's, and it may give
 up TLC's order to get there, as long as it is just as correct. RFD0003's parity rule says
-what must match. Slice 3 keeps TLC's order anyway:
+what must match. Also decided by Leo, 2026-11-29: spock doesn't need to report problems in
+TLC's order, as long as it gives the same results: the verdict, the distinct states, the
+depth and the shortest counterexample's length. Another order may replace TLC's if it
+keeps those results and stays deterministic (below). Slice 3 keeps TLC's order for now:
 
 - **It is deterministic.** Positions come from the frontier's order and each state's
   successors, not from scheduling, so the report is the same with any number of workers,
@@ -566,9 +569,8 @@ costs expanding the frontier states before it, only on failing runs.
 
 ### Before acceptance (for Leo)
 
-- **The rule for reporting problems.** Slice 3 reports the first problem in TLC's order
-  (The search, and Rationale). The fixed rule proposed before is the alternative. Keep
-  TLC's order?
+None. The rule for reporting problems was settled by Leo on 2026-11-29: TLC's order isn't
+required, so long as the results are the same (Rationale: TLC's order).
 
 ### During implementation
 
