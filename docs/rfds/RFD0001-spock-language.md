@@ -316,8 +316,8 @@ model name {
     next = State::next;
     invariants = [State::safe, State::no_overflow];
     step_properties = [State::x_grows];
-    constraints = [State::bounded];          // states outside it aren't reached
-    step_constraints = [State::fair_step];   // steps not taken
+    constraints = [State::bounded];          // states outside it are checked, not explored
+    step_constraints = [State::fair_step];   // so are the successors of steps outside it
     properties = [State::termination];
     fairness = [weakly_fair(|s: State| s.next())];
     symmetry = [Proc];
@@ -457,14 +457,28 @@ where `Init` holds of the states `init` returns, `Next` holds of the steps `(s, 
 
 - Behaviors can stutter, as in TLA. A step that returns the same state is a stuttering
   step, and fairness counts only steps that change the state (or the `changes` view).
-- An invariant must hold on every reachable state. A constraint prunes, as TLC's
-  `CONSTRAINT` does: a successor that fails it isn't reached, so it isn't counted, checked
-  or explored. A step constraint removes the steps that fail it in the same way.
+- An invariant must hold on every reachable state. A constraint bounds the search, as
+  TLC's `CONSTRAINT` does: a state that fails it, initial or a successor, is reachable, so
+  it is still checked (its range checks, its invariants, and the step properties of the
+  step to it), but it isn't counted or explored. A step constraint does the same to the
+  successor of a step that fails it, as TLC's `ACTION_CONSTRAINT` does.
+- A step property must hold on every step the search finds, to a new state or to one it
+  has seen.
 - A deadlock is a reachable state where `next` has no successor at all, before
   constraints, when `deadlock` is true.
 - `[][P]_state` for a step property `P`: every non-stuttering step satisfies `P`.
 - Temporal properties hold on every behavior that satisfies the fairness.
 - `enabled(a)` is true when `a` has a successor from the current state.
+
+Updates, slices and ranges at their edges:
+
+- `e with { m[k] = v }` adds `k` to `m` or replaces its value. Only a path's last step may
+  add a key: `m[k].f = v` and `m[k][j] = v` need `k` in `m`. A sequence's index must be in
+  it at every step; sequences grow only by `push` and `++`.
+- `s.slice(i, j)` is the elements from `i` to before `j`, as Rust's `s[i..j]`, and needs
+  `0 <= i <= j <= s.len()`.
+- `m.remove(k)` is `m` without `k`, or `m` when `k` isn't a key.
+- `lo..hi` with `hi <= lo`, and `lo..=hi` with `hi < lo`, are empty.
 
 Errors stop the check and are reported with their source location: integer overflow,
 division by zero, a missing map key, a sequence index out of range, `head` or `tail` of
