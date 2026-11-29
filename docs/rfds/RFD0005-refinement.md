@@ -201,7 +201,7 @@ messages it sent.
 
 ```text
 Item       = .. | Use | Spec
-Use        = "use" Ident ["as" Ident] ["{" { Given } "}"] ";"
+Use        = "use" Ident ["as" Ident] ("{" { Given } "}" | ";")
 Given      = "type" Ident "=" TypeExpr ";" | "const" Ident "=" Expr ";"
 Spec       = "spec" Ident "{" { SpecEntry } "}"
 SpecEntry  = "init" "=" Path ";" | "next" "=" Path ";" | "fairness" "=" Expr ";"
@@ -209,12 +209,18 @@ ModelEntry = .. | "spec" "=" Path ";" | "refines" "=" "[" Refinement { "," Refin
 Refinement = Path "via" Path
 ```
 
-`use`, `as`, `spec` and `via` become keywords.
+`use`, `as` and `spec` become keywords. `via` is one only between a refinement's spec and
+its function, so that it stays a name elsewhere.
 
 ### Names and files
 
-- `use m` binds `m` in the using file. `m::X` is the used file's item `X`, and
-  `m::State::f` its method `f`. Paths have at most three segments.
+- `use m` binds `m` in the using file. `m::X` is the used file's item `X`,
+  `m::State::f` its method `f`, and `m::n::X` an item of a file that `m` uses as `n`. A
+  constructor is found from the type a position expects, as in one file:
+  `consensus::Phase::Done`, or `Done` where a `consensus::Phase` is expected. Where
+  nothing expects a type, a used file's constructor takes it from another branch,
+  operand or element, as `None` does: `if done { Done } else { self.phase }`. An alias
+  names its type's constructors: `Phase::Done`, after `type Phase = consensus::Phase;`.
 - The used file is lowered in its own scope: its names mean its items, and the types and
   constants the `use` gives are replaced by what it gives them. The `use` gives what the
   used file declares without a value, `type Proc;` and `const N: Int;`, as a model does: a
@@ -223,7 +229,8 @@ Refinement = Path "via" Path
 - Two `use`s of the same file with different givens are two instances, as TLA+'s
   `INSTANCE .. WITH` makes: `use paxos as small { const MAX_BALLOT = 1; }`.
 - A file can't use itself, directly or through other files. `spock check` reads every
-  file a check uses, and RFD0002's cache keys on all of them.
+  file a check uses, once, and RFD0002's cache keys on all of them. An error in a used
+  file is reported in that file.
 
 ### Meaning
 
@@ -272,39 +279,38 @@ action next_to(self, target: consensus::State) -> consensus::State {
 A refinement `refines = [s via f]` then lowers to:
 
 - **The steps:** a step property, `f(self) == f(next) || enabled(f(self).next_to(f(next)))`.
-- **The initial states and the fairness:** a temporal property, the conjunction of the
-  state predicate `enabled(init_to(f(self)))`, which holds of a behavior when it holds of
-  its first state, and of each fairness read through `f`: `weakly_fair(a)` of `s` is
-  `always(eventually(|x, y| !enabled(f(x).a()) || (f(y) != f(x) &&
-  enabled(f(x).a_to(f(y))))))`.
+- **The initial states:** a temporal property that is the state predicate
+  `enabled(init_to(f(self)))`, which holds of a behavior when it holds of its first state.
+- **The fairness:** a temporal property for each of `s`'s, read through `f`.
+  `weakly_fair(a)` is `always(eventually(!enabled <a>)) || always(eventually(<a>))`, and
+  `strongly_fair(a)` is `eventually(always(!enabled <a>)) || always(eventually(<a>))`,
+  where `enabled <a>` at `x` is `enabled` at `f(x)` of an action that takes `a`'s steps
+  that change what the fairness says they must, and `<a>` from `x` to `y` is such a step
+  from `f(x)` to `f(y)`.
 
-Both are named by the refinement, `refines consensus::main via State::as_consensus`. The
-engine checks the step property today, and reports the temporal property unchecked until
-it checks temporal properties; the initial states need no liveness, only the predicate on
-each initial state, so the engine can check them first.
+They are named by the refinement: the step property `refines consensus::main via
+State::as_consensus`, and the temporal properties `.. : initial states` and `.. :
+fairness`. The engine checks the step property today, and reports the temporal properties
+unchecked until it checks temporal properties; the initial states need no liveness, only
+the predicate on each initial state, so the engine can check them first.
 
-A port can write the steps' check by hand today, which shows the lowering works. With
-`abstract.tla`'s state as a second struct of `increment_racy.spock`, `next_to` as above,
-and `as_abstract` mapping `Inc` to `Begun`:
-
-```rust
-fn refines(self, next: State) -> Bool {
-    let a = self.as_abstract();
-    let b = next.as_abstract();
-    a == b || enabled(a.next_to(b))
-}
-```
-
-`step_properties = [State::refines]` gives TLC's answer for bad.cfg: 12 distinct states,
-and a step that loses an increment after 5 states.
+The front end implements this RFD. 25 models of 21 ports refine another port's spec, as
+their TLC configs check: SpecificationRefinement, the allocators, the vouchers, Misra's
+reachability, EWD840, EWD998 and its PlusCal and channel versions, Peterson, the
+alternating bit, the barriers, the PCR stages, German's protocol, the write-through cache,
+and Paxos, Voting and VoteProof down to Consensus. Each refinement's steps hold, but for
+`increment_racy.spock`'s, which gives TLC's answer for bad.cfg: 12 distinct states, and a
+step that loses an increment after 5 states.
 
 ## Drawbacks
 
 - The checks run the higher-level spec's actions on every step, so a refinement costs
   about one more successor computation per step. TLC evaluates `H!Next` on the pair of
   states instead, which stops at the first conjunct that fails; spock enumerates `f(x)`'s
-  successors until one is `f(y)`. A higher-level spec is abstract, with few successors
-  per state, so the two cost about the same.
+  successors until one is `f(y)`. That's cheap for an abstract spec with few successors
+  per state, but EWD998, which `ewd998_chan.spock` refines, has many: its three nodes'
+  model takes 14.7 s with the refinement and 3.8 s without, on 4 workers. Generating only
+  the actions that can reach `f(y)` would cut that, in the engine.
 - `use` makes a spec depend on other files, which RFD0001 avoided on purpose: a spec was
   one file. Ports that repeat code today would change when the used file does.
 - Giving every type and constant by hand is longer than TLA+'s implicit `INSTANCE`.
