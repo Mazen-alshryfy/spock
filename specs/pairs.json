@@ -215,5 +215,7 @@
   { "spock": "specs/bcast_byz.spock", "model": "no_bcast",
     "tla": "specifications/bcastByz/bcastByz.tla", "cfg": "specifications/bcastByz/bcastByzNoBcast.cfg" },
   { "spock": "specs/nbacc_ray97.spock", "model": "two",
-    "tla": "specifications/nbacc_ray97/nbacc_ray97.tla", "cfg": "specifications/nbacc_ray97/nbacc_ray97.cfg" }
+    "tla": "specifications/nbacc_ray97/nbacc_ray97.tla", "cfg": "specifications/nbacc_ray97/nbacc_ray97.cfg" },
+  { "spock": "specs/nbacg_guer01.spock", "model": "three",
+    "tla": "specifications/nbacg_guer01/nbacg_guer01.tla", "cfg": "specifications/nbacg_guer01/nbacg_guer01.cfg" }
 ]

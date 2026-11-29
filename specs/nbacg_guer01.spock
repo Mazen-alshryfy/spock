@@ -1,0 +1,180 @@
+// Non-blocking atomic commitment with a failure detector (Guerraoui 2001), with counters for
+// messages: each process votes YES or NO, sends its vote unless it suspects a crash, and
+// commits once it has N YESes and no NO; a crashed process may have sent its vote or not. A
+// port of tlaplus/Examples specifications/nbacg_guer01/nbacg_guer01.tla with its cfg.
+// TypeOK is the declared types and `type_ok`; AgrrLtl, an always of a state predicate, is
+// the invariant `agreement`.
+
+const N: Int;
+
+type Proc = 1..=N;
+
+const PROCS: Set<Proc> = { p for p: Proc };
+
+type Status = | Yes | No | Sent | Abort | Commit | Byz
+
+struct State {
+    // The YES and NO messages correct processes sent, and at most how many crashed ones did.
+    n_snt_no: Int,
+    n_snt_yes: Int,
+    n_snt_no_f: Int,
+    n_snt_yes_f: Int,
+    n_rcvd_yes: Map<Proc, Int>,
+    n_rcvd_no: Map<Proc, Int>,
+    // The failure detector: whether each process suspects a crash.
+    some_fail: Map<Proc, Bool>,
+    pc: Map<Proc, Status>,
+}
+
+impl State {
+    action init() -> State {
+        any pc in maps(PROCS, {No, Yes}), some_fail in maps(PROCS, {false, true}) {
+            State {
+                n_snt_no: 0,
+                n_snt_yes: 0,
+                n_snt_no_f: 0,
+                n_snt_yes_f: 0,
+                n_rcvd_yes: { p -> 0 for p: Proc },
+                n_rcvd_no: { p -> 0 for p: Proc },
+                some_fail,
+                pc,
+            }
+        }
+    }
+
+    action crash(self, i: Proc) -> State {
+        require self.pc[i] != Byz;
+        self with {
+            pc[i] = Byz,
+            n_snt_yes_f = self.n_snt_yes_f + if self.pc[i] == Yes { 1 } else { 0 },
+            n_snt_no_f = self.n_snt_no_f + if self.pc[i] == No { 1 } else { 0 },
+        }
+    }
+
+    action receive_yes(self, i: Proc) -> State {
+        require self.pc[i] == Sent && self.n_rcvd_yes[i] < self.n_snt_yes + self.n_snt_yes_f;
+        self with { n_rcvd_yes[i] = self.n_rcvd_yes[i] + 1 }
+    }
+
+    action receive_no(self, i: Proc) -> State {
+        require self.pc[i] == Sent && self.n_rcvd_no[i] < self.n_snt_no + self.n_snt_no_f;
+        self with { n_rcvd_no[i] = self.n_rcvd_no[i] + 1 }
+    }
+
+    // Once a process has received every message, it waits.
+    action received_all(self, i: Proc) -> State {
+        require self.pc[i] == Sent;
+        require self.n_rcvd_yes[i] == self.n_snt_yes + self.n_snt_yes_f;
+        require self.n_rcvd_no[i] == self.n_snt_no + self.n_snt_no_f;
+        self
+    }
+
+    action receive(self, i: Proc) -> State {
+        any { self.receive_yes(i), self.receive_no(i), self.received_all(i) }
+    }
+
+    action send_yes(self, i: Proc) -> State {
+        require self.pc[i] == Yes && !self.some_fail[i];
+        self with { pc[i] = Sent, n_snt_yes = self.n_snt_yes + 1 }
+    }
+
+    action send_no(self, i: Proc) -> State {
+        require self.pc[i] == No && !self.some_fail[i];
+        self with { pc[i] = Sent, n_snt_no = self.n_snt_no + 1 }
+    }
+
+    action abort_no_yes(self, i: Proc) -> State {
+        require self.some_fail[i] && self.pc[i] in {Yes, No};
+        self with { pc[i] = Abort }
+    }
+
+    action abort_sent(self, i: Proc) -> State {
+        require self.pc[i] == Sent && self.n_rcvd_no[i] > 0;
+        self with { pc[i] = Abort }
+    }
+
+    action commit(self, i: Proc) -> State {
+        require self.pc[i] == Sent && self.n_rcvd_no[i] == 0 && self.n_rcvd_yes[i] >= N;
+        self with { pc[i] = Commit }
+    }
+
+    action progress(self, i: Proc) -> State {
+        any {
+            self.receive(i),
+            self.send_yes(i),
+            self.send_no(i),
+            self.abort_no_yes(i),
+            self.abort_sent(i),
+            self.commit(i),
+        }
+    }
+
+    // A process crashes, or makes progress, or does nothing, as after it decides.
+    action next(self) -> State {
+        any i: Proc {
+            any { self.crash(i), self.progress(i), self }
+        }
+    }
+
+    action some_progress(self) -> State {
+        any i: Proc { self.progress(i) }
+    }
+
+    fn type_ok(self) -> Bool {
+        all n in {self.n_snt_no, self.n_snt_yes, self.n_snt_no_f, self.n_snt_yes_f} {
+            0 <= n && n <= N
+        } && all i: Proc {
+            0 <= self.n_rcvd_yes[i] && self.n_rcvd_yes[i] <= self.n_snt_yes + self.n_snt_yes_f
+                && 0 <= self.n_rcvd_no[i] && self.n_rcvd_no[i] <= self.n_snt_no + self.n_snt_no_f
+        }
+    }
+
+    fn agreement(self) -> Bool {
+        !any i: Proc, j: Proc { self.pc[i] == Commit && self.pc[j] == Abort }
+    }
+
+    fn some_no(self) -> Bool {
+        any i: Proc { self.pc[i] == No }
+    }
+
+    fn none_committed(self) -> Bool {
+        all i: Proc { self.pc[i] != Commit }
+    }
+
+    fn all_yes_unsuspecting(self) -> Bool {
+        all i: Proc { self.pc[i] == Yes && !self.some_fail[i] }
+    }
+
+    fn none_aborted_but_crashed(self) -> Bool {
+        all i: Proc { self.pc[i] == Byz || self.pc[i] != Abort }
+    }
+
+    fn no_crash_or_suspicion(self) -> Bool {
+        all i: Proc { self.pc[i] != Byz && !self.some_fail[i] }
+    }
+
+    fn all_decided(self) -> Bool {
+        all i: Proc { self.pc[i] in {Commit, Abort} }
+    }
+
+    fn abort_validity_ltl() -> Temporal {
+        State::some_no ==> always(State::none_committed)
+    }
+
+    fn commit_validity_ltl() -> Temporal {
+        State::all_yes_unsuspecting ==> always(State::none_aborted_but_crashed)
+    }
+
+    fn termination_ltl() -> Temporal {
+        always(State::no_crash_or_suspicion) ==> eventually(State::all_decided)
+    }
+}
+
+model three {
+    const N = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::agreement];
+    properties = [State::abort_validity_ltl, State::commit_validity_ltl, State::termination_ltl];
+    fairness = [weakly_fair(State::some_progress)];
+}
