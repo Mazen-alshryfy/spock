@@ -30,5 +30,8 @@
   { "spock": "specs/queens.spock", "model": "four",
     "tla": "specifications/N-Queens/Queens.toolbox/FourQueens/MC.tla", "cfg": "specifications/N-Queens/Queens.toolbox/FourQueens/MC.cfg" },
   { "spock": "specs/game_of_life.spock", "model": "four_by_four",
-    "tla": "specifications/GameOfLife/GameOfLife.tla", "cfg": "specifications/GameOfLife/GameOfLife.cfg" }
+    "tla": "specifications/GameOfLife/GameOfLife.tla", "cfg": "specifications/GameOfLife/GameOfLife.cfg" },
+  { "spock": "specs/paxos.spock", "model": "one_acceptor",
+    "tla": "specifications/Paxos/MCPaxos.tla", "cfg": "specifications/Paxos/MCPaxos.cfg",
+    "unported": ["VotingSpecBar"] }
 ]

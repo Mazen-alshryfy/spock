@@ -14,5 +14,6 @@ check each pair's answer. The oracle compares them with TLC itself:
 
 ```console
 $ cargo gc build --release -p spock -p spock_oracle
-$ target/release/spock_oracle --examples <tlaplus/Examples> --class-path <tlapm>/library
+$ target/release/spock_oracle --examples <tlaplus/Examples> \
+    --class-path <tlapm>/library --class-path <CommunityModules>/modules
 ```

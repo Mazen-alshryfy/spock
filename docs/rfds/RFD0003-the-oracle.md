@@ -32,7 +32,7 @@ corpus manifests. It went with the interpreter. Its lessons stay:
 ```console
 $ cargo gc build --release -p spock -p spock_oracle
 $ target/release/spock_oracle --examples ~/src/tlaplus/Examples \
-    --class-path ~/src/tlaplus/tlapm/library
+    --class-path ~/src/tlaplus/tlapm/library --class-path ~/src/tlaplus/CommunityModules/modules
 PASS specs/die_hard.spock die_hard: the same problem, after 7 states
        spock: invariant State::not_solved violated, after 7 states, 14 distinct, 73 generated, depth 7
        TLC:   invariant NotSolved violated, after 7 states, 14 distinct, 73 generated, depth 7
@@ -41,7 +41,7 @@ PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock did
        spock: no error, 302 distinct, 1817 generated, depth 9
        TLC:   no error, 302 distinct, 2001 generated, depth 9
 ...
-14 pairs: 9 pass, 5 partial, 0 fail, 0 skipped
+16 pairs: 10 pass, 6 partial, 0 fail, 0 skipped
 ```
 
 - `--pairs` names the pairs file, `specs/pairs.json` by default.
@@ -49,8 +49,9 @@ PART specs/ewd840.spock ring_of_3: the same distinct states and depth; spock did
 - `--tlc` names `tla2tools.jar`, by default `~/.local/share/tla/tla2tools.jar`.
 - `--java` names the JVM, by default `$JAVA_HOME/bin/java`, else Homebrew's OpenJDK, else
   `java`.
-- `--class-path` adds where TLC finds modules it doesn't ship, such as tlapm's `TLAPS` or
-  the community modules.
+- `--class-path` adds where TLC finds modules it doesn't ship: tlapm's library has `TLAPS`,
+  which EWD840, Peterson and Paxos use, and its `FiniteSetTheorems` needs the community
+  modules' `Functions`.
 - `--filter TEXT` checks the pairs whose paths contain `TEXT`.
 - `--tlc-only` prints TLC's answers, filling the cache, and checks nothing.
 
