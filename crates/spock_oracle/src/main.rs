@@ -11,7 +11,7 @@
 //! `~/.cache/spock/tlc-deps`, so the oracle checks the ports against the TLC that checks the
 //! Examples.
 //!
-//! It links no spock crate: spock is a command it runs, like TLC. TLC's answers are cached by
+//! It links no spock crate: spock is a command it runs, like TLC. What TLC prints is cached by
 //! the contents of the spec's directory, the config and the jar, in
 //! `target/spock-oracle/tlc.json`, since TLC is the slow side.
 

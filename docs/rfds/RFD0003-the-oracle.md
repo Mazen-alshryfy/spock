@@ -159,10 +159,12 @@ shortest. `-noGenerateSpecTE` keeps TLC from writing trace specs into the Exampl
 It reads TLC's answer from its output: the final state counts, the depth, its `Error:`
 lines, and the `State N:` lines of the trace.
 
-TLC's answers are cached in `target/spock-oracle/tlc.json`. The key is a digest of the spec
-and config paths, the contents of every `.tla` and `.cfg` file in the spec's directory, and
-the jar's and class path's sizes and times. An answer that isn't one (TLC didn't run) isn't
-cached. `--no-cache` ignores the cache.
+What TLC prints is cached in `target/spock-oracle/tlc.json`, and the oracle reads TLC's
+answer from it each time, so reading TLC's output better needs no new run. The key is a
+digest of the spec and config paths, the contents of every `.tla` and `.cfg` file in the
+spec's directory, whether the config's symmetry is dropped and action composition is on,
+and the jar's and class path's sizes and times. A run without a verdict (TLC didn't run, or
+didn't finish) isn't cached. `--no-cache` ignores the cache.
 
 ### Ownership
 

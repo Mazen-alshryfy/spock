@@ -160,6 +160,12 @@ mod tests {
             compare(&answer(Kind::Ok, 302, 10, None), &temporal, &[]),
             Verdict::Fail(_)
         ));
+        // A refinement's step violated, which TLC names by its place in the refined spec.
+        let refinement = answer(Kind::StepProperty, 12, 5, Some(5));
+        assert!(matches!(
+            compare(&answer(Kind::Ok, 13, 5, None), &refinement, &["Refinement".into()]),
+            Verdict::Skip(_)
+        ));
         let unchecked =
             Answer { unchecked: vec!["State::liveness".into()], ..answer(Kind::Ok, 302, 10, None) };
         assert!(matches!(compare(&unchecked, &temporal, &[]), Verdict::Skip(_)));
