@@ -115,8 +115,10 @@ impl Ending {
     }
 }
 
-/// A state in a trace, and the action that reached it: the action whose body yielded it,
-/// with its arguments after `self`. None for an initial state.
+/// A state in a trace, and the action that reached it: the innermost action the step reaches
+/// through tail calls on `self`, with its arguments after `self`, as TLC names a step by the
+/// innermost disjunct it went through. A call on a state another action made belongs to that
+/// action's step. None for an initial state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub action: Option<ActionId>,

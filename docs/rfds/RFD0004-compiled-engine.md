@@ -240,13 +240,13 @@ pub enum Outcome {
     Ok,
     InvariantViolated { name: String, trace: Vec<State> },
     PropertyViolated { name: String, trace: Vec<State> },
-    /// For now, an initial state that fails a part of the property about the first state.
-    TemporalViolated { name: String, trace: Vec<State> },
+    /// A behavior: `trace`, then as `ending` says (RFD0006).
+    TemporalViolated { name: String, trace: Vec<State>, ending: Ending },
     Deadlock { trace: Vec<State> },
     Error { message: String, span: Option<Span>, trace: Vec<State> },
 }
 
-/// A state in a trace, and the action whose body yielded it, with its arguments after
+/// A state in a trace, and the action that took the step, with its arguments after
 /// `self`. An initial state has neither.
 pub struct State { pub action: Option<ActionId>, pub args: Vec<Value>, pub fields: Vec<Value> }
 
@@ -374,9 +374,14 @@ Still to come in slice 4:
 - **Domains.** `Domain::Type` enumerates the type's values in order, once, when compiling.
   `choose` takes the first element of its domain, in order, for which its body holds.
 - **`enabled(a)`** runs `a` and stops at its first yield.
-- **Emit sites.** Each place a state is emitted records the action whose body yields it,
-  and where that action's arguments are: a register, or the current or next state. Actions
-  are inlined and registers aren't reused, so the arguments are still there at the emit.
+- **Emit sites.** Each place a state is emitted records the action that names the step, and
+  where that action's arguments are: a register, or the current or next state. Actions are
+  inlined and registers aren't reused, so the arguments are still there at the emit. A step
+  is named by the innermost action it reaches through tail calls on `self`, as TLC names a
+  step by the innermost disjunct it went through. A call on a state another action made is
+  part of that action's step: `let s = self.a(n); s.b()` is named by the action it is in,
+  as TLC names `A \cdot B` (decided with the syntax session, 2026-11-29; until then, the
+  action whose body yielded the state named it).
 
 ### The search
 

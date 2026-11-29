@@ -34,6 +34,18 @@ const MAX_INLINED: usize = 256;
 /// The most elements of a finite type whose sets `Domain::Type` enumerates.
 const MAX_SET_ELEMENTS: usize = 20;
 
+/// An action being compiled.
+struct Frame {
+    action: ActionId,
+    /// Its arguments after `self`.
+    args: Vec<Bind>,
+    /// Whether it names the steps it emits. A trace names a step by the innermost action it
+    /// reaches through tail calls on `self`, as TLC names a step by the innermost disjunct it
+    /// went through: a call on a state an action made belongs to the action that made it, so
+    /// `let s = self.a(); s.b()` names the action it is in, not `b`.
+    names: bool,
+}
+
 /// What a local is bound to.
 #[derive(Clone, Copy, Debug)]
 enum Bind {
@@ -225,9 +237,9 @@ struct Compiler<'p, 'h, 's> {
     bodies: HashMap<ActionId, Rc<Step>>,
     /// Where an error in the code emitted now is reported.
     span: Span,
-    /// The actions being compiled, inside one another, with their arguments after `self`:
-    /// to catch an action calling itself, and to name the action that emits each state.
-    actions: Vec<(ActionId, Vec<Bind>)>,
+    /// The actions being compiled, inside one another: to catch an action calling itself, and
+    /// to name the action that emits each state.
+    actions: Vec<Frame>,
     inlined: usize,
     /// Whether the code being compiled is `init`'s, whose choices are split among workers.
     splits: bool,
@@ -377,7 +389,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if has_self {
             scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
         }
-        self.actions.push((id, Vec::new()));
+        self.actions.push(Frame { action: id, args: Vec::new(), names: true });
         let body = self.body(id);
         self.step(&body, &mut scope, Yield::Emit)?;
         self.actions.pop();
@@ -619,7 +631,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     ) -> R<()> {
         let p = self.p;
         let a = &p.actions[action.index()];
-        if self.actions.iter().any(|(b, _)| *b == action) {
+        if self.actions.iter().any(|f| f.action == action) {
             return Err(Error::new(format!("the action {} calls itself", a.name)).at(a.span));
         }
         let mut inner = Scope::new(a.locals.len());
@@ -629,14 +641,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             inner.set_at(LocalId(i as u32), bind, scope.depth(arg));
             binds.push(bind);
         }
-        // A trace names the action whose body yields a state, with its arguments after `self`.
-        if a.locals.first().is_some_and(|l| l.name == "self") {
-            binds.remove(0);
-        }
         let tail =
             matches!(then, Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == local);
+        // A frame that names has the current state as `self`, so a call on `self` is one whose
+        // `self` is the current state. Only a tail call can name: any other yields into
+        // `then`, which is compiled outside its frame.
+        let on_self = match a.locals.first().is_some_and(|l| l.name == "self") {
+            true => matches!(binds.remove(0), Bind::State(Src::Cur)),
+            false => true,
+        };
+        let names = on_self && self.actions.last().is_some_and(|f| f.names);
+        let frame = Frame { action, args: binds, names };
         if tail {
-            self.actions.push((action, binds));
+            self.actions.push(frame);
             let body = self.body(action);
             self.step(&body, &mut inner, y)?;
             self.actions.pop();
@@ -650,7 +667,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.step(then, scope, y)?;
         self.emit(Inst::Ret);
         self.place(over);
-        self.actions.push((action, binds));
+        self.actions.push(frame);
         let body = self.body(action);
         self.step(&body, &mut inner, Yield::Cont { reg, at: rest })?;
         self.actions.pop();
@@ -678,7 +695,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     }
                 }
                 let mask = self.mask(copied);
-                let (action, binds) = self.actions.last().expect("an action being compiled");
+                let namer = self.actions.iter().rev().find(|f| f.names);
+                let Frame { action, args: binds, .. } = namer.expect("an action being compiled");
                 let args = binds.iter().map(|bind| match bind {
                     Bind::Reg(reg) => Arg::Reg(*reg),
                     Bind::State(Src::Cur) => Arg::Cur,
@@ -1327,7 +1345,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn enabled(&mut self, action: ActionId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         let a = &p.actions[action.index()];
-        if self.actions.iter().any(|(b, _)| *b == action) {
+        if self.actions.iter().any(|f| f.action == action) {
             return Err(Error::new(format!("the action {} calls itself", a.name)).at(a.span));
         }
         let mut inner = Scope::new(a.locals.len());
@@ -1339,7 +1357,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let mark = self.reg();
         let done = self.label();
         self.emit(Inst::StackMark { dst: mark });
-        self.actions.push((action, Vec::new()));
+        self.actions.push(Frame { action, args: Vec::new(), names: false });
         let body = self.body(action);
         self.step(&body, &mut inner, Yield::Flag { reg, mark, done })?;
         self.actions.pop();
