@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-28
-- Updated: 2026-11-29 (slice 3 done)
+- Updated: 2026-11-29 (slice 4: a slot per key)
 
 ## Summary
 
@@ -111,7 +111,8 @@ and 5 are for the gap on one core.
    `Yield` hands a state to the search. A function that doesn't recurse is inlined; a
    recursive one is called, with a frame. A predicate on the state, such as an invariant,
    reads the state's fields directly.
-3. **Lay out** (slice 4). Each field of the `State` struct gets a layout from its type.
+3. **Lay out** (slice 4). Each field of the `State` struct gets slots from its type. A map
+   whose keys are few and finite gets a slot per key.
 4. **Generate** (slice 5). The bytecode becomes machine code.
 5. **Search.** Every worker expands states of the same level, and they all share one seen
    set.
@@ -140,9 +141,20 @@ if map_get(pc, p)? == READ {                 // READ is an immediate word
 }
 ```
 
-With layouts, `pc` is two 2-bit fields and `reg` two integer fields, so `map_get` and
-`map_set` are a shift and a mask. `crates/spock_engine/bench/lamport_native.rs` is a whole
-spec written that way. It is what the compiler should produce.
+Slice 4 gives `pc` and `reg` a slot per process, so `map_get` is a load and `map_set` a
+store:
+
+```rust
+if cur[PC + p] == READ {                     // p's slot, from p's index
+    next[PC + p] = WRITE;                    // nothing is interned
+    next[REG + p] = cur[X];
+    emit(&next);                             // the slots not written are copied
+}
+```
+
+Packing those slots into bit fields makes them a shift and a mask.
+`crates/spock_engine/bench/lamport_native.rs` is a whole spec written that way. It is what
+the compiler should produce.
 
 ### Diagram
 
@@ -209,8 +221,8 @@ invariant, 13 for a property and 150 for an error. The command owns printing and
 
 Modules: `word`, `store` and `order` (values); `rt` (operations on them); `types` (range
 checks); `code` and `compile` (the bytecode and the compiler); `vm`; `seen`, `search` and
-`split` (the search, and `init` split among workers); `report`. Still to come: `layout`
-(slice 4) and `native` (slice 5).
+`split` (the search, and `init` split among workers); `layout` (a state's slots); `report`.
+Still to come: `native` (slice 5).
 
 ### Values are words
 
@@ -237,25 +249,53 @@ says how to read it, not its type.
 
 ### States
 
-The state is a value of the `State` struct. In slice 3 each field is one word, and a state
-is the array of its fields' words. `self.f` is a load. `self with { f = e }` stores the
-fields it names, and copies the others when the state is emitted.
+The state is a value of the `State` struct, laid out in slots of one word each. Each field
+gets its slots from its declared type (`layout`):
 
-Slice 4 lays fields out from their declared types:
+- **A slot per key.** A `Map<K, V>` field gets one slot for each value of `K`, in `K`'s
+  order, when `K` has at most 64 values and a value's word gives its index: `Bool`, a range,
+  an atom type, a variant whose constructors have no payload, or a tuple of these. A key's
+  index is its distance from the range's low end, its index among the atoms or
+  constructors, or, for a tuple, its components' indexes, the first the most significant. A
+  slot holds the map's value at its key, or `ABSENT`, a word no value has, where the map
+  lacks the key. So `self.m[k]` is a load, `self.m.contains_key(k)` a test, and
+  `self with { m[k] = v }` a store, without searching the map or interning a new one.
+- **One slot** for any other field, holding the field's value.
 
-- **Bit fields.** `Bool`, ranges, atom types, and variants without payloads.
-- **Flattened.** A `Map<K, V>` with a finite `K` gets one slot per key and a presence bit,
-  since a map's keys can change. Structs and tuples get one layout per field.
-- **Bit sets.** A `Set<T>` of a finite `T` with at most 64 values.
-- **One generic word** for anything else, such as `Int` and `Seq<T>`.
+Code that uses such a map whole, such as `self.m.len()`, a comparison or an argument, builds
+it from the slots. Only the state's own fields are laid out. A value anywhere else, in a
+register or inside another value, is a word as in slice 3. So a map has one word wherever it
+flows, whether its type says `Map<Proc, Int>` or `Map<Proc, 0..=N>`, which RFD0001 treats
+as the same type.
+
+**A state outside its types.** A field's slots can only hold a map whose keys are values of
+the key type. After `self with { m[k] = v }` with `k` outside a range, the state can't be
+laid out. It is outside its types (RFD0001), and that ends the check. The code keeps the
+field's map whole while it builds the state, and the checks read it whole. RFD0001's order
+still holds: the constraints decide whether the state counts, and then its types fail. A
+state outside its types is never stored, so each state has exactly one array of slots, and
+two states are equal exactly when their slots are.
 
 Range types are checked on every state found, from slice 3 on (RFD0001). From the declared
 types the engine plans what to check in each field: only the parts of its value that can
 hold a range, at any depth, through named types, which can be recursive. A field whose type
-holds no range is never looked at. The checks run before the invariants, in field order, and
-a violation is reported as an invariant named `State.f: T`. A constant outside its range
-type is an error at its declaration, before anything runs. Slice 4 checks a range before it
-packs the field.
+holds no range is never looked at. In a field with a slot per key, only the values are
+checked, since the keys are the key type's values. The checks run before the invariants, in
+field order, and a violation is reported as an invariant named `State.f: T`. A constant
+outside its range type is an error at its declaration, before anything runs.
+
+Still to come in slice 4:
+
+- **Bit fields.** `Bool`, ranges, atom types and variants without payloads, packed into
+  shared words. A value outside its range makes the state outside its types, as a key
+  outside the slots does now. A slot per key makes a state larger: cf1s_folklore's grows
+  from 8 words to 17, and hashing and storing it costs more. Packed, it fits in two.
+- **Nested maps** with finite keys, such as `Map<Proc, Map<Proc, Int>>`, with a slot per
+  pair of keys.
+- **Bit sets.** A `Set<T>` of a finite `T` with at most 64 values.
+- **Fewer values built.** A map built whole over its key type, `{ p -> e for p: Proc }`,
+  written straight into the slots, and a map keyed by tuples indexed from the components,
+  without building the tuple.
 
 ### Compiling
 
@@ -333,6 +373,8 @@ support yet is an error at compile time, with its span.
 - **The same report**, whatever the number of workers. Every engine test runs its model
   with 1 and 4 workers and compares the reports exactly, traces included.
 - **One word per value.** Two values are equal exactly when their words are.
+- **One array of slots per state.** Two states are equal exactly when their slots are. A
+  state outside its types is reported, never stored.
 - **Each state once.** The seen set stores each state once.
 - **TLC's answers** on every port, by the oracle (RFD0003).
 
@@ -362,8 +404,9 @@ compile time, the layout of each field, and states per second for each level.
    specs and hand-built programs against brute-force enumerations and TLC's answers, with 1
    and 4 workers, and mutation checks show they catch the faults they are for. The oracle
    compares the engine's answers with TLC's on every pair in `specs/pairs.json` (RFD0003).
-4. **Slice 4.** Layouts from declared types. Target: within 5x of hand-compiled code on
-   one core.
+4. **Slice 4, in progress.** Layouts from declared types. Done: a slot per key for maps
+   with few, finite keys. Next: bit fields, nested maps, bit sets. Target: within 5x of
+   hand-compiled code on one core.
 5. **Slice 5.** Machine code. Target: within 3x of hand-compiled code, and 100x TLC with
    all cores on the large models.
 6. **Then** symmetry and views, temporal properties under fairness, and refinement.
