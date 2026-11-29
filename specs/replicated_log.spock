@@ -5,9 +5,13 @@
 // action composition (`\cdot`), to keep the state space finite. TypeOK is the declared
 // types and `type_ok`.
 //
-// WriteFairSpec's fairness has a conjunct that is neither weak nor strong: for each node and
-// transaction, from some point on every step is that write, `<>[][WriteTx(n, tx)]_vars`.
-// Convergence, which holds of WriteFairSpec, then assumes it.
+// MCReplicatedLog.cfg checks Convergence of WriteFairSpec, and lists the other specs it may
+// check instead, each a model here: Spec, which stutters forever after some prefix, and
+// three specs too weakly fair, which TLC shows violate Convergence; two whose fairness no
+// behavior satisfies; and ExecFairSpec. WriteFairSpec's fairness has a conjunct that is
+// neither weak nor strong: for each node and transaction, from some point on every step is
+// that write, `<>[][WriteTx(n, tx)]_vars`. Convergence then assumes it, and so for
+// ExecFairSpec's executions.
 
 type Node;
 
@@ -95,6 +99,11 @@ impl State {
         all n: Node { self.executed[n] == self.log.len() }
     }
 
+    // Repeatedly, every node has executed the whole log.
+    fn convergence() -> Temporal {
+        always(eventually(State::executed_all))
+    }
+
     // For each node and transaction, from some point on every step is that write or changes
     // nothing: [WriteTx(n, tx)]_vars.
     fn only_writes_eventually() -> Temporal {
@@ -103,19 +112,125 @@ impl State {
         }
     }
 
-    // Repeatedly, every node has executed the whole log, under WriteFairSpec's fairness.
-    fn convergence() -> Temporal {
-        State::only_writes_eventually() ==> always(eventually(State::executed_all))
+    // For each node, from some point on every step is its execution or changes nothing.
+    fn only_executions_eventually() -> Temporal {
+        all n: Node {
+            eventually(always(|s: State, t: State| t == s || steps_to(s.execute_tx(n), t)))
+        }
+    }
+
+    fn convergence_if_only_writes() -> Temporal {
+        State::only_writes_eventually() ==> State::convergence()
+    }
+
+    fn convergence_if_only_executions() -> Temporal {
+        State::only_executions_eventually() ==> State::convergence()
     }
 }
 
+// Spec, with MCReplicatedLog's ReductionNext for Next.
+spec main {
+    init = State::init;
+    next = State::reduction_next;
+}
+
+// Each write is weakly fair.
+spec writes_fair {
+    init = State::init;
+    next = State::reduction_next;
+    fairness = [all n: Node, tx: Transaction { weakly_fair(|s: State| s.write_tx(n, tx)) }];
+}
+
+// Each node's execution is weakly fair.
+spec executions_fair {
+    init = State::init;
+    next = State::reduction_next;
+    fairness = [all n: Node { weakly_fair(|s: State| s.execute_tx(n)) }];
+}
+
+// The next-state relation is weakly fair.
+spec next_fair {
+    init = State::init;
+    next = State::reduction_next;
+    fairness = [weakly_fair(State::reduction_next)];
+}
+
+// WriteFairSpec.
 model mc {
     type Node = {n1, n2, n3};
     type Transaction = {tx1, tx2};
-    init = State::init;
-    next = State::reduction_next;
+    spec = writes_fair;
+    invariants = [State::type_ok, State::safety];
+    constraints = [State::constraint];
+    properties = [State::convergence_if_only_writes];
+}
+
+// ExecFairSpec.
+model exec_fair {
+    type Node = {n1, n2, n3};
+    type Transaction = {tx1, tx2};
+    spec = executions_fair;
+    invariants = [State::type_ok, State::safety];
+    constraints = [State::constraint];
+    properties = [State::convergence_if_only_executions];
+}
+
+// Spec: a behavior may stutter forever before the nodes converge.
+model stuttering {
+    type Node = {n1, n2, n3};
+    type Transaction = {tx1, tx2};
+    spec = main;
     invariants = [State::type_ok, State::safety];
     constraints = [State::constraint];
     properties = [State::convergence];
-    fairness = [all n: Node, tx: Transaction { weakly_fair(|s: State| s.write_tx(n, tx)) }];
+}
+
+// InsufficientlyFairSpecA: WF_vars(Next).
+model insufficiently_fair_a {
+    type Node = {n1, n2, n3};
+    type Transaction = {tx1, tx2};
+    spec = next_fair;
+    invariants = [State::type_ok, State::safety];
+    constraints = [State::constraint];
+    properties = [State::convergence];
+}
+
+// InsufficientlyFairSpecB: each write weakly fair.
+model insufficiently_fair_b {
+    type Node = {n1, n2, n3};
+    type Transaction = {tx1, tx2};
+    spec = writes_fair;
+    invariants = [State::type_ok, State::safety];
+    constraints = [State::constraint];
+    properties = [State::convergence];
+}
+
+// InsufficientlyFairSpecC: each execution weakly fair.
+model insufficiently_fair_c {
+    type Node = {n1, n2, n3};
+    type Transaction = {tx1, tx2};
+    spec = executions_fair;
+    invariants = [State::type_ok, State::safety];
+    constraints = [State::constraint];
+    properties = [State::convergence];
+}
+
+// EffectivelyFalseSpecA: executions weakly fair, and from some point on only writes.
+model effectively_false_a {
+    type Node = {n1, n2, n3};
+    type Transaction = {tx1, tx2};
+    spec = executions_fair;
+    invariants = [State::type_ok, State::safety];
+    constraints = [State::constraint];
+    properties = [State::convergence_if_only_writes];
+}
+
+// EffectivelyFalseSpecB: writes weakly fair, and from some point on only executions.
+model effectively_false_b {
+    type Node = {n1, n2, n3};
+    type Transaction = {tx1, tx2};
+    spec = writes_fair;
+    invariants = [State::type_ok, State::safety];
+    constraints = [State::constraint];
+    properties = [State::convergence_if_only_executions];
 }
