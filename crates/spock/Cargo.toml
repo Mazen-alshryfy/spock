@@ -9,3 +9,6 @@ publish.workspace = true
 [[bin]]
 name = "spock"
 path = "src/main.rs"
+
+[dependencies]
+spock_types = { workspace = true }

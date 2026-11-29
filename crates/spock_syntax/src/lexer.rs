@@ -71,9 +71,7 @@ macro_rules! puncts {
             while i < all.len() {
                 let mut j = i;
                 while j > 0 && all[j - 1].0.len() < all[j].0.len() {
-                    let t = all[j - 1];
-                    all[j - 1] = all[j];
-                    all[j] = t;
+                    all.swap(j - 1, j);
                     j -= 1;
                 }
                 i += 1;

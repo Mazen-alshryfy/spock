@@ -1,0 +1,157 @@
+//! Lowering every spec in `specs/`, and what the checker rejects.
+
+use spock_ir::{Step, TypeDefKind};
+use spock_types::{load, models};
+
+fn specs() -> Vec<(String, String)> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "spock") {
+            out.push((path.display().to_string(), std::fs::read_to_string(&path).unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn every_model_of_every_spec_lowers() {
+    for (path, source) in specs() {
+        let file = spock_syntax::parse(&source).unwrap();
+        for model in models(&file) {
+            if let Err(e) = load(&path, &source, Some(&model)) {
+                panic!("{}", e.render(&path, &source));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_lost_update_lowers_to_its_parts() {
+    let (path, source) =
+        specs().into_iter().find(|(p, _)| p.ends_with("lost_update.spock")).unwrap();
+    let program = load(&path, &source, Some("two_procs")).unwrap();
+    let names: Vec<&str> = program.state_fields().iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["x", "pc", "reg"]);
+    assert_eq!(program.show(program.state_fields()[1].ty), "Map<Proc, Pc>");
+    let proc = program.types.iter().find(|t| t.name == "Proc").unwrap();
+    assert_eq!(proc.kind, TypeDefKind::Atoms(vec!["a".into(), "b".into()]));
+    let next = &program.actions[program.model.next.index()];
+    assert_eq!(next.name, "State::next");
+    assert!(matches!(next.body, Step::OneOf { .. }));
+    let read = program.actions.iter().find(|a| a.name == "State::read").unwrap();
+    assert!(matches!(read.body, Step::If { .. }), "require is an if");
+    assert_eq!(program.model.invariants.len(), 1);
+    assert!(!program.model.deadlock);
+}
+
+const BASE: &str = "
+type Proc;
+type Pc = | Idle | Busy { job: Int }
+struct State { pc: Map<Proc, Pc>, n: Int }
+impl State {
+    action init() -> State { State { pc: { p -> Idle for p: Proc }, n: 0 } }
+    action next(self) -> State { self }
+}
+";
+
+/// The first error lowering `BASE` plus `extra` with `model`.
+fn error(extra: &str, model: &str) -> String {
+    let source = format!(
+        "{BASE}\n{extra}\nmodel m {{\n type Proc = {{a, b}};\n init = State::init;\n next = State::next;\n {model}\n}}"
+    );
+    match load("t.spock", &source, None) {
+        Ok(_) => panic!("lowered:\n{source}"),
+        Err(e) => e.message,
+    }
+}
+
+fn ok(extra: &str, model: &str) {
+    let source = format!(
+        "{BASE}\n{extra}\nmodel m {{\n type Proc = {{a, b}};\n init = State::init;\n next = State::next;\n {model}\n}}"
+    );
+    if let Err(e) = load("t.spock", &source, None) {
+        panic!("{}", e.render("t.spock", &source));
+    }
+}
+
+#[test]
+fn well_typed_constructs_lower() {
+    ok("impl State { fn busy(self) -> Int { { 0 for p: Proc } .len() } }", "");
+    ok(
+        "impl State {
+            fn jobs(self) -> Set<Int> {
+                { match self.pc[p] { Busy { job } => job, Idle => 0 } for p: Proc }
+            }
+            fn bounded(self) -> Bool { all j in self.jobs() { j < 10 } }
+            action start(self, p: Proc) -> State {
+                require self.pc[p] == Idle;
+                let job = one_of(0..3);
+                self with { pc[p] = Busy { job }, n = self.n + 1 }
+            }
+            action step(self) -> State {
+                any p: Proc { any { self.start(p), { require self.n > 5; self } } }
+            }
+            fn progress() -> Temporal {
+                all p: Proc { leads_to(|s: State| s.pc[p] != Idle, |s: State| s.pc[p] == Idle) }
+            }
+        }",
+        "invariants = [State::bounded];
+         properties = [State::progress];
+         fairness = [all p: Proc { weakly_fair(|s: State| s.start(p)) }, strongly_fair(State::step)];
+         symmetry = [Proc];",
+    );
+    ok(
+        "const N: Int; type Small = 0..N; impl State { fn small(self) -> Bool { all i: Small { i < N } } }",
+        "const N = 3;",
+    );
+    ok(
+        "impl State { fn opt(self) -> Option<Int> { if self.n > 0 { Some(self.n) } else { None } } }",
+        "",
+    );
+    ok("impl State { fn pair(self) -> Int { let (a, b) = (1, self.n); a + b } }", "");
+}
+
+#[test]
+fn errors_say_what_is_wrong() {
+    assert_eq!(
+        error("impl State { fn f(self) -> Int { true } }", ""),
+        "expected `Int`, found `Bool`"
+    );
+    assert_eq!(error("impl State { fn f(self) -> Int { self.m } }", ""), "`State` has no field m");
+    assert_eq!(
+        error("impl State { fn f(self) -> Set<Int> { {} | {} } }", ""),
+        "an empty set needs a type here, such as a field's"
+    );
+    assert_eq!(
+        error("impl State { fn f(self, p: Proc) -> Int { match self.pc[p] { Idle => 0 } } }", ""),
+        "this `match` doesn't cover `Busy`; add an arm or `_`"
+    );
+    assert_eq!(
+        error("impl State { fn f(self) -> Bool { all n: Int { n > 0 } } }", ""),
+        "`Int` has infinitely many values; bind `x in s` instead"
+    );
+    assert_eq!(error("const N: Int;", ""), "model m needs a value for N: `const N = ..;`");
+    assert_eq!(
+        error("", "invariants = [State::init];"),
+        "State::init must be fn(self) -> Bool to be one of the invariants"
+    );
+    assert_eq!(
+        error("impl State { fn f(self) -> Bool { self.next() == self } }", ""),
+        "State::next is an action: it takes a step, in an action or in `enabled(..)`"
+    );
+    assert_eq!(
+        error("impl State { action a(self) -> State { if self.n > 0 { self } } }", ""),
+        "an action's `if` needs an `else`; for a guard, write `require`"
+    );
+    assert_eq!(
+        error("impl State { fn f(self) -> Bool { require true; true } }", ""),
+        "`require` is a guard of an action; a function has no guards"
+    );
+    assert_eq!(
+        error("", "colour = 3;"),
+        "a model has no setting colour; it has init, next, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock"
+    );
+}

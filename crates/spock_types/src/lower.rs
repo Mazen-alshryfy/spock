@@ -1,0 +1,2978 @@
+//! The checker and the lowering, in one pass over a file and one of its models.
+
+use std::collections::{HashMap, HashSet};
+
+use spock_ir::{self as ir, ActionId, ConstId, FnId, LocalId, Ty, Type, TypeDefKind, TypeId};
+use spock_syntax::{
+    Diagnostic, Span,
+    ast::{
+        self, BinaryOp, Expr, ExprKind, FnItem, FnKind, Item, PatternKind, Quant, Stmt, TypeExpr,
+        TypeExprKind,
+    },
+};
+
+type R<T> = Result<T, Diagnostic>;
+
+fn err<T>(span: Span, message: impl Into<String>) -> R<T> {
+    Err(Diagnostic::new(span, message))
+}
+
+fn sp(span: Span) -> ir::Span {
+    ir::Span { file: 0, lo: span.lo, hi: span.hi }
+}
+
+/// Lowers `model` (or the file's only model) and everything it uses to a program.
+pub fn lower(file: &ast::File, path: &str, model: Option<&str>) -> R<ir::Program> {
+    let models: Vec<&ast::ModelItem> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Model(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    let model = match (model, models.as_slice()) {
+        (Some(name), _) => match models.iter().find(|m| m.name.text == name) {
+            Some(m) => *m,
+            None => {
+                let names: Vec<&str> = models.iter().map(|m| m.name.text.as_str()).collect();
+                return err(
+                    Span::default(),
+                    format!("no model named {name}; the models are {}", names.join(", ")),
+                );
+            }
+        },
+        (None, [one]) => *one,
+        (None, []) => return err(Span::default(), "this file has no model"),
+        (None, many) => {
+            let names: Vec<&str> = many.iter().map(|m| m.name.text.as_str()).collect();
+            return err(
+                many[1].span,
+                format!(
+                    "this file has several models; choose one with --model: {}",
+                    names.join(", ")
+                ),
+            );
+        }
+    };
+    let mut lowerer = Lowerer {
+        file,
+        model,
+        program: ir::Program { files: vec![path.to_owned()], ..ir::Program::default() },
+        types: HashMap::new(),
+        alias_stack: Vec::new(),
+        ctors: HashMap::new(),
+        consts: HashMap::new(),
+        const_items: HashMap::new(),
+        const_order: Vec::new(),
+        const_typed: HashSet::new(),
+        const_stack: Vec::new(),
+        atoms: HashMap::new(),
+        callables: HashMap::new(),
+        options: HashMap::new(),
+        option_inner: HashMap::new(),
+        closures: 0,
+    };
+    lowerer.run()?;
+    if let Err(invalid) = lowerer.program.validate() {
+        return err(
+            Span { lo: invalid.span.lo, hi: invalid.span.hi },
+            format!("internal error: {invalid}"),
+        );
+    }
+    Ok(lowerer.program)
+}
+
+#[derive(Clone, Copy)]
+enum TypeName<'a> {
+    Def(TypeId),
+    Alias(&'a TypeExpr),
+}
+
+#[derive(Clone)]
+enum Callable<'a> {
+    /// `params` includes `self`'s type first for a method.
+    Fn {
+        id: FnId,
+        params: Vec<Ty>,
+        ret: Ty,
+    },
+    Action {
+        id: ActionId,
+        params: Vec<Ty>,
+        ret: Ty,
+    },
+    /// A function to `Temporal` or `Fairness`: lowered where a model uses it.
+    Formula {
+        item: &'a FnItem,
+        fairness: bool,
+    },
+}
+
+struct Lowerer<'a> {
+    file: &'a ast::File,
+    model: &'a ast::ModelItem,
+    program: ir::Program,
+    types: HashMap<String, TypeName<'a>>,
+    alias_stack: Vec<String>,
+    /// Constructor names and the variants that have them.
+    ctors: HashMap<String, Vec<(TypeId, u32)>>,
+    consts: HashMap<String, (ConstId, Ty)>,
+    const_items: HashMap<String, &'a ast::ConstItem>,
+    /// The constants in the order of their ids, with their values and whether the model gave
+    /// them.
+    const_order: Vec<(&'a ast::ConstItem, &'a Expr, bool)>,
+    const_typed: HashSet<String>,
+    const_stack: Vec<String>,
+    /// The model's atoms.
+    atoms: HashMap<String, Vec<(TypeId, u32)>>,
+    /// `f` for a free function, `State::f` for a method.
+    callables: HashMap<String, Callable<'a>>,
+    options: HashMap<Ty, TypeId>,
+    option_inner: HashMap<TypeId, Ty>,
+    closures: u32,
+}
+
+/// What a body is: what it may contain and what `self` is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    Fn,
+    Action,
+    /// A constant's value; a model's may name atoms.
+    Const {
+        model: bool,
+    },
+    /// The binders of a temporal property or a fairness.
+    Formula,
+}
+
+struct Body {
+    locals: Vec<ir::Local>,
+    scopes: Vec<Vec<(String, LocalId)>>,
+    has_self: bool,
+    ctx: Ctx,
+}
+
+impl Body {
+    fn new(ctx: Ctx) -> Body {
+        Body { locals: Vec::new(), scopes: vec![Vec::new()], has_self: false, ctx }
+    }
+
+    fn bind(&mut self, name: &str, ty: Ty, span: Span) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(ir::Local { name: name.to_owned(), ty, span: sp(span) });
+        self.scopes.last_mut().expect("a scope").push((name.to_owned(), id));
+        id
+    }
+
+    fn lookup(&self, name: &str) -> Option<LocalId> {
+        self.scopes
+            .iter()
+            .rev()
+            .flat_map(|s| s.iter().rev())
+            .find(|(n, _)| n == name)
+            .map(|(_, id)| *id)
+    }
+
+    fn ty(&self, id: LocalId) -> Ty {
+        self.locals[id.index()].ty
+    }
+
+    fn enter(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+
+    fn leave(&mut self) {
+        self.scopes.pop();
+    }
+}
+
+const SETTINGS: &[&str] = &[
+    "init",
+    "next",
+    "invariants",
+    "step_properties",
+    "constraints",
+    "step_constraints",
+    "properties",
+    "fairness",
+    "symmetry",
+    "view",
+    "deadlock",
+];
+
+impl<'a> Lowerer<'a> {
+    fn run(&mut self) -> R<()> {
+        self.declare_types()?;
+        self.declare_consts()?;
+        self.define_types()?;
+        self.define_consts()?;
+        self.declare_callables()?;
+        self.define_callables()?;
+        self.lower_model()
+    }
+
+    // Types.
+
+    fn intern(&mut self, ty: Type) -> Ty {
+        self.program.intern(ty)
+    }
+
+    fn bool_ty(&mut self) -> Ty {
+        self.intern(Type::Bool)
+    }
+
+    fn int_ty(&mut self) -> Ty {
+        self.intern(Type::Int)
+    }
+
+    fn show(&self, ty: Ty) -> String {
+        format!("`{}`", self.program.show(ty))
+    }
+
+    fn declare_types(&mut self) -> R<()> {
+        let mut atoms_given: HashMap<&str, &ast::ModelEntry> = HashMap::new();
+        for entry in &self.model.entries {
+            if let ast::ModelEntry::Atoms { ty, .. } = entry
+                && atoms_given.insert(&ty.text, entry).is_some()
+            {
+                return err(ty.span, format!("the model gives {} atoms twice", ty.text));
+            }
+        }
+        for item in &self.file.items {
+            let (name, kind, span) = match item {
+                Item::Struct(s) => (&s.name, TypeDefKind::Struct(Vec::new()), s.span),
+                Item::Type(t) => match &t.def {
+                    ast::TypeDef::Alias(target) => {
+                        self.declare_type_name(&t.name, TypeName::Alias(target))?;
+                        continue;
+                    }
+                    ast::TypeDef::Variant(_) => (&t.name, TypeDefKind::Variant(Vec::new()), t.span),
+                    ast::TypeDef::Atoms => {
+                        let Some(ast::ModelEntry::Atoms { atoms, .. }) =
+                            atoms_given.remove(t.name.text.as_str())
+                        else {
+                            return err(
+                                self.model.name.span,
+                                format!(
+                                    "model {} needs atoms for {}: `type {} = {{a, b}};`",
+                                    self.model.name.text, t.name.text, t.name.text
+                                ),
+                            );
+                        };
+                        let names = atoms.iter().map(|a| a.text.clone()).collect();
+                        (&t.name, TypeDefKind::Atoms(names), t.span)
+                    }
+                },
+                _ => continue,
+            };
+            let id = TypeId(self.program.types.len() as u32);
+            self.program.types.push(ir::TypeDef { name: name.text.clone(), kind, span: sp(span) });
+            self.declare_type_name(name, TypeName::Def(id))?;
+            if let TypeDefKind::Atoms(names) = &self.program.types[id.index()].kind {
+                for (i, atom) in names.iter().enumerate() {
+                    self.atoms.entry(atom.clone()).or_default().push((id, i as u32));
+                }
+            }
+        }
+        if let Some((name, entry)) = atoms_given.into_iter().next() {
+            let span = match entry {
+                ast::ModelEntry::Atoms { span, .. } => *span,
+                _ => Span::default(),
+            };
+            return err(span, format!("{name} isn't an abstract type (`type {name};`)"));
+        }
+        Ok(())
+    }
+
+    fn declare_type_name(&mut self, name: &ast::Ident, def: TypeName<'a>) -> R<()> {
+        const BUILTIN: &[&str] =
+            &["Bool", "Int", "Set", "Map", "Seq", "Option", "Temporal", "Fairness"];
+        if BUILTIN.contains(&name.text.as_str()) {
+            return err(name.span, format!("{} is a built-in type", name.text));
+        }
+        if self.types.insert(name.text.clone(), def).is_some() {
+            return err(name.span, format!("type {} is declared twice", name.text));
+        }
+        Ok(())
+    }
+
+    fn define_types(&mut self) -> R<()> {
+        for item in &self.file.items {
+            match item {
+                Item::Struct(s) => {
+                    let Some(TypeName::Def(id)) = self.types.get(&s.name.text).copied() else {
+                        continue;
+                    };
+                    let fields = self.fields(&s.fields)?;
+                    self.program.types[id.index()].kind = TypeDefKind::Struct(fields);
+                }
+                Item::Type(ast::TypeItem { name, def: ast::TypeDef::Variant(decls), .. }) => {
+                    let Some(TypeName::Def(id)) = self.types.get(&name.text).copied() else {
+                        continue;
+                    };
+                    let mut ctors = Vec::new();
+                    for (index, decl) in decls.iter().enumerate() {
+                        if ctors.iter().any(|c: &ir::Ctor| c.name == decl.name.text) {
+                            return err(
+                                decl.name.span,
+                                format!("{} has two constructors {}", name.text, decl.name.text),
+                            );
+                        }
+                        let fields = match &decl.payload {
+                            ast::Payload::None => Vec::new(),
+                            ast::Payload::Named(fields) => self.fields(fields)?,
+                            ast::Payload::Positional(types) => {
+                                let mut fields = Vec::new();
+                                for (i, t) in types.iter().enumerate() {
+                                    let ty = self.ty(t)?;
+                                    fields.push(ir::Field {
+                                        name: i.to_string(),
+                                        ty,
+                                        span: sp(t.span),
+                                    });
+                                }
+                                fields
+                            }
+                        };
+                        ctors.push(ir::Ctor {
+                            name: decl.name.text.clone(),
+                            fields,
+                            span: sp(decl.span),
+                        });
+                        self.ctors
+                            .entry(decl.name.text.clone())
+                            .or_default()
+                            .push((id, index as u32));
+                    }
+                    self.program.types[id.index()].kind = TypeDefKind::Variant(ctors);
+                }
+                Item::Type(ast::TypeItem { name, def: ast::TypeDef::Alias(_), .. }) => {
+                    self.named_type(name)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn fields(&mut self, decls: &[ast::FieldDecl]) -> R<Vec<ir::Field>> {
+        let mut fields: Vec<ir::Field> = Vec::new();
+        for decl in decls {
+            if fields.iter().any(|f| f.name == decl.name.text) {
+                return err(decl.name.span, format!("field {} is declared twice", decl.name.text));
+            }
+            let ty = self.ty(&decl.ty)?;
+            fields.push(ir::Field { name: decl.name.text.clone(), ty, span: sp(decl.span) });
+        }
+        Ok(fields)
+    }
+
+    fn named_type(&mut self, name: &ast::Ident) -> R<Ty> {
+        match self.types.get(&name.text).copied() {
+            Some(TypeName::Def(id)) => Ok(self.intern(Type::Def(id))),
+            Some(TypeName::Alias(target)) => {
+                if self.alias_stack.contains(&name.text) {
+                    return err(
+                        name.span,
+                        format!("type {} is defined in terms of itself", name.text),
+                    );
+                }
+                self.alias_stack.push(name.text.clone());
+                let ty = self.ty(target);
+                self.alias_stack.pop();
+                ty
+            }
+            None => err(name.span, format!("there's no type {}", name.text)),
+        }
+    }
+
+    fn ty(&mut self, t: &TypeExpr) -> R<Ty> {
+        match &t.kind {
+            TypeExprKind::Tuple(items) => {
+                let items = items.iter().map(|i| self.ty(i)).collect::<R<Vec<_>>>()?;
+                Ok(self.intern(Type::Tuple(items)))
+            }
+            TypeExprKind::Range { lo, hi, inclusive } => {
+                let lo = self.bound_const(lo, None)?;
+                let hi = self.bound_const(hi, if *inclusive { None } else { Some(1) })?;
+                Ok(self.intern(Type::Range { lo, hi }))
+            }
+            TypeExprKind::Path(path, args) => {
+                if path.segments.len() != 1 {
+                    return err(path.span, format!("there's no type {}", path.text()));
+                }
+                let name = path.last();
+                let arity = |n: usize| -> R<()> {
+                    if args.len() == n {
+                        Ok(())
+                    } else {
+                        err(t.span, format!("{} takes {n} type arguments", name.text))
+                    }
+                };
+                match name.text.as_str() {
+                    "Bool" => arity(0).map(|_| self.bool_ty()),
+                    "Int" => arity(0).map(|_| self.int_ty()),
+                    "Set" | "Seq" | "Option" => {
+                        arity(1)?;
+                        let inner = self.ty(&args[0])?;
+                        Ok(match name.text.as_str() {
+                            "Set" => self.intern(Type::Set(inner)),
+                            "Seq" => self.intern(Type::Seq(inner)),
+                            _ => self.option(inner),
+                        })
+                    }
+                    "Map" => {
+                        arity(2)?;
+                        let k = self.ty(&args[0])?;
+                        let v = self.ty(&args[1])?;
+                        Ok(self.intern(Type::Map(k, v)))
+                    }
+                    "Temporal" | "Fairness" => err(
+                        t.span,
+                        format!(
+                            "only a function a model uses as a property returns `{}`",
+                            name.text
+                        ),
+                    ),
+                    _ => {
+                        arity(0)?;
+                        self.named_type(name)
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Option<inner>`, a variant made once for each `inner`.
+    fn option(&mut self, inner: Ty) -> Ty {
+        if let Some(id) = self.options.get(&inner) {
+            return self.intern(Type::Def(*id));
+        }
+        let id = TypeId(self.program.types.len() as u32);
+        let name = format!("Option<{}>", self.program.show(inner));
+        let some = ir::Ctor {
+            name: "Some".into(),
+            fields: vec![ir::Field { name: "0".into(), ty: inner, span: ir::Span::default() }],
+            span: ir::Span::default(),
+        };
+        let none = ir::Ctor { name: "None".into(), fields: Vec::new(), span: ir::Span::default() };
+        self.program.types.push(ir::TypeDef {
+            name,
+            kind: TypeDefKind::Variant(vec![none, some]),
+            span: ir::Span::default(),
+        });
+        self.options.insert(inner, id);
+        self.option_inner.insert(id, inner);
+        self.intern(Type::Def(id))
+    }
+
+    /// A range's bound as a constant, minus `minus`.
+    fn bound_const(&mut self, e: &Expr, minus: Option<i64>) -> R<ConstId> {
+        let int = self.int_ty();
+        let mut body = Body::new(Ctx::Const { model: false });
+        let mut value = self.expr(&mut body, e, Some(int))?;
+        if let Some(minus) = minus {
+            let span = value.span;
+            let one = ir::Expr { kind: ir::ExprKind::Int(minus), ty: int, span };
+            value = ir::Expr {
+                kind: ir::ExprKind::Binary(ir::BinOp::Sub, Box::new(value), Box::new(one)),
+                ty: int,
+                span,
+            };
+        }
+        let id = ConstId(self.program.consts.len() as u32);
+        self.program.consts.push(ir::Const {
+            name: format!("({})", spock_syntax_text(e)),
+            ty: int,
+            locals: body.locals,
+            value,
+            span: sp(e.span),
+        });
+        Ok(id)
+    }
+
+    /// The erased type: ranges read as `Int`.
+    fn erase(&mut self, ty: Ty) -> Ty {
+        match self.program.ty(ty).clone() {
+            Type::Range { .. } => self.int_ty(),
+            Type::Bool | Type::Int | Type::Def(_) => ty,
+            Type::Set(t) => {
+                let t = self.erase(t);
+                self.intern(Type::Set(t))
+            }
+            Type::Seq(t) => {
+                let t = self.erase(t);
+                self.intern(Type::Seq(t))
+            }
+            Type::Map(k, v) => {
+                let (k, v) = (self.erase(k), self.erase(v));
+                self.intern(Type::Map(k, v))
+            }
+            Type::Tuple(items) => {
+                let items = items.into_iter().map(|t| self.erase(t)).collect();
+                self.intern(Type::Tuple(items))
+            }
+        }
+    }
+
+    fn compatible(&mut self, a: Ty, b: Ty) -> bool {
+        a == b || self.erase(a) == self.erase(b)
+    }
+
+    fn expect_ty(&mut self, found: Ty, want: Ty, span: Span) -> R<()> {
+        if self.compatible(found, want) {
+            Ok(())
+        } else {
+            err(span, format!("expected {}, found {}", self.show(want), self.show(found)))
+        }
+    }
+
+    fn is_int(&mut self, ty: Ty) -> bool {
+        let int = self.int_ty();
+        self.erase(ty) == int
+    }
+
+    fn finite(&self, ty: Ty, seen: &mut Vec<TypeId>) -> bool {
+        match self.program.ty(ty) {
+            Type::Bool | Type::Range { .. } => true,
+            Type::Int | Type::Seq(_) => false,
+            Type::Set(t) => self.finite(*t, seen),
+            Type::Map(k, v) => self.finite(*k, seen) && self.finite(*v, seen),
+            Type::Tuple(items) => items.iter().all(|t| self.finite(*t, seen)),
+            Type::Def(id) => {
+                if seen.contains(id) {
+                    return false;
+                }
+                seen.push(*id);
+                let finite = match &self.program.def(*id).kind {
+                    TypeDefKind::Atoms(_) => true,
+                    TypeDefKind::Struct(fields) => fields.iter().all(|f| self.finite(f.ty, seen)),
+                    TypeDefKind::Variant(ctors) => {
+                        ctors.iter().flat_map(|c| &c.fields).all(|f| self.finite(f.ty, seen))
+                    }
+                };
+                seen.pop();
+                finite
+            }
+        }
+    }
+
+    fn struct_fields(&self, ty: Ty) -> Option<(TypeId, Vec<ir::Field>)> {
+        match self.program.ty(ty) {
+            Type::Def(id) => match &self.program.def(*id).kind {
+                TypeDefKind::Struct(fields) => Some((*id, fields.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn variant_ctors(&self, ty: Ty) -> Option<(TypeId, Vec<ir::Ctor>)> {
+        match self.program.ty(ty) {
+            Type::Def(id) => match &self.program.def(*id).kind {
+                TypeDefKind::Variant(ctors) => Some((*id, ctors.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // Constants.
+
+    fn declare_consts(&mut self) -> R<()> {
+        let items: Vec<&'a ast::ConstItem> = self
+            .file
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Const(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        let mut given: HashMap<&str, &'a Expr> = HashMap::new();
+        for entry in &self.model.entries {
+            if let ast::ModelEntry::Const { name, value, .. } = entry {
+                let Some(item) = items.iter().find(|c| c.name.text == name.text) else {
+                    return err(name.span, format!("there's no constant {}", name.text));
+                };
+                if item.value.is_some() {
+                    return err(name.span, format!("constant {} has a value already", name.text));
+                }
+                if given.insert(&name.text, value).is_some() {
+                    return err(name.span, format!("the model gives {} twice", name.text));
+                }
+            }
+        }
+        let mut values: HashMap<&str, (&'a Expr, bool)> = HashMap::new();
+        for item in &items {
+            if values.contains_key(item.name.text.as_str()) {
+                return err(
+                    item.name.span,
+                    format!("constant {} is declared twice", item.name.text),
+                );
+            }
+            let value = match (&item.value, given.get(item.name.text.as_str())) {
+                (Some(v), _) => (v, false),
+                (None, Some(v)) => (*v, true),
+                (None, None) => {
+                    return err(
+                        self.model.name.span,
+                        format!(
+                            "model {} needs a value for {}: `const {} = ..;`",
+                            self.model.name.text, item.name.text, item.name.text
+                        ),
+                    );
+                }
+            };
+            values.insert(&item.name.text, value);
+        }
+        // Order the constants so each value uses only earlier ones.
+        let mut order: Vec<&'a ast::ConstItem> = Vec::new();
+        let mut state: HashMap<&str, bool> = HashMap::new();
+        fn visit<'a>(
+            item: &'a ast::ConstItem,
+            items: &[&'a ast::ConstItem],
+            values: &HashMap<&str, (&'a Expr, bool)>,
+            state: &mut HashMap<&'a str, bool>,
+            order: &mut Vec<&'a ast::ConstItem>,
+        ) -> R<()> {
+            match state.get(item.name.text.as_str()) {
+                Some(true) => return Ok(()),
+                Some(false) => {
+                    return err(
+                        item.name.span,
+                        format!("constant {} is defined in terms of itself", item.name.text),
+                    );
+                }
+                None => {}
+            }
+            state.insert(&item.name.text, false);
+            let mut names = HashSet::new();
+            names_in(values[item.name.text.as_str()].0, &mut names);
+            for dep in items.iter().filter(|c| names.contains(c.name.text.as_str())) {
+                visit(dep, items, values, state, order)?;
+            }
+            state.insert(&item.name.text, true);
+            order.push(item);
+            Ok(())
+        }
+        for item in &items {
+            visit(item, &items, &values, &mut state, &mut order)?;
+        }
+        // Ids first, so a range in a constant's type can refer to any constant.
+        let placeholder = self.bool_ty();
+        for item in &order {
+            let id = ConstId(self.program.consts.len() as u32);
+            self.program.consts.push(ir::Const {
+                name: item.name.text.clone(),
+                ty: placeholder,
+                locals: Vec::new(),
+                value: ir::Expr {
+                    kind: ir::ExprKind::Bool(false),
+                    ty: placeholder,
+                    span: sp(item.span),
+                },
+                span: sp(item.span),
+            });
+            self.consts.insert(item.name.text.clone(), (id, placeholder));
+        }
+        for item in &order {
+            let (value, from_model) = values[item.name.text.as_str()];
+            self.const_items.insert(item.name.text.clone(), item);
+            self.const_order.push((item, value, from_model));
+        }
+        Ok(())
+    }
+
+    /// A constant's type, lowered when first asked for, since a range can use a constant.
+    fn const_ty(&mut self, name: &str, span: Span) -> R<Ty> {
+        let (id, ty) = self.consts[name];
+        if self.const_typed.contains(name) {
+            return Ok(ty);
+        }
+        if self.const_stack.iter().any(|n| n == name) {
+            return err(span, format!("constant {name}'s type depends on itself"));
+        }
+        self.const_stack.push(name.to_owned());
+        let item = self.const_items[name];
+        let ty = self.ty(&item.ty);
+        self.const_stack.pop();
+        let ty = ty?;
+        self.consts.insert(name.to_owned(), (id, ty));
+        self.program.consts[id.index()].ty = ty;
+        self.const_typed.insert(name.to_owned());
+        Ok(ty)
+    }
+
+    fn define_consts(&mut self) -> R<()> {
+        for (item, _, _) in self.const_order.clone() {
+            self.const_ty(&item.name.text, item.name.span)?;
+        }
+        for (item, value, from_model) in self.const_order.clone() {
+            let (id, ty) = self.consts[&item.name.text];
+            let mut body = Body::new(Ctx::Const { model: from_model });
+            let value = self.expr(&mut body, value, Some(ty))?;
+            let c = &mut self.program.consts[id.index()];
+            c.value = value;
+            c.locals = body.locals;
+        }
+        Ok(())
+    }
+
+    // Functions and actions.
+
+    fn fn_items(&self) -> Vec<(Option<&'a ast::Ident>, &'a FnItem)> {
+        let mut out = Vec::new();
+        for item in &self.file.items {
+            match item {
+                Item::Fn(f) => out.push((None, f)),
+                Item::Impl(i) => out.extend(i.items.iter().map(|f| (Some(&i.ty), f))),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn declare_callables(&mut self) -> R<()> {
+        for (owner, f) in self.fn_items() {
+            let key = match owner {
+                Some(owner) => format!("{}::{}", owner.text, f.name.text),
+                None => f.name.text.clone(),
+            };
+            if self.callables.contains_key(&key) {
+                return err(f.name.span, format!("{key} is defined twice"));
+            }
+            let formula = match &f.ret.kind {
+                TypeExprKind::Path(p, args) if p.segments.len() == 1 && args.is_empty() => {
+                    match p.last().text.as_str() {
+                        "Temporal" => Some(false),
+                        "Fairness" => Some(true),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(fairness) = formula {
+                if f.kind == FnKind::Action || f.self_param.is_some() || !f.params.is_empty() {
+                    return err(
+                        f.name.span,
+                        format!(
+                            "{} returns a formula, so it is a `fn` without parameters",
+                            f.name.text
+                        ),
+                    );
+                }
+                self.callables.insert(key, Callable::Formula { item: f, fairness });
+                continue;
+            }
+            let mut params = Vec::new();
+            if let Some(span) = f.self_param {
+                let Some(owner) = owner else {
+                    return err(span, "`self` is a parameter of a method, in an `impl`");
+                };
+                let ty = self.named_type(owner)?;
+                params.push(ty);
+            }
+            for p in &f.params {
+                params.push(self.ty(&p.ty)?);
+            }
+            let ret = self.ty(&f.ret)?;
+            let callable = match f.kind {
+                FnKind::Fn => {
+                    let id = FnId(self.program.fns.len() as u32);
+                    self.program.fns.push(ir::Function {
+                        name: key.clone(),
+                        params: params.len() as u32,
+                        locals: Vec::new(),
+                        ret,
+                        body: ir::Expr {
+                            kind: ir::ExprKind::Bool(false),
+                            ty: ret,
+                            span: sp(f.span),
+                        },
+                        span: sp(f.span),
+                    });
+                    Callable::Fn { id, params, ret }
+                }
+                FnKind::Action => {
+                    if self.struct_fields(ret).is_none() {
+                        return err(
+                            f.ret.span,
+                            format!("action {} must return a state, a struct", f.name.text),
+                        );
+                    }
+                    let id = ActionId(self.program.actions.len() as u32);
+                    self.program.actions.push(ir::Action {
+                        name: key.clone(),
+                        params: params.len() as u32,
+                        locals: Vec::new(),
+                        body: ir::Step::Stop,
+                        span: sp(f.span),
+                    });
+                    Callable::Action { id, params, ret }
+                }
+            };
+            self.callables.insert(key, callable);
+        }
+        Ok(())
+    }
+
+    fn define_callables(&mut self) -> R<()> {
+        for (owner, f) in self.fn_items() {
+            let key = match owner {
+                Some(owner) => format!("{}::{}", owner.text, f.name.text),
+                None => f.name.text.clone(),
+            };
+            let callable = self.callables[&key].clone();
+            let (params, kind) = match &callable {
+                Callable::Fn { params, .. } => (params.clone(), Ctx::Fn),
+                Callable::Action { params, .. } => (params.clone(), Ctx::Action),
+                Callable::Formula { .. } => continue,
+            };
+            let mut body = Body::new(kind);
+            let mut types = params.iter();
+            if let Some(span) = f.self_param {
+                body.has_self = true;
+                body.bind("self", *types.next().expect("self's type"), span);
+            }
+            for (p, ty) in f.params.iter().zip(types) {
+                if body.scopes[0].iter().any(|(n, _)| *n == p.name.text) {
+                    return err(
+                        p.name.span,
+                        format!("parameter {} is declared twice", p.name.text),
+                    );
+                }
+                body.bind(&p.name.text, *ty, p.name.span);
+            }
+            match callable {
+                Callable::Fn { id, ret, .. } => {
+                    let value = self.block(&mut body, &f.body, Some(ret))?;
+                    let function = &mut self.program.fns[id.index()];
+                    function.body = value;
+                    function.locals = body.locals;
+                }
+                Callable::Action { id, ret, .. } => {
+                    let step = self.step_block(&mut body, &f.body, ret)?;
+                    let action = &mut self.program.actions[id.index()];
+                    action.body = step;
+                    action.locals = body.locals;
+                }
+                Callable::Formula { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    // Expressions.
+
+    fn mk(&self, kind: ir::ExprKind, ty: Ty, span: Span) -> ir::Expr {
+        ir::Expr { kind, ty, span: sp(span) }
+    }
+
+    fn expr(&mut self, b: &mut Body, e: &Expr, want: Option<Ty>) -> R<ir::Expr> {
+        let lowered = self.expr_inner(b, e, want)?;
+        if let Some(want) = want {
+            self.expect_ty(lowered.ty, want, e.span)?;
+        }
+        Ok(lowered)
+    }
+
+    fn expr_inner(&mut self, b: &mut Body, e: &Expr, want: Option<Ty>) -> R<ir::Expr> {
+        use ir::ExprKind as K;
+        let span = e.span;
+        match &e.kind {
+            ExprKind::Bool(v) => {
+                let ty = self.bool_ty();
+                Ok(self.mk(K::Bool(*v), ty, span))
+            }
+            ExprKind::Int(n) => {
+                let ty = self.int_ty();
+                Ok(self.mk(K::Int(*n), ty, span))
+            }
+            ExprKind::SelfValue => {
+                if !b.has_self {
+                    return err(span, "`self` exists only in a method that takes it");
+                }
+                let ty = b.ty(LocalId(0));
+                Ok(self.mk(K::Local(LocalId(0)), ty, span))
+            }
+            ExprKind::Path(path) => self.path_expr(b, path, want),
+            ExprKind::Tuple(items) => {
+                let wants: Vec<Option<Ty>> = match want.map(|w| self.program.ty(w).clone()) {
+                    Some(Type::Tuple(ts)) if ts.len() == items.len() => {
+                        ts.into_iter().map(Some).collect()
+                    }
+                    _ => vec![None; items.len()],
+                };
+                let items = items
+                    .iter()
+                    .zip(wants)
+                    .map(|(i, w)| self.expr(b, i, w))
+                    .collect::<R<Vec<_>>>()?;
+                let ty = self.intern(Type::Tuple(items.iter().map(|i| i.ty).collect()));
+                Ok(self.mk(K::Tuple(items), ty, span))
+            }
+            ExprKind::Set(items) => {
+                let elem = self.elem_want(want, |t| match t {
+                    Type::Set(t) => Some(*t),
+                    _ => None,
+                });
+                if items.is_empty() {
+                    // `{}` is also the empty map.
+                    if let Some(w) = want
+                        && matches!(self.program.ty(w), Type::Map(..))
+                    {
+                        return Ok(self.mk(K::Map(Vec::new()), w, span));
+                    }
+                    let Some(w) = want else {
+                        return err(span, "an empty set needs a type here, such as a field's");
+                    };
+                    return Ok(self.mk(K::Set(Vec::new()), w, span));
+                }
+                let (items, elem) = self.same_type(b, items, elem)?;
+                let ty = self.intern(Type::Set(elem));
+                Ok(self.mk(K::Set(items), ty, span))
+            }
+            ExprKind::Seq(items) => {
+                let elem = self.elem_want(want, |t| match t {
+                    Type::Seq(t) => Some(*t),
+                    _ => None,
+                });
+                if items.is_empty() {
+                    let Some(w) = want else {
+                        return err(span, "an empty sequence needs a type here, such as a field's");
+                    };
+                    return Ok(self.mk(K::Seq(Vec::new()), w, span));
+                }
+                let (items, elem) = self.same_type(b, items, elem)?;
+                let ty = self.intern(Type::Seq(elem));
+                Ok(self.mk(K::Seq(items), ty, span))
+            }
+            ExprKind::Map(pairs) => {
+                let (kw, vw) = match want.map(|w| self.program.ty(w).clone()) {
+                    Some(Type::Map(k, v)) => (Some(k), Some(v)),
+                    _ => (None, None),
+                };
+                let mut lowered = Vec::new();
+                let (mut kt, mut vt) = (kw, vw);
+                for (k, v) in pairs {
+                    let k = self.expr(b, k, kt)?;
+                    let v = self.expr(b, v, vt)?;
+                    kt = kt.or(Some(k.ty));
+                    vt = vt.or(Some(v.ty));
+                    lowered.push((k, v));
+                }
+                let ty = self.intern(Type::Map(kt.expect("a key"), vt.expect("a value")));
+                Ok(self.mk(K::Map(lowered), ty, span))
+            }
+            ExprKind::SetOf { value, binders, filter } => {
+                b.enter();
+                let result = (|| {
+                    let binders = self.binders(b, binders)?;
+                    let filter = match filter {
+                        Some(f) => {
+                            let bool_ty = self.bool_ty();
+                            Some(Box::new(self.expr(b, f, Some(bool_ty))?))
+                        }
+                        None => None,
+                    };
+                    let elem = self.elem_want(want, |t| match t {
+                        Type::Set(t) => Some(*t),
+                        _ => None,
+                    });
+                    let value = self.expr(b, value, elem)?;
+                    let ty = self.intern(Type::Set(value.ty));
+                    Ok(self.mk(K::SetOf { binders, filter, value: Box::new(value) }, ty, span))
+                })();
+                b.leave();
+                result
+            }
+            ExprKind::MapOf { key, value, binders } => {
+                let [binder] = binders.as_slice() else {
+                    return err(span, "a map comprehension takes one binder");
+                };
+                let key_name = match (&key.kind, &binder.pattern.kind) {
+                    (ExprKind::Path(k), PatternKind::Path(p))
+                        if k.segments.len() == 1 && k.text() == p.text() =>
+                    {
+                        k.text()
+                    }
+                    _ => {
+                        return err(
+                            key.span,
+                            "a map comprehension's key is its binder: `{ k -> v for k in s }`",
+                        );
+                    }
+                };
+                b.enter();
+                let result = (|| {
+                    let (domain, key_ty) = self.domain(b, &binder.domain)?;
+                    let local = b.bind(&key_name, key_ty, binder.pattern.span);
+                    let vw = match want.map(|w| self.program.ty(w).clone()) {
+                        Some(Type::Map(_, v)) => Some(v),
+                        _ => None,
+                    };
+                    let value = self.expr(b, value, vw)?;
+                    let ty = self.intern(Type::Map(key_ty, value.ty));
+                    Ok(self.mk(
+                        K::MapOf { local, domain: Box::new(domain), value: Box::new(value) },
+                        ty,
+                        span,
+                    ))
+                })();
+                b.leave();
+                result
+            }
+            ExprKind::Struct { path, fields, base } => {
+                self.struct_expr(b, path, fields, base.as_deref(), want, span)
+            }
+            ExprKind::Call { callee, args } => self.call_expr(b, callee, args, want, span),
+            ExprKind::Method { receiver, method, args } => {
+                self.method_expr(b, receiver, method, args, span)
+            }
+            ExprKind::Field { base, field } => {
+                let base = self.expr(b, base, None)?;
+                let Some((_, fields)) = self.struct_fields(base.ty) else {
+                    return err(field.span, format!("a {} has no fields", self.show(base.ty)));
+                };
+                let Some(index) = fields.iter().position(|f| f.name == field.text) else {
+                    return err(
+                        field.span,
+                        format!("{} has no field {}", self.show(base.ty), field.text),
+                    );
+                };
+                let ty = fields[index].ty;
+                Ok(self.mk(K::Field(Box::new(base), index as u32), ty, span))
+            }
+            ExprKind::Component { base, index, index_span } => {
+                let base = self.expr(b, base, None)?;
+                let Type::Tuple(items) = self.program.ty(base.ty).clone() else {
+                    return err(*index_span, format!("a {} has no components", self.show(base.ty)));
+                };
+                let Some(ty) = items.get(*index as usize).copied() else {
+                    return err(
+                        *index_span,
+                        format!("a {} has {} components", self.show(base.ty), items.len()),
+                    );
+                };
+                Ok(self.mk(K::Component(Box::new(base), *index), ty, span))
+            }
+            ExprKind::Index { base, index } => {
+                let base = self.expr(b, base, None)?;
+                match self.program.ty(base.ty).clone() {
+                    Type::Map(k, v) => {
+                        let index = self.expr(b, index, Some(k))?;
+                        Ok(self.mk(K::Index(Box::new(base), Box::new(index)), v, span))
+                    }
+                    Type::Seq(t) => {
+                        let int = self.int_ty();
+                        let index = self.expr(b, index, Some(int))?;
+                        Ok(self.mk(K::Index(Box::new(base), Box::new(index)), t, span))
+                    }
+                    _ => err(
+                        base.span.into_syntax(),
+                        format!("a {} can't be indexed", self.show(base.ty)),
+                    ),
+                }
+            }
+            ExprKind::Unary { op, operand } => {
+                let (op, ty) = match op {
+                    ast::UnaryOp::Not => (ir::UnOp::Not, self.bool_ty()),
+                    ast::UnaryOp::Neg => (ir::UnOp::Neg, self.int_ty()),
+                };
+                let operand = self.expr(b, operand, Some(ty))?;
+                Ok(self.mk(K::Unary(op, Box::new(operand)), ty, span))
+            }
+            ExprKind::Binary { op, lhs, rhs } => self.binary(b, *op, lhs, rhs, span),
+            ExprKind::Range { lo, hi, inclusive } => {
+                let int = self.int_ty();
+                let lo = self.expr(b, lo, Some(int))?;
+                let mut hi = self.expr(b, hi, Some(int))?;
+                if !inclusive {
+                    let one = self.mk(K::Int(1), int, span);
+                    let hi_span = hi.span;
+                    hi = ir::Expr {
+                        kind: K::Binary(ir::BinOp::Sub, Box::new(hi), Box::new(one)),
+                        ty: int,
+                        span: hi_span,
+                    };
+                }
+                let ty = self.intern(Type::Set(int));
+                Ok(self.mk(K::Builtin(ir::Builtin::RangeSet, vec![lo, hi]), ty, span))
+            }
+            ExprKind::With { base, updates } => {
+                let base = self.expr(b, base, want)?;
+                let mut lowered = Vec::new();
+                for update in updates {
+                    let (path, ty) = self.update_path(b, base.ty, &update.target)?;
+                    let value = self.expr(b, &update.value, Some(ty))?;
+                    lowered.push((path, value));
+                }
+                let ty = base.ty;
+                Ok(self.mk(K::Update { base: Box::new(base), updates: lowered }, ty, span))
+            }
+            ExprKind::If { cond, then, otherwise } => {
+                let bool_ty = self.bool_ty();
+                let cond = self.expr(b, cond, Some(bool_ty))?;
+                let then = self.block(b, then, want)?;
+                let Some(otherwise) = otherwise else {
+                    return err(span, "an `if` that has a value needs an `else`");
+                };
+                let otherwise = self.expr(b, otherwise, Some(want.unwrap_or(then.ty)))?;
+                let ty = then.ty;
+                Ok(self.mk(
+                    K::If {
+                        cond: Box::new(cond),
+                        then: Box::new(then),
+                        otherwise: Box::new(otherwise),
+                    },
+                    ty,
+                    span,
+                ))
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let scrutinee = self.expr(b, scrutinee, None)?;
+                let mut lowered = Vec::new();
+                let mut ty = want;
+                for arm in arms {
+                    b.enter();
+                    let result = (|| {
+                        let pattern = self.pattern(b, &arm.pattern, scrutinee.ty, &mut None)?;
+                        let body = self.expr(b, &arm.body, ty)?;
+                        Ok((pattern, body))
+                    })();
+                    b.leave();
+                    let (pattern, body) = result?;
+                    ty = ty.or(Some(body.ty));
+                    lowered.push((pattern, body));
+                }
+                let patterns: Vec<&ir::Pattern> = lowered.iter().map(|(p, _)| p).collect();
+                self.exhaustive(scrutinee.ty, &patterns, span)?;
+                let Some(ty) = ty else { return err(span, "a `match` needs an arm") };
+                Ok(self.mk(K::Match { scrutinee: Box::new(scrutinee), arms: lowered }, ty, span))
+            }
+            ExprKind::Block(block) => self.block(b, block, want),
+            ExprKind::Quant { quant, binders, body } => {
+                b.enter();
+                let result = (|| {
+                    let lowered = self.binders(b, binders)?;
+                    let bool_ty = self.bool_ty();
+                    let body = self.block(b, body, Some(bool_ty))?;
+                    match quant {
+                        Quant::Choose => {
+                            let (local, domain) = lowered.into_iter().next().expect("one binder");
+                            let ty = b.ty(local);
+                            Ok(self.mk(
+                                K::Choose { local, domain: Box::new(domain), body: Box::new(body) },
+                                ty,
+                                span,
+                            ))
+                        }
+                        _ => Ok(self.mk(
+                            K::Quant {
+                                exists: *quant == Quant::Any,
+                                binders: lowered,
+                                body: Box::new(body),
+                            },
+                            bool_ty,
+                            span,
+                        )),
+                    }
+                })();
+                b.leave();
+                result
+            }
+            ExprKind::AnyOf(_) => err(
+                span,
+                "`any { .. }` chooses between steps, in an action; for booleans write `||`",
+            ),
+            ExprKind::Closure { .. } => {
+                err(span, "a closure is a predicate of a temporal property or a fairness")
+            }
+        }
+    }
+
+    fn elem_want(&self, want: Option<Ty>, f: impl Fn(&Type) -> Option<Ty>) -> Option<Ty> {
+        want.and_then(|w| f(self.program.ty(w)))
+    }
+
+    /// Lowers items that must have one type: `want`, or the first item's.
+    fn same_type(
+        &mut self,
+        b: &mut Body,
+        items: &[Expr],
+        want: Option<Ty>,
+    ) -> R<(Vec<ir::Expr>, Ty)> {
+        let mut ty = want;
+        if ty.is_none()
+            && let Some(first) = items.iter().find(|i| !needs_type(i))
+        {
+            ty = Some(self.expr(b, first, None)?.ty);
+        }
+        let mut lowered = Vec::new();
+        for item in items {
+            let item = self.expr(b, item, ty)?;
+            ty = ty.or(Some(item.ty));
+            lowered.push(item);
+        }
+        Ok((lowered, ty.expect("an item")))
+    }
+
+    fn path_expr(&mut self, b: &mut Body, path: &ast::Path, want: Option<Ty>) -> R<ir::Expr> {
+        use ir::ExprKind as K;
+        let span = path.span;
+        if let [name] = path.segments.as_slice() {
+            if let Some(local) = b.lookup(&name.text) {
+                let ty = b.ty(local);
+                return Ok(self.mk(K::Local(local), ty, span));
+            }
+            if let Some((id, _)) = self.consts.get(&name.text).copied() {
+                let ty = self.const_ty(&name.text, name.span)?;
+                return Ok(self.mk(K::Const(id), ty, span));
+            }
+            if matches!(b.ctx, Ctx::Const { model: true })
+                && let Some(atoms) = self.atoms.get(&name.text).cloned()
+            {
+                let atom = match want.map(|w| self.program.ty(w).clone()) {
+                    Some(Type::Def(id)) => atoms.iter().find(|(t, _)| *t == id).copied(),
+                    _ if atoms.len() == 1 => Some(atoms[0]),
+                    _ => None,
+                };
+                if let Some((ty_id, index)) = atom {
+                    let ty = self.intern(Type::Def(ty_id));
+                    return Ok(self.mk(K::Atom(ty_id, index), ty, span));
+                }
+            }
+        }
+        if let Some((ty_id, index)) = self.resolve_ctor(path, want)? {
+            let ty = self.intern(Type::Def(ty_id));
+            let ctor = &self.variant_ctors(ty).expect("a variant").1[index as usize];
+            if !ctor.fields.is_empty() {
+                return err(
+                    span,
+                    format!(
+                        "{} takes fields: `{}(..)` or `{} {{ .. }}`",
+                        ctor.name, ctor.name, ctor.name
+                    ),
+                );
+            }
+            return Ok(self.mk(K::Ctor(ty_id, index, Vec::new()), ty, span));
+        }
+        let text = path.text();
+        if self.callables.contains_key(&text) {
+            return err(span, format!("{text} is a function; call it: `{text}(..)`"));
+        }
+        if path.segments.len() == 1 && self.atoms.contains_key(&text) {
+            return err(span, format!("{text} is an atom of the model; a spec can't name atoms"));
+        }
+        err(span, format!("there's no {text} here"))
+    }
+
+    /// The constructor `path` names, if it names one: `Read`, `Pc::Read`, `None`.
+    fn resolve_ctor(&mut self, path: &ast::Path, want: Option<Ty>) -> R<Option<(TypeId, u32)>> {
+        let span = path.span;
+        match path.segments.as_slice() {
+            [name] => {
+                if let Some(w) = want
+                    && let Some((id, ctors)) = self.variant_ctors(w)
+                    && let Some(i) = ctors.iter().position(|c| c.name == name.text)
+                {
+                    return Ok(Some((id, i as u32)));
+                }
+                if name.text == "None" || name.text == "Some" {
+                    return err(
+                        span,
+                        format!(
+                            "{} needs a type here, such as a field's or a parameter's",
+                            name.text
+                        ),
+                    );
+                }
+                match self.ctors.get(&name.text).map(Vec::as_slice) {
+                    Some([one]) => Ok(Some(*one)),
+                    Some(many) if many.len() > 1 => {
+                        let types: Vec<String> = many
+                            .iter()
+                            .map(|(id, _)| format!("{}::{}", self.program.def(*id).name, name.text))
+                            .collect();
+                        err(
+                            span,
+                            format!(
+                                "{} is a constructor of several types; write {}",
+                                name.text,
+                                types.join(" or ")
+                            ),
+                        )
+                    }
+                    _ => Ok(None),
+                }
+            }
+            [ty, name] => {
+                let Some(TypeName::Def(id)) = self.types.get(&ty.text).copied() else {
+                    return Ok(None);
+                };
+                let TypeDefKind::Variant(ctors) = &self.program.def(id).kind else {
+                    return Ok(None);
+                };
+                match ctors.iter().position(|c| c.name == name.text) {
+                    Some(i) => Ok(Some((id, i as u32))),
+                    None => err(name.span, format!("{} has no constructor {}", ty.text, name.text)),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn struct_expr(
+        &mut self,
+        b: &mut Body,
+        path: &ast::Path,
+        fields: &[(ast::Ident, Option<Expr>)],
+        base: Option<&Expr>,
+        want: Option<Ty>,
+        span: Span,
+    ) -> R<ir::Expr> {
+        use ir::ExprKind as K;
+        let value_of = |this: &mut Self,
+                        b: &mut Body,
+                        name: &ast::Ident,
+                        value: &Option<Expr>,
+                        ty: Ty| match value {
+            Some(v) => this.expr(b, v, Some(ty)),
+            None => {
+                let local_path = ast::Path { segments: vec![name.clone()], span: name.span };
+                let e = this.path_expr(b, &local_path, Some(ty))?;
+                this.expect_ty(e.ty, ty, name.span)?;
+                Ok(e)
+            }
+        };
+        // A struct.
+        if let [name] = path.segments.as_slice()
+            && let Some(TypeName::Def(id)) = self.types.get(&name.text).copied()
+            && let TypeDefKind::Struct(decls) = self.program.def(id).kind.clone()
+        {
+            let ty = self.intern(Type::Def(id));
+            let mut given: Vec<Option<ir::Expr>> = vec![None; decls.len()];
+            for (field, value) in fields {
+                let Some(i) = decls.iter().position(|d| d.name == field.text) else {
+                    return err(field.span, format!("{} has no field {}", name.text, field.text));
+                };
+                if given[i].is_some() {
+                    return err(field.span, format!("field {} is given twice", field.text));
+                }
+                given[i] = Some(value_of(self, b, field, value, decls[i].ty)?);
+            }
+            if let Some(base) = base {
+                let base = self.expr(b, base, Some(ty))?;
+                let updates = given
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| v.map(|v| (vec![ir::PathStep::Field(i as u32)], v)))
+                    .collect();
+                return Ok(self.mk(K::Update { base: Box::new(base), updates }, ty, span));
+            }
+            if let Some(i) = given.iter().position(Option::is_none) {
+                return err(
+                    span,
+                    format!(
+                        "{} needs field {}, or `..base` for the rest",
+                        name.text, decls[i].name
+                    ),
+                );
+            }
+            return Ok(self.mk(
+                K::Struct(id, given.into_iter().map(|v| v.expect("given")).collect()),
+                ty,
+                span,
+            ));
+        }
+        // A constructor with named fields.
+        let Some((id, index)) = self.resolve_ctor(path, want)? else {
+            return err(path.span, format!("there's no struct or constructor {}", path.text()));
+        };
+        if base.is_some() {
+            return err(span, "`..base` is for structs, not constructors");
+        }
+        let ty = self.intern(Type::Def(id));
+        let ctor = self.variant_ctors(ty).expect("a variant").1[index as usize].clone();
+        let mut given: Vec<Option<ir::Expr>> = vec![None; ctor.fields.len()];
+        for (field, value) in fields {
+            let Some(i) = ctor.fields.iter().position(|d| d.name == field.text) else {
+                return err(field.span, format!("{} has no field {}", ctor.name, field.text));
+            };
+            given[i] = Some(value_of(self, b, field, value, ctor.fields[i].ty)?);
+        }
+        if let Some(i) = given.iter().position(Option::is_none) {
+            return err(span, format!("{} needs field {}", ctor.name, ctor.fields[i].name));
+        }
+        Ok(self.mk(
+            K::Ctor(id, index, given.into_iter().map(|v| v.expect("given")).collect()),
+            ty,
+            span,
+        ))
+    }
+
+    fn positional(&mut self, args: &[ast::Arg]) -> R<()> {
+        match args.iter().find(|a| a.name.is_some()) {
+            Some(a) => {
+                err(a.name.as_ref().expect("named").span, "this call takes no named arguments")
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn call_args(
+        &mut self,
+        b: &mut Body,
+        args: &[ast::Arg],
+        params: &[Ty],
+        name: &str,
+        span: Span,
+    ) -> R<Vec<ir::Expr>> {
+        self.positional(args)?;
+        if args.len() != params.len() {
+            return err(
+                span,
+                format!("{name} takes {} arguments, not {}", params.len(), args.len()),
+            );
+        }
+        args.iter().zip(params).map(|(a, p)| self.expr(b, &a.value, Some(*p))).collect()
+    }
+
+    fn call_expr(
+        &mut self,
+        b: &mut Body,
+        callee: &Expr,
+        args: &[ast::Arg],
+        want: Option<Ty>,
+        span: Span,
+    ) -> R<ir::Expr> {
+        use ir::ExprKind as K;
+        let ExprKind::Path(path) = &callee.kind else {
+            return err(callee.span, "only a named function can be called");
+        };
+        let text = path.text();
+        match text.as_str() {
+            "maps" => {
+                self.positional(args)?;
+                let [keys, values] = args else {
+                    return err(span, "maps takes a set of keys and a set of values");
+                };
+                let keys = self.expr(b, &keys.value, None)?;
+                let values = self.expr(b, &values.value, None)?;
+                let (Type::Set(k), Type::Set(v)) =
+                    (self.program.ty(keys.ty).clone(), self.program.ty(values.ty).clone())
+                else {
+                    return err(span, "maps takes a set of keys and a set of values");
+                };
+                let map = self.intern(Type::Map(k, v));
+                let ty = self.intern(Type::Set(map));
+                return Ok(self.mk(K::Builtin(ir::Builtin::Maps, vec![keys, values]), ty, span));
+            }
+            "enabled" => {
+                self.positional(args)?;
+                let [arg] = args else { return err(span, "enabled takes one action call") };
+                let Some((action, args, _)) = self.action_call(b, &arg.value)? else {
+                    return err(
+                        arg.value.span,
+                        "enabled takes an action call: `enabled(self.step(p))`",
+                    );
+                };
+                let ty = self.bool_ty();
+                return Ok(self.mk(K::Enabled(action, args), ty, span));
+            }
+            "one_of" => return err(span, "one_of chooses in an action: `let x = one_of(s);`"),
+            "always" | "eventually" | "leads_to" | "weakly_fair" | "strongly_fair" => {
+                return err(
+                    span,
+                    format!(
+                        "{text} makes a formula, in a function to `Temporal` or a model's fairness"
+                    ),
+                );
+            }
+            _ => {}
+        }
+        // `Some(x)` and constructors with positional fields.
+        if (text == "Some" || text == "Option::Some")
+            && !matches!(want.map(|w| self.variant_ctors(w).map(|(id, _)| id)), Some(Some(id)) if self.option_inner.contains_key(&id))
+        {
+            self.positional(args)?;
+            let [arg] = args else { return err(span, "Some takes one value") };
+            let value = self.expr(b, &arg.value, None)?;
+            let ty = self.option(value.ty);
+            let Type::Def(id) = *self.program.ty(ty) else { unreachable!("an option is a def") };
+            return Ok(self.mk(K::Ctor(id, 1, vec![value]), ty, span));
+        }
+        let want_for_ctor = want;
+        if !self.callables.contains_key(&text)
+            && let Some((id, index)) = self.resolve_ctor(path, want_for_ctor)?
+        {
+            let ty = self.intern(Type::Def(id));
+            let ctor = self.variant_ctors(ty).expect("a variant").1[index as usize].clone();
+            let params: Vec<Ty> = ctor.fields.iter().map(|f| f.ty).collect();
+            let args = self.call_args(b, args, &params, &ctor.name, span)?;
+            return Ok(self.mk(K::Ctor(id, index, args), ty, span));
+        }
+        match self.callables.get(&text).cloned() {
+            Some(Callable::Fn { id, params, ret }) => {
+                let args = self.call_args(b, args, &params, &text, span)?;
+                Ok(self.mk(K::Call(id, args), ret, span))
+            }
+            Some(Callable::Action { .. }) => {
+                err(span, format!("{text} is an action: it takes a step, in an action"))
+            }
+            Some(Callable::Formula { .. }) => {
+                err(span, format!("{text} is a formula, for a model's properties or fairness"))
+            }
+            None => err(path.span, format!("there's no function {text}")),
+        }
+    }
+
+    fn method_expr(
+        &mut self,
+        b: &mut Body,
+        receiver: &Expr,
+        method: &ast::Ident,
+        args: &[ast::Arg],
+        span: Span,
+    ) -> R<ir::Expr> {
+        use ir::{Builtin as B, ExprKind as K};
+        let recv = self.expr(b, receiver, None)?;
+        let name = method.text.as_str();
+        if let Type::Def(id) = *self.program.ty(recv.ty) {
+            let key = format!("{}::{}", self.program.def(id).name, name);
+            match self.callables.get(&key).cloned() {
+                Some(Callable::Fn { id, params, ret })
+                    if !params.is_empty() && params[0] == recv.ty =>
+                {
+                    let mut lowered = vec![recv];
+                    lowered.extend(self.call_args(b, args, &params[1..], &key, span)?);
+                    return Ok(self.mk(K::Call(id, lowered), ret, span));
+                }
+                Some(Callable::Action { .. }) => {
+                    return err(
+                        span,
+                        format!(
+                            "{key} is an action: it takes a step, in an action or in `enabled(..)`"
+                        ),
+                    );
+                }
+                _ => {
+                    return err(
+                        method.span,
+                        format!("{} has no method {name}", self.show(recv.ty)),
+                    );
+                }
+            }
+        }
+        let builtin = |this: &mut Self,
+                       b: &mut Body,
+                       builtin: B,
+                       params: &[Ty],
+                       ret: Ty,
+                       recv: ir::Expr|
+         -> R<ir::Expr> {
+            let mut lowered = vec![recv];
+            lowered.extend(this.call_args(b, args, params, name, span)?);
+            Ok(this.mk(K::Builtin(builtin, lowered), ret, span))
+        };
+        let int = self.int_ty();
+        let bool_ty = self.bool_ty();
+        let recv_ty = recv.ty;
+        match (self.program.ty(recv_ty).clone(), name) {
+            (Type::Set(_) | Type::Map(..) | Type::Seq(_), "len") => {
+                builtin(self, b, B::Len, &[], int, recv)
+            }
+            (Type::Set(_) | Type::Map(..) | Type::Seq(_), "is_empty") => {
+                let len = builtin(self, b, B::Len, &[], int, recv)?;
+                let zero = self.mk(K::Int(0), int, span);
+                Ok(self.mk(K::Binary(ir::BinOp::Eq, Box::new(len), Box::new(zero)), bool_ty, span))
+            }
+            (Type::Set(_), "subsets") => {
+                let ty = self.intern(Type::Set(recv_ty));
+                builtin(self, b, B::Subsets, &[], ty, recv)
+            }
+            (Type::Set(inner), "flatten") => match self.program.ty(inner).clone() {
+                Type::Set(_) => builtin(self, b, B::UnionAll, &[], inner, recv),
+                _ => err(method.span, "flatten is for a set of sets"),
+            },
+            (Type::Set(inner), "min" | "max") if self.is_int(inner) => {
+                builtin(self, b, if name == "min" { B::Min } else { B::Max }, &[], int, recv)
+            }
+            (Type::Map(k, _), "keys") => {
+                let ty = self.intern(Type::Set(k));
+                builtin(self, b, B::Keys, &[], ty, recv)
+            }
+            (Type::Map(k, _), "contains_key") => builtin(self, b, B::HasKey, &[k], bool_ty, recv),
+            (Type::Map(k, _), "remove") => builtin(self, b, B::Remove, &[k], recv_ty, recv),
+            (Type::Seq(t), "push") => builtin(self, b, B::Push, &[t], recv_ty, recv),
+            (Type::Seq(t), "head") => builtin(self, b, B::Head, &[], t, recv),
+            (Type::Seq(_), "tail") => builtin(self, b, B::Tail, &[], recv_ty, recv),
+            (Type::Seq(_), "slice") => builtin(self, b, B::Slice, &[int, int], recv_ty, recv),
+            (Type::Seq(t), "elements") => {
+                let ty = self.intern(Type::Set(t));
+                builtin(self, b, B::Elements, &[], ty, recv)
+            }
+            _ => err(method.span, format!("{} has no method {name}", self.show(recv_ty))),
+        }
+    }
+
+    fn binary(
+        &mut self,
+        b: &mut Body,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> R<ir::Expr> {
+        use ir::{BinOp as O, ExprKind as K};
+        let bool_ty = self.bool_ty();
+        let int = self.int_ty();
+        let mk = |this: &Self, op, l: ir::Expr, r: ir::Expr, ty| {
+            this.mk(K::Binary(op, Box::new(l), Box::new(r)), ty, span)
+        };
+        match op {
+            BinaryOp::And | BinaryOp::Or | BinaryOp::Implies => {
+                let l = self.expr(b, lhs, Some(bool_ty))?;
+                let r = self.expr(b, rhs, Some(bool_ty))?;
+                let op = match op {
+                    BinaryOp::And => O::And,
+                    BinaryOp::Or => O::Or,
+                    _ => O::Implies,
+                };
+                Ok(mk(self, op, l, r, bool_ty))
+            }
+            BinaryOp::In => {
+                let (l, r) = if needs_type(rhs) {
+                    let l = self.expr(b, lhs, None)?;
+                    let set = self.intern(Type::Set(l.ty));
+                    (l, self.expr(b, rhs, Some(set))?)
+                } else {
+                    let r = self.expr(b, rhs, None)?;
+                    let Type::Set(elem) = *self.program.ty(r.ty) else {
+                        return err(
+                            rhs.span,
+                            format!("`in` takes a set, not a {}", self.show(r.ty)),
+                        );
+                    };
+                    (self.expr(b, lhs, Some(elem))?, r)
+                };
+                Ok(mk(self, O::In, l, r, bool_ty))
+            }
+            _ => {
+                let (l, r) = self.pair(b, lhs, rhs)?;
+                let lt = self.program.ty(l.ty).clone();
+                let set = matches!(lt, Type::Set(_));
+                let numeric = self.is_int(l.ty);
+                let (op, ty) = match op {
+                    BinaryOp::Eq => (O::Eq, bool_ty),
+                    BinaryOp::Ne => (O::Ne, bool_ty),
+                    BinaryOp::Le if set => (O::Subset, bool_ty),
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge if numeric => (
+                        match op {
+                            BinaryOp::Lt => O::Lt,
+                            BinaryOp::Le => O::Le,
+                            BinaryOp::Gt => O::Gt,
+                            _ => O::Ge,
+                        },
+                        bool_ty,
+                    ),
+                    BinaryOp::Sub if set => (O::Diff, l.ty),
+                    BinaryOp::Union if set => (O::Union, l.ty),
+                    BinaryOp::Intersect if set => (O::Intersect, l.ty),
+                    BinaryOp::Concat if matches!(lt, Type::Seq(_)) => (O::Concat, l.ty),
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem
+                        if numeric =>
+                    {
+                        (
+                            match op {
+                                BinaryOp::Add => O::Add,
+                                BinaryOp::Sub => O::Sub,
+                                BinaryOp::Mul => O::Mul,
+                                BinaryOp::Div => O::Div,
+                                _ => O::Rem,
+                            },
+                            int,
+                        )
+                    }
+                    _ => {
+                        return err(
+                            span,
+                            format!("`{}` doesn't apply to a {}", op.text(), self.show(l.ty)),
+                        );
+                    }
+                };
+                Ok(mk(self, op, l, r, ty))
+            }
+        }
+    }
+
+    /// Two operands of one type: the one that says its type is lowered first.
+    fn pair(&mut self, b: &mut Body, lhs: &Expr, rhs: &Expr) -> R<(ir::Expr, ir::Expr)> {
+        if needs_type(lhs) && !needs_type(rhs) {
+            let r = self.expr(b, rhs, None)?;
+            let l = self.expr(b, lhs, Some(r.ty))?;
+            return Ok((l, r));
+        }
+        let l = self.expr(b, lhs, None)?;
+        let r = self.expr(b, rhs, Some(l.ty))?;
+        Ok((l, r))
+    }
+
+    fn update_path(
+        &mut self,
+        b: &mut Body,
+        base: Ty,
+        target: &[ast::UpdateStep],
+    ) -> R<(Vec<ir::PathStep>, Ty)> {
+        let mut ty = base;
+        let mut path = Vec::new();
+        for step in target {
+            match step {
+                ast::UpdateStep::Field(field) => {
+                    let Some((_, fields)) = self.struct_fields(ty) else {
+                        return err(field.span, format!("a {} has no fields", self.show(ty)));
+                    };
+                    let Some(i) = fields.iter().position(|f| f.name == field.text) else {
+                        return err(
+                            field.span,
+                            format!("{} has no field {}", self.show(ty), field.text),
+                        );
+                    };
+                    path.push(ir::PathStep::Field(i as u32));
+                    ty = fields[i].ty;
+                }
+                ast::UpdateStep::Component(i, span) => {
+                    let Type::Tuple(items) = self.program.ty(ty).clone() else {
+                        return err(*span, format!("a {} has no components", self.show(ty)));
+                    };
+                    let Some(t) = items.get(*i as usize) else {
+                        return err(*span, "no such component");
+                    };
+                    path.push(ir::PathStep::Component(*i));
+                    ty = *t;
+                }
+                ast::UpdateStep::Index(index) => match self.program.ty(ty).clone() {
+                    Type::Map(k, v) => {
+                        path.push(ir::PathStep::Index(self.expr(b, index, Some(k))?));
+                        ty = v;
+                    }
+                    Type::Seq(t) => {
+                        let int = self.int_ty();
+                        path.push(ir::PathStep::Index(self.expr(b, index, Some(int))?));
+                        ty = t;
+                    }
+                    _ => return err(index.span, format!("a {} can't be indexed", self.show(ty))),
+                },
+            }
+        }
+        Ok((path, ty))
+    }
+
+    /// A block as an expression: its `let`s, then its value.
+    fn block(&mut self, b: &mut Body, block: &ast::Block, want: Option<Ty>) -> R<ir::Expr> {
+        b.enter();
+        let result = self.stmts(b, &block.stmts, &block.tail, want);
+        b.leave();
+        result
+    }
+
+    fn stmts(
+        &mut self,
+        b: &mut Body,
+        stmts: &[Stmt],
+        tail: &Expr,
+        want: Option<Ty>,
+    ) -> R<ir::Expr> {
+        let Some((first, rest)) = stmts.split_first() else { return self.expr(b, tail, want) };
+        match first {
+            Stmt::Require { span, .. } => {
+                err(*span, "`require` is a guard of an action; a function has no guards")
+            }
+            Stmt::Let { pattern, ty, value, span } => {
+                let ty = match ty {
+                    Some(t) => Some(self.ty(t)?),
+                    None => None,
+                };
+                let value = self.expr(b, value, ty)?;
+                let lets = self.let_pattern(b, pattern, value, *span)?;
+                let body = self.stmts(b, rest, tail, want)?;
+                Ok(lets.into_iter().rev().fold(body, |body, (local, value)| {
+                    let ty = body.ty;
+                    let span = body.span;
+                    ir::Expr {
+                        kind: ir::ExprKind::Let {
+                            local,
+                            value: Box::new(value),
+                            body: Box::new(body),
+                        },
+                        ty,
+                        span,
+                    }
+                }))
+            }
+        }
+    }
+
+    /// The bindings of `let pattern = value`, in order: a name, or a tuple of them.
+    fn let_pattern(
+        &mut self,
+        b: &mut Body,
+        pattern: &ast::Pattern,
+        value: ir::Expr,
+        span: Span,
+    ) -> R<Vec<(LocalId, ir::Expr)>> {
+        match &pattern.kind {
+            PatternKind::Path(p) if p.segments.len() == 1 => {
+                let local = b.bind(&p.text(), value.ty, pattern.span);
+                Ok(vec![(local, value)])
+            }
+            PatternKind::Wild => {
+                let local = b.bind("_", value.ty, pattern.span);
+                Ok(vec![(local, value)])
+            }
+            PatternKind::Tuple(items) => {
+                let Type::Tuple(types) = self.program.ty(value.ty).clone() else {
+                    return err(
+                        pattern.span,
+                        format!(
+                            "this pattern is a tuple, and the value is a {}",
+                            self.show(value.ty)
+                        ),
+                    );
+                };
+                if types.len() != items.len() {
+                    return err(pattern.span, format!("the tuple has {} components", types.len()));
+                }
+                let tuple_ty = value.ty;
+                let tmp = b.bind("(tuple)", tuple_ty, pattern.span);
+                let mut out = vec![(tmp, value)];
+                for (i, (item, ty)) in items.iter().zip(types).enumerate() {
+                    let whole = self.mk(ir::ExprKind::Local(tmp), tuple_ty, span);
+                    let part =
+                        self.mk(ir::ExprKind::Component(Box::new(whole), i as u32), ty, item.span);
+                    out.extend(self.let_pattern(b, item, part, span)?);
+                }
+                Ok(out)
+            }
+            _ => err(
+                pattern.span,
+                "a `let` binds a name or a tuple of names; use `match` for the rest",
+            ),
+        }
+    }
+
+    fn domain(&mut self, b: &mut Body, domain: &ast::Domain) -> R<(ir::Domain, Ty)> {
+        match domain {
+            ast::Domain::In(set) => {
+                let set = self.expr(b, set, None)?;
+                let Type::Set(elem) = *self.program.ty(set.ty) else {
+                    return err(
+                        set.span.into_syntax(),
+                        format!("`in` takes a set, not a {}", self.show(set.ty)),
+                    );
+                };
+                Ok((ir::Domain::Set(set), elem))
+            }
+            ast::Domain::Type(t) => {
+                let ty = self.ty(t)?;
+                if !self.finite(ty, &mut Vec::new()) {
+                    return err(
+                        t.span,
+                        format!(
+                            "{} has infinitely many values; bind `x in s` instead",
+                            self.show(ty)
+                        ),
+                    );
+                }
+                Ok((ir::Domain::Type(ty), ty))
+            }
+        }
+    }
+
+    /// Binders, each in scope for the next: call inside `enter` and `leave`.
+    fn binders(&mut self, b: &mut Body, binders: &[ast::Binder]) -> R<Vec<(LocalId, ir::Domain)>> {
+        let mut out = Vec::new();
+        for binder in binders {
+            let PatternKind::Path(p) = &binder.pattern.kind else {
+                return err(binder.pattern.span, "a binder is a name");
+            };
+            if p.segments.len() != 1 {
+                return err(binder.pattern.span, "a binder is a name");
+            }
+            let (domain, ty) = self.domain(b, &binder.domain)?;
+            let local = b.bind(&p.text(), ty, p.span);
+            out.push((local, domain));
+        }
+        Ok(out)
+    }
+
+    // Patterns.
+
+    fn pattern(
+        &mut self,
+        b: &mut Body,
+        p: &ast::Pattern,
+        ty: Ty,
+        bound: &mut Option<HashMap<String, LocalId>>,
+    ) -> R<ir::Pattern> {
+        let span = p.span;
+        let bind = |b: &mut Body,
+                    name: &str,
+                    bound: &mut Option<HashMap<String, LocalId>>|
+         -> R<ir::Pattern> {
+            if let Some(map) = bound {
+                return match map.get(name) {
+                    Some(local) if b.ty(*local) == ty => Ok(ir::Pattern::Bind(*local)),
+                    _ => err(span, format!("every alternative must bind {name}, with one type")),
+                };
+            }
+            Ok(ir::Pattern::Bind(b.bind(name, ty, span)))
+        };
+        match &p.kind {
+            PatternKind::Wild => Ok(ir::Pattern::Wild),
+            PatternKind::Int(n) => {
+                if !self.is_int(ty) {
+                    return err(
+                        span,
+                        format!("expected a {} pattern, found a number", self.show(ty)),
+                    );
+                }
+                Ok(ir::Pattern::Int(*n))
+            }
+            PatternKind::Bool(v) => {
+                let bool_ty = self.bool_ty();
+                self.expect_ty(bool_ty, ty, span)?;
+                Ok(ir::Pattern::Bool(*v))
+            }
+            PatternKind::Path(path) => {
+                let ctor = match self.variant_ctors(ty) {
+                    Some(_) => self.resolve_ctor(path, Some(ty)).ok().flatten(),
+                    None => None,
+                };
+                if let Some((id, index)) = ctor {
+                    let ctors = self.variant_ctors(ty).expect("a variant").1;
+                    if ctors.get(index as usize).is_none() || self.intern(Type::Def(id)) != ty {
+                        return err(span, format!("{} isn't a {}", path.text(), self.show(ty)));
+                    }
+                    if !ctors[index as usize].fields.is_empty() {
+                        return err(
+                            span,
+                            format!(
+                                "{} has fields: `{}(..)` or `{} {{ .. }}`",
+                                path.text(),
+                                path.text(),
+                                path.text()
+                            ),
+                        );
+                    }
+                    return Ok(ir::Pattern::Ctor(id, index, Vec::new()));
+                }
+                if path.segments.len() > 1
+                    || path.last().text.starts_with(char::is_uppercase)
+                        && self.ctors.contains_key(&path.text())
+                {
+                    return err(
+                        span,
+                        format!("{} isn't a constructor of {}", path.text(), self.show(ty)),
+                    );
+                }
+                bind(b, &path.text(), bound)
+            }
+            PatternKind::Positional(path, items) => {
+                let Some((id, index)) = self.resolve_ctor(path, Some(ty))? else {
+                    return err(span, format!("there's no constructor {}", path.text()));
+                };
+                if self.intern(Type::Def(id)) != ty {
+                    return err(span, format!("{} isn't a {}", path.text(), self.show(ty)));
+                }
+                let ctor = self.variant_ctors(ty).expect("a variant").1[index as usize].clone();
+                if ctor.fields.len() != items.len() {
+                    return err(span, format!("{} has {} fields", ctor.name, ctor.fields.len()));
+                }
+                let subs = items
+                    .iter()
+                    .zip(&ctor.fields)
+                    .map(|(item, f)| self.pattern(b, item, f.ty, bound))
+                    .collect::<R<Vec<_>>>()?;
+                Ok(ir::Pattern::Ctor(id, index, subs))
+            }
+            PatternKind::Named { path, fields, rest } => {
+                let Some((id, index)) = self.resolve_ctor(path, Some(ty))? else {
+                    return err(span, format!("there's no constructor {}", path.text()));
+                };
+                if self.intern(Type::Def(id)) != ty {
+                    return err(span, format!("{} isn't a {}", path.text(), self.show(ty)));
+                }
+                let ctor = self.variant_ctors(ty).expect("a variant").1[index as usize].clone();
+                let mut subs = vec![None; ctor.fields.len()];
+                for (field, sub) in fields {
+                    let Some(i) = ctor.fields.iter().position(|f| f.name == field.text) else {
+                        return err(
+                            field.span,
+                            format!("{} has no field {}", ctor.name, field.text),
+                        );
+                    };
+                    let fty = ctor.fields[i].ty;
+                    subs[i] = Some(match sub {
+                        Some(sub) => self.pattern(b, sub, fty, bound)?,
+                        None => {
+                            let name = ast::Pattern {
+                                kind: PatternKind::Path(ast::Path {
+                                    segments: vec![field.clone()],
+                                    span: field.span,
+                                }),
+                                span: field.span,
+                            };
+                            self.pattern(b, &name, fty, bound)?
+                        }
+                    });
+                }
+                if !rest && let Some(i) = subs.iter().position(Option::is_none) {
+                    return err(
+                        span,
+                        format!(
+                            "this pattern doesn't say field {}; add it or `..`",
+                            ctor.fields[i].name
+                        ),
+                    );
+                }
+                Ok(ir::Pattern::Ctor(
+                    id,
+                    index,
+                    subs.into_iter().map(|s| s.unwrap_or(ir::Pattern::Wild)).collect(),
+                ))
+            }
+            PatternKind::Tuple(items) => {
+                let Type::Tuple(types) = self.program.ty(ty).clone() else {
+                    return err(
+                        span,
+                        format!("expected a {} pattern, found a tuple", self.show(ty)),
+                    );
+                };
+                if types.len() != items.len() {
+                    return err(span, format!("the tuple has {} components", types.len()));
+                }
+                let subs = items
+                    .iter()
+                    .zip(types)
+                    .map(|(item, t)| self.pattern(b, item, t, bound))
+                    .collect::<R<Vec<_>>>()?;
+                Ok(ir::Pattern::Tuple(subs))
+            }
+            PatternKind::Or(alternatives) => {
+                let before = b.locals.len();
+                let first = self.pattern(b, &alternatives[0], ty, bound)?;
+                let names: HashMap<String, LocalId> = (before..b.locals.len())
+                    .map(|i| (b.locals[i].name.clone(), LocalId(i as u32)))
+                    .collect();
+                let mut out = vec![first];
+                for alt in &alternatives[1..] {
+                    let mut same = Some(names.clone());
+                    out.push(self.pattern(b, alt, ty, &mut same)?);
+                }
+                Ok(ir::Pattern::Or(out))
+            }
+        }
+    }
+
+    fn exhaustive(&mut self, ty: Ty, patterns: &[&ir::Pattern], span: Span) -> R<()> {
+        match self.missing(ty, patterns) {
+            None => Ok(()),
+            Some(missing) => {
+                err(span, format!("this `match` doesn't cover {missing}; add an arm or `_`"))
+            }
+        }
+    }
+
+    /// A value the patterns don't cover, described, if there is one.
+    fn missing(&self, ty: Ty, patterns: &[&ir::Pattern]) -> Option<String> {
+        let mut flat = Vec::new();
+        for p in patterns {
+            flatten_or(p, &mut flat);
+        }
+        if flat.iter().any(|p| irrefutable(p)) {
+            return None;
+        }
+        match self.program.ty(ty) {
+            Type::Bool => {
+                for v in [false, true] {
+                    if !flat.iter().any(|p| **p == ir::Pattern::Bool(v)) {
+                        return Some(format!("`{v}`"));
+                    }
+                }
+                None
+            }
+            Type::Def(id) => match &self.program.def(*id).kind {
+                TypeDefKind::Variant(ctors) => {
+                    for (i, ctor) in ctors.iter().enumerate() {
+                        let rows: Vec<&Vec<ir::Pattern>> = flat
+                            .iter()
+                            .filter_map(|p| match p {
+                                ir::Pattern::Ctor(_, c, subs) if *c as usize == i => Some(subs),
+                                _ => None,
+                            })
+                            .collect();
+                        let covered = rows.iter().any(|subs| subs.iter().all(irrefutable))
+                            || (ctor.fields.len() == 1 && {
+                                let column: Vec<&ir::Pattern> =
+                                    rows.iter().map(|subs| &subs[0]).collect();
+                                !column.is_empty()
+                                    && self.missing(ctor.fields[0].ty, &column).is_none()
+                            });
+                        if !covered {
+                            return Some(format!("`{}`", ctor.name));
+                        }
+                    }
+                    None
+                }
+                _ => Some("every value".into()),
+            },
+            _ => Some("every value".into()),
+        }
+    }
+
+    // Actions.
+
+    fn step_block(&mut self, b: &mut Body, block: &ast::Block, state: Ty) -> R<ir::Step> {
+        b.enter();
+        let result = self.step_stmts(b, &block.stmts, &block.tail, state);
+        b.leave();
+        result
+    }
+
+    fn step_stmts(&mut self, b: &mut Body, stmts: &[Stmt], tail: &Expr, state: Ty) -> R<ir::Step> {
+        let Some((first, rest)) = stmts.split_first() else { return self.step(b, tail, state) };
+        match first {
+            Stmt::Require { cond, .. } => {
+                let bool_ty = self.bool_ty();
+                let cond = self.expr(b, cond, Some(bool_ty))?;
+                let then = self.step_stmts(b, rest, tail, state)?;
+                Ok(ir::Step::If { cond, then: Box::new(then), otherwise: Box::new(ir::Step::Stop) })
+            }
+            Stmt::Let { pattern, ty, value, span } => {
+                let want = match ty {
+                    Some(t) => Some(self.ty(t)?),
+                    None => None,
+                };
+                if let ExprKind::Call { callee, args } = &value.kind
+                    && matches!(&callee.kind, ExprKind::Path(p) if p.text() == "one_of")
+                {
+                    self.positional(args)?;
+                    let [set] = args.as_slice() else { return err(*span, "one_of takes a set") };
+                    let set_want = want.map(|w| self.intern(Type::Set(w)));
+                    let set = self.expr(b, &set.value, set_want)?;
+                    let Type::Set(elem) = *self.program.ty(set.ty) else {
+                        return err(
+                            value.span,
+                            format!("one_of takes a set, not a {}", self.show(set.ty)),
+                        );
+                    };
+                    let PatternKind::Path(name) = &pattern.kind else {
+                        return err(pattern.span, "one_of binds a name");
+                    };
+                    let local = b.bind(&name.text(), elem, pattern.span);
+                    let then = self.step_stmts(b, rest, tail, state)?;
+                    return Ok(ir::Step::OneOf {
+                        local,
+                        domain: ir::Domain::Set(set),
+                        then: Box::new(then),
+                    });
+                }
+                if let Some((action, args, ret)) = self.action_call(b, value)? {
+                    let PatternKind::Path(name) = &pattern.kind else {
+                        return err(pattern.span, "a step binds a name");
+                    };
+                    let local = b.bind(&name.text(), ret, pattern.span);
+                    let then = self.step_stmts(b, rest, tail, state)?;
+                    return Ok(ir::Step::Bind { local, action, args, then: Box::new(then) });
+                }
+                let value = self.expr(b, value, want)?;
+                let lets = self.let_pattern(b, pattern, value, *span)?;
+                let then = self.step_stmts(b, rest, tail, state)?;
+                Ok(lets.into_iter().rev().fold(then, |then, (local, value)| ir::Step::Let {
+                    local,
+                    value,
+                    then: Box::new(then),
+                }))
+            }
+        }
+    }
+
+    fn step_branch(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {
+        match &e.kind {
+            ExprKind::Block(block) => self.step_block(b, block, state),
+            _ => self.step(b, e, state),
+        }
+    }
+
+    /// The step `e` takes: a state, an action call, or a choice of steps.
+    fn step(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {
+        match &e.kind {
+            ExprKind::AnyOf(branches) => Ok(ir::Step::Any(
+                branches.iter().map(|br| self.step_branch(b, br, state)).collect::<R<_>>()?,
+            )),
+            ExprKind::Quant { quant: Quant::Any, binders, body } => {
+                b.enter();
+                let result = (|| {
+                    let binders = self.binders(b, binders)?;
+                    let then = self.step_block(b, body, state)?;
+                    Ok(binders.into_iter().rev().fold(then, |then, (local, domain)| {
+                        ir::Step::OneOf { local, domain, then: Box::new(then) }
+                    }))
+                })();
+                b.leave();
+                result
+            }
+            ExprKind::If { cond, then, otherwise } => {
+                let bool_ty = self.bool_ty();
+                let cond = self.expr(b, cond, Some(bool_ty))?;
+                let then = self.step_block(b, then, state)?;
+                let Some(otherwise) = otherwise else {
+                    return err(
+                        e.span,
+                        "an action's `if` needs an `else`; for a guard, write `require`",
+                    );
+                };
+                let otherwise = self.step_branch(b, otherwise, state)?;
+                Ok(ir::Step::If { cond, then: Box::new(then), otherwise: Box::new(otherwise) })
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let scrutinee = self.expr(b, scrutinee, None)?;
+                let mut lowered = Vec::new();
+                for arm in arms {
+                    b.enter();
+                    let result = (|| {
+                        let pattern = self.pattern(b, &arm.pattern, scrutinee.ty, &mut None)?;
+                        let step = self.step_branch(b, &arm.body, state)?;
+                        Ok((pattern, step))
+                    })();
+                    b.leave();
+                    lowered.push(result?);
+                }
+                let patterns: Vec<&ir::Pattern> = lowered.iter().map(|(p, _)| p).collect();
+                self.exhaustive(scrutinee.ty, &patterns, e.span)?;
+                Ok(ir::Step::Match { scrutinee, arms: lowered })
+            }
+            ExprKind::Block(block) => self.step_block(b, block, state),
+            _ => {
+                if let Some((action, args, ret)) = self.action_call(b, e)? {
+                    self.expect_ty(ret, state, e.span)?;
+                    let local = b.bind("(step)", ret, e.span);
+                    let yielded = self.mk(ir::ExprKind::Local(local), ret, e.span);
+                    return Ok(ir::Step::Bind {
+                        local,
+                        action,
+                        args,
+                        then: Box::new(ir::Step::Yield(yielded)),
+                    });
+                }
+                Ok(ir::Step::Yield(self.expr(b, e, Some(state))?))
+            }
+        }
+    }
+
+    /// `e` as a call of an action: `self.step(p)`, `s.step(p)`, `State::step(s, p)`, `step(p)`.
+    fn action_call(&mut self, b: &mut Body, e: &Expr) -> R<Option<(ActionId, Vec<ir::Expr>, Ty)>> {
+        match &e.kind {
+            ExprKind::Method { receiver, method, args } => {
+                // Lower the receiver only if its type could have the action.
+                let recv = self.expr(b, receiver, None)?;
+                let Type::Def(id) = *self.program.ty(recv.ty) else { return Ok(None) };
+                let key = format!("{}::{}", self.program.def(id).name, method.text);
+                let Some(Callable::Action { id, params, ret }) = self.callables.get(&key).cloned()
+                else {
+                    return Ok(None);
+                };
+                if params.first() != Some(&recv.ty) {
+                    return err(
+                        method.span,
+                        format!("{key} doesn't take `self`; call it as `{key}(..)`"),
+                    );
+                }
+                let mut lowered = vec![recv];
+                lowered.extend(self.call_args(b, args, &params[1..], &key, e.span)?);
+                Ok(Some((id, lowered, ret)))
+            }
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Path(path) = &callee.kind else { return Ok(None) };
+                let key = path.text();
+                let Some(Callable::Action { id, params, ret }) = self.callables.get(&key).cloned()
+                else {
+                    return Ok(None);
+                };
+                let args = self.call_args(b, args, &params, &key, e.span)?;
+                Ok(Some((id, args, ret)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // The model.
+
+    fn callable(&self, e: &Expr, what: &str) -> R<(String, Callable<'a>)> {
+        let ExprKind::Path(path) = &e.kind else {
+            return err(e.span, format!("{what} names a function: `State::{what}`"));
+        };
+        let key = path.text();
+        match self.callables.get(&key) {
+            Some(c) => Ok((key, c.clone())),
+            None => err(path.span, format!("there's no function {key}")),
+        }
+    }
+
+    fn list<'e>(&self, e: &'e Expr) -> Vec<&'e Expr> {
+        match &e.kind {
+            ExprKind::Seq(items) => items.iter().collect(),
+            _ => vec![e],
+        }
+    }
+
+    fn lower_model(&mut self) -> R<()> {
+        let model = self.model;
+        let mut settings: HashMap<&str, &Expr> = HashMap::new();
+        for entry in &model.entries {
+            if let ast::ModelEntry::Set { key, value, .. } = entry {
+                if !SETTINGS.contains(&key.text.as_str()) {
+                    return err(
+                        key.span,
+                        format!(
+                            "a model has no setting {}; it has {}",
+                            key.text,
+                            SETTINGS.join(", ")
+                        ),
+                    );
+                }
+                if settings.insert(&key.text, value).is_some() {
+                    return err(key.span, format!("{} is set twice", key.text));
+                }
+            }
+        }
+        let mut m = ir::Model {
+            name: model.name.text.clone(),
+            deadlock: true,
+            span: sp(model.span),
+            ..ir::Model::default()
+        };
+        let Some(init) = settings.get("init") else {
+            return err(
+                model.name.span,
+                format!("model {} needs `init = State::init;`", model.name.text),
+            );
+        };
+        let (key, Callable::Action { id, params, ret }) = self.callable(init, "init")? else {
+            return err(init.span, "init is an action");
+        };
+        if !params.is_empty() {
+            return err(init.span, format!("{key} takes parameters, and init can't"));
+        }
+        m.init = id;
+        let Type::Def(state) = *self.program.ty(ret) else {
+            unreachable!("actions return structs")
+        };
+        self.program.state = state;
+        let Some(next) = settings.get("next") else {
+            return err(
+                model.name.span,
+                format!("model {} needs `next = State::next;`", model.name.text),
+            );
+        };
+        let (key, Callable::Action { id, params, ret: next_ret }) = self.callable(next, "next")?
+        else {
+            return err(next.span, "next is an action");
+        };
+        if params != [ret] || next_ret != ret {
+            return err(
+                next.span,
+                format!("{key} must take only `self` and return the state init returns"),
+            );
+        }
+        m.next = id;
+        let predicates = |this: &Self, key: &str, states: usize| -> R<Vec<FnId>> {
+            let Some(value) = settings.get(key) else { return Ok(Vec::new()) };
+            let mut ids = Vec::new();
+            for e in this.list(value) {
+                let (name, callable) = this.callable(e, key)?;
+                match callable {
+                    Callable::Fn { id, params, .. }
+                        if params.len() == states && params.iter().all(|p| *p == ret) =>
+                    {
+                        ids.push(id)
+                    }
+                    _ => {
+                        let shape = if states == 1 {
+                            "fn(self) -> Bool"
+                        } else {
+                            "fn(self, next: State) -> Bool"
+                        };
+                        return err(
+                            e.span,
+                            format!("{name} must be {shape} to be one of the {key}"),
+                        );
+                    }
+                }
+            }
+            Ok(ids)
+        };
+        m.invariants = predicates(self, "invariants", 1)?;
+        m.constraints = predicates(self, "constraints", 1)?;
+        m.step_properties = predicates(self, "step_properties", 2)?;
+        m.step_constraints = predicates(self, "step_constraints", 2)?;
+        if let Some(view) = settings.get("view") {
+            let (name, callable) = self.callable(view, "view")?;
+            match callable {
+                Callable::Fn { id, params, .. } if params == [ret] => m.view = Some(id),
+                _ => return err(view.span, format!("{name} must be fn(self) -> T to be the view")),
+            }
+        }
+        if let Some(value) = settings.get("symmetry") {
+            for e in self.list(value) {
+                let ExprKind::Path(p) = &e.kind else {
+                    return err(e.span, "symmetry lists abstract types");
+                };
+                match self.types.get(&p.text()) {
+                    Some(TypeName::Def(id))
+                        if matches!(self.program.def(*id).kind, TypeDefKind::Atoms(_)) =>
+                    {
+                        m.symmetry.push(*id)
+                    }
+                    _ => return err(e.span, format!("{} isn't an abstract type", p.text())),
+                }
+            }
+        }
+        if let Some(value) = settings.get("deadlock") {
+            let ExprKind::Bool(v) = value.kind else {
+                return err(value.span, "deadlock is `true` or `false`");
+            };
+            m.deadlock = v;
+        }
+        if let Some(value) = settings.get("properties") {
+            for e in self.list(value) {
+                let mut body = Body::new(Ctx::Formula);
+                let (name, formula) = match &e.kind {
+                    ExprKind::Path(p) => match self.callables.get(&p.text()).cloned() {
+                        Some(Callable::Formula { item, fairness: false }) => {
+                            (p.text(), self.temporal(&mut body, &item.body.tail, ret, 0)?)
+                        }
+                        Some(Callable::Fn { .. }) => {
+                            return err(
+                                e.span,
+                                format!(
+                                    "{} is a predicate; a property is a fn to `Temporal`",
+                                    p.text()
+                                ),
+                            );
+                        }
+                        _ => {
+                            return err(
+                                e.span,
+                                format!("{} isn't a function to `Temporal`", p.text()),
+                            );
+                        }
+                    },
+                    _ => (
+                        format!("property {}", m.properties.len() + 1),
+                        self.temporal(&mut body, e, ret, 0)?,
+                    ),
+                };
+                m.properties.push(ir::Property {
+                    name,
+                    locals: body.locals,
+                    formula,
+                    span: sp(e.span),
+                });
+            }
+        }
+        if let Some(value) = settings.get("fairness") {
+            for e in self.list(value) {
+                self.fairness(e, ret, &mut m.fairness, 0)?;
+            }
+        }
+        self.program.model = m;
+        Ok(())
+    }
+
+    fn temporal(&mut self, b: &mut Body, e: &Expr, state: Ty, depth: u32) -> R<ir::Temporal> {
+        use ir::Temporal as T;
+        if depth > 32 {
+            return err(e.span, "this formula refers to itself");
+        }
+        match &e.kind {
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Path(path) = &callee.kind else {
+                    return err(e.span, "not a temporal formula");
+                };
+                let name = path.text();
+                self.positional(args)?;
+                let arg = |this: &mut Self, b: &mut Body, i: usize| {
+                    this.temporal(b, &args[i].value, state, depth)
+                };
+                match (name.as_str(), args.len()) {
+                    ("always", 1) => Ok(T::Always(Box::new(arg(self, b, 0)?))),
+                    ("eventually", 1) => Ok(T::Eventually(Box::new(arg(self, b, 0)?))),
+                    ("leads_to", 2) => {
+                        Ok(T::LeadsTo(Box::new(arg(self, b, 0)?), Box::new(arg(self, b, 1)?)))
+                    }
+                    ("always" | "eventually", _) => {
+                        err(e.span, format!("{name} takes one formula"))
+                    }
+                    ("leads_to", _) => err(e.span, "leads_to takes two formulas"),
+                    _ => match self.callables.get(&name).cloned() {
+                        Some(Callable::Formula { item, fairness: false }) if args.is_empty() => {
+                            self.temporal(b, &item.body.tail, state, depth + 1)
+                        }
+                        _ => err(e.span, format!("{name} isn't a temporal formula")),
+                    },
+                }
+            }
+            ExprKind::Unary { op: ast::UnaryOp::Not, operand } => {
+                Ok(T::Not(Box::new(self.temporal(b, operand, state, depth)?)))
+            }
+            ExprKind::Binary {
+                op: op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Implies),
+                lhs,
+                rhs,
+            } => {
+                let l = self.temporal(b, lhs, state, depth)?;
+                let r = self.temporal(b, rhs, state, depth)?;
+                Ok(match op {
+                    BinaryOp::And => T::And(vec![l, r]),
+                    BinaryOp::Or => T::Or(vec![l, r]),
+                    _ => T::Implies(Box::new(l), Box::new(r)),
+                })
+            }
+            ExprKind::Quant { quant: quant @ (Quant::All | Quant::Any), binders, body } => {
+                if !body.stmts.is_empty() {
+                    return err(body.span, "a formula's quantifier has no `let`s");
+                }
+                b.enter();
+                let result = (|| {
+                    let lowered = self.binders(b, binders)?;
+                    let inner = self.temporal(b, &body.tail, state, depth)?;
+                    Ok(lowered.into_iter().rev().fold(
+                        inner,
+                        |inner, (local, domain)| match quant {
+                            Quant::All => T::All(local, domain, Box::new(inner)),
+                            _ => T::Any(local, domain, Box::new(inner)),
+                        },
+                    ))
+                })();
+                b.leave();
+                result
+            }
+            ExprKind::Block(block) if block.stmts.is_empty() => {
+                self.temporal(b, &block.tail, state, depth)
+            }
+            ExprKind::Closure { params, body } => {
+                let bool_ty = self.bool_ty();
+                let (id, args) =
+                    self.lift_fn(b, params, body, state, Some(bool_ty), "predicate")?;
+                Ok(if params.len() == 1 { T::State(id, args) } else { T::Step(id, args) })
+            }
+            ExprKind::Path(path) => match self.callables.get(&path.text()).cloned() {
+                Some(Callable::Fn { id, params, ret })
+                    if self.program.ty(ret) == &Type::Bool
+                        && params.iter().all(|p| *p == state) =>
+                {
+                    match params.len() {
+                        1 => Ok(T::State(id, Vec::new())),
+                        2 => Ok(T::Step(id, Vec::new())),
+                        _ => err(
+                            e.span,
+                            format!("{} isn't a predicate of a state or a step", path.text()),
+                        ),
+                    }
+                }
+                Some(Callable::Formula { item, fairness: false }) => {
+                    self.temporal(b, &item.body.tail, state, depth + 1)
+                }
+                _ => err(e.span, format!("{} isn't a predicate or a formula", path.text())),
+            },
+            _ => err(
+                e.span,
+                "a temporal formula is always, eventually, leads_to, a predicate, or these combined",
+            ),
+        }
+    }
+
+    /// The enclosing locals that `body` may use, which a lifted closure takes as parameters.
+    fn captures(&self, b: &Body, body: &Expr) -> Vec<(String, LocalId)> {
+        let mut names = HashSet::new();
+        names_in(body, &mut names);
+        let mut out: Vec<(String, LocalId)> = Vec::new();
+        for scope in &b.scopes {
+            for (name, id) in scope {
+                if names.contains(name.as_str()) {
+                    out.retain(|(n, _)| n != name);
+                    out.push((name.clone(), *id));
+                }
+            }
+        }
+        out
+    }
+
+    /// Lifts a closure over states into a function, with its captures as parameters after the
+    /// states: the function, and the captures as arguments.
+    fn lift_fn(
+        &mut self,
+        b: &mut Body,
+        params: &[ast::Param],
+        body: &Expr,
+        state: Ty,
+        ret: Option<Ty>,
+        what: &str,
+    ) -> R<(FnId, Vec<ir::Expr>)> {
+        if params.is_empty() || params.len() > 2 {
+            return err(body.span, format!("a {what} takes one state, or two for a step"));
+        }
+        let captures = self.captures(b, body);
+        let mut inner = Body::new(Ctx::Fn);
+        for p in params {
+            let ty = self.ty(&p.ty)?;
+            self.expect_ty(ty, state, p.ty.span)?;
+            inner.bind(&p.name.text, ty, p.name.span);
+        }
+        for (name, id) in &captures {
+            inner.bind(name, b.ty(*id), body.span);
+        }
+        let value = self.expr(&mut inner, body, ret)?;
+        self.closures += 1;
+        let id = FnId(self.program.fns.len() as u32);
+        self.program.fns.push(ir::Function {
+            name: format!("{} {}", what, self.closures),
+            params: inner.locals.len() as u32,
+            locals: inner.locals,
+            ret: value.ty,
+            body: value,
+            span: sp(body.span),
+        });
+        let args = captures
+            .iter()
+            .map(|(_, id)| self.mk(ir::ExprKind::Local(*id), b.ty(*id), body.span))
+            .collect();
+        Ok((id, args))
+    }
+
+    fn fairness(&mut self, e: &Expr, state: Ty, out: &mut Vec<ir::Fairness>, depth: u32) -> R<()> {
+        let mut body = Body::new(Ctx::Formula);
+        self.fairness_in(&mut body, Vec::new(), e, state, out, depth)
+    }
+
+    fn fairness_in(
+        &mut self,
+        b: &mut Body,
+        binders: Vec<(LocalId, ir::Domain)>,
+        e: &Expr,
+        state: Ty,
+        out: &mut Vec<ir::Fairness>,
+        depth: u32,
+    ) -> R<()> {
+        if depth > 32 {
+            return err(e.span, "this fairness refers to itself");
+        }
+        match &e.kind {
+            ExprKind::Seq(items) => {
+                for item in items {
+                    self.fairness_in(b, binders.clone(), item, state, out, depth)?;
+                }
+                Ok(())
+            }
+            ExprKind::Quant { quant: Quant::All, binders: more, body } => {
+                if !body.stmts.is_empty() {
+                    return err(body.span, "a fairness's quantifier has no `let`s");
+                }
+                let mut all = binders;
+                all.extend(self.binders(b, more)?);
+                self.fairness_in(b, all, &body.tail, state, out, depth)
+            }
+            ExprKind::Path(path) => match self.callables.get(&path.text()).cloned() {
+                Some(Callable::Formula { item, fairness: true }) => {
+                    self.fairness_in(b, binders, &item.body.tail, state, out, depth + 1)
+                }
+                _ => err(e.span, format!("{} isn't a function to `Fairness`", path.text())),
+            },
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Path(path) = &callee.kind else {
+                    return err(e.span, "not a fairness");
+                };
+                let strong = match path.text().as_str() {
+                    "weakly_fair" => false,
+                    "strongly_fair" => true,
+                    other => {
+                        return match self.callables.get(other).cloned() {
+                            Some(Callable::Formula { item, fairness: true }) if args.is_empty() => {
+                                self.fairness_in(b, binders, &item.body.tail, state, out, depth + 1)
+                            }
+                            _ => err(e.span, "a fairness is weakly_fair(..) or strongly_fair(..)"),
+                        };
+                    }
+                };
+                let mut action_arg = None;
+                let mut changes_arg = None;
+                for arg in args {
+                    match arg.name.as_ref().map(|n| n.text.as_str()) {
+                        None if action_arg.is_none() => action_arg = Some(&arg.value),
+                        Some("changes") if changes_arg.is_none() => changes_arg = Some(&arg.value),
+                        _ => {
+                            return err(
+                                arg.value.span,
+                                "a fairness takes an action and, optionally, `changes: |s: State| ..`",
+                            );
+                        }
+                    }
+                }
+                let Some(action_arg) = action_arg else {
+                    return err(e.span, "a fairness takes an action");
+                };
+                let (action, args) = match &action_arg.kind {
+                    ExprKind::Path(p) => match self.callables.get(&p.text()).cloned() {
+                        Some(Callable::Action { id, params, .. }) if params == [state] => {
+                            (id, Vec::new())
+                        }
+                        _ => {
+                            return err(
+                                action_arg.span,
+                                format!("{} isn't an action of `self` alone", p.text()),
+                            );
+                        }
+                    },
+                    ExprKind::Closure { params, body } => {
+                        self.lift_action(b, params, body, state)?
+                    }
+                    _ => {
+                        return err(
+                            action_arg.span,
+                            "a fairness takes an action: `State::next` or `|s: State| s.step(p)`",
+                        );
+                    }
+                };
+                let changes = match changes_arg {
+                    Some(arg) => {
+                        let ExprKind::Closure { params, body } = &arg.kind else {
+                            return err(
+                                arg.span,
+                                "changes takes a closure: `|s: State| (s.x, s.y)`",
+                            );
+                        };
+                        if params.len() != 1 {
+                            return err(arg.span, "changes takes one state");
+                        }
+                        let (id, captured) = self.lift_fn(
+                            &mut Body::new(Ctx::Formula),
+                            params,
+                            body,
+                            state,
+                            None,
+                            "view",
+                        )?;
+                        debug_assert!(captured.is_empty());
+                        Some(id)
+                    }
+                    None => None,
+                };
+                out.push(ir::Fairness {
+                    strong,
+                    locals: b.locals.clone(),
+                    binders,
+                    action,
+                    args,
+                    changes,
+                    span: sp(e.span),
+                });
+                Ok(())
+            }
+            _ => err(e.span, "a fairness is weakly_fair(..), strongly_fair(..), or `all` of them"),
+        }
+    }
+
+    fn lift_action(
+        &mut self,
+        b: &mut Body,
+        params: &[ast::Param],
+        body: &Expr,
+        state: Ty,
+    ) -> R<(ActionId, Vec<ir::Expr>)> {
+        let [param] = params else { return err(body.span, "a fairness's action takes one state") };
+        let captures = self.captures(b, body);
+        let mut inner = Body::new(Ctx::Action);
+        let ty = self.ty(&param.ty)?;
+        self.expect_ty(ty, state, param.ty.span)?;
+        inner.bind(&param.name.text, ty, param.name.span);
+        for (name, id) in &captures {
+            inner.bind(name, b.ty(*id), body.span);
+        }
+        let params_count = inner.locals.len() as u32;
+        let step = self.step_branch(&mut inner, body, state)?;
+        self.closures += 1;
+        let id = ActionId(self.program.actions.len() as u32);
+        self.program.actions.push(ir::Action {
+            name: format!("action {}", self.closures),
+            params: params_count,
+            locals: inner.locals,
+            body: step,
+            span: sp(body.span),
+        });
+        let args = captures
+            .iter()
+            .map(|(_, id)| self.mk(ir::ExprKind::Local(*id), b.ty(*id), body.span))
+            .collect();
+        Ok((id, args))
+    }
+}
+
+fn flatten_or<'p>(p: &'p ir::Pattern, out: &mut Vec<&'p ir::Pattern>) {
+    match p {
+        ir::Pattern::Or(alts) => alts.iter().for_each(|a| flatten_or(a, out)),
+        _ => out.push(p),
+    }
+}
+
+fn irrefutable(p: &ir::Pattern) -> bool {
+    match p {
+        ir::Pattern::Wild | ir::Pattern::Bind(_) => true,
+        ir::Pattern::Tuple(items) => items.iter().all(irrefutable),
+        ir::Pattern::Or(alts) => alts.iter().any(irrefutable),
+        _ => false,
+    }
+}
+
+/// Whether an expression's type comes only from where it is: `{}`, `[]`, `None`.
+fn needs_type(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Set(items) | ExprKind::Seq(items) => items.is_empty(),
+        ExprKind::Path(p) => p.text() == "None",
+        _ => false,
+    }
+}
+
+/// Every one-segment name in `e`.
+fn names_in<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
+    let mut walk = |e: &'e Expr| names_in(e, out);
+    match &e.kind {
+        ExprKind::Path(p) => {
+            if p.segments.len() == 1 {
+                out.insert(&p.segments[0].text);
+            }
+        }
+        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::SelfValue => {}
+        ExprKind::Tuple(items)
+        | ExprKind::Set(items)
+        | ExprKind::Seq(items)
+        | ExprKind::AnyOf(items) => items.iter().for_each(walk),
+        ExprKind::SetOf { value, binders, filter } => {
+            walk(value);
+            binders.iter().for_each(|bi| binder_names(bi, out));
+            if let Some(f) = filter {
+                names_in(f, out);
+            }
+        }
+        ExprKind::Map(pairs) => pairs.iter().for_each(|(k, v)| {
+            names_in(k, out);
+            names_in(v, out);
+        }),
+        ExprKind::MapOf { key, value, binders } => {
+            walk(key);
+            names_in(value, out);
+            binders.iter().for_each(|bi| binder_names(bi, out));
+        }
+        ExprKind::Struct { fields, base, .. } => {
+            for (name, value) in fields {
+                match value {
+                    Some(v) => names_in(v, out),
+                    None => {
+                        out.insert(&name.text);
+                    }
+                }
+            }
+            if let Some(base) = base {
+                names_in(base, out);
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            walk(callee);
+            args.iter().for_each(|a| names_in(&a.value, out));
+        }
+        ExprKind::Method { receiver, args, .. } => {
+            walk(receiver);
+            args.iter().for_each(|a| names_in(&a.value, out));
+        }
+        ExprKind::Field { base, .. } | ExprKind::Component { base, .. } => walk(base),
+        ExprKind::Index { base, index } => {
+            walk(base);
+            names_in(index, out);
+        }
+        ExprKind::Unary { operand, .. } => walk(operand),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Range { lo: lhs, hi: rhs, .. } => {
+            walk(lhs);
+            names_in(rhs, out);
+        }
+        ExprKind::With { base, updates } => {
+            walk(base);
+            for u in updates {
+                names_in(&u.value, out);
+                for step in &u.target {
+                    if let ast::UpdateStep::Index(i) = step {
+                        names_in(i, out);
+                    }
+                }
+            }
+        }
+        ExprKind::If { cond, then, otherwise } => {
+            walk(cond);
+            block_names(then, out);
+            if let Some(o) = otherwise {
+                names_in(o, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            walk(scrutinee);
+            arms.iter().for_each(|a| names_in(&a.body, out));
+        }
+        ExprKind::Block(block) => block_names(block, out),
+        ExprKind::Quant { binders, body, .. } => {
+            binders.iter().for_each(|bi| binder_names(bi, out));
+            block_names(body, out);
+        }
+        ExprKind::Closure { body, .. } => walk(body),
+    }
+}
+
+fn binder_names<'e>(b: &'e ast::Binder, out: &mut HashSet<&'e str>) {
+    if let ast::Domain::In(e) = &b.domain {
+        names_in(e, out);
+    }
+}
+
+fn block_names<'e>(b: &'e ast::Block, out: &mut HashSet<&'e str>) {
+    for stmt in &b.stmts {
+        match stmt {
+            Stmt::Let { value, .. } => names_in(value, out),
+            Stmt::Require { cond, .. } => names_in(cond, out),
+        }
+    }
+    names_in(&b.tail, out);
+}
+
+/// A short rendering of a bound, for a constant's name.
+fn spock_syntax_text(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Int(n) => n.to_string(),
+        ExprKind::Path(p) => p.text(),
+        _ => "bound".to_owned(),
+    }
+}
+
+trait IntoSyntax {
+    fn into_syntax(self) -> Span;
+}
+
+impl IntoSyntax for ir::Span {
+    fn into_syntax(self) -> Span {
+        Span { lo: self.lo, hi: self.hi }
+    }
+}
