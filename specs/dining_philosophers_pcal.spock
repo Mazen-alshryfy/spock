@@ -15,6 +15,11 @@ struct Fork {
 
 type Pc = | Loop | Eat | Think
 
+// DiningPhilosophersPCal's ASSUME: one philosopher at least.
+fn np_is_positive() -> Bool {
+    NP >= 1
+}
+
 struct State {
     forks: Map<Phil, Fork>,
     pc: Map<Phil, Pc>,
@@ -107,6 +112,7 @@ model five {
     const NP = 5;
     init = State::init;
     next = State::next;
+    assumptions = [np_is_positive];
     invariants = [State::exclusive_access];
     properties = [State::nobody_starves];
     fairness = [all p: Phil { weakly_fair(|s: State| s.philosopher(p)) }];

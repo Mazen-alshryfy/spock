@@ -8,6 +8,11 @@ type Value;
 // The longest sequence checked.
 const BOUND: Int;
 
+// MCMajority's ASSUME: the bound is natural.
+fn bound_is_natural() -> Bool {
+    BOUND >= 0
+}
+
 struct State {
     // The input, which never changes.
     seq: Seq<Value>,
@@ -81,6 +86,7 @@ model three_values {
     const BOUND = 5;
     init = State::init;
     next = State::next;
+    assumptions = [bound_is_natural];
     invariants = [State::type_ok, State::correct, State::inv];
     fairness = [weakly_fair(State::next)];
     deadlock = false;

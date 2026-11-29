@@ -9,6 +9,11 @@ type Proc = 0..N;
 
 type Pc = | A1 | A2 | B | Done
 
+// NAssump: at least one process.
+fn n_assump() -> Bool {
+    N >= 1
+}
+
 struct State {
     // The values a read of each x may return.
     x: Map<Proc, Set<0..=1>>,
@@ -79,5 +84,6 @@ model eight {
     const N = 8;
     init = State::init;
     next = State::next;
+    assumptions = [n_assump];
     invariants = [State::p_correct, State::type_ok, State::inv];
 }

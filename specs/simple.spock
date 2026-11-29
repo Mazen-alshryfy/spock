@@ -9,6 +9,11 @@ type Proc = 0..N;
 
 type Pc = | A | B | Done
 
+// NAssump: at least one process.
+fn n_assump() -> Bool {
+    N >= 1
+}
+
 struct State {
     x: Map<Proc, 0..=1>,
     y: Map<Proc, 0..=1>,
@@ -64,5 +69,6 @@ model five {
     const N = 5;
     init = State::init;
     next = State::next;
+    assumptions = [n_assump];
     invariants = [State::p_correct, State::inv];
 }

@@ -14,6 +14,15 @@ type Proc = 1..=N;
 
 type Message = | Req(Int) | Ack | Rel
 
+// NType and maxClockType: N and MAX_CLOCK are natural.
+fn n_type() -> Bool {
+    N >= 0
+}
+
+fn max_clock_type() -> Bool {
+    MAX_CLOCK >= 0
+}
+
 struct State {
     // Each process's logical clock.
     clock: Map<Proc, Int>,
@@ -123,6 +132,7 @@ model three_procs {
     const MAX_CLOCK = 6;
     init = State::init;
     next = State::next;
+    assumptions = [n_type, max_clock_type];
     invariants = [State::bounded_network, State::mutex];
     constraints = [State::bounded_clocks];
 }

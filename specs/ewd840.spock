@@ -11,6 +11,11 @@ use sync_termination_detection { const N = N; }
 
 type Color = | White | Black
 
+// NAssumption: at least one node.
+fn n_assumption() -> Bool {
+    N >= 1
+}
+
 struct State {
     active: Map<Node, Bool>,
     color: Map<Node, Color>,
@@ -109,6 +114,7 @@ model ring_of_3 {
     const N = 3;
     init = State::init;
     next = State::next;
+    assumptions = [n_assumption];
     invariants = [State::termination_detection, State::inv];
     properties = [State::liveness];
     fairness = [weakly_fair(State::system)];
@@ -122,6 +128,7 @@ model json {
     const N = 4;
     init = State::init;
     next = State::next;
+    assumptions = [n_assumption];
     invariants = [State::inv];
     deadlock = false;
 }

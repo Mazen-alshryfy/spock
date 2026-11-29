@@ -17,6 +17,11 @@ type Hue =
     | Yellow
     | Faded;
 
+// Chameneos's ASSUME: N and M are positive.
+fn n_and_m_are_positive() -> Bool {
+    N >= 1 && M >= 1
+}
+
 struct State {
     // Each chameneos's color and the meetings it took part in.
     chameneoses: Map<Id, (Hue, 0..=N)>,
@@ -85,6 +90,7 @@ model four {
     const M = 4;
     init = State::init;
     next = State::next;
+    assumptions = [n_and_m_are_positive];
     invariants = [State::sum_met];
     deadlock = false;
 }

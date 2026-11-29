@@ -30,6 +30,11 @@ type Ctl =
     | Waiting
     | Done;
 
+// WriteThroughCacheInstanced's ASSUME: the queue holds a request at least.
+fn q_len_is_positive() -> Bool {
+    Q_LEN >= 1
+}
+
 struct State {
     mem_int: (Proc, Buf),
     wmem: Map<Adr, Val>,
@@ -219,6 +224,7 @@ model two_procs {
     const Q_LEN = 1;
     init = State::init;
     next = State::next;
+    assumptions = [q_len_is_positive];
     invariants = [State::coherence];
     refines = [internal_memory::main via State::as_internal];
 }
@@ -231,6 +237,7 @@ model live {
     const Q_LEN = 1;
     init = State::init;
     next = State::next;
+    assumptions = [q_len_is_positive];
     fairness = [
         all p: Proc { weakly_fair(|s: State| s.rsp_or_do_rd(p)) },
         all p: Proc { strongly_fair(|s: State| s.rd_miss_or_do_wr(p)) },

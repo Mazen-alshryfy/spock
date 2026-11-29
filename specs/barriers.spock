@@ -12,6 +12,11 @@ use barrier { const N = N; }
 
 type Pc = | A0 | A1 | A2 | A3 | A4 | A5 | A6 | A7 | A8 | A9 | A10 | A11 | A12
 
+// N_Assumption: at least one process.
+fn n_assumption() -> Bool {
+    N >= 1
+}
+
 struct State {
     pc: Map<Proc, Pc>,
     lock: 0..=1,
@@ -131,6 +136,7 @@ model six {
     const N = 6;
     init = State::init;
     next = State::next;
+    assumptions = [n_assumption];
     invariants = [State::type_ok, State::lock_inv, State::inv, State::flush_inv];
     refines = [barrier::main via State::as_barrier];
 }

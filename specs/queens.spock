@@ -27,6 +27,11 @@ fn solutions() -> Set<Seq<Col>> {
     { q for q in placements(N) if is_solution(q) }
 }
 
+// Queens's ASSUME: at least one queen.
+fn n_is_positive() -> Bool {
+    N >= 1
+}
+
 struct State {
     // The partial solutions still to extend.
     todo: Set<Seq<Col>>,
@@ -71,6 +76,7 @@ model four {
     const N = 4;
     init = State::init;
     next = State::place_queen;
+    assumptions = [n_is_positive];
     invariants = [State::type_invariant, State::invariant, State::no_solutions];
     deadlock = false;
 }

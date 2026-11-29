@@ -20,6 +20,11 @@ struct Token {
     color: Color,
 }
 
+// NAssumption: at least one node.
+fn n_assumption() -> Bool {
+    N >= 1
+}
+
 struct State {
     active: Map<Node, Bool>,
     color: Map<Node, Color>,
@@ -178,6 +183,7 @@ spec safety {
 model small {
     const N = 3;
     spec = main;
+    assumptions = [n_assumption];
     invariants = [State::termination_detection, State::inv, State::type_ok];
     constraints = [State::state_constraint];
     deadlock = false;
@@ -187,6 +193,7 @@ model small {
 model four {
     const N = 4;
     spec = main;
+    assumptions = [n_assumption];
     invariants = [State::termination_detection, State::inv, State::type_ok];
     constraints = [State::state_constraint];
     properties = [State::liveness];

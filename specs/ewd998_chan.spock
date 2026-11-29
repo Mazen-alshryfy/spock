@@ -13,6 +13,11 @@ type Color = ewd998::Color;
 
 type Msg = | Tok { q: Int, color: Color } | Pl
 
+// NAssumption: at least one node.
+fn n_assumption() -> Bool {
+    N >= 1
+}
+
 struct State {
     active: Map<Node, Bool>,
     color: Map<Node, Color>,
@@ -177,6 +182,7 @@ model three {
     const N = 3;
     init = State::init;
     next = State::next;
+    assumptions = [n_assumption];
     invariants = [State::type_ok];
     constraints = [State::state_constraint];
     fairness = [weakly_fair(State::system)];

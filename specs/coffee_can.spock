@@ -5,6 +5,11 @@
 
 const MAX_BEAN_COUNT: Int;
 
+// MaxBeanFact: the can holds a bean at least.
+fn max_bean_fact() -> Bool {
+    MAX_BEAN_COUNT >= 1
+}
+
 struct State {
     black: 0..=MAX_BEAN_COUNT,
     white: 0..=MAX_BEAN_COUNT,
@@ -81,6 +86,7 @@ model hundred_beans {
     const MAX_BEAN_COUNT = 100;
     init = State::init;
     next = State::next;
+    assumptions = [max_bean_fact];
     step_properties = [State::monotonic_decrease, State::loop_invariant];
     fairness = [weakly_fair(State::next)];
     properties = [State::eventually_terminates, State::termination_hypothesis];
@@ -90,6 +96,7 @@ model thousand_beans {
     const MAX_BEAN_COUNT = 1000;
     init = State::init;
     next = State::next;
+    assumptions = [max_bean_fact];
     step_properties = [State::monotonic_decrease, State::loop_invariant];
     fairness = [weakly_fair(State::next)];
     properties = [State::eventually_terminates, State::termination_hypothesis];
@@ -99,6 +106,7 @@ model three_thousand_beans {
     const MAX_BEAN_COUNT = 3000;
     init = State::init;
     next = State::next;
+    assumptions = [max_bean_fact];
     step_properties = [State::monotonic_decrease, State::loop_invariant];
     fairness = [weakly_fair(State::next)];
     properties = [State::eventually_terminates, State::termination_hypothesis];

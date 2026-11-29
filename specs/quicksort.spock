@@ -10,6 +10,11 @@ const MAX_SEQ_LEN: Int;
 
 type Pc = | A | Done
 
+// MCQuicksort's ASSUME: MAX_SEQ_LEN is natural. ValAssump is the values' type.
+fn max_seq_len_is_natural() -> Bool {
+    MAX_SEQ_LEN >= 0
+}
+
 struct State {
     pc: Pc,
     seq: Seq<Int>,
@@ -148,6 +153,7 @@ model three_values {
     const MAX_SEQ_LEN = 4;
     init = State::init;
     next = State::next;
+    assumptions = [max_seq_len_is_natural];
     invariants = [State::p_correct, State::type_ok, State::inv];
     properties = [State::termination];
     fairness = [weakly_fair(State::next)];

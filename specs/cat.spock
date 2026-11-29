@@ -11,6 +11,11 @@ type ObservedBox = 2..BOXES;
 
 type Direction = | Left | Right
 
+// Cat's ASSUME: two boxes at least.
+fn two_boxes() -> Bool {
+    BOXES >= 2
+}
+
 struct State {
     cat_box: Box,
     observed_box: ObservedBox,
@@ -48,6 +53,7 @@ model odd_boxes {
     const BOXES = 5;
     init = State::init;
     next = State::next;
+    assumptions = [two_boxes];
     properties = [State::victory];
     fairness = [weakly_fair(State::next)];
 }
@@ -56,6 +62,7 @@ model even_boxes {
     const BOXES = 6;
     init = State::init;
     next = State::next;
+    assumptions = [two_boxes];
     properties = [State::victory];
     fairness = [weakly_fair(State::next)];
 }

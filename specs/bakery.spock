@@ -16,6 +16,15 @@ type Nat = 0..=MAX_NAT;
 
 type Pc = | Ncs | E1 | E2 | E3 | E4 | W1 | W2 | Cs | Exit
 
+// Bakery's and MCBakery's ASSUMEs: N and MAX_NAT are natural.
+fn n_is_natural() -> Bool {
+    N >= 0
+}
+
+fn max_nat_is_natural() -> Bool {
+    MAX_NAT >= 0
+}
+
 struct State {
     // Each process's ticket, 0 when it has none.
     num: Map<Proc, Nat>,
@@ -148,6 +157,7 @@ model two_procs {
     const MAX_NAT = 2;
     init = State::init;
     next = State::next;
+    assumptions = [n_is_natural, max_nat_is_natural];
     invariants = [State::mutual_exclusion, State::iinv];
     deadlock = false;
 }

@@ -5,6 +5,11 @@ const N: Int;
 
 type Coord = 1..=N;
 
+// GameOfLife's ASSUME: N is natural.
+fn n_is_natural() -> Bool {
+    N >= 0
+}
+
 struct State {
     // Whether the cell at each position is alive.
     grid: Map<(Coord, Coord), Bool>,
@@ -44,4 +49,5 @@ model four_by_four {
     const N = 4;
     init = State::init;
     next = State::next;
+    assumptions = [n_is_natural];
 }

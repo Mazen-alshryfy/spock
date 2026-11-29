@@ -17,6 +17,11 @@ type Color = ewd998::Color;
 
 type Msg = | Tok { q: Int, color: Color } | Pl
 
+// NAssumption: at least one node.
+fn n_assumption() -> Bool {
+    N >= 1
+}
+
 struct State {
     // The messages on their way to each node, with how many of each.
     network: Map<Node, Map<Msg, Int>>,
@@ -159,6 +164,7 @@ model three {
     const N = 3;
     init = State::init;
     next = State::next;
+    assumptions = [n_assumption];
     constraints = [State::state_constraint];
     fairness = [all p: Node { weakly_fair(|s: State| s.node(p)) }];
     refines = [ewd998::safety via State::as_ewd998];

@@ -30,6 +30,11 @@ fn solutions() -> Set<Seq<Col>> {
 
 type Pc = | NxtQ | Done
 
+// QueensPluscal's ASSUME: at least one queen.
+fn n_is_positive() -> Bool {
+    N >= 1
+}
+
 struct State {
     // The partial solutions still to extend.
     todo: Set<Seq<Col>>,
@@ -95,6 +100,7 @@ model four {
     const N = 4;
     init = State::init;
     next = State::next;
+    assumptions = [n_is_positive];
     invariants = [State::type_invariant, State::invariant, State::no_solutions];
     properties = [State::termination];
     fairness = [weakly_fair(State::nxt_q)];

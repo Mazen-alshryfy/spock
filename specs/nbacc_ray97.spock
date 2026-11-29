@@ -16,6 +16,11 @@ type Pc = | Yes | No | Sent | Abort | Commit | Crash
 // TLA+'s <<p, "YES">> and <<p, "NO">>.
 type Msg = | YesFrom(Proc) | NoFrom(Proc)
 
+// nbacc_ray97's ASSUME: N is natural.
+fn n_is_natural() -> Bool {
+    N >= 0
+}
+
 struct State {
     pc: Map<Proc, Pc>,
     rcvd: Map<Proc, Set<Msg>>,
@@ -90,4 +95,5 @@ model two {
     const N = 2;
     init = State::init;
     next = State::next;
+    assumptions = [n_is_natural];
 }

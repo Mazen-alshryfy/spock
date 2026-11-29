@@ -10,6 +10,11 @@ type Node = 0..N;
 
 const NODES: Set<Node> = { n for n: Node };
 
+// NAssumption: at least one node.
+fn n_assumption() -> Bool {
+    N >= 1
+}
+
 struct State {
     active: Map<Node, Bool>,
     // The messages on their way to each node.
@@ -96,6 +101,7 @@ spec main {
 model four {
     const N = 4;
     spec = main;
+    assumptions = [n_assumption];
     invariants = [State::type_ok, State::safe];
     constraints = [State::state_constraint];
     properties = [State::quiescence, State::live];

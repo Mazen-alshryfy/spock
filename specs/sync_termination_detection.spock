@@ -9,6 +9,11 @@ type Node = 0..N;
 
 const NODES: Set<Node> = { n for n: Node };
 
+// NAssumption: at least one node.
+fn n_assumption() -> Bool {
+    N >= 1
+}
+
 struct State {
     active: Map<Node, Bool>,
     termination_detected: Bool,
@@ -78,6 +83,7 @@ spec main {
 model seven {
     const N = 7;
     spec = main;
+    assumptions = [n_assumption];
     invariants = [State::td_correct];
     properties = [State::quiescence, State::liveness];
 }

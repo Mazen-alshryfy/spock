@@ -40,6 +40,11 @@ struct ElevatorState {
 
 const CALLS: Set<Call> = { Call { floor: f, direction: d } for f: Floor, d in {Up, Down} };
 
+// FloorCountIsPositive: one floor at least.
+fn floor_count_is_positive() -> Bool {
+    FLOOR_COUNT >= 1
+}
+
 struct State {
     person_state: Map<Person, PersonState>,
     active_elevator_calls: Set<Call>,
@@ -317,6 +322,7 @@ model safety_small {
     const FLOOR_COUNT = 2;
     init = State::init;
     next = State::next;
+    assumptions = [floor_count_is_positive];
     invariants = [State::type_ok, State::safety_invariant];
     fairness = State::temporal_assumptions;
 }
@@ -328,6 +334,7 @@ model liveness_medium {
     const FLOOR_COUNT = 2;
     init = State::init;
     next = State::next;
+    assumptions = [floor_count_is_positive];
     invariants = [State::type_ok, State::safety_invariant];
     properties = [State::calls_are_served, State::people_arrive];
     fairness = State::temporal_assumptions;
@@ -339,6 +346,7 @@ model safety_medium {
     const FLOOR_COUNT = 3;
     init = State::init;
     next = State::next;
+    assumptions = [floor_count_is_positive];
     invariants = [State::type_ok, State::safety_invariant];
     fairness = State::temporal_assumptions;
 }
@@ -349,6 +357,7 @@ model safety_large {
     const FLOOR_COUNT = 5;
     init = State::init;
     next = State::next;
+    assumptions = [floor_count_is_positive];
     invariants = [State::type_ok, State::safety_invariant];
     fairness = State::temporal_assumptions;
 }
@@ -359,6 +368,7 @@ model liveness_large {
     const FLOOR_COUNT = 3;
     init = State::init;
     next = State::next;
+    assumptions = [floor_count_is_positive];
     invariants = [State::type_ok, State::safety_invariant];
     properties = [State::calls_are_served, State::people_arrive];
     fairness = State::temporal_assumptions;
