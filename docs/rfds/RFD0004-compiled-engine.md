@@ -340,10 +340,10 @@ A slice merges when the conformance suite passes with both engines.
 #### Slice 2's results
 
 - **Correctness.** On the 138 models TLC checks in 10 s or less, the engine
-  gives TLC's exact answers, generated counts included, on all 105 it runs.
-  SpanTreeRandom is the exception both engines share: it uses
-  `RandomElement`, and TLC's counts change from run to run. Twelve models fall
-  back to the interpreter: eleven use `SYMMETRY` or `VIEW`, and VoteProof
+  runs 106 and gives TLC's exact answers, generated counts included, on 105.
+  The other, SpanTreeRandom, uses `RandomElement`: TLC's counts change from
+  run to run, and the engine agrees with the interpreter. Eleven models fall
+  back to the interpreter: ten use `SYMMETRY` or `VIEW`, and VoteProof
   compiles to more than 4M instructions.
 - **Speed.** One run each, one worker, wall seconds, on a machine others were
   using:
