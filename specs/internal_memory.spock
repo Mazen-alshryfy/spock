@@ -59,13 +59,10 @@ impl State {
     // A busy processor's buffer holds its request.
     action do(self, p: Proc) -> State {
         require self.ctl[p] == Busy;
-        match self.buf[p] {
-            Req(Wr { adr, val }) => self with { mem[adr] = val, buf[p] = NoVal, ctl[p] = Done },
-            Req(Rd { adr }) => self with { buf[p] = Value(self.mem[adr]), ctl[p] = Done },
-            _ => {
-                require false;
-                self
-            },
+        require let Req(req) = self.buf[p];
+        match req {
+            Wr { adr, val } => self with { mem[adr] = val, buf[p] = NoVal, ctl[p] = Done },
+            Rd { adr } => self with { buf[p] = Value(self.mem[adr]), ctl[p] = Done },
         }
     }
 

@@ -159,13 +159,8 @@ impl State {
     action decide_on_forward(self, i: Participant, j: Participant) -> State {
         let p = self.participant[i];
         require i != j && p.alive && p.decision == None;
-        match self.participant[j].forward[i] {
-            Some(d) => self with { participant[i].decision = d },
-            None => {
-                require false;
-                self
-            },
-        }
+        require let Some(d) = self.participant[j].forward[i];
+        self with { participant[i].decision = d }
     }
 
     action abort_on_timeout(self, i: Participant) -> State {
