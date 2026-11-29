@@ -1,0 +1,131 @@
+// The lock with two auxiliary variables, with which it refines Peterson's algorithm. A
+// history variable, `h_turn`, remembers the turn Peterson's would have given, and a
+// stuttering variable, `s`, adds two steps after the lock is taken, for the two Peterson's
+// takes before its critical section. A port of tlaplus/Examples
+// specifications/locks_auxiliary_vars/LockHS.tla with LockHS.cfg, which checks that it
+// refines both Lock (Spec) and Peterson (PSpec). TypeOKHS is the declared types.
+//
+// `s` is the Stuttering module's variable for the one action that stutters, l1: Top, or
+// the process stuttering and how many steps it has left.
+
+use lock;
+use peterson;
+
+type Proc = 1..=2;
+
+type Stutter = | Top | Stuttering { ctxt: Proc, val: 1..=2 }
+
+struct State {
+    pc: Map<Proc, lock::Pc>,
+    lock: 0..=1,
+    h_turn: Proc,
+    s: Stutter,
+}
+
+fn other(p: Int) -> Int {
+    if p == 1 { 2 } else { 1 }
+}
+
+impl State {
+    action init() -> State {
+        State { pc: { p -> lock::Pc::L0 for p: Proc }, lock: 1, h_turn: 1, s: Top }
+    }
+
+    // procHS(p): Lock's steps while nothing stutters, and after l1, PostStutter's two steps
+    // that change only `s`, the first of which sets `h_turn` as Peterson's a2 sets turn.
+    action step(self, p: Proc) -> State {
+        match self.s {
+            Top => match self.pc[p] {
+                L0 => self with { pc[p] = L1 },
+                L1 => {
+                    require self.lock == 1;
+                    self with { lock = 0, pc[p] = Cs, s = Stuttering { ctxt: p, val: 2 } }
+                }
+                Cs => self with { pc[p] = L2 },
+                L2 => self with { lock = 1, pc[p] = L0 },
+            },
+            Stuttering { ctxt, val } => {
+                require ctxt == p;
+                if val == 1 {
+                    self with { s = Top }
+                } else {
+                    self with { s = Stuttering { ctxt: p, val: val - 1 }, h_turn = other(p) }
+                }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any p: Proc { self.step(p) }
+    }
+
+    // Whether `p` stutters, with `left` steps to go.
+    fn stutters(self, p: Proc, left: Int) -> Bool {
+        match self.s {
+            Top => false,
+            Stuttering { ctxt, val } => ctxt == p && val == left,
+        }
+    }
+
+    fn inv_hs(self) -> Bool {
+        all p: Proc { (self.stutters(p, 1) || self.stutters(p, 2)) ==> self.pc[p] == Cs }
+            && all p: Proc {
+                (self.pc[p] == L2 || self.pc[p] == Cs && self.s == Top || self.stutters(p, 1))
+                    ==> self.h_turn == other(p)
+            }
+    }
+
+    fn lock_inv(self) -> Bool {
+        self.as_lock().lock_inv()
+    }
+
+    fn as_lock(self) -> lock::State {
+        lock::State { pc: self.pc, lock: self.lock }
+    }
+
+    // P: Peterson's labels, from Lock's and how far the stuttering has gone, its flags from
+    // its labels, and its turn the history variable.
+    fn as_peterson(self) -> peterson::State {
+        let pc = { p -> pc_translation(p, self.pc[p], self.s) for p: Proc };
+        peterson::State {
+            pc: pc,
+            c: { p -> c_translation(pc[p]) for p: Proc },
+            turn: self.h_turn,
+        }
+    }
+}
+
+// Whether Peterson's process has its flag up at a label.
+fn c_translation(label: peterson::Pc) -> Bool {
+    match label {
+        A2 | A3 | Cs | A4 => true,
+        A0 | A1 => false,
+    }
+}
+
+fn pc_translation(p: Proc, label: lock::Pc, s: Stutter) -> peterson::Pc {
+    match label {
+        L0 => peterson::Pc::A0,
+        L1 => peterson::Pc::A1,
+        L2 => peterson::Pc::A4,
+        Cs => match s {
+            Top => peterson::Pc::Cs,
+            Stuttering { ctxt, val } => {
+                if ctxt != p {
+                    peterson::Pc::Cs
+                } else if val == 2 {
+                    peterson::Pc::A2
+                } else {
+                    peterson::Pc::A3
+                }
+            }
+        },
+    }
+}
+
+model two_procs {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv_hs, State::lock_inv];
+    refines = [lock::main via State::as_lock, peterson::main via State::as_peterson];
+}

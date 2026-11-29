@@ -364,5 +364,7 @@
     "tla": "specifications/TLC/TestGraphs.tla", "cfg": "specifications/TLC/TestGraphs.cfg" },
   { "spock": "specs/bcast_folklore.spock", "model": "four",
     "tla": "specifications/bcastFolklore/bcastFolklore.tla", "cfg": "specifications/bcastFolklore/bcastFolklore.cfg",
-    "tlc": false }
+    "tlc": false },
+  { "spock": "specs/lock_hs.spock", "model": "two_procs",
+    "tla": "specifications/locks_auxiliary_vars/LockHS.tla", "cfg": "specifications/locks_auxiliary_vars/LockHS.cfg" }
 ]

@@ -74,9 +74,14 @@ fn as_lock_pc(pc: Pc) -> lock::Pc {
     }
 }
 
-model two_procs {
+// Spec, which lock_hs.spock refines.
+spec main {
     init = State::init;
     next = State::next;
+}
+
+model two_procs {
+    spec = main;
     invariants = [State::inv];
     refines = [lock::main via State::as_lock];
 }
