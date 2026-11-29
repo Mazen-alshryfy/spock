@@ -184,6 +184,7 @@ pub(crate) fn compile(
             })
             .collect()
     };
+    let assumptions = checks(&model.assumptions, &[])?;
     let invariants = checks(&model.invariants, &[Src::Cur])?;
     let initial = checks(initial, &[Src::Cur])?;
     let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
@@ -199,7 +200,14 @@ pub(crate) fn compile(
     // Every entry the search, the checks and the liveness check run. `SPOCK_VM` keeps the
     // VM, to compare the two while machine code replaces it (RFD0004, slice 5).
     if std::env::var_os("SPOCK_VM").is_none() {
-        let predicates = [&invariants, &initial, &step_properties, &constraints, &step_constraints];
+        let predicates = [
+            &assumptions,
+            &invariants,
+            &initial,
+            &step_properties,
+            &constraints,
+            &step_constraints,
+        ];
         let entries = [init, next]
             .into_iter()
             .chain(predicates.into_iter().flatten().map(|p| p.entry))
@@ -216,6 +224,7 @@ pub(crate) fn compile(
         vars,
         init,
         next,
+        assumptions,
         types,
         invariants,
         initial,

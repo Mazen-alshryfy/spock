@@ -436,6 +436,7 @@ pub enum Pattern {
 /// [`Program::validate`] checks:
 /// - `init`: an action without parameters.
 /// - `next`: an action whose only parameter is `self: State`.
+/// - assumptions: `fn() -> Bool`.
 /// - invariants and constraints: `fn(self: State) -> Bool`.
 /// - step properties and step constraints: `fn(self: State, next: State) -> Bool`.
 /// - `view`: `fn(self: State) -> T`.
@@ -444,6 +445,9 @@ pub struct Model {
     pub name: String,
     pub init: ActionId,
     pub next: ActionId,
+    /// TLA+'s `ASSUME`: functions of the constants alone, each true, checked in this order
+    /// before the initial states. A model whose `init` yields nothing checks only these.
+    pub assumptions: Vec<FnId>,
     /// Must hold in every state found, in this order.
     pub invariants: Vec<FnId>,
     /// Must hold for every step `(s, t)` found, to a new state or not: TLA+'s `[][P]_vars`.

@@ -433,6 +433,9 @@ fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (
         };
         return (report(0, 0, 0, outcome), false);
     }
+    if let Some(outcome) = assumptions(&compiled, &mut heap) {
+        return (report(0, 0, 0, outcome), false);
+    }
     let vars = compiled.vars;
     // Under a symmetry, an entry is the state and then its key, of the same width.
     let (seen, key_at) = match &compiled.symmetry {
@@ -501,6 +504,26 @@ fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (
             Err(panic) => (report(search.distinct, search.generated, 0, failed(&*panic)), false),
         }
     })
+}
+
+/// The first of the model's assumptions that is false or fails, in order. TLC checks them
+/// before the initial states, and so does this, before the workers start.
+fn assumptions<'s>(compiled: &Compiled, heap: &mut Heap<'s>) -> Option<Outcome> {
+    let mut vm = Vm::new(&compiled.code, compiled.vars);
+    for assumption in &compiled.assumptions {
+        // An assumption reads no state, so it runs in none.
+        match vm.holds(heap, &assumption.entry, &[], None) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Some(Outcome::AssumptionViolated { name: assumption.name.clone() });
+            }
+            Err(err) => {
+                let (message, span) = (err.message, err.span);
+                return Some(Outcome::Error { message, span, trace: Vec::new() });
+            }
+        }
+    }
+    None
 }
 
 struct Search<'a, 'm> {

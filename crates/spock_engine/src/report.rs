@@ -49,6 +49,8 @@ pub struct Report {
 pub enum Outcome {
     /// Every state was explored and nothing was violated.
     Ok,
+    /// The assumption `name` is false: TLA+'s `ASSUME`, checked before the initial states.
+    AssumptionViolated { name: String },
     /// `trace` is a shortest behavior to the violating state.
     InvariantViolated { name: String, trace: Vec<State> },
     /// A step property is violated by the trace's last step.
@@ -67,6 +69,7 @@ impl Outcome {
     pub fn exit_code(&self) -> i32 {
         match self {
             Outcome::Ok => 0,
+            Outcome::AssumptionViolated { .. } => 10,
             Outcome::Deadlock { .. } => 11,
             Outcome::InvariantViolated { .. } => 12,
             Outcome::PropertyViolated { .. } | Outcome::TemporalViolated { .. } => 13,
@@ -81,7 +84,7 @@ impl Outcome {
 
     pub fn trace(&self) -> &[State] {
         match self {
-            Outcome::Ok => &[],
+            Outcome::Ok | Outcome::AssumptionViolated { .. } => &[],
             Outcome::InvariantViolated { trace, .. }
             | Outcome::PropertyViolated { trace, .. }
             | Outcome::TemporalViolated { trace, .. }

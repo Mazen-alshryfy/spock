@@ -488,6 +488,8 @@ pub(crate) struct Compiled {
     pub vars: usize,
     pub init: Entry,
     pub next: Entry,
+    /// Checked in this order before the initial states: TLA+'s `ASSUME`s, which read no state.
+    pub assumptions: Vec<Predicate>,
     /// Checked in every state found, before the invariants.
     pub types: TypeChecks,
     /// Checked in every state found, in this order.

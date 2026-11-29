@@ -330,6 +330,36 @@ fn a_step_predicate_needs_always_or_eventually_around_it() {
 }
 
 #[test]
+fn an_assumption_is_a_function_of_no_state_to_bool() {
+    let mut program = lost_update();
+    let bool_ty = program.intern(Type::Bool);
+    let int = program.intern(Type::Int);
+    let function = |name: &str, kind, ty| Function {
+        name: name.into(),
+        params: 0,
+        locals: vec![],
+        ret: ty,
+        body: Expr { kind, ty, span: Span::default() },
+        recursive: false,
+        span: Span::default(),
+    };
+    let (holds, counts) = (FnId(program.fns.len() as u32), FnId(program.fns.len() as u32 + 1));
+    program.fns.push(function("holds", ExprKind::Bool(true), bool_ty));
+    program.fns.push(function("counts", ExprKind::Int(2), int));
+    let assuming = |ids: Vec<FnId>| {
+        let mut program = program.clone();
+        program.model.assumptions = ids;
+        program.validate().map_err(|e| e.message)
+    };
+    assert_eq!(assuming(vec![holds]), Ok(()));
+    let wrong = |name: &str| Err(format!("assumption {name} must be fn() -> Bool"));
+    // `no_lost_update(self)` reads a state.
+    assert_eq!(assuming(vec![holds, FnId(0)]), wrong("no_lost_update"));
+    assert_eq!(assuming(vec![counts]), wrong("counts"));
+    assert!(assuming(vec![FnId(9)]).unwrap_err().contains("function 9"));
+}
+
+#[test]
 fn validate_rejects_wrong_shapes() {
     let mut next_with_param = lost_update();
     next_with_param.model.next = ActionId(1);

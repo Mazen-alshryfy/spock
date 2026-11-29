@@ -525,6 +525,12 @@ impl<'p> Validator<'p> {
                 Err(invalid(f.span, format!("{what} {} must be fn({params}) -> Bool", f.name)))
             }
         };
+        for id in &m.assumptions {
+            let f = self.fn_id(*id, m.span)?;
+            if f.params != 0 || Some(f.ret) != bool_ty {
+                return Err(invalid(f.span, format!("assumption {} must be fn() -> Bool", f.name)));
+            }
+        }
         for id in &m.invariants {
             predicate(*id, 1, "invariant")?;
         }

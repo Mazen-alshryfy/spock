@@ -187,7 +187,7 @@ impl Files<'_> {
         }
     }
 
-    /// Where the invariant or property `name` is declared: a function's name in its
+    /// Where the assumption, invariant or property `name` is declared: a function's name in its
     /// declaration, a temporal property's declaration, or for a field's range check,
     /// `State.x: 0..=N - 1`, the field.
     fn function(&self, name: &str) -> Option<spock_ir::Span> {
@@ -239,6 +239,9 @@ fn text(files: &Files, report: &Report) -> String {
     };
     let mut out = match &report.outcome {
         Outcome::Ok => String::new(),
+        Outcome::AssumptionViolated { name } => {
+            files.error(format!("assumption {name} is false"), files.function(name))
+        }
         Outcome::InvariantViolated { name, trace } => {
             files.error(format!("invariant {name} is violated"), files.function(name))
                 + &behavior("a shortest behavior to a state that violates it", trace)

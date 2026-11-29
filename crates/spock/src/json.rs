@@ -40,6 +40,10 @@ struct Json<'a> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Kind<'a> {
     Ok,
+    /// TLA+'s `ASSUME`.
+    Assumption {
+        name: &'a str,
+    },
     Invariant {
         name: &'a str,
     },
@@ -66,6 +70,7 @@ pub fn report(
 ) -> String {
     let outcome = match &report.outcome {
         Outcome::Ok => Kind::Ok,
+        Outcome::AssumptionViolated { name } => Kind::Assumption { name },
         Outcome::InvariantViolated { name, .. } => Kind::Invariant { name },
         Outcome::PropertyViolated { name, .. } => Kind::StepProperty { name },
         Outcome::TemporalViolated { name, .. } => Kind::Property { name },

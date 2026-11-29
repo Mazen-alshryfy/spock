@@ -152,8 +152,8 @@ about spock.
 ### The report
 
 `spock check --json` prints one JSON object, on one line, or indented when stdout is a
-terminal. It keeps TLC's exit codes: 0 when nothing is violated, 11 a deadlock, 12 an
-invariant, 13 a property, 150 an error.
+terminal. It keeps TLC's exit codes: 0 when nothing is violated, 10 a false assumption, 11
+a deadlock, 12 an invariant, 13 a property, 150 an error.
 
 ```json
 {
@@ -173,9 +173,11 @@ invariant, 13 a property, 150 an error.
 }
 ```
 
-- `outcome.kind` is `ok`, `invariant`, `step_property`, `property` (temporal), `deadlock` or
-  `error`. A violation has a `name`: the function's, such as `State::no_lost_update`. An
-  error has a `message` and a `location`, `{ "file", "line", "column" }` or `null`.
+- `outcome.kind` is `ok`, `assumption`, `invariant`, `step_property`, `property` (temporal),
+  `deadlock` or `error`. A violation has a `name`: the function's, such as
+  `State::no_lost_update`. An error has a `message` and a `location`, `{ "file", "line",
+  "column" }` or `null`.
+- A false assumption stops the check before the initial states, with no states and no trace.
 - A spec that doesn't parse or type-check still gets a report: an `error` with no states.
 - `unchecked` names the model's properties the engine didn't check all of. The outcome is
   about the rest of the model.

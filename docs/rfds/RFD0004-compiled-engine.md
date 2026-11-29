@@ -238,6 +238,8 @@ pub struct Report {
 
 pub enum Outcome {
     Ok,
+    /// A model's assumption, TLA+'s `ASSUME`, is false: checked before the initial states.
+    AssumptionViolated { name: String },
     InvariantViolated { name: String, trace: Vec<State> },
     PropertyViolated { name: String, trace: Vec<State> },
     /// A behavior: `trace`, then as `ending` says (RFD0006).
@@ -259,11 +261,10 @@ pub enum Value {
 ```
 
 `Value` mirrors the IR's literals, so the command prints a trace the way the source writes
-values. `Outcome::exit_code` gives TLC's exit codes: 0, 11 for a deadlock, 12 for an
-invariant, 13 for a step or temporal property and 150 for an error. The command owns
-printing and `--json`
-(RFD0003). A range violation is an invariant violation named after the field and its type,
-`State.pc: 0..=2`.
+values. `Outcome::exit_code` gives TLC's exit codes: 0, 10 for a false assumption, 11 for a
+deadlock, 12 for an invariant, 13 for a step or temporal property and 150 for an error.
+The command owns printing and `--json` (RFD0003). A range violation is an invariant
+violation named after the field and its type, `State.pc: 0..=2`.
 
 Modules: `word`, `store` and `order` (values); `rt` (operations on them); `types` (range
 checks); `properties` (the safety parts of temporal properties); `code` and `compile` (the
@@ -446,6 +447,9 @@ Reports are deterministic, and in TLC's order:
   place in the unit. The seen set keeps the least position of a state found more than once,
   and each level's new states are sorted by it, so the frontier is in the order one worker
   would find it, whatever the number of workers.
+- **Assumptions**, functions of the constants alone (TLA+'s `ASSUME`), are evaluated in
+  order before the initial states, as TLC evaluates its assumptions. The first false one
+  stops the check, with no states; one whose evaluation fails is an error at its place.
 - **A complete run** reports the distinct states, the depth, and the states generated:
   the initial states plus every successor `next` yielded from a reached state. None of
   these depends on order.
