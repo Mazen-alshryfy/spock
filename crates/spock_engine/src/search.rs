@@ -13,7 +13,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc, Barrier, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,6 +27,7 @@ use crate::{
     report::{Options, Outcome, Report, State, Value, decode, decode_fields, decode_state},
     rt::{Error, Heap},
     seen::{Inserted, SeenSet, StateId},
+    split::Splitter,
     store::Store,
     vm::Vm,
     word::Word,
@@ -80,6 +81,22 @@ struct Found {
     violations: Vec<(StateId, Result<String, Error>)>,
     /// The first problem met, by position.
     event: Option<(u64, Problem)>,
+    /// When finding initial states: each unit of `init` run, with the states it found.
+    units: Vec<(u64, u64)>,
+}
+
+/// What the workers do between the barriers.
+#[derive(Clone)]
+enum Task {
+    /// Find the initial states, splitting `init` among them.
+    Init,
+    Level(Arc<Level>),
+}
+
+/// The units of `init` handed out, and the first with a problem.
+struct InitUnits {
+    next: AtomicU64,
+    cut: AtomicU64,
 }
 
 /// Lets a worker grow the tables while every other one waits.
@@ -98,7 +115,8 @@ struct Shared<'a> {
     store: &'a Store,
     start: Barrier,
     end: Barrier,
-    level: Mutex<Option<Arc<Level>>>,
+    task: Mutex<Task>,
+    init: InitUnits,
     found: Mutex<Vec<Found>>,
     grow: Grow,
     done: AtomicBool,
@@ -245,59 +263,6 @@ fn run(program: &Program, options: &Options) -> Report {
     };
     let vars = compiled.vars;
     let seen = SeenSet::new(2 * vars.max(1), 20, workers + 1);
-    let values = |words: &[Word]| -> State { decode_state(program, &store, words) };
-
-    // Initial states, in the order TLC finds them.
-    let mut walk = Vm::new(&compiled.code, vars);
-    let mut checks = Vm::new(&compiled.code, vars);
-    let mut writer = seen.writer(workers);
-    let mut initial = Vec::new();
-    let mut generated = 0u64;
-    let mut outcome = None;
-    let result = walk.run(&mut heap, &compiled.init, &[], &mut |heap, state, _action| {
-        generated += 1;
-        let in_model = failing(&mut checks, heap, &compiled.constraints, state, None)?.is_none();
-        let mut new = false;
-        if in_model {
-            let words = as_u32(state);
-            if let Inserted::New(id) =
-                writer.insert(words, hash::words(words), initial.len() as u64)
-            {
-                initial.push(id);
-                new = true;
-            }
-        }
-        // RFD0001, as TLC: a state the constraints exclude is still checked.
-        if (new || !in_model)
-            && let Some(name) = violated(&mut checks, heap, &compiled, state)?
-        {
-            outcome = Some(Outcome::InvariantViolated { name, trace: vec![values(state)] });
-            return Ok(false);
-        }
-        if seen.len() * 2 > seen.capacity() || store.len() * 2 > store.capacity() {
-            // SAFETY: no worker runs yet, and this thread isn't inserting.
-            unsafe {
-                while seen.len() * 2 > seen.capacity() {
-                    seen.grow();
-                }
-                while store.len() * 2 > store.capacity() {
-                    store.grow(store.capacity().trailing_zeros() + 1);
-                }
-            }
-        }
-        Ok(true)
-    });
-    drop(walk);
-    drop(checks);
-    if let Err(err) = result {
-        let message = format!("computing the initial states: {}", err.message);
-        let outcome = Outcome::Error { message, span: err.span, trace: Vec::new() };
-        return report(initial.len(), generated, u32::from(!initial.is_empty()), outcome);
-    }
-    if let Some(outcome) = outcome {
-        return report(initial.len(), generated, 1, outcome);
-    }
-
     let shared = Shared {
         workers,
         program,
@@ -306,7 +271,8 @@ fn run(program: &Program, options: &Options) -> Report {
         store: &store,
         start: Barrier::new(workers + 1),
         end: Barrier::new(workers + 1),
-        level: Mutex::new(None),
+        task: Mutex::new(Task::Init),
+        init: InitUnits { next: AtomicU64::new(0), cut: AtomicU64::new(u64::MAX) },
         found: Mutex::new(Vec::new()),
         grow: Grow {
             requested: AtomicBool::new(false),
@@ -327,17 +293,19 @@ fn run(program: &Program, options: &Options) -> Report {
             shared: &shared,
             heap,
             walk: Vm::new(&compiled.code, vars),
-            frontiers: vec![initial.into()],
+            frontiers: Vec::new(),
             distinct: 0,
-            generated,
+            generated: 0,
             started,
             last_progress: started,
             options,
         };
-        search.distinct = search.frontiers[0].len();
-        // The workers wait at the start of a level whenever this thread runs, so if it panics
+        // The workers wait at the start of a task whenever this thread runs, so if it panics
         // they are released, and the check reports the bug.
-        let levels = std::panic::catch_unwind(AssertUnwindSafe(|| search.levels()));
+        let levels = std::panic::catch_unwind(AssertUnwindSafe(|| match search.initial() {
+            Some(stopped) => stopped,
+            None => search.levels(),
+        }));
         shared.done.store(true, Ordering::Release);
         shared.start.wait();
         match levels {
@@ -362,6 +330,97 @@ struct Search<'a, 'm> {
 }
 
 impl Search<'_, '_> {
+    /// Finds the initial states on every worker, in the order one worker running `init`
+    /// alone would find them. Returns the outcome if the check stops there.
+    fn initial(&mut self) -> Option<(Outcome, u32)> {
+        let shared = self.shared;
+        *shared.task.lock().expect("the task") = Task::Init;
+        *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
+        shared.start.wait();
+        shared.end.wait();
+        if shared.needs_growth() {
+            // SAFETY: the workers wait at the start barrier.
+            unsafe { shared.grow_tables() };
+        }
+        shared.grow.requested.store(false, Ordering::Release);
+        let found = std::mem::take(&mut *shared.found.lock().expect("found"));
+        let seen = shared.seen;
+        let mut new: Vec<(u64, StateId)> =
+            found.iter().flat_map(|f| f.new.iter().map(|id| (seen.mark(*id), *id))).collect();
+        new.sort_unstable();
+        let mut units: Vec<(u64, u64)> =
+            found.iter().flat_map(|f| f.units.iter().copied()).collect();
+        units.sort_unstable();
+        if let Some(stopped) = self.initial_problem(&found, &new, &units) {
+            return Some(stopped);
+        }
+        self.generated = units.iter().map(|(_, n)| n).sum();
+        self.distinct = new.len();
+        self.frontiers.push(new.into_iter().map(|(_, id)| id).collect());
+        if let Some(max) = self.options.max_distinct
+            && self.distinct as u64 > max
+        {
+            let message = format!("stopped after {max} distinct states");
+            return Some((Outcome::Error { message, span: None, trace: Vec::new() }, 1));
+        }
+        None
+    }
+
+    /// The first problem among the initial states, in the order one worker would meet them,
+    /// with the counts truncated to it, and the depth.
+    fn initial_problem(
+        &mut self,
+        found: &[Found],
+        new: &[(u64, StateId)],
+        units: &[(u64, u64)],
+    ) -> Option<(Outcome, u32)> {
+        let shared = self.shared;
+        let seen = shared.seen;
+        let violation = found
+            .iter()
+            .flat_map(|f| f.violations.iter())
+            .map(|(id, result)| (seen.mark(*id), *id, result))
+            .min_by_key(|(mark, ..)| *mark);
+        let event = found.iter().filter_map(|f| f.event.as_ref()).min_by_key(|(pos, _)| *pos);
+        if violation.is_none() && event.is_none() {
+            return None;
+        }
+        // The states found before `pos`: in the units before its unit, then in its unit.
+        let before = |pos: u64| -> u64 {
+            let earlier = units.iter().take_while(|(unit, _)| *unit < pos >> 32);
+            earlier.map(|(_, n)| n).sum::<u64>() + (pos & 0xffff_ffff)
+        };
+        let error = |err: &Error, trace| Outcome::Error {
+            message: format!("computing the initial states: {}", err.message),
+            span: err.span,
+            trace,
+        };
+        if let Some((mark, id, result)) = violation
+            && event.is_none_or(|(pos, _)| mark <= *pos)
+        {
+            self.distinct = new.partition_point(|(m, _)| *m <= mark);
+            self.generated = before(mark) + 1;
+            let trace = vec![self.values(id)];
+            let outcome = match result {
+                Ok(name) => Outcome::InvariantViolated { name: name.clone(), trace },
+                Err(err) => error(err, trace),
+            };
+            return Some((outcome, 1));
+        }
+        let (pos, problem) = event.expect("an event");
+        self.distinct = new.partition_point(|(m, _)| *m < *pos);
+        self.generated = before(*pos) + u64::from(matches!(problem, Problem::Invariant(..)));
+        let outcome = match problem {
+            Problem::Invariant(name, state) => {
+                let trace = vec![decode_state(shared.program, shared.store, state)];
+                Outcome::InvariantViolated { name: name.clone(), trace }
+            }
+            Problem::Error(err) => error(err, Vec::new()),
+            Problem::StepProperty(..) | Problem::Deadlock => unreachable!("init takes no steps"),
+        };
+        Some((outcome, u32::from(self.distinct > 0)))
+    }
+
     fn levels(&mut self) -> (Outcome, u32) {
         let shared = self.shared;
         let mut depth = u32::from(!self.frontiers[0].is_empty());
@@ -378,7 +437,7 @@ impl Search<'_, '_> {
                 counts: (0..frontier.len()).map(|_| AtomicU32::new(0)).collect(),
                 frontier: frontier.clone(),
             });
-            *shared.level.lock().expect("the level") = Some(level.clone());
+            *shared.task.lock().expect("the task") = Task::Level(level.clone());
             *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
             shared.start.wait();
             shared.end.wait();
@@ -442,9 +501,9 @@ impl Search<'_, '_> {
         let cur = as_words(unsafe { shared.seen.get(parent) })[..shared.compiled.vars].to_vec();
         let fields = decode_fields(program, store, words);
         let (mut i, mut site) = (0, None);
-        let _ = self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, _, s| {
+        let _ = self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, _, emitted| {
             if i == k {
-                site = Some(s);
+                site = Some(emitted.site);
                 return Ok(false);
             }
             i += 1;
@@ -575,22 +634,90 @@ fn worker(shared: &Shared, w: usize) {
         if shared.done.load(Ordering::Acquire) {
             return;
         }
-        let level = shared.level.lock().expect("the level").clone().expect("a level");
+        let task = shared.task.lock().expect("the task").clone();
         let mut found = Found::default();
-        // A worker that panics still finishes the level with the others, and its panic is
-        // the level's first problem.
-        let expanded = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            expand_level(shared, &level, &mut heap, &mut writer, &mut walk, &mut checks, &mut found)
+        // A worker that panics still finishes the task with the others, and its panic is the
+        // task's first problem.
+        let done = std::panic::catch_unwind(AssertUnwindSafe(|| match &task {
+            Task::Init => {
+                find_initial(shared, &mut heap, &mut writer, &mut walk, &mut checks, &mut found)
+            }
+            Task::Level(level) => expand_level(
+                shared,
+                level,
+                &mut heap,
+                &mut writer,
+                &mut walk,
+                &mut checks,
+                &mut found,
+            ),
         }));
-        if let Err(panic) = expanded {
+        if let Err(panic) = done {
             let Outcome::Error { message, .. } = failed(&*panic) else { unreachable!() };
             found.event = Some((0, Problem::Error(Error::new(message))));
-            level.cut.fetch_min(0, Ordering::Relaxed);
+            match &task {
+                Task::Init => shared.init.cut.store(0, Ordering::Relaxed),
+                Task::Level(level) => level.cut.store(0, Ordering::Relaxed),
+            }
         }
         shared.found.lock().expect("found").push(found);
         shared.leave();
         shared.end.wait();
     }
+}
+
+/// This worker's part in finding the initial states: the units of `init` it claims.
+fn find_initial<'c, 's>(
+    shared: &'c Shared<'s>,
+    heap: &mut Heap<'s>,
+    writer: &mut crate::seen::Writer,
+    walk: &mut Vm<'c, 's>,
+    checks: &mut Vm<'_, 's>,
+    found: &mut Found,
+) {
+    let (compiled, seen, cut) = (shared.compiled, shared.seen, &shared.init.cut);
+    walk.split = Some(Splitter::new(&shared.init.next, cut, shared.workers));
+    let mut emitted = 0u64;
+    let result = walk.run(heap, &compiled.init, &[], &mut |heap, state, emit| {
+        emitted += 1;
+        if emitted.is_multiple_of(64) && shared.needs_growth() {
+            shared.grow.requested.store(true, Ordering::Release);
+        }
+        if shared.grow.requested.load(Ordering::Acquire) {
+            shared.park();
+        }
+        let in_model = failing(checks, heap, &compiled.constraints, state, None)?.is_none();
+        if !in_model {
+            // RFD0001, as TLC: a state the constraints exclude is still checked.
+            if let Some(name) = violated(checks, heap, compiled, state)? {
+                found.event = Some((emit.pos, Problem::Invariant(name, state.to_vec())));
+                cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        let words = as_u32(state);
+        match writer.insert(words, hash::words(words), emit.pos) {
+            Inserted::New(id) => {
+                found.new.push(id);
+                let checked = violated(checks, heap, compiled, state);
+                if !matches!(checked, Ok(None)) {
+                    found.violations.push((id, checked.map(|v| v.expect("a violation"))));
+                    cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
+                    return Ok(false);
+                }
+            }
+            Inserted::Seen(id) => seen.lower_mark(id, emit.pos),
+        }
+        Ok(true)
+    });
+    let split = walk.split.take().expect("the splitter");
+    if let Err(err) = result {
+        let pos = split.stop_position();
+        found.event = Some((pos, Problem::Error(err)));
+        cut.fetch_min(pos >> 32, Ordering::Relaxed);
+    }
+    found.units = split.units;
 }
 
 #[allow(clippy::too_many_arguments)]

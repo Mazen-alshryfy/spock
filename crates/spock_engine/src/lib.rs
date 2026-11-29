@@ -13,6 +13,7 @@ pub(crate) mod compile;
 pub(crate) mod order;
 pub(crate) mod rt;
 pub(crate) mod search;
+pub(crate) mod split;
 pub(crate) mod types;
 pub(crate) mod vm;
 

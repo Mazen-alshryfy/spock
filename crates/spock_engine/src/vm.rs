@@ -3,11 +3,22 @@
 use crate::{
     code::*,
     rt::{Arith, Error, Heap, Result, SetOp},
+    split::{Enter, Splitter},
     word::Word,
 };
 
 /// What `Emit` hands a state to, with the action that made it: whether to keep going.
-pub(crate) type Sink<'a, 's> = &'a mut dyn FnMut(&mut Heap<'s>, &[Word], u32) -> Result<bool>;
+/// Where the VM hands each state it emits, with what made it. It returns whether to go on.
+pub(crate) type Sink<'a, 's> = &'a mut dyn FnMut(&mut Heap<'s>, &[Word], Emitted) -> Result<bool>;
+
+/// What made an emitted state.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Emitted {
+    /// Where it was emitted: `code.sites[site]`.
+    pub site: u32,
+    /// Its position among `init`'s states, when `init` is split among workers; 0 otherwise.
+    pub pos: u64,
+}
 
 /// How deep recursive calls may go before it is an error (RFD0001).
 pub(crate) const MAX_DEPTH: usize = 100_000;
@@ -63,6 +74,8 @@ pub(crate) struct Vm<'c, 's> {
     args: Vec<Word>,
     /// The state being built, or the next state of a step being checked.
     pub next: Vec<Word>,
+    /// When running `init` on several workers: which of its units are this worker's.
+    pub split: Option<Splitter<'c>>,
 }
 
 impl<'c, 's> Vm<'c, 's> {
@@ -77,6 +90,7 @@ impl<'c, 's> Vm<'c, 's> {
             frames: Vec::new(),
             args: Vec::new(),
             next: vec![Word::FALSE; vars],
+            split: None,
         }
     }
 
@@ -156,11 +170,33 @@ impl<'c, 's> Vm<'c, 's> {
                     pc = self.stack.pop().expect("a return address") as usize;
                 }
                 Inst::Emit { mask, site } => {
+                    let mut pos = 0;
+                    if let Some(split) = &mut self.split {
+                        match split.emit() {
+                            Ok(p) => pos = p,
+                            Err(Enter::Skip) => continue,
+                            Err(_) => return Ok(false),
+                        }
+                    }
                     for &v in &code.masks[mask as usize] {
                         self.next[v as usize] = cur[v as usize];
                     }
-                    if !tri!(emit(heap, &self.next, site)) {
+                    if !tri!(emit(heap, &self.next, Emitted { site, pos })) {
                         return Ok(false);
+                    }
+                }
+                Inst::Split { it, nested, skip } => {
+                    if let Some(split) = &mut self.split {
+                        match split.enter(self.iters[it as usize].n, nested) {
+                            Enter::Run => {}
+                            Enter::Skip => pc = skip.0 as usize,
+                            Enter::Stop => return Ok(false),
+                        }
+                    }
+                }
+                Inst::Unsplit => {
+                    if let Some(split) = &mut self.split {
+                        split.leave();
                     }
                 }
                 Inst::Fail { message } => {

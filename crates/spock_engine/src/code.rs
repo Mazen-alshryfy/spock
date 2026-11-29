@@ -136,6 +136,16 @@ pub(crate) enum Inst {
         mask: u32,
         site: u32,
     },
+    /// Starts an iteration of a choice in `init`, which may be split among workers: run it
+    /// if it is this worker's, or jump to `skip`, which goes on to the next iteration.
+    /// `nested` says whether the iteration holds another choice. `iters[it]` is the loop's.
+    Split {
+        it: u32,
+        nested: bool,
+        skip: Label,
+    },
+    /// Ends an iteration that `Split` started.
+    Unsplit,
     Fail {
         message: u32,
     },
@@ -227,6 +237,7 @@ impl Inst {
         match self {
             Inst::Jump { to } | Inst::Test { to, .. } | Inst::Call { to } => Some(to),
             Inst::IterNext { done, .. } => Some(done),
+            Inst::Split { skip, .. } => Some(skip),
             _ => None,
         }
     }

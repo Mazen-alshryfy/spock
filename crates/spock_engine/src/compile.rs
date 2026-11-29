@@ -91,7 +91,9 @@ pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
     c.constants()?;
     let types = TypeChecks::new(program, |bound| int_of(c.heap.store, c.consts[bound.index()]));
     types.constants(program, c.heap.store, &c.consts)?;
+    c.splits = true;
     let init = c.action_entry(model.init, false)?;
+    c.splits = false;
     let next = c.action_entry(model.next, true)?;
     let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<(String, Entry)>> {
         fns.iter()
@@ -134,6 +136,8 @@ struct Compiler<'p, 'h, 's> {
     /// to catch an action calling itself, and to name the action that emits each state.
     actions: Vec<(ActionId, Vec<Bind>)>,
     inlined: usize,
+    /// Whether the code being compiled is `init`'s, whose choices are split among workers.
+    splits: bool,
 }
 
 impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
@@ -150,6 +154,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             span: p.model.span,
             actions: Vec::new(),
             inlined: 0,
+            splits: false,
         }
     }
 
@@ -328,6 +333,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 scope.set(*local, bind);
                 self.step(then, scope, y)
             }
+            Step::OneOf { local, domain, then } if self.splits => {
+                let nested = self.has_choice(then);
+                let it = self.code.iters;
+                self.each(domain, scope, |c, scope, elem| {
+                    let skip = c.label();
+                    c.emit(Inst::Split { it, nested, skip });
+                    scope.set(*local, Bind::Reg(elem));
+                    c.step(then, scope, y)?;
+                    c.emit(Inst::Unsplit);
+                    c.place(skip);
+                    Ok(())
+                })
+            }
             Step::OneOf { local, domain, then } => self.each(domain, scope, |c, scope, elem| {
                 scope.set(*local, Bind::Reg(elem));
                 c.step(then, scope, y)
@@ -371,6 +389,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
             Step::Bind { local, action, args, then } => {
                 self.bind_action(*local, *action, args, then, scope, y)
+            }
+        }
+    }
+
+    /// Whether `step` holds a choice of `init`'s that can be split: a `one_of`, here or in
+    /// an action it calls.
+    fn has_choice(&self, step: &Step) -> bool {
+        match step {
+            Step::Yield(_) | Step::Stop => false,
+            Step::OneOf { .. } => true,
+            Step::Let { then, .. } => self.has_choice(then),
+            Step::Any(branches) => branches.iter().any(|b| self.has_choice(b)),
+            Step::If { then, otherwise, .. } => self.has_choice(then) || self.has_choice(otherwise),
+            Step::Match { arms, .. } => arms.iter().any(|(_, arm)| self.has_choice(arm)),
+            // Actions don't recurse (spock_ir validates it), so this ends.
+            Step::Bind { action, then, .. } => {
+                self.has_choice(&self.p.actions[action.index()].body) || self.has_choice(then)
             }
         }
     }
