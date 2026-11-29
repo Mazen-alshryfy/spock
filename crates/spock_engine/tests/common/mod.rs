@@ -242,6 +242,7 @@ pub fn lost_update() -> Program {
         params: 1,
         locals: vec![self_local, p_local],
         ret: bool_ty,
+        recursive: false,
         body,
         span: Span::default(),
     }];

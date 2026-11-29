@@ -7,7 +7,7 @@
 //! and run first, so the rest of the code uses their values as literals. The state is never
 //! built as a value unless the code uses it as one: `self.f` reads the field.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use spock_ir::{
     ActionId, BinOp, Builtin, Domain, Expr, ExprKind, FnId, LocalId, PathStep, Pattern, Program,
@@ -119,44 +119,11 @@ pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
     })
 }
 
-/// The functions that can call themselves, directly or through others.
-fn recursive_functions(p: &Program) -> Vec<bool> {
-    let calls: Vec<Vec<FnId>> = p
-        .fns
-        .iter()
-        .map(|f| {
-            let mut out = Vec::new();
-            f.body.visit(&mut |e| {
-                if let ExprKind::Call(g, _) = e.kind {
-                    out.push(g);
-                }
-            });
-            out
-        })
-        .collect();
-    (0..p.fns.len())
-        .map(|f| {
-            let mut seen = HashSet::new();
-            let mut todo: Vec<FnId> = calls[f].clone();
-            while let Some(g) = todo.pop() {
-                if g.index() == f {
-                    return true;
-                }
-                if seen.insert(g) {
-                    todo.extend(&calls[g.index()]);
-                }
-            }
-            false
-        })
-        .collect()
-}
-
 struct Compiler<'p, 'h, 's> {
     p: &'p Program,
     heap: &'h mut Heap<'s>,
     code: Code,
     consts: Vec<Word>,
-    recursive: Vec<bool>,
     /// Recursive functions with code, or code to come: their index in `code.functions`.
     fns: HashMap<FnId, u32>,
     pending: Vec<FnId>,
@@ -178,7 +145,6 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             heap,
             code: Code::default(),
             consts: Vec::new(),
-            recursive: recursive_functions(p),
             fns: HashMap::new(),
             pending: Vec::new(),
             type_values: HashMap::new(),
@@ -901,7 +867,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn call(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         let func = &p.fns[f.index()];
-        if self.recursive[f.index()] {
+        if func.recursive {
             let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
             let func = self.function_index(f);
             let start = self.code.args.len() as u32;
