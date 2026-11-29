@@ -297,14 +297,17 @@ fairness`. The engine checks the steps and the initial states, which need no liv
 only the predicate on each initial state, and reports the fairness unchecked until it
 checks liveness (RFD0006).
 
-The front end implements this RFD. 26 models of 22 ports refine another port's spec, as
+The front end implements this RFD. 27 models of 23 ports refine another port's spec, as
 their TLC configs check: SpecificationRefinement, the allocators, the vouchers, Misra's
 reachability, EWD840, EWD998 and its PlusCal and channel versions, Peterson, the
 alternating bit, the barriers, the PCR stages, German's protocol, the write-through cache,
-Paxos, Voting and VoteProof down to Consensus, and TLCMC, which refines MCReachability,
-ported for it and not paired. Each refinement's steps hold, but for
-`increment_racy.spock`'s, which gives TLC's answer for bad.cfg: 12 distinct states, and a
-step that loses an increment after 5 states.
+Paxos, Voting and VoteProof down to Consensus, TLCMC, which refines MCReachability, ported
+for it and not paired, and braf, which refines RandomAccessFile, a module of its own file
+ported as `random_access_file.spock`. braf also checks that each of its steps is
+RandomAccessFile's step of the same kind, with `steps_to`:
+`steps_to(self.seek(o), next) ==> steps_to(self.as_raf().seek(o), next.as_raf())`. Each
+refinement's steps hold, but for `increment_racy.spock`'s, which gives TLC's answer for
+bad.cfg: 12 distinct states, and a step that loses an increment after 5 states.
 
 ## Drawbacks
 

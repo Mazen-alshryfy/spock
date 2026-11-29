@@ -1,0 +1,112 @@
+// Java's RandomAccessFile: data on disk and a pointer into it, which a client moves (seek), or
+// reads or writes from, advancing it, and setLength resizes the data. A port of the
+// RandomAccessFile and Common modules of tlaplus/Examples specifications/braf/
+// BufferedRandomAccessFile.tla, which braf.spock refines. Cells whose content the contract
+// leaves open are Arbitrary, and arrays are sequences, 0-indexed as the spec's arrays are.
+
+type Symbol;
+
+const MAX_OFFSET: Int;
+
+type Offset = 0..=MAX_OFFSET;
+
+// A symbol, or the spec's ArbitrarySymbol, for a cell whose content doesn't matter.
+type Cell = | Sym(Symbol) | Arbitrary
+
+struct State {
+    file_content: Seq<Cell>,
+    file_pointer: Offset,
+}
+
+fn min(a: Int, b: Int) -> Int {
+    if a <= b { a } else { b }
+}
+
+fn max(a: Int, b: Int) -> Int {
+    if a <= b { b } else { a }
+}
+
+fn cells() -> Set<Cell> {
+    { Cell::Sym(s) for s: Symbol } | {Cell::Arbitrary}
+}
+
+// Every array of n cells.
+fn arrays(n: Int) -> Set<Seq<Cell>> {
+    if n == 0 { {[]} } else { { [c] ++ rest for c in cells(), rest in arrays(n - 1) } }
+}
+
+// TLA+'s ArraySlice: the cells from..to, none if to <= from.
+fn slice(a: Seq<Cell>, from: Int, to: Int) -> Seq<Cell> {
+    if to <= from { [] } else { a.slice(from, to) }
+}
+
+// `a` with arbitrary cells added up to n.
+fn pad(a: Seq<Cell>, n: Int) -> Seq<Cell> {
+    if a.len() >= n { a } else { pad(a.push(Cell::Arbitrary), n) }
+}
+
+// TLA+'s WriteToFile: data at offset, with arbitrary cells for a gap after the end.
+fn write_to_file(file: Seq<Cell>, offset: Int, data: Seq<Cell>) -> Seq<Cell> {
+    let end = offset + data.len();
+    pad(slice(file, 0, min(offset, file.len())), offset) ++ data ++ slice(file, end, file.len())
+}
+
+fn truncate_or_extend(file: Seq<Cell>, new_length: Int) -> Seq<Cell> {
+    if new_length > file.len() { pad(file, new_length) } else { slice(file, 0, new_length) }
+}
+
+impl State {
+    action init() -> State {
+        State { file_content: [], file_pointer: 0 }
+    }
+
+    action seek(self, new_offset: Offset) -> State {
+        self with { file_pointer = new_offset }
+    }
+
+    // The contract says only that a truncation moves a pointer past the new end to it.
+    action set_length(self, new_length: Offset) -> State {
+        let truncated = self.file_content.len() > new_length && self.file_pointer > new_length;
+        let pointers = if truncated { {new_length} } else { { o for o: Offset } };
+        let content = truncate_or_extend(self.file_content, new_length);
+        any fp in pointers {
+            State { file_content: content, file_pointer: fp }
+        }
+    }
+
+    action read(self, output: Seq<Cell>) -> State {
+        let end = min(self.file_pointer + output.len(), self.file_content.len());
+        require output == slice(self.file_content, self.file_pointer, end);
+        self with { file_pointer = self.file_pointer + output.len() }
+    }
+
+    action write(self, data: Seq<Cell>) -> State {
+        require self.file_pointer + data.len() <= MAX_OFFSET;
+        State {
+            file_content: write_to_file(self.file_content, self.file_pointer, data),
+            file_pointer: self.file_pointer + data.len(),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any offset: Offset { any { self.seek(offset), self.set_length(offset) } },
+            any len in 1..=MAX_OFFSET, data in arrays(len) {
+                any { self.write(data), self.read(data) }
+            },
+        }
+    }
+}
+
+// Spec, which braf.spock refines.
+spec main {
+    init = State::init;
+    next = State::next;
+}
+
+// The constants of braf.spock's model. No config checks RandomAccessFile alone.
+model small {
+    type Symbol = {a, b};
+    const MAX_OFFSET = 3;
+    spec = main;
+}

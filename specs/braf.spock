@@ -2,10 +2,13 @@
 // a buffer of BUFF_SZ cells that mirrors the file from offset `lo`, and a dirty buffer is
 // flushed before the buffer moves. A port of tlaplus/Examples
 // specifications/braf/BufferedRandomAccessFile.tla with its cfg, without its symmetry of
-// symbols. TypeOK is the declared types and `type_ok`; arrays are sequences, 0-indexed as
-// the spec's arrays are. The refinement of RandomAccessFile (Safety), and the properties
-// that say what each step implies, wait for refinement in spock; of
-// Inv2CanAlwaysBeRestored, the two parts about `enabled` are invariants here.
+// symbols. TypeOK is the declared types and `type_ok`. The cells, arrays and their functions
+// are the Common module's, in random_access_file.spock.
+//
+// It refines RandomAccessFile (Safety), and each of its steps refines RandomAccessFile's
+// step of the same kind (SeekCorrect and the others), through the mapping of the logical
+// file and `curr`. Inv2CanAlwaysBeRestored is two invariants about `enabled` and two step
+// properties.
 
 type Symbol;
 
@@ -13,10 +16,14 @@ const MAX_OFFSET: Int;
 
 const BUFF_SZ: Int;
 
+use random_access_file as raf {
+    type Symbol = Symbol;
+    const MAX_OFFSET = MAX_OFFSET;
+}
+
 type Offset = 0..=MAX_OFFSET;
 
-// A symbol, or the spec's ArbitrarySymbol, for a cell whose content doesn't matter.
-type Cell = | Sym(Symbol) | Arbitrary
+type Cell = raf::Cell;
 
 struct State {
     dirty: Bool,
@@ -29,43 +36,6 @@ struct State {
     file_pointer: Offset,
 }
 
-fn min(a: Int, b: Int) -> Int {
-    if a <= b { a } else { b }
-}
-
-fn max(a: Int, b: Int) -> Int {
-    if a <= b { b } else { a }
-}
-
-fn cells() -> Set<Cell> {
-    { Sym(s) for s: Symbol } | {Arbitrary}
-}
-
-// Every array of n cells.
-fn arrays(n: Int) -> Set<Seq<Cell>> {
-    if n == 0 { {[]} } else { { [c] ++ rest for c in cells(), rest in arrays(n - 1) } }
-}
-
-// TLA+'s ArraySlice: the cells from..to, none if to <= from.
-fn slice(a: Seq<Cell>, from: Int, to: Int) -> Seq<Cell> {
-    if to <= from { [] } else { a.slice(from, to) }
-}
-
-// `a` with arbitrary cells added up to n.
-fn pad(a: Seq<Cell>, n: Int) -> Seq<Cell> {
-    if a.len() >= n { a } else { pad(a.push(Arbitrary), n) }
-}
-
-// TLA+'s WriteToFile: data at offset, with arbitrary cells for a gap after the end.
-fn write_to_file(file: Seq<Cell>, offset: Int, data: Seq<Cell>) -> Seq<Cell> {
-    let end = offset + data.len();
-    pad(slice(file, 0, min(offset, file.len())), offset) ++ data ++ slice(file, end, file.len())
-}
-
-fn truncate_or_extend(file: Seq<Cell>, new_length: Int) -> Seq<Cell> {
-    if new_length > file.len() { pad(file, new_length) } else { slice(file, 0, new_length) }
-}
-
 impl State {
     action init() -> State {
         State {
@@ -73,7 +43,7 @@ impl State {
             length: 0,
             curr: 0,
             lo: 0,
-            buff: pad([], BUFF_SZ),
+            buff: raf::pad([], BUFF_SZ),
             disk_pos: 0,
             file_content: [],
             file_pointer: 0,
@@ -82,9 +52,9 @@ impl State {
 
     // The file as the program sees it: the disk, with the buffer's relevant cells on top.
     fn logical_file_content(self) -> Seq<Cell> {
-        let relevant = slice(self.buff, 0, min(BUFF_SZ, self.length - self.lo));
+        let relevant = raf::slice(self.buff, 0, raf::min(BUFF_SZ, self.length - self.lo));
         if relevant.len() > 0 {
-            write_to_file(self.file_content, self.lo, relevant)
+            raf::write_to_file(self.file_content, self.lo, relevant)
         } else {
             self.file_content
         }
@@ -95,7 +65,7 @@ impl State {
     }
 
     fn buffered_indexes(self) -> Set<Int> {
-        self.lo..min(self.lo + BUFF_SZ, self.length)
+        self.lo..raf::min(self.lo + BUFF_SZ, self.length)
     }
 
     fn inv2(self) -> Bool {
@@ -104,10 +74,11 @@ impl State {
 
     action flush_buffer(self) -> State {
         require self.dirty;
-        let len = min(self.length - self.lo, BUFF_SZ);
+        let len = raf::min(self.length - self.lo, BUFF_SZ);
         if len > 0 {
+            let flushed = raf::slice(self.buff, 0, len);
             self with {
-                file_content = write_to_file(self.file_content, self.lo, slice(self.buff, 0, len)),
+                file_content = raf::write_to_file(self.file_content, self.lo, flushed),
                 file_pointer = self.lo + len,
                 disk_pos = self.lo + len,
                 dirty = false,
@@ -123,13 +94,13 @@ impl State {
             // FillBuffer, from the buffer's new start.
             let lo = (pos / BUFF_SZ) * BUFF_SZ;
             let len = self.file_content.len();
-            let filled = slice(self.file_content, lo, min(lo + BUFF_SZ, len));
+            let filled = raf::slice(self.file_content, lo, raf::min(lo + BUFF_SZ, len));
             self with {
                 curr = pos,
                 lo = lo,
-                buff = pad(filled, BUFF_SZ),
-                file_pointer = min(lo + BUFF_SZ, len),
-                disk_pos = min(lo + BUFF_SZ, len),
+                buff = raf::pad(filled, BUFF_SZ),
+                file_pointer = raf::min(lo + BUFF_SZ, len),
+                disk_pos = raf::min(lo + BUFF_SZ, len),
             }
         } else {
             self with { curr = pos }
@@ -139,15 +110,15 @@ impl State {
     action set_length(self, new_length: Offset) -> State {
         let truncated = self.file_content.len() > new_length && self.file_pointer > new_length;
         let pointers = if truncated { {new_length} } else { { o for o: Offset } };
-        let kept = slice(self.buff, 0, min(BUFF_SZ, new_length - self.lo));
+        let kept = raf::slice(self.buff, 0, raf::min(BUFF_SZ, new_length - self.lo));
         any fp in pointers {
             self with {
-                file_content = truncate_or_extend(self.file_content, new_length),
+                file_content = raf::truncate_or_extend(self.file_content, new_length),
                 file_pointer = fp,
                 length = new_length,
                 disk_pos = fp,
-                curr = min(self.curr, new_length),
-                buff = pad(kept, BUFF_SZ),
+                curr = raf::min(self.curr, new_length),
+                buff = raf::pad(kept, BUFF_SZ),
             }
         }
     }
@@ -164,29 +135,29 @@ impl State {
             buff[self.curr - self.lo] = byte,
             curr = self.curr + 1,
             dirty = true,
-            length = max(self.length, self.curr + 1),
+            length = raf::max(self.length, self.curr + 1),
         }
     }
 
     action read(self, data: Seq<Cell>) -> State {
-        let readable = min(self.lo + BUFF_SZ, self.length) - self.curr;
+        let readable = raf::min(self.lo + BUFF_SZ, self.length) - self.curr;
         require self.inv2() && readable >= 0;
-        let n = min(data.len(), readable);
+        let n = raf::min(data.len(), readable);
         let off = self.curr - self.lo;
-        require data == slice(self.buff, off, off + n);
+        require data == raf::slice(self.buff, off, off + n);
         self with { curr = self.curr + n }
     }
 
     action write_at_most(self, data: Seq<Cell>) -> State {
-        let n = min(data.len(), self.lo + BUFF_SZ - self.curr);
+        let n = raf::min(data.len(), self.lo + BUFF_SZ - self.curr);
         let off = self.curr - self.lo;
         require self.inv2() && self.curr + n <= MAX_OFFSET;
-        let rest = slice(self.buff, off + n, self.buff.len());
+        let rest = raf::slice(self.buff, off + n, self.buff.len());
         self with {
-            buff = slice(self.buff, 0, off) ++ slice(data, 0, n) ++ rest,
+            buff = raf::slice(self.buff, 0, off) ++ raf::slice(data, 0, n) ++ rest,
             dirty = true,
             curr = self.curr + n,
-            length = max(self.length, self.curr + n),
+            length = raf::max(self.length, self.curr + n),
         }
     }
 
@@ -194,8 +165,8 @@ impl State {
         any {
             self.flush_buffer(),
             any offset: Offset { any { self.seek(offset), self.set_length(offset) } },
-            any symbol in cells() { any { self.read1(symbol), self.write1(symbol) } },
-            any len in 1..=MAX_OFFSET, data in arrays(len) {
+            any symbol in raf::cells() { any { self.read1(symbol), self.write1(symbol) } },
+            any len in 1..=MAX_OFFSET, data in raf::arrays(len) {
                 any { self.write_at_most(data), self.read(data) }
             },
         }
@@ -232,6 +203,64 @@ impl State {
     fn seek_curr_possible_when_not_dirty(self) -> Bool {
         !self.dirty ==> enabled(self.seek(self.curr))
     }
+
+    fn flush_buffer_makes_progress(self, next: State) -> Bool {
+        steps_to(self.flush_buffer(), next) ==> !next.dirty
+    }
+
+    fn seek_curr_restores_inv2(self, next: State) -> Bool {
+        steps_to(self.seek(self.curr), next) ==> next.inv2()
+    }
+
+    // The refinement mapping: RandomAccessFile's file is the logical one, and its pointer is
+    // `curr`.
+    fn as_raf(self) -> raf::State {
+        raf::State { file_content: self.logical_file_content(), file_pointer: self.curr }
+    }
+
+    fn flush_buffer_correct(self, next: State) -> Bool {
+        steps_to(self.flush_buffer(), next) ==> next.as_raf() == self.as_raf()
+    }
+
+    fn seek_correct(self, next: State) -> Bool {
+        all offset: Offset {
+            steps_to(self.seek(offset), next)
+                ==> steps_to(self.as_raf().seek(offset), next.as_raf())
+        }
+    }
+
+    fn seek_establishes_inv2(self, next: State) -> Bool {
+        all offset: Offset { steps_to(self.seek(offset), next) ==> next.inv2() }
+    }
+
+    fn write1_correct(self, next: State) -> Bool {
+        all symbol in raf::cells() {
+            steps_to(self.write1(symbol), next)
+                ==> steps_to(self.as_raf().write([symbol]), next.as_raf())
+        }
+    }
+
+    fn read1_correct(self, next: State) -> Bool {
+        all symbol in raf::cells() {
+            steps_to(self.read1(symbol), next)
+                ==> steps_to(self.as_raf().read([symbol]), next.as_raf())
+        }
+    }
+
+    // A write of some of the data, at least one cell.
+    fn write_at_most_correct(self, next: State) -> Bool {
+        all len in 1..=MAX_OFFSET, data in raf::arrays(len) {
+            steps_to(self.write_at_most(data), next) ==> any written in 1..=len {
+                steps_to(self.as_raf().write(raf::slice(data, 0, written)), next.as_raf())
+            }
+        }
+    }
+
+    fn read_correct(self, next: State) -> Bool {
+        all len in 1..=MAX_OFFSET, data in raf::arrays(len) {
+            steps_to(self.read(data), next) ==> steps_to(self.as_raf().read(data), next.as_raf())
+        }
+    }
 }
 
 model braf {
@@ -249,4 +278,16 @@ model braf {
         State::flush_buffer_possible_when_dirty,
         State::seek_curr_possible_when_not_dirty,
     ];
+    step_properties = [
+        State::flush_buffer_makes_progress,
+        State::seek_curr_restores_inv2,
+        State::flush_buffer_correct,
+        State::seek_correct,
+        State::seek_establishes_inv2,
+        State::write1_correct,
+        State::read1_correct,
+        State::write_at_most_correct,
+        State::read_correct,
+    ];
+    refines = [raf::main via State::as_raf];
 }
