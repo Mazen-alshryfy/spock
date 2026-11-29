@@ -1,0 +1,84 @@
+// Simple facts of propositional logic and sets, which TLC checks as assumptions. A port of
+// tlaplus/Examples specifications/SpecifyingSystems/SimpleMath/SimpleMath.tla with
+// SimpleMath.cfg, whose constants a to g are distinct model values. Code can't name atoms,
+// so they are constants given atoms here. The model has no behavior: it checks only its
+// assumptions.
+
+type Value;
+
+const A: Value;
+
+const B: Value;
+
+const C: Value;
+
+const D: Value;
+
+const E: Value;
+
+const F: Value;
+
+const G: Value;
+
+// A set's element where TLA+ puts a value and sets of values in one set.
+type Element =
+    | One(Value)
+    | Many(Set<Value>);
+
+fn implication_is_a_disjunction() -> Bool {
+    all f: Bool, g: Bool { (f ==> g) == (!f || g) }
+}
+
+fn a_disjunction_is_no_conjunction() -> Bool {
+    !(all f: Bool, g: Bool { f || g ==> f && g })
+}
+
+fn sets_ignore_repeats_and_order() -> Bool {
+    {1, 2, 2, 3, 3, 3} == {3, 1, 1, 2}
+}
+
+fn union_and_intersection() -> Bool {
+    {1, 2} | {2, 3, 4} == {5, 4, 3, 2, 1} & {1, 2, 3, 4}
+}
+
+fn subset() -> Bool {
+    {1, 3} <= {3, 2, 1}
+}
+
+fn difference() -> Bool {
+    {A, B, C} - {C} == {A, B}
+}
+
+fn membership() -> Bool {
+    Many({A, B}) in {Many({A, B}), One(C), Many({D, E})}
+}
+
+// SomeSets == SUBSET {a, b, c, d, e}.
+fn some_sets() -> Set<Set<Value>> {
+    {A, B, C, D, E}.subsets()
+}
+
+fn subset_is_intersection() -> Bool {
+    all s in some_sets(), t in some_sets() { (s <= t) == (s == (s & t)) }
+}
+
+model seven_values {
+    type Value = {a, b, c, d, e, f, g};
+    const A = a;
+    const B = b;
+    const C = c;
+    const D = d;
+    const E = e;
+    const F = f;
+    const G = g;
+    assumptions = [
+        implication_is_a_disjunction,
+        a_disjunction_is_no_conjunction,
+        sets_ignore_repeats_and_order,
+        union_and_intersection,
+        subset,
+        difference,
+        membership,
+        subset_is_intersection,
+    ];
+}

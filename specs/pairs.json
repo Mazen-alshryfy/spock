@@ -368,5 +368,7 @@
   { "spock": "specs/lock_hs.spock", "model": "two_procs",
     "tla": "specifications/locks_auxiliary_vars/LockHS.tla", "cfg": "specifications/locks_auxiliary_vars/LockHS.cfg" },
   { "spock": "specs/sums_even.spock", "model": "mc",
-    "tla": "specifications/sums_even/MC_sums_even.tla", "cfg": "specifications/sums_even/MC_sums_even.cfg" }
+    "tla": "specifications/sums_even/MC_sums_even.tla", "cfg": "specifications/sums_even/MC_sums_even.cfg" },
+  { "spock": "specs/simple_math.spock", "model": "seven_values",
+    "tla": "specifications/SpecifyingSystems/SimpleMath/SimpleMath.tla", "cfg": "specifications/SpecifyingSystems/SimpleMath/SimpleMath.cfg" }
 ]
