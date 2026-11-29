@@ -1,0 +1,65 @@
+// Dijkstra's self-stabilizing token ring (EWD426): from any configuration, the ring comes to
+// hold exactly one token and keeps it. A port of tlaplus/Examples
+// specifications/ewd426/TokenRing.tla with TokenRing.cfg. TypeOK is the declared types.
+
+const N: Int;
+
+// The values a counter takes.
+const M: Int;
+
+type Node = 0..N;
+
+struct State {
+    // Node i > 0 holds a token when c[i] differs from c[i - 1], and node 0 when c[0] equals
+    // c[N - 1].
+    c: Map<Node, 0..M>,
+}
+
+impl State {
+    action init() -> State {
+        let c = one_of(maps(0..N, 0..M));
+        State { c }
+    }
+
+    // Node 0 injects a new value.
+    action create_token(self) -> State {
+        require self.c[0] == self.c[N - 1];
+        self with { c[0] = (self.c[N - 1] + 1) % M }
+    }
+
+    // Other nodes copy their predecessor's.
+    action pass_token(self, i: Node) -> State {
+        require i != 0 && self.c[i] != self.c[i - 1];
+        self with { c[i] = self.c[i - 1] }
+    }
+
+    action next(self) -> State {
+        any {
+            self.create_token(),
+            any i in 1..N { self.pass_token(i) },
+        }
+    }
+
+    // The counters before some node i equal c[0], and those from i on are one less, modulo M:
+    // the token is at i, or at 0 when i is N.
+    fn unique_token(self) -> Bool {
+        any i in 0..=N {
+            all j in 0..i { self.c[j] == self.c[0] }
+                && all j in i..N { self.c[j] == (self.c[0] + M - 1) % M }
+        }
+    }
+
+    fn stab() -> Temporal {
+        eventually(always(State::unique_token))
+    }
+}
+
+model six {
+    const N = 6;
+    const M = 6;
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::next)];
+    properties = [State::stab];
+    deadlock = false;
+}
