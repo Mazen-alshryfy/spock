@@ -81,6 +81,8 @@
     "tla": "specifications/echo/MCEcho.tla", "cfg": "specifications/echo/MCEcho.cfg" },
   { "spock": "specs/german_control.spock", "model": "two_nodes",
     "tla": "specifications/GermanProtocol/MCGermanControl.tla", "cfg": "specifications/GermanProtocol/MCGermanControl.cfg", "unported": ["Refinement"], "symmetry": false },
+  { "spock": "specs/acp_nb.spock", "model": "two_participants",
+    "tla": "specifications/acp/ACP_NB_TLC.tla", "cfg": "specifications/acp/ACP_NB_TLC.cfg" },
   { "spock": "specs/acp_sb.spock", "model": "three_participants",
     "tla": "specifications/acp/ACP_SB_TLC.tla", "cfg": "specifications/acp/ACP_SB_TLC.cfg" }
 ]
