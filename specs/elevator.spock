@@ -1,7 +1,8 @@
 // A multi-car elevator system: people pick floors and call elevators, the closest stationary
 // or approaching elevator is dispatched to a call, and elevators open their doors, let people
 // in and out, and move. A port of tlaplus/Examples specifications/MultiCarElevator/
-// Elevator.tla with ElevatorSafetySmall.cfg and ElevatorLivenessMedium.cfg.
+// Elevator.tla with its five configs: ElevatorSafetySmall, ElevatorSafetyMedium,
+// ElevatorSafetyLarge, ElevatorLivenessMedium and ElevatorLivenessLarge.
 //
 // A person's location is a floor or an elevator. Calls and elevators share one type of
 // direction, as TLA+'s strings do; a call's is never Stationary, which `type_ok` checks with
