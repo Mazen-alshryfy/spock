@@ -1,0 +1,192 @@
+// Safe contraction on stale views ("polite shrink"): nodes that hold a shared resource may
+// stop holding it, but at least R must remain. A node announces that it will leave, waits D
+// ticks, and re-checks against a view of the system up to L ticks old, then leaves, waits a
+// tick, or withdraws. A port of tlaplus/Examples specifications/StaleViewShrink/
+// StaleShrink.tla with its four cfgs: the tie-break rule fails by a staggered cascade, the
+// patient rule fails when it waits less than a view's age, and holds when it waits at least
+// that long. TypeOK is the declared types and `type_ok`.
+
+const NODE_COUNT: Int;
+
+// Node ids, ordered.
+type Node = 1..=NODE_COUNT;
+
+const NODES: Set<Node> = { n for n: Node };
+
+// The least number of holders.
+const R: Int;
+
+// The greatest age of a view, in ticks.
+const L: Int;
+
+// The wait between announcing and re-checking, in ticks.
+const D: Int;
+
+// TLA+'s "tb": count lower-id announcers as gone. "patient": count every other announcer
+// as gone, and while only higher-id announcers race, re-check next tick.
+type Rule = | TieBreak | Patient
+
+const RULE: Rule;
+
+// Announcements happen in ticks 0 to SPAN - 1, and every intent resolves by HORIZON.
+const SPAN: Int = D + 2 * L + 1;
+
+const HORIZON: Int =
+    SPAN + D + 2 + if RULE == Patient { NODE_COUNT * (D + 2 * L + 2) } else { 0 };
+
+type Decision = | Go | Wait | Withdraw
+
+struct State {
+    // The clock, which nodes never read.
+    now: Int,
+    holds: Set<Node>,
+    // The tick at which each node re-checks, or 0 for none.
+    intent: Map<Node, Int>,
+    // The nodes that have announced; each announces once.
+    announced: Set<Node>,
+    // The last L published holders and announcers, oldest first; the last is tick now - 1.
+    snapshots: Seq<(Set<Node>, Set<Node>)>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            holds: NODES,
+            intent: { n -> 0 for n: Node },
+            announced: {},
+            snapshots: [],
+        }
+    }
+
+    fn announcers(self) -> Set<Node> {
+        { n for n: Node if self.intent[n] != 0 }
+    }
+
+    // A view of age a, from 1 to L: the state published at tick now - a, or the initial
+    // state before that tick.
+    fn view(self, a: Int) -> (Set<Node>, Set<Node>) {
+        if self.now >= a { self.snapshots[self.snapshots.len() - a] } else { (NODES, {}) }
+    }
+
+    fn decide(n: Node, view: (Set<Node>, Set<Node>)) -> Decision {
+        let (hs, its) = view;
+        let lower = { m for m in its if m < n };
+        let higher = { m for m in its if m > n };
+        match RULE {
+            TieBreak => if (hs - {n} - lower).len() >= R { Go } else { Withdraw },
+            // What n can rely on staying: the holders it sees but itself, counting every
+            // other announcer as gone.
+            Patient => if (hs - {n} - (its - {n})).len() >= R {
+                Go
+            } else if !higher.is_empty() && lower.is_empty() {
+                Wait
+            } else {
+                Withdraw
+            },
+        }
+    }
+
+    // Node n announces that it will leave, and sets its timer.
+    action announce(self, n: Node) -> State {
+        require self.now < SPAN && n in self.holds && !(n in self.announced);
+        self with { intent[n] = self.now + D, announced = self.announced | {n} }
+    }
+
+    // Node n's timer fires, and it re-checks on a view of some age.
+    action recheck(self, n: Node) -> State {
+        require n in self.holds && self.intent[n] == self.now && self.intent[n] != 0;
+        any a in 1..=L {
+            let d = State::decide(n, self.view(a));
+            self with {
+                holds = if d == Go { self.holds - {n} } else { self.holds },
+                intent[n] = if d == Wait { self.now + 1 } else { 0 },
+            }
+        }
+    }
+
+    // Time advances once every re-check due now has happened, and the state at the end of
+    // the tick is published.
+    action advance_time(self) -> State {
+        require self.now < HORIZON;
+        require all n in self.holds { self.intent[n] != self.now || self.intent[n] == 0 };
+        let s = self.snapshots.push((self.holds, self.announcers()));
+        self with { now = self.now + 1, snapshots = if s.len() > L { s.tail() } else { s } }
+    }
+
+    action done(self) -> State {
+        require self.now == HORIZON;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            any n: Node {
+                any { self.announce(n), self.recheck(n) }
+            },
+            self.advance_time(),
+            self.done(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        0 <= self.now && self.now <= HORIZON
+            && all n: Node { 0 <= self.intent[n] && self.intent[n] <= HORIZON + D }
+            && self.snapshots.len() <= L
+    }
+
+    // Never fewer than R holders.
+    fn safety(self) -> Bool {
+        self.holds.len() >= R
+    }
+
+    // At the end, if anyone announced and a copy could be spared, someone left.
+    fn progress(self) -> Bool {
+        self.now == HORIZON && !self.announced.is_empty() && NODE_COUNT > R
+            ==> self.holds != NODES
+    }
+}
+
+model patient {
+    const NODE_COUNT = 4;
+    const R = 1;
+    const L = 2;
+    const D = 2;
+    const RULE = Patient;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety, State::progress];
+}
+
+model tie_break_cascade {
+    const NODE_COUNT = 4;
+    const R = 1;
+    const L = 2;
+    const D = 4;
+    const RULE = TieBreak;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety, State::progress];
+}
+
+model patient_too_short {
+    const NODE_COUNT = 4;
+    const R = 1;
+    const L = 2;
+    const D = 1;
+    const RULE = Patient;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety, State::progress];
+}
+
+model patient_waits_twice {
+    const NODE_COUNT = 4;
+    const R = 1;
+    const L = 2;
+    const D = 4;
+    const RULE = Patient;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::safety, State::progress];
+}

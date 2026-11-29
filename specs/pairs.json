@@ -217,5 +217,13 @@
   { "spock": "specs/nbacc_ray97.spock", "model": "two",
     "tla": "specifications/nbacc_ray97/nbacc_ray97.tla", "cfg": "specifications/nbacc_ray97/nbacc_ray97.cfg" },
   { "spock": "specs/nbacg_guer01.spock", "model": "three",
-    "tla": "specifications/nbacg_guer01/nbacg_guer01.tla", "cfg": "specifications/nbacg_guer01/nbacg_guer01.cfg" }
+    "tla": "specifications/nbacg_guer01/nbacg_guer01.tla", "cfg": "specifications/nbacg_guer01/nbacg_guer01.cfg" },
+  { "spock": "specs/stale_shrink.spock", "model": "patient",
+    "tla": "specifications/StaleViewShrink/StaleShrink.tla", "cfg": "specifications/StaleViewShrink/StaleShrink.cfg" },
+  { "spock": "specs/stale_shrink.spock", "model": "tie_break_cascade",
+    "tla": "specifications/StaleViewShrink/StaleShrink.tla", "cfg": "specifications/StaleViewShrink/StaleShrinkV3Cascade.cfg" },
+  { "spock": "specs/stale_shrink.spock", "model": "patient_too_short",
+    "tla": "specifications/StaleViewShrink/StaleShrink.tla", "cfg": "specifications/StaleViewShrink/StaleShrinkV6TooShort.cfg" },
+  { "spock": "specs/stale_shrink.spock", "model": "patient_waits_twice",
+    "tla": "specifications/StaleViewShrink/StaleShrink.tla", "cfg": "specifications/StaleViewShrink/StaleShrinkV6Wait2x.cfg" }
 ]
