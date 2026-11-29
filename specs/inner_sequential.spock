@@ -1,0 +1,165 @@
+// A sequentially consistent memory, from Specifying Systems section 11.2: each processor
+// issues reads and writes through registers, and the memory serves each processor's
+// operations in order, answering a read with any value that a later step makes consistent.
+// A port of tlaplus/Examples specifications/SpecifyingSystems/AdvancedExamples/
+// InnerSequential.tla with MCInnerSequential's model. DataInvariant is the declared types
+// and `data_invariant`.
+
+type Proc;
+
+type Reg;
+
+type Adr;
+
+type Val;
+
+const MAX_Q_LEN: Int;
+
+type Op = | Rd | Wr | Free
+
+// A register's value: a request, or a free register's last value.
+struct RegValue {
+    adr: Adr,
+    val: Val,
+    op: Op,
+}
+
+// An operation in a processor's queue: None is TLA+'s Done, an answered operation.
+struct Entry {
+    req: RegValue,
+    reg: Option<Reg>,
+}
+
+struct State {
+    reg_file: Map<Proc, Map<Reg, RegValue>>,
+    op_q: Map<Proc, Seq<Entry>>,
+    mem: Map<Adr, Val>,
+}
+
+fn adrs() -> Set<Adr> {
+    { a for a: Adr }
+}
+
+fn vals() -> Set<Val> {
+    { v for v: Val }
+}
+
+impl State {
+    action init() -> State {
+        let free = { RegValue { adr: a, val: v, op: Free } for a: Adr, v: Val };
+        let files = maps({ p for p: Proc }, maps({ r for r: Reg }, free));
+        any reg_file in files, mem in maps(adrs(), vals()) {
+            State { reg_file, op_q: { p -> [] for p: Proc }, mem }
+        }
+    }
+
+    action issue_request(self, p: Proc, req: RegValue, r: Reg) -> State {
+        require self.reg_file[p][r].op == Free;
+        self with {
+            reg_file[p][r] = req,
+            op_q[p] = self.op_q[p].push(Entry { req, reg: Some(r) }),
+        }
+    }
+
+    // The place of register r's operation in p's queue.
+    fn index_of(self, p: Proc, r: Reg) -> Int {
+        choose i in 0..self.op_q[p].len() { self.op_q[p][i].reg == Some(r) }
+    }
+
+    action respond_to_rd(self, p: Proc, r: Reg) -> State {
+        require self.reg_file[p][r].op == Rd;
+        let idx = self.index_of(p, r);
+        any val: Val {
+            self with {
+                reg_file[p][r].val = val,
+                reg_file[p][r].op = Free,
+                op_q[p][idx].req.val = val,
+                op_q[p][idx].reg = None,
+            }
+        }
+    }
+
+    action respond_to_wr(self, p: Proc, r: Reg) -> State {
+        require self.reg_file[p][r].op == Wr;
+        let idx = self.index_of(p, r);
+        self with { reg_file[p][r].op = Free, op_q[p][idx].reg = None }
+    }
+
+    action respond(self, p: Proc, r: Reg) -> State {
+        any { self.respond_to_rd(p, r), self.respond_to_wr(p, r) }
+    }
+
+    action remove_op(self, p: Proc) -> State {
+        require !self.op_q[p].is_empty();
+        let head = self.op_q[p].head();
+        require head.reg == None;
+        let mem = if head.req.op == Rd {
+            self.mem
+        } else {
+            self.mem with { [head.req.adr] = head.req.val }
+        };
+        self with { mem = mem, op_q[p] = self.op_q[p].tail() }
+    }
+
+    // Removing an answered read: only once the memory holds the value it returned.
+    action internal(self, p: Proc) -> State {
+        let s = self.remove_op(p);
+        let head = self.op_q[p].head();
+        require head.req.op == Rd ==> self.mem[head.req.adr] == head.req.val;
+        s
+    }
+
+    action next(self) -> State {
+        let requests = { RegValue { adr: a, val: v, op: o } for a: Adr, v: Val, o in {Rd, Wr} };
+        any p: Proc {
+            any {
+                any r: Reg {
+                    any {
+                        any req in requests { self.issue_request(p, req, r) },
+                        self.respond_to_rd(p, r),
+                        self.respond_to_wr(p, r),
+                    }
+                },
+                self.internal(p),
+            }
+        }
+    }
+
+    fn data_invariant(self) -> Bool {
+        all p: Proc, r: Reg {
+            let q = self.op_q[p];
+            let count = { i for i in 0..q.len() if q[i].reg == Some(r) }.len();
+            count == if self.reg_file[p][r].op == Free { 0 } else { 1 }
+        }
+    }
+
+    fn constraint(self) -> Bool {
+        all p: Proc { self.op_q[p].len() <= MAX_Q_LEN }
+    }
+
+    fn always_responds() -> Temporal {
+        all p: Proc, r: Reg {
+            leads_to(
+                |s: State| s.reg_file[p][r].op != Free,
+                |s: State| s.reg_file[p][r].op == Free,
+            )
+        }
+    }
+}
+
+model mc {
+    type Reg = {r1};
+    type Adr = {a1};
+    type Val = {v1, v2};
+    type Proc = {p1, p2};
+    const MAX_Q_LEN = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::data_invariant];
+    constraints = [State::constraint];
+    properties = [State::always_responds];
+    fairness = [
+        all p: Proc, r: Reg { weakly_fair(|s: State| s.respond(p, r)) },
+        all p: Proc { weakly_fair(|s: State| s.remove_op(p)) },
+    ];
+}

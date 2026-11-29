@@ -184,6 +184,8 @@
   { "spock": "specs/allocator_implementation.spock", "model": "three_clients",
     "tla": "specifications/allocator/AllocatorImplementation.tla", "cfg": "specifications/allocator/AllocatorImplementation.cfg",
     "unported": ["SchedAllocator"] },
+  { "spock": "specs/inner_sequential.spock", "model": "mc",
+    "tla": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.tla", "cfg": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg" },
   { "spock": "specs/scheduling_allocator.spock", "model": "refinement",
     "tla": "specifications/allocator/AllocatorRefinement.tla", "cfg": "specifications/allocator/AllocatorRefinement.cfg",
     "unported": ["SimpleAllocator"] }
