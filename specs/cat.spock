@@ -1,0 +1,61 @@
+// The moving cat: a cat hides in one of N boxes in a row and moves to a next box every night;
+// every morning you look in one box. Looking in boxes 2 to N - 1 and back, each twice at the
+// ends, finds her. A port of tlaplus/Examples specifications/Moving_Cat_Puzzle/Cat.tla with
+// CatOddBoxes.cfg and CatEvenBoxes.cfg. TypeOK is the declared types.
+
+const BOXES: Int;
+
+type Box = 1..=BOXES;
+
+type ObservedBox = 2..BOXES;
+
+type Direction = | Left | Right
+
+struct State {
+    cat_box: Box,
+    observed_box: ObservedBox,
+    direction: Direction,
+}
+
+impl State {
+    action init() -> State {
+        any cat_box: Box, observed_box: ObservedBox, direction: Direction {
+            State { cat_box, observed_box, direction }
+        }
+    }
+
+    // The cat moves to a next box, and you look in the next box, or turn back at an end.
+    action next(self) -> State {
+        let cat_box = one_of({self.cat_box - 1, self.cat_box + 1});
+        require 1 <= cat_box && cat_box <= BOXES;
+        let step = if self.direction == Right { 1 } else { -1 };
+        let next_box = self.observed_box + step;
+        if 2 <= next_box && next_box < BOXES {
+            self with { cat_box = cat_box, observed_box = next_box }
+        } else {
+            let direction = if self.direction == Right { Left } else { Right };
+            self with { cat_box = cat_box, direction = direction }
+        }
+    }
+
+    fn victory() -> Temporal {
+        eventually(|s: State| s.observed_box == s.cat_box)
+    }
+}
+
+// TLA+'s WF_cat_box(Move_Cat): every step moves the cat, so it is weak fairness of the step.
+model odd_boxes {
+    const BOXES = 5;
+    init = State::init;
+    next = State::next;
+    properties = [State::victory];
+    fairness = [weakly_fair(State::next)];
+}
+
+model even_boxes {
+    const BOXES = 6;
+    init = State::init;
+    next = State::next;
+    properties = [State::victory];
+    fairness = [weakly_fair(State::next)];
+}

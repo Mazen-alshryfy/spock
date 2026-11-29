@@ -124,5 +124,9 @@
   { "spock": "specs/die_harder.spock", "model": "three_and_five",
     "tla": "specifications/DieHard/MCDieHarder.tla", "cfg": "specifications/DieHard/MCDieHarder.cfg" },
   { "spock": "specs/die_hardest.spock", "model": "five_three_three",
-    "tla": "specifications/DieHard/MCDieHardest.tla", "cfg": "specifications/DieHard/MCDieHardest.cfg" }
+    "tla": "specifications/DieHard/MCDieHardest.tla", "cfg": "specifications/DieHard/MCDieHardest.cfg" },
+  { "spock": "specs/cat.spock", "model": "odd_boxes",
+    "tla": "specifications/Moving_Cat_Puzzle/Cat.tla", "cfg": "specifications/Moving_Cat_Puzzle/CatOddBoxes.cfg" },
+  { "spock": "specs/cat.spock", "model": "even_boxes",
+    "tla": "specifications/Moving_Cat_Puzzle/Cat.tla", "cfg": "specifications/Moving_Cat_Puzzle/CatEvenBoxes.cfg" }
 ]
