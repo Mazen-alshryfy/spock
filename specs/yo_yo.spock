@@ -1,0 +1,201 @@
+// Yo-Yo leader election on an undirected graph: edges point from smaller to larger ids, and
+// in rounds the sources send their ids down to the sinks, which answer up whether each
+// arriving minimum was the least, reversing the edges of the losers, until one source, the
+// least id, remains. A port of tlaplus/Examples specifications/YoYo/YoYoNoPruning.tla with
+// MCYoYoNoPruning's graph. Each mailbox is one set per kind of message.
+
+const NODES: Set<Int>;
+
+// Each edge is the set of its two ends.
+const EDGES: Set<Set<Int>>;
+
+fn neighbors(n: Int) -> Set<Int> {
+    { m for m in NODES if {m, n} in EDGES }
+}
+
+type Phase = | Down | Up
+
+type Kind = | Source | Sink | Internal
+
+type Reply = | Yes | No
+
+// A source's id or a minimum, on its way down.
+struct DownMsg {
+    sndr: Int,
+    val: Int,
+}
+
+// Whether the least value a node received came from this neighbor.
+struct UpMsg {
+    sndr: Int,
+    reply: Reply,
+}
+
+struct State {
+    phase: Map<Int, Phase>,
+    incoming: Map<Int, Set<Int>>,
+    outgoing: Map<Int, Set<Int>>,
+    downs: Map<Int, Set<DownMsg>>,
+    ups: Map<Int, Set<UpMsg>>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: { n -> Down for n in NODES },
+            incoming: { n -> { m for m in neighbors(n) if m < n } for n in NODES },
+            outgoing: { n -> { m for m in neighbors(n) if m > n } for n in NODES },
+            downs: { n -> {} for n in NODES },
+            ups: { n -> {} for n in NODES },
+        }
+    }
+
+    fn kind(self, n: Int) -> Kind {
+        if self.incoming[n].is_empty() {
+            Source
+        } else if self.outgoing[n].is_empty() {
+            Sink
+        } else {
+            Internal
+        }
+    }
+
+    // The down mailboxes after n sends val down its outgoing edges.
+    fn send_down(self, n: Int, val: Int) -> Map<Int, Set<DownMsg>> {
+        let msg = DownMsg { sndr: n, val };
+        {
+            m -> if m in self.outgoing[n] { self.downs[m] | {msg} } else { self.downs[m] }
+            for m in NODES
+        }
+    }
+
+    action down_source(self, n: Int) -> State {
+        require self.kind(n) == Source;
+        require self.phase[n] == Down;
+        self with { downs = self.send_down(n, n), phase[n] = Up }
+    }
+
+    action down_other(self, n: Int) -> State {
+        require self.kind(n) != Source;
+        require self.phase[n] == Down;
+        let msgs = self.downs[n];
+        require { msg.sndr for msg in msgs } == self.incoming[n];
+        let min = { msg.val for msg in msgs }.min();
+        self with { downs = self.send_down(n, min), phase[n] = Up }
+    }
+
+    action up_source(self, n: Int) -> State {
+        require self.kind(n) == Source;
+        require self.phase[n] == Up;
+        let msgs = self.ups[n];
+        let no_sndrs = { msg.sndr for msg in msgs if msg.reply == No };
+        require { msg.sndr for msg in msgs } == self.outgoing[n];
+        self with {
+            ups[n] = {},
+            incoming[n] = no_sndrs,
+            outgoing[n] = self.outgoing[n] - no_sndrs,
+            phase[n] = Down,
+        }
+    }
+
+    // The up mailboxes after n answers yes to the neighbors in yes and no to its other
+    // incoming neighbors, and takes the up messages it got out of its own.
+    fn send_up(self, n: Int, yes: Set<Int>) -> Map<Int, Set<UpMsg>> {
+        {
+            m -> if m in self.incoming[n] {
+                let reply = if m in yes { Yes } else { No };
+                self.ups[m] | {UpMsg { sndr: n, reply }}
+            } else if m == n {
+                {}
+            } else {
+                self.ups[m]
+            }
+            for m in NODES
+        }
+    }
+
+    action up_other(self, n: Int) -> State {
+        require self.kind(n) != Source;
+        require self.phase[n] == Up;
+        let msgs = self.ups[n];
+        let no_sndrs = { msg.sndr for msg in msgs if msg.reply == No };
+        let down_msgs = { msg for msg in self.downs[n] if msg.sndr in self.incoming[n] };
+        require { msg.sndr for msg in msgs } == self.outgoing[n];
+        let s = self with { downs[n] = self.downs[n] - down_msgs, phase[n] = Down };
+        if no_sndrs.is_empty() {
+            let min = { msg.val for msg in down_msgs }.min();
+            let min_sndrs = { msg.sndr for msg in down_msgs if msg.val == min };
+            s with {
+                ups = self.send_up(n, min_sndrs),
+                incoming[n] = min_sndrs,
+                outgoing[n] = self.outgoing[n] | (self.incoming[n] - min_sndrs),
+            }
+        } else {
+            s with {
+                ups = self.send_up(n, {}),
+                incoming[n] = no_sndrs,
+                outgoing[n] = (self.outgoing[n] - no_sndrs) | self.incoming[n],
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any n in NODES {
+            any { self.down_source(n), self.down_other(n), self.up_source(n), self.up_other(n) }
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all n in NODES {
+            self.incoming[n] <= neighbors(n)
+                && self.outgoing[n] <= neighbors(n)
+                && all msg in self.downs[n] {
+                    n in self.outgoing[msg.sndr]
+                        && all mm in self.downs[n] { mm.sndr == msg.sndr ==> mm == msg }
+                }
+                && all msg in self.ups[n] {
+                    msg.sndr in self.outgoing[n]
+                        && all mm in self.ups[n] { mm.sndr == msg.sndr ==> mm == msg }
+                }
+        }
+    }
+
+    fn neighbor_inv(self) -> Bool {
+        all m in NODES, n in NODES {
+            (m in self.outgoing[n])
+                == (n in self.incoming[m]
+                    || n in self.outgoing[m]
+                        && (UpMsg { sndr: n, reply: No } in self.ups[m]
+                            || UpMsg { sndr: m, reply: No } in self.ups[n]))
+        }
+    }
+
+    fn no_new_source(self, next: State) -> Bool {
+        all n in NODES { next.kind(n) == Source ==> self.kind(n) == Source }
+    }
+
+    fn stabilization(self) -> Bool {
+        let leader = NODES.min();
+        self.kind(leader) == Source
+            && all n in NODES { self.kind(n) == Source ==> n == leader }
+            && all n in NODES {
+                all msg in self.downs[n] { msg.val == leader }
+                    && all msg in self.ups[n] { msg.reply == Yes }
+            }
+    }
+
+    fn liveness() -> Temporal {
+        eventually(always(State::stabilization))
+    }
+}
+
+model five_nodes {
+    const NODES = 1..=5;
+    const EDGES = {{1, 2}, {1, 5}, {3, 4}, {3, 5}, {4, 5}};
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::neighbor_inv];
+    step_properties = [State::no_new_source];
+    properties = [State::liveness];
+    fairness = [weakly_fair(State::next)];
+}

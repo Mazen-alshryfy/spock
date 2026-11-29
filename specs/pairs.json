@@ -141,5 +141,7 @@
     "unported": ["cleanSpec"] },
   { "spock": "specs/pcr_product.spock", "model": "five",
     "tla": "specifications/glowingRaccoon/product.tla", "cfg": "specifications/glowingRaccoon/product.cfg",
-    "unported": ["stagesSpec"] }
+    "unported": ["stagesSpec"] },
+  { "spock": "specs/yo_yo.spock", "model": "five_nodes",
+    "tla": "specifications/YoYo/MCYoYoNoPruning.tla", "cfg": "specifications/YoYo/MCYoYoNoPruning.cfg" }
 ]
