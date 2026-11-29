@@ -23,12 +23,24 @@ pub fn models(file: &ast::File) -> Vec<String> {
         .collect()
 }
 
-/// Parses `source` and lowers `model` (or its only model) to a program.
+/// Parses `source` and lowers `model` (or its only model) to a program, or gives the first
+/// error, in the order the file is written.
 pub fn load(
     path: &str,
     source: &str,
     model: Option<&str>,
 ) -> Result<spock_ir::Program, Diagnostic> {
-    let file = spock_syntax::parse(source)?;
+    load_all(path, source, model).map_err(|mut errors| errors.remove(0))
+}
+
+/// Parses `source` and lowers `model` (or its only model) to a program, or gives the errors
+/// lowering finds, in the order the file is written: one for each constant, function and
+/// action with an error in its value or body. A parse error stops at the first.
+pub fn load_all(
+    path: &str,
+    source: &str,
+    model: Option<&str>,
+) -> Result<spock_ir::Program, Vec<Diagnostic>> {
+    let file = spock_syntax::parse(source).map_err(|d| vec![d])?;
     lower(&file, path, model)
 }

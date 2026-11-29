@@ -75,20 +75,22 @@ fn check(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::from(SPEC_ERROR);
         }
     };
-    let program = match spock_types::load(spec, &source, args.model.as_deref()) {
+    let program = match spock_types::load_all(spec, &source, args.model.as_deref()) {
         Ok(program) => program,
-        Err(diagnostic) => {
-            if args.json {
-                let location = location(spec, &source, diagnostic.span);
-                let json = json::spec_error(
-                    spec,
-                    args.model.as_deref(),
-                    &diagnostic.message,
-                    Some(location),
-                );
+        Err(diagnostics) => {
+            // The report has one outcome, the first error; the text has every one.
+            if let (true, Some(first)) = (args.json, diagnostics.first()) {
+                let location = location(spec, &source, first.span);
+                let json =
+                    json::spec_error(spec, args.model.as_deref(), &first.message, Some(location));
                 println!("{json}");
             }
-            eprint!("{}", diagnostic.render(spec, &source));
+            let rendered: Vec<String> =
+                diagnostics.iter().map(|d| d.render(spec, &source)).collect();
+            eprint!("{}", rendered.join("\n"));
+            if diagnostics.len() > 1 {
+                eprintln!("\n{} errors", diagnostics.len());
+            }
             return ExitCode::from(SPEC_ERROR);
         }
     };

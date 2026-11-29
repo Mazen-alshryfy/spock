@@ -456,6 +456,10 @@ and actions. Functions may be recursive; actions may not, since a step that take
 itself has no end. `one_of`, `require` and `any` with steps appear only in actions; `always`,
 `eventually`, `leads_to` and closures only in temporal properties and fairness.
 
+The checker reports the first error in each constant's value and in each function's and
+action's body, so one run shows them all, in the order the file has them. An error in a
+declaration (a type, a signature, the model) stops it, as a parse error does.
+
 ### Values and their order
 
 Values are immutable, and two values are equal when they have the same type and the same

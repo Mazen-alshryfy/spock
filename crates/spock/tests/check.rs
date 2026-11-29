@@ -158,6 +158,27 @@ fn a_spec_with_an_error_still_gets_a_report() {
     assert!(run.stderr.starts_with("specs/no_such.spock: "), "{}", run.stderr);
 }
 
+#[test]
+fn errors_in_different_items_are_reported_together() {
+    let run = spock(&["check", "crates/spock/tests/fixtures/errors.spock"]);
+    assert_eq!(run.code, 150);
+    let errors: Vec<&str> = run.stderr.lines().filter(|l| l.starts_with("error: ")).collect();
+    assert_eq!(
+        errors,
+        [
+            "error: expected `Int`, found `Bool`",
+            "error: `State` has no field y",
+            "error: expected `Bool`, found `Int`",
+        ],
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.ends_with("\n3 errors\n"), "{}", run.stderr);
+    // The report's outcome is the first.
+    let (_, report) = json(&["check", "crates/spock/tests/fixtures/errors.spock"]);
+    assert_eq!(report["outcome"]["location"]["line"], 3);
+}
+
 /// The oracle runs `spock check --model` on each pair: the spec must have that model, and it
 /// must lower.
 #[test]

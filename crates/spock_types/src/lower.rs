@@ -21,40 +21,16 @@ fn sp(span: Span) -> ir::Span {
     ir::Span { file: 0, lo: span.lo, hi: span.hi }
 }
 
-/// Lowers `model` (or the file's only model) and everything it uses to a program.
-pub fn lower(file: &ast::File, path: &str, model: Option<&str>) -> R<ir::Program> {
-    let models: Vec<&ast::ModelItem> = file
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Model(m) => Some(m),
-            _ => None,
-        })
-        .collect();
-    let model = match (model, models.as_slice()) {
-        (Some(name), _) => match models.iter().find(|m| m.name.text == name) {
-            Some(m) => *m,
-            None => {
-                let names: Vec<&str> = models.iter().map(|m| m.name.text.as_str()).collect();
-                return err(
-                    Span::default(),
-                    format!("no model named {name}; the models are {}", names.join(", ")),
-                );
-            }
-        },
-        (None, [one]) => *one,
-        (None, []) => return err(Span::default(), "this file has no model"),
-        (None, many) => {
-            let names: Vec<&str> = many.iter().map(|m| m.name.text.as_str()).collect();
-            return err(
-                many[1].span,
-                format!(
-                    "this file has several models; choose one with --model: {}",
-                    names.join(", ")
-                ),
-            );
-        }
-    };
+/// Lowers `model` (or the file's only model) and everything it uses to a program, or gives
+/// the errors it finds, in the order they are written: one for each constant, function and
+/// action with an error in its value or body, or else the first error of the file.
+pub fn lower(
+    file: &ast::File,
+    path: &str,
+    model: Option<&str>,
+) -> Result<ir::Program, Vec<Diagnostic>> {
+    let one = |d: Diagnostic| vec![d];
+    let model = choose_model(file, model).map_err(one)?;
     let mut lowerer = Lowerer {
         file,
         model,
@@ -75,14 +51,48 @@ pub fn lower(file: &ast::File, path: &str, model: Option<&str>) -> R<ir::Program
         closures: 0,
     };
     lowerer.run()?;
-    crate::order::order_consts(&mut lowerer.program)?;
+    crate::order::order_consts(&mut lowerer.program).map_err(one)?;
     if let Err(invalid) = lowerer.program.validate() {
-        return err(
-            Span { lo: invalid.span.lo, hi: invalid.span.hi },
-            format!("internal error: {invalid}"),
-        );
+        let span = Span { lo: invalid.span.lo, hi: invalid.span.hi };
+        return Err(vec![Diagnostic::new(span, format!("internal error: {invalid}"))]);
     }
     Ok(lowerer.program)
+}
+
+/// The model named, or the file's only one.
+fn choose_model<'a>(file: &'a ast::File, model: Option<&str>) -> R<&'a ast::ModelItem> {
+    let models: Vec<&ast::ModelItem> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Model(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    match (model, models.as_slice()) {
+        (Some(name), _) => match models.iter().find(|m| m.name.text == name) {
+            Some(m) => Ok(*m),
+            None => {
+                let names: Vec<&str> = models.iter().map(|m| m.name.text.as_str()).collect();
+                err(
+                    Span::default(),
+                    format!("no model named {name}; the models are {}", names.join(", ")),
+                )
+            }
+        },
+        (None, [one]) => Ok(*one),
+        (None, []) => err(Span::default(), "this file has no model"),
+        (None, many) => {
+            let names: Vec<&str> = many.iter().map(|m| m.name.text.as_str()).collect();
+            err(
+                many[1].span,
+                format!(
+                    "this file has several models; choose one with --model: {}",
+                    names.join(", ")
+                ),
+            )
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -207,16 +217,23 @@ const SETTINGS: &[&str] = &[
 ];
 
 impl<'a> Lowerer<'a> {
-    fn run(&mut self) -> R<()> {
-        self.declare_types()?;
-        self.declare_consts()?;
-        self.define_types()?;
+    /// The passes, in order. Each constant's value, and each function's and action's body, is
+    /// lowered on its own, so an error in one doesn't hide those in others.
+    fn run(&mut self) -> Result<(), Vec<Diagnostic>> {
+        let one = |d: Diagnostic| vec![d];
+        self.declare_types().map_err(one)?;
+        self.declare_consts().map_err(one)?;
+        self.define_types().map_err(one)?;
         // A constant's value may call functions, so their signatures come first.
-        self.declare_callables()?;
-        self.define_consts()?;
-        self.define_callables()?;
-        self.lower_model()?;
-        self.mark_recursion()
+        self.declare_callables().map_err(one)?;
+        let mut errors = self.define_consts();
+        errors.extend(self.define_callables());
+        if !errors.is_empty() {
+            errors.sort_by_key(|d| (d.span.lo, d.span.hi));
+            return Err(errors);
+        }
+        self.lower_model().map_err(one)?;
+        self.mark_recursion().map_err(one)
     }
 
     /// Marks the recursive functions, and rejects recursive actions.
@@ -726,19 +743,29 @@ impl<'a> Lowerer<'a> {
         Ok(ty)
     }
 
-    fn define_consts(&mut self) -> R<()> {
-        for (item, _, _) in self.const_order.clone() {
-            self.const_ty(&item.name.text, item.name.span)?;
-        }
+    /// Lowers each constant's type and value, and gives the errors of those that have one.
+    fn define_consts(&mut self) -> Vec<Diagnostic> {
+        let mut errors = Vec::new();
+        let mut typed = Vec::new();
         for (item, value, from_model) in self.const_order.clone() {
+            match self.const_ty(&item.name.text, item.name.span) {
+                Ok(_) => typed.push((item, value, from_model)),
+                Err(e) => errors.push(e),
+            }
+        }
+        for (item, value, from_model) in typed {
             let (id, ty) = self.consts[&item.name.text];
             let mut body = Body::new(Ctx::Const { model: from_model });
-            let value = self.expr(&mut body, value, Some(ty))?;
-            let c = &mut self.program.consts[id.index()];
-            c.value = value;
-            c.locals = body.locals;
+            match self.expr(&mut body, value, Some(ty)) {
+                Ok(value) => {
+                    let c = &mut self.program.consts[id.index()];
+                    c.value = value;
+                    c.locals = body.locals;
+                }
+                Err(e) => errors.push(e),
+            }
         }
-        Ok(())
+        errors
     }
 
     // Functions and actions.
@@ -840,48 +867,54 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    fn define_callables(&mut self) -> R<()> {
+    /// Lowers each function's and action's body, and gives the errors of those that have one.
+    fn define_callables(&mut self) -> Vec<Diagnostic> {
+        let mut errors = Vec::new();
         for (owner, f) in self.fn_items() {
-            let key = match owner {
-                Some(owner) => format!("{}::{}", owner.text, f.name.text),
-                None => f.name.text.clone(),
-            };
-            let callable = self.callables[&key].clone();
-            let (params, kind) = match &callable {
-                Callable::Fn { params, .. } => (params.clone(), Ctx::Fn),
-                Callable::Action { params, .. } => (params.clone(), Ctx::Action),
-                Callable::Formula { .. } => continue,
-            };
-            let mut body = Body::new(kind);
-            let mut types = params.iter();
-            if let Some(span) = f.self_param {
-                body.has_self = true;
-                body.bind("self", *types.next().expect("self's type"), span);
+            if let Err(e) = self.define_callable(owner, f) {
+                errors.push(e);
             }
-            for (p, ty) in f.params.iter().zip(types) {
-                if body.scopes[0].iter().any(|(n, _)| *n == p.name.text) {
-                    return err(
-                        p.name.span,
-                        format!("parameter {} is declared twice", p.name.text),
-                    );
-                }
-                body.bind(&p.name.text, *ty, p.name.span);
+        }
+        errors
+    }
+
+    fn define_callable(&mut self, owner: Option<&ast::Ident>, f: &'a FnItem) -> R<()> {
+        let key = match owner {
+            Some(owner) => format!("{}::{}", owner.text, f.name.text),
+            None => f.name.text.clone(),
+        };
+        let callable = self.callables[&key].clone();
+        let (params, kind) = match &callable {
+            Callable::Fn { params, .. } => (params.clone(), Ctx::Fn),
+            Callable::Action { params, .. } => (params.clone(), Ctx::Action),
+            Callable::Formula { .. } => return Ok(()),
+        };
+        let mut body = Body::new(kind);
+        let mut types = params.iter();
+        if let Some(span) = f.self_param {
+            body.has_self = true;
+            body.bind("self", *types.next().expect("self's type"), span);
+        }
+        for (p, ty) in f.params.iter().zip(types) {
+            if body.scopes[0].iter().any(|(n, _)| *n == p.name.text) {
+                return err(p.name.span, format!("parameter {} is declared twice", p.name.text));
             }
-            match callable {
-                Callable::Fn { id, ret, .. } => {
-                    let value = self.block(&mut body, &f.body, Some(ret))?;
-                    let function = &mut self.program.fns[id.index()];
-                    function.body = value;
-                    function.locals = body.locals;
-                }
-                Callable::Action { id, ret, .. } => {
-                    let step = self.step_block(&mut body, &f.body, ret)?;
-                    let action = &mut self.program.actions[id.index()];
-                    action.body = step;
-                    action.locals = body.locals;
-                }
-                Callable::Formula { .. } => {}
+            body.bind(&p.name.text, *ty, p.name.span);
+        }
+        match callable {
+            Callable::Fn { id, ret, .. } => {
+                let value = self.block(&mut body, &f.body, Some(ret))?;
+                let function = &mut self.program.fns[id.index()];
+                function.body = value;
+                function.locals = body.locals;
             }
+            Callable::Action { id, ret, .. } => {
+                let step = self.step_block(&mut body, &f.body, ret)?;
+                let action = &mut self.program.actions[id.index()];
+                action.body = step;
+                action.locals = body.locals;
+            }
+            Callable::Formula { .. } => {}
         }
         Ok(())
     }

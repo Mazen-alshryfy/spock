@@ -262,6 +262,26 @@ model m { init = State::init; next = State::next; }";
 }
 
 #[test]
+fn every_item_with_an_error_reports_it() {
+    let source = format!(
+        "{BASE}
+const C: Int = true;
+fn f() -> Int {{ false }}
+fn g() -> Int {{ 1 }}
+fn h() -> Bool {{ nope }}
+model m {{ type Proc = {{a, b}}; init = State::init; next = State::next; }}"
+    );
+    let errors = spock_types::load_all("t.spock", &source, None).unwrap_err();
+    let messages: Vec<&str> = errors.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["expected `Int`, found `Bool`", "expected `Int`, found `Bool`", "there's no nope here"]
+    );
+    assert!(errors.windows(2).all(|w| w[0].span.lo < w[1].span.lo), "in the file's order");
+    assert_eq!(load("t.spock", &source, None).unwrap_err().message, messages[0]);
+}
+
+#[test]
 fn constants_may_call_functions() {
     // QUORUMS calls a function that lists NODES, which comes later; MAX calls a recursive one.
     let source = "const N: Int;
