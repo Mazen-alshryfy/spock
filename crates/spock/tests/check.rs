@@ -157,3 +157,21 @@ fn a_spec_with_an_error_still_gets_a_report() {
     assert_eq!(run.code, 150);
     assert!(run.stderr.starts_with("specs/no_such.spock: "), "{}", run.stderr);
 }
+
+/// The oracle runs `spock check --model` on each pair: the spec must have that model, and it
+/// must lower.
+#[test]
+fn every_pair_names_a_model_that_lowers() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let text = std::fs::read_to_string(format!("{root}/specs/pairs.json")).unwrap();
+    let pairs: Vec<Value> = serde_json::from_str(&text).unwrap();
+    assert!(!pairs.is_empty());
+    for pair in pairs {
+        let (spec, model) = (pair["spock"].as_str().unwrap(), pair["model"].as_str().unwrap());
+        let path = format!("{root}/{spec}");
+        let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{spec}: {e}"));
+        if let Err(d) = spock_types::load(spec, &source, Some(model)) {
+            panic!("{spec} {model}: {}", d.render(spec, &source));
+        }
+    }
+}
