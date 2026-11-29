@@ -1,11 +1,13 @@
 // Dijkstra's termination detection in a ring (EWD 840): a token goes around the ring and
 // comes back white only if every node is passive. A port of tlaplus/Examples
-// specifications/ewd840/EWD840.tla, with EWD840.cfg and EWD840_json.cfg. Its refinement of
-// SyncTerminationDetection (TDSpec) waits for refinement in spock.
+// specifications/ewd840/EWD840.tla, with EWD840.cfg, which checks that it refines
+// SyncTerminationDetection (TDSpec), and EWD840_json.cfg.
 
 const N: Int;
 
 type Node = 0..N;
+
+use sync_termination_detection { const N = N; }
 
 type Color = | White | Black
 
@@ -82,6 +84,15 @@ impl State {
         self.termination_detected() ==> self.terminated()
     }
 
+    // TD: SyncTerminationDetection's active is the nodes', and it detected termination when
+    // EWD840 did.
+    fn as_td(self) -> sync_termination_detection::State {
+        sync_termination_detection::State {
+            active: self.active,
+            termination_detected: self.termination_detected(),
+        }
+    }
+
     fn inv(self) -> Bool {
         all i: Node { self.tpos < i ==> !self.active[i] }
             || any j in 0..=self.tpos { self.color[j] == Black }
@@ -101,6 +112,7 @@ model ring_of_3 {
     invariants = [State::termination_detection, State::inv];
     properties = [State::liveness];
     fairness = [weakly_fair(State::system)];
+    refines = [sync_termination_detection::main via State::as_td];
     deadlock = false;
 }
 

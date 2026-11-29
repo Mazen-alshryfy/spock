@@ -68,11 +68,16 @@ impl State {
     }
 }
 
-model seven {
-    const N = 7;
+// Spec, which ewd840.spock refines.
+spec main {
     init = State::init;
     next = State::next;
+    fairness = [weakly_fair(State::detect_termination)];
+}
+
+model seven {
+    const N = 7;
+    spec = main;
     invariants = [State::td_correct];
     properties = [State::quiescence, State::liveness];
-    fairness = [weakly_fair(State::detect_termination)];
 }
