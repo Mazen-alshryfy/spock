@@ -136,7 +136,8 @@ one frontier state or one step, whatever the keys. A model with neither cuts as 
 
 The group is every combination of a permutation of each type in `symmetry`, so it has
 `n1! × n2! × …` elements, where each `n` is the number of atoms of one type. The engine
-lists them once, before the search.
+lists them once, before the search. A group of more than 9! = 362,880 renamings is an
+error, since every successor would be renamed that many times (decided 2026-11-29).
 
 To rename a state by a permutation `p`:
 
@@ -193,12 +194,15 @@ deepest. Traces and positions are the states kept. Nothing in `--json` changes.
 
 ### Rollout and validation
 
-1. **Slice 1, symmetry.**
+1. **Slice 1, symmetry** (implemented 2026-11-29).
    - The keyed seen set, the states kept for a key, renamings, and the check on
      constants.
-   - Engine tests compare small symmetric models with the number of orbits counted by
-     brute force (the full state graph, divided into classes by hand-written renaming),
-     with 1 and 4 workers.
+   - `crates/spock_engine/tests/symmetry.rs` checks small models against their orbits,
+     counted by hand. They cover maps with a slot per key, sets, constructors, sequences,
+     tuple keys, and two types permuted together, each with 1 and 4 workers.
+   - A model that isn't symmetric checks the state kept for a class, with 1 to 12
+     workers racing: it must be the first one found, in TLC's order. Mutation checks on
+     the new code are caught, but one that is equivalent (positions are unique).
    - The syntax session restores `symmetry` in the eleven ports. The oracle runs TLC with
      their configs' `SYMMETRY`, and must match.
 2. **Slice 2, views.** The view as a key, with tests against TLC's answers. Then the ports
@@ -247,8 +251,6 @@ deepest. Traces and positions are the states kept. Nothing in `--json` changes.
 - **Code that breaks symmetry.** Should an atom of a permuted type named in code be an
   error, as a constant that isn't symmetric is? And should `choose` or `min` over a
   permuted type be one? TLC checks neither.
-- **A bound on the group.** Eight atoms are 40,320 renamings per successor. A warning, or
-  an error past a size?
 
 ## Future possibilities
 

@@ -500,6 +500,9 @@ pub(crate) struct Compiled {
     pub step_constraints: Vec<Predicate>,
     /// The functions the liveness check runs with arguments, by id (RFD0006).
     pub params: std::collections::HashMap<spock_ir::FnId, Param>,
+    /// The model's symmetry, if it has one: then a state's key is its least renaming
+    /// (RFD0007).
+    pub symmetry: Option<crate::symmetry::Symmetry>,
     /// Whether a state without successors is a deadlock.
     pub deadlock: bool,
 }

@@ -18,6 +18,10 @@
 //! Each state also has a mark, a 64-bit word any worker may lower: the search keeps the
 //! position at which a one-worker search would have found the state first (RFD0004).
 //!
+//! An entry may hold a key after its state (RFD0007): then the table hashes and compares only
+//! the key, and the entry keeps one state with that key, which the search may replace between
+//! levels ([`SeenSet::replace`]). Without a key, the key is the whole entry.
+//!
 //! The table doesn't grow while workers insert. Between levels, or while every worker
 //! waits, the search doubles it ([`SeenSet::grow`]); the arenas don't move.
 
@@ -80,8 +84,8 @@ impl Writer<'_> {
         self.len == 0
     }
 
-    /// Inserts `state` and returns its id: new, with `mark` as its mark, or the id it was
-    /// stored under before. `hash` must be `hash::words(state)` if the set is to grow.
+    /// Inserts `state` and returns its id: new, with `mark` as its mark, or the id of the
+    /// entry with its key. `hash` must be `hash::words` of its key if the set is to grow.
     ///
     /// # Panics
     ///
@@ -119,7 +123,7 @@ impl Writer<'_> {
             }
             if slot >> TAG_SHIFT == tag {
                 let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
-                if set.published(id) == state {
+                if set.published(id)[set.key_at..] == state[set.key_at..] {
                     return Inserted::Seen(id);
                 }
             }
@@ -160,6 +164,8 @@ struct Arena {
 
 pub struct SeenSet {
     width: usize,
+    /// Where an entry's key starts: 0 when the key is the whole entry.
+    key_at: usize,
     /// Words from one entry to the next: the state, padded to an even length, and its mark.
     stride: usize,
     mark_at: usize,
@@ -182,7 +188,13 @@ impl SeenSet {
     /// A set of states of `width` words, with `2^capacity_log2` slots and an arena for each
     /// of `workers` writers. Keep it at most half full, or probes get long.
     pub fn new(width: usize, capacity_log2: u32, workers: usize) -> Self {
+        SeenSet::keyed(width, 0, capacity_log2, workers)
+    }
+
+    /// A set of entries of `width` words, each a state and then, from word `key_at`, its key.
+    pub fn keyed(width: usize, key_at: usize, capacity_log2: u32, workers: usize) -> Self {
         assert!(width > 0, "a state has at least one word");
+        assert!(key_at < width, "a key has at least one word");
         assert!(workers > 0 && workers <= 1 << WORKER_BITS, "1 to 256 workers");
         let arenas = (0..workers)
             .map(|_| Arena {
@@ -194,6 +206,7 @@ impl SeenSet {
         let mark_at = width.next_multiple_of(2);
         SeenSet {
             width,
+            key_at,
             stride: mark_at + 2,
             mark_at,
             slots: UnsafeCell::new(zeroed(capacity_log2)),
@@ -292,9 +305,22 @@ impl SeenSet {
         self.mark_cell(id).load(Ordering::Acquire)
     }
 
-    /// Lowers the state's mark to `mark`, if that is lower.
-    pub fn lower_mark(&self, id: StateId, mark: u64) {
-        self.mark_cell(id).fetch_min(mark, Ordering::AcqRel);
+    /// Lowers the state's mark to `mark`, if that is lower, and says whether it was.
+    pub fn lower_mark(&self, id: StateId, mark: u64) -> bool {
+        self.mark_cell(id).fetch_min(mark, Ordering::AcqRel) > mark
+    }
+
+    /// Replaces the state of the entry `id` with `state`, which has the entry's key, keeping
+    /// the key and the mark.
+    ///
+    /// # Safety
+    ///
+    /// `id` must have been returned by this set's `insert`, and no other thread may use the
+    /// set until it returns.
+    pub unsafe fn replace(&self, id: StateId, state: &[u32]) {
+        assert_eq!(state.len(), self.key_at, "a state without its key");
+        // SAFETY: the entry is published, and the caller guarantees no one reads it now.
+        unsafe { std::ptr::copy_nonoverlapping(state.as_ptr(), self.entry(id), state.len()) };
     }
 
     /// Doubles the table, rehashing every state.
@@ -309,7 +335,7 @@ impl SeenSet {
         for (worker, arena) in self.arenas.iter().enumerate() {
             for index in 0..arena.published.load(Ordering::Acquire) {
                 let id = StateId::new(worker, index);
-                let hash = hash::words(self.published(id));
+                let hash = hash::words(&self.published(id)[self.key_at..]);
                 let tag = (hash >> TAG_SHIFT) | 1;
                 let mut i = hash as usize & mask;
                 while slots[i].load(Ordering::Relaxed) != 0 {
@@ -444,6 +470,32 @@ mod tests {
             assert_eq!(w.insert(&state, hash::words(&state), 0), Inserted::Seen(*id));
         }
         assert_eq!(set.mark(ids[2]), 5, "a mark survives growing");
+    }
+
+    #[test]
+    fn a_keyed_entry_is_found_by_its_key_and_keeps_its_state_until_replaced() {
+        // Each entry: a state of two words, then a key of two.
+        let set = SeenSet::keyed(4, 2, 4, 1);
+        let mut w = set.writer(0);
+        let key = |e: &[u32; 4]| hash::words(&e[2..]);
+        let a = [1, 2, 9, 9];
+        let b = [3, 4, 9, 9];
+        let Inserted::New(id) = w.insert(&a, key(&a), 7) else { panic!("a is new") };
+        assert_eq!(w.insert(&b, key(&b), 5), Inserted::Seen(id), "b has a's key");
+        // SAFETY: `id` came from this set.
+        assert_eq!(unsafe { set.get(id) }, &a, "the first state stays");
+        assert!(set.lower_mark(id, 5));
+        assert!(!set.lower_mark(id, 6), "6 isn't lower than 5");
+        // SAFETY: `id` came from this set, and nothing else uses it.
+        unsafe { set.replace(id, &b[..2]) };
+        // SAFETY: as above.
+        assert_eq!(unsafe { set.get(id) }, &b);
+        let c = [1, 2, 8, 8];
+        assert!(matches!(w.insert(&c, key(&c), 0), Inserted::New(_)), "another key");
+        // SAFETY: nothing else uses the set.
+        unsafe { set.grow() };
+        assert_eq!(w.insert(&a, key(&a), 0), Inserted::Seen(id), "growing hashes the key");
+        assert_eq!(set.mark(id), 5);
     }
 
     #[test]

@@ -8,6 +8,12 @@
 //! next frontier is the level's new states sorted by position, so every level is in TLC's
 //! order. A problem cuts the level: what lies after it in that order doesn't count, and the
 //! counts are the ones a one-worker search reports when it stops there.
+//!
+//! Under a symmetry the seen set compares keys, each state's least renaming (RFD0007), and
+//! keeps for each key the state found at its least position: a worker that finds a key
+//! again at a lower position in the same level records its state, and the search puts it in
+//! place after the level ([`Search::keep`]). Since the state kept may change, an invariant
+//! violation doesn't cut the level then; the first problem is chosen after it.
 
 use std::{
     collections::HashMap,
@@ -34,6 +40,7 @@ use crate::{
     seen::{Inserted, SeenSet, StateId},
     split::Splitter,
     store::Store,
+    symmetry::Renamer,
     vm::Vm,
     word::Word,
 };
@@ -94,6 +101,33 @@ struct Found {
     units: Vec<(u64, u64)>,
     /// The steps explored, if recorded: from a frontier state to a state found.
     steps: Vec<(StateId, StateId)>,
+    /// Under a symmetry, states whose key was found before in this level, at a higher
+    /// position: the key's id, the position, and the state.
+    kept: Vec<(StateId, u64, Vec<Word>)>,
+}
+
+/// A worker's way to a state's seen-set entry: the state itself, or under a symmetry the
+/// state and then its key (RFD0007).
+#[derive(Default)]
+struct Keys {
+    renamer: Renamer,
+    entry: Vec<Word>,
+}
+
+impl Keys {
+    fn entry<'e>(
+        &'e mut self,
+        compiled: &Compiled,
+        heap: &mut Heap,
+        state: &'e [Word],
+    ) -> &'e [Word] {
+        let Some(symmetry) = &compiled.symmetry else { return state };
+        let key = self.renamer.key(symmetry, heap, state);
+        self.entry.clear();
+        self.entry.extend_from_slice(state);
+        self.entry.extend_from_slice(key);
+        &self.entry
+    }
 }
 
 /// What the workers do between the barriers.
@@ -143,6 +177,8 @@ struct Shared<'a> {
     done: AtomicBool,
     /// Whether to record the steps explored, for the liveness check (RFD0006).
     record: bool,
+    /// Where a seen-set entry's key starts, in `u32`s: 0 when the key is the state.
+    key_at: usize,
 }
 
 impl Shared<'_> {
@@ -387,8 +423,22 @@ fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (
             return (report(0, 0, 0, outcome), false);
         }
     };
+    if compiled.symmetry.is_some() && !live.properties.is_empty() {
+        let message = "the engine doesn't check liveness under symmetry yet: checking it on the \
+                       classes of states can miss violations under fairness (RFD0007)";
+        let outcome = Outcome::Error {
+            message: message.into(),
+            span: Some(program.model.span),
+            trace: Vec::new(),
+        };
+        return (report(0, 0, 0, outcome), false);
+    }
     let vars = compiled.vars;
-    let seen = SeenSet::new(2 * vars.max(1), 20, workers + 1);
+    // Under a symmetry, an entry is the state and then its key, of the same width.
+    let (seen, key_at) = match &compiled.symmetry {
+        Some(_) => (SeenSet::keyed(4 * vars, 2 * vars, 20, workers + 1), 2 * vars),
+        None => (SeenSet::new(2 * vars.max(1), 20, workers + 1), 0),
+    };
     let shared = Shared {
         workers,
         program,
@@ -407,6 +457,7 @@ fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (
         },
         done: AtomicBool::new(false),
         record: !live.properties.is_empty(),
+        key_at,
     };
     std::thread::scope(|s| {
         for w in 0..workers {
@@ -482,7 +533,8 @@ impl Search<'_, '_> {
             unsafe { shared.grow_tables() };
         }
         shared.grow.requested.store(false, Ordering::Release);
-        let found = std::mem::take(&mut *shared.found.lock().expect("found"));
+        let mut found = std::mem::take(&mut *shared.found.lock().expect("found"));
+        self.keep(&mut found, None);
         let seen = shared.seen;
         let mut new: Vec<(u64, StateId)> =
             found.iter().flat_map(|f| f.new.iter().map(|id| (seen.mark(*id), *id))).collect();
@@ -590,7 +642,8 @@ impl Search<'_, '_> {
                 unsafe { shared.grow_tables() };
             }
             shared.grow.requested.store(false, Ordering::Release);
-            let found = std::mem::take(&mut *shared.found.lock().expect("found"));
+            let mut found = std::mem::take(&mut *shared.found.lock().expect("found"));
+            self.keep(&mut found, Some(&level.frontier));
             if let Some((outcome, deeper)) = self.problem(&level, &found) {
                 return (outcome, depth + u32::from(deeper));
             }
@@ -616,6 +669,48 @@ impl Search<'_, '_> {
                 return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
             }
             self.progress(depth);
+        }
+    }
+
+    /// Under a symmetry, puts in place each key's state found at its mark, the least position
+    /// it was found at in the level, and checks it in place of the state first stored, whose
+    /// result is dropped (RFD0007). `frontier` is the level's, whose states are the parents;
+    /// without one, the states are initial.
+    fn keep(&mut self, found: &mut [Found], frontier: Option<&[StateId]>) {
+        let shared = self.shared;
+        let seen = shared.seen;
+        let mut kept: Vec<(StateId, u64, Vec<Word>)> = found
+            .iter_mut()
+            .flat_map(|f| std::mem::take(&mut f.kept))
+            .filter(|(id, pos, _)| seen.mark(*id) == *pos)
+            .collect();
+        if kept.is_empty() {
+            return;
+        }
+        kept.sort_unstable_by_key(|(_, pos, _)| *pos);
+        let replaced: std::collections::HashSet<StateId> = kept.iter().map(|k| k.0).collect();
+        for f in found.iter_mut() {
+            f.violations.retain(|(id, _)| !replaced.contains(id));
+        }
+        let vars = shared.compiled.vars;
+        for (id, pos, state) in kept {
+            // SAFETY: the id came from this set, and the workers wait at the start barrier.
+            unsafe { seen.replace(id, as_u32(&state)) };
+            let parent = frontier.map(|frontier| {
+                let id = frontier[(pos >> SUCC_BITS) as usize];
+                // SAFETY: frontier ids came from this set.
+                as_words(unsafe { seen.get(id) })[..vars].to_vec()
+            });
+            let checked = violated(
+                &mut self.walk,
+                &mut self.heap,
+                shared.compiled,
+                &state,
+                parent.as_deref(),
+            );
+            if !matches!(checked, Ok(None)) {
+                found[0].violations.push((id, checked.map(|v| v.expect("a violation"))));
+            }
         }
     }
 
@@ -877,6 +972,7 @@ fn worker(shared: &Shared, w: usize) {
     let mut writer = shared.seen.writer(w);
     let mut walk = Vm::new(&shared.compiled.code, shared.compiled.vars);
     let mut checks = Vm::new(&shared.compiled.code, shared.compiled.vars);
+    let mut keys = Keys::default();
     loop {
         shared.start.wait();
         if shared.done.load(Ordering::Acquire) {
@@ -887,9 +983,15 @@ fn worker(shared: &Shared, w: usize) {
         // A worker that panics still finishes the task with the others, and its panic is the
         // task's first problem.
         let done = std::panic::catch_unwind(AssertUnwindSafe(|| match &task {
-            Task::Init => {
-                find_initial(shared, &mut heap, &mut writer, &mut walk, &mut checks, &mut found)
-            }
+            Task::Init => find_initial(
+                shared,
+                &mut heap,
+                &mut writer,
+                &mut walk,
+                &mut checks,
+                &mut keys,
+                &mut found,
+            ),
             Task::Level(level) => expand_level(
                 shared,
                 level,
@@ -897,6 +999,7 @@ fn worker(shared: &Shared, w: usize) {
                 &mut writer,
                 &mut walk,
                 &mut checks,
+                &mut keys,
                 &mut found,
             ),
             Task::Live(task) => evaluate_live(shared, task, &mut heap, &mut checks),
@@ -917,12 +1020,14 @@ fn worker(shared: &Shared, w: usize) {
 }
 
 /// This worker's part in finding the initial states: the units of `init` it claims.
+#[allow(clippy::too_many_arguments)]
 fn find_initial<'c, 's>(
     shared: &'c Shared<'s>,
     heap: &mut Heap<'s>,
     writer: &mut crate::seen::Writer,
     walk: &mut Vm<'c, 's>,
     checks: &mut Vm<'_, 's>,
+    keys: &mut Keys,
     found: &mut Found,
 ) {
     let (compiled, seen, cut) = (shared.compiled, shared.seen, &shared.init.cut);
@@ -958,18 +1063,25 @@ fn find_initial<'c, 's>(
             }
             return Ok(true);
         }
-        let words = as_u32(state);
-        match writer.insert(words, hash::words(words), emit.pos) {
+        let words = as_u32(keys.entry(compiled, heap, state));
+        match writer.insert(words, hash::words(&words[shared.key_at..]), emit.pos) {
             Inserted::New(id) => {
                 found.new.push(id);
                 let checked = violated(checks, heap, compiled, state, None);
                 if !matches!(checked, Ok(None)) {
                     found.violations.push((id, checked.map(|v| v.expect("a violation"))));
-                    cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
-                    return Ok(false);
+                    // Under a symmetry, a state found later may replace this one.
+                    if compiled.symmetry.is_none() {
+                        cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
+                        return Ok(false);
+                    }
                 }
             }
-            Inserted::Seen(id) => seen.lower_mark(id, emit.pos),
+            Inserted::Seen(id) => {
+                if seen.lower_mark(id, emit.pos) && compiled.symmetry.is_some() {
+                    found.kept.push((id, emit.pos, state.to_vec()));
+                }
+            }
         }
         Ok(true)
     });
@@ -1033,6 +1145,7 @@ fn evaluate_live<'s>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_level<'s>(
     shared: &Shared<'s>,
     level: &Level,
@@ -1040,6 +1153,7 @@ fn expand_level<'s>(
     writer: &mut crate::seen::Writer,
     walk: &mut Vm<'_, 's>,
     checks: &mut Vm<'_, 's>,
+    keys: &mut Keys,
     found: &mut Found,
 ) {
     let (compiled, seen) = (shared.compiled, shared.seen);
@@ -1104,8 +1218,8 @@ fn expand_level<'s>(
                 }
                 if in_model {
                     let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
-                    let words = as_u32(succ);
-                    match writer.insert(words, hash::words(words), pos) {
+                    let words = as_u32(keys.entry(compiled, heap, succ));
+                    match writer.insert(words, hash::words(&words[shared.key_at..]), pos) {
                         Inserted::New(id) => {
                             found.new.push(id);
                             if shared.record {
@@ -1116,14 +1230,21 @@ fn expand_level<'s>(
                                 found
                                     .violations
                                     .push((id, checked.map(|v| v.expect("a violation"))));
-                                level.cut.fetch_min(p, Ordering::Relaxed);
-                                // Nothing after it in this state's successors comes first.
-                                return Ok(false);
+                                // Under a symmetry, a state found later in the level may
+                                // replace this one, so the level goes on.
+                                if compiled.symmetry.is_none() {
+                                    level.cut.fetch_min(p, Ordering::Relaxed);
+                                    // Nothing after it in this state's successors comes first.
+                                    return Ok(false);
+                                }
                             }
                         }
                         Inserted::Seen(id) => {
-                            if id.index() >= level.watermarks[id.worker()] {
-                                seen.lower_mark(id, pos);
+                            if id.index() >= level.watermarks[id.worker()]
+                                && seen.lower_mark(id, pos)
+                                && compiled.symmetry.is_some()
+                            {
+                                found.kept.push((id, pos, succ.to_vec()));
                             }
                             if shared.record {
                                 found.steps.push((level.frontier[p], id));

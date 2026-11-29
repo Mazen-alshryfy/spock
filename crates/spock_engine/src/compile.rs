@@ -20,6 +20,7 @@ use crate::{
     layout::Layout,
     order::int_of,
     rt::{Error, Heap, MAX_ELEMENTS},
+    symmetry::Symmetry,
     types::TypeChecks,
     vm::Vm,
     word::Word,
@@ -157,12 +158,7 @@ pub(crate) fn compile(
     let unsupported = |what: &str| -> R<Compiled> {
         Err(Error::new(format!("the engine doesn't check {what} yet")).at(model.span))
     };
-    // Symmetry and views change which states count, so a check without them would give
-    // other answers. The liveness parts of temporal properties don't change the safety
-    // checks' answers: they are reported as unchecked until the engine checks them.
-    if !model.symmetry.is_empty() {
-        return unsupported("symmetry");
-    }
+    // A view changes which states count, so a check without it would give other answers.
     if model.view.is_some() {
         return unsupported("views");
     }
@@ -174,6 +170,7 @@ pub(crate) fn compile(
         int_of(c.heap.store, c.consts[bound.index()])
     });
     types.constants(program, c.heap.store, &c.consts)?;
+    let symmetry = Symmetry::new(program, &c.code.layout, c.heap, &c.consts)?;
     c.splits = true;
     let init = c.action_entry(model.init, false)?;
     c.splits = false;
@@ -211,6 +208,7 @@ pub(crate) fn compile(
         constraints,
         step_constraints,
         params,
+        symmetry,
         deadlock: model.deadlock,
     })
 }

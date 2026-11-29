@@ -18,6 +18,7 @@ pub(crate) mod properties;
 pub(crate) mod rt;
 pub(crate) mod search;
 pub(crate) mod split;
+pub(crate) mod symmetry;
 pub(crate) mod types;
 pub(crate) mod vm;
 

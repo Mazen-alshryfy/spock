@@ -512,8 +512,8 @@ compile time, the layout of each field, and states per second for each level.
 5. **Slice 5.** Machine code, through Cranelift (The backend). Target: within 3x of
    hand-compiled code, and 100x TLC with all cores on the large models. The VM stays
    until machine code gives the same answers on every pair, as the oracle checks.
-6. **Symmetry and views,** from 2026-11-29, before slice 5. Liveness under fairness,
-   refinement's fairness included, is RFD0006's.
+6. **Symmetry and views** (RFD0007), from 2026-11-29, before slice 5. Liveness under
+   fairness, refinement's fairness included, is RFD0006's.
 
 Each slice is measured on the ports of the benchmark models against TLC on the originals,
 with 1 and 12 workers, and the raw data is committed. The benchmark models are MCBakery,
