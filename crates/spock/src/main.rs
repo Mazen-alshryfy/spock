@@ -110,11 +110,12 @@ fn check(args: impl Iterator<Item = String>) -> ExitCode {
                     json::spec_error(spec, args.model.as_deref(), &first.message, Some(location));
                 println!("{json}");
             }
+            let color = in_color(&std::io::stderr());
             let rendered: Vec<String> = diagnostics
                 .iter()
                 .map(|d| {
                     let (path, text) = file_of(d);
-                    d.render(&path, &text)
+                    if color { d.render_in_color(&path, &text) } else { d.render(&path, &text) }
                 })
                 .collect();
             eprint!("{}", rendered.join("\n"));
@@ -134,7 +135,8 @@ fn check(args: impl Iterator<Item = String>) -> ExitCode {
         eprintln!("spock: {note}");
     }
     let report = checked.report;
-    let files = Files { spec, source: &source, program: &program };
+    let color = in_color(&std::io::stdout());
+    let files = Files { spec, source: &source, program: &program, color };
     if args.json {
         let location = match &report.outcome {
             Outcome::Error { span: Some(span), .. } => files.location(*span),
@@ -152,6 +154,8 @@ struct Files<'a> {
     spec: &'a str,
     source: &'a str,
     program: &'a Program,
+    /// Whether errors print in a terminal's colors.
+    color: bool,
 }
 
 impl Files<'_> {
@@ -172,7 +176,11 @@ impl Files<'_> {
     fn error(&self, message: String, span: Option<spock_ir::Span>) -> String {
         match span.and_then(|span| Some((span, self.source(span)?))) {
             Some((span, (path, source))) => {
-                Diagnostic::new(Span { lo: span.lo, hi: span.hi }, message).render(&path, &source)
+                let diagnostic = Diagnostic::new(Span { lo: span.lo, hi: span.hi }, message);
+                match self.color {
+                    true => diagnostic.render_in_color(&path, &source),
+                    false => diagnostic.render(&path, &source),
+                }
             }
             None => format!("error: {message}\n"),
         }
@@ -201,6 +209,11 @@ impl Files<'_> {
             None => Some(span),
         }
     }
+}
+
+/// Whether to print to `stream` in color: when it's a terminal, unless `NO_COLOR` is set.
+fn in_color(stream: &impl std::io::IsTerminal) -> bool {
+    stream.is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
 fn location(path: &str, source: &str, span: Span) -> json::Location {

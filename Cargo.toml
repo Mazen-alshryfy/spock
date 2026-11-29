@@ -16,6 +16,7 @@ spock_ir = { path = "crates/spock_ir" }
 spock_syntax = { path = "crates/spock_syntax" }
 spock_types = { path = "crates/spock_types" }
 
+annotate-snippets = "0.12.18"
 blake3 = "1.8.2"
 humantime = "2"
 libc = "0.2.186"

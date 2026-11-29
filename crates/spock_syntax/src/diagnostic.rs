@@ -1,6 +1,6 @@
 //! Spans, and errors that point into the source.
 
-use std::fmt::Write as _;
+use annotate_snippets::{AnnotationKind, Level, Renderer, Snippet};
 
 /// A byte range of the source.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -49,7 +49,7 @@ impl Diagnostic {
         self
     }
 
-    /// The error as a compiler prints it:
+    /// The error as rustc prints it, by rustc's renderer, annotate-snippets:
     ///
     /// ```text
     /// error: expected `;`, found `let`
@@ -59,13 +59,38 @@ impl Diagnostic {
     ///   |     ^^^
     /// ```
     pub fn render(&self, path: &str, source: &str) -> String {
-        let mut out = format!("error: {}\n", self.message);
-        snippet(&mut out, path, source, self.span, None);
-        for (span, note) in &self.notes {
-            snippet(&mut out, path, source, *span, Some(note));
-        }
-        out
+        self.render_by(&Renderer::plain(), path, source)
     }
+
+    /// The error as [`Diagnostic::render`] prints it, in a terminal's colors.
+    pub fn render_in_color(&self, path: &str, source: &str) -> String {
+        self.render_by(&Renderer::styled(), path, source)
+    }
+
+    fn render_by(&self, renderer: &Renderer, path: &str, source: &str) -> String {
+        let mut snippet = Snippet::source(source)
+            .path(path)
+            .annotation(AnnotationKind::Primary.span(range(source, self.span)));
+        for (span, note) in &self.notes {
+            snippet =
+                snippet.annotation(AnnotationKind::Context.span(range(source, *span)).label(note));
+        }
+        let report = [Level::ERROR.primary_title(&self.message).element(snippet)];
+        renderer.render(&report) + "\n"
+    }
+}
+
+/// The bytes of `source` that `span` covers, within it and on character boundaries.
+fn range(source: &str, span: Span) -> std::ops::Range<usize> {
+    let floor = |mut at: usize| {
+        at = at.min(source.len());
+        while !source.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let lo = floor(span.lo as usize);
+    lo..floor(span.hi as usize).max(lo)
 }
 
 impl std::fmt::Display for Diagnostic {
@@ -83,27 +108,6 @@ pub fn line_col(source: &str, offset: u32) -> (usize, usize) {
     let line = before.matches('\n').count() + 1;
     let col = before.rfind('\n').map_or(offset, |nl| offset - nl - 1) + 1;
     (line, col)
-}
-
-fn snippet(out: &mut String, path: &str, source: &str, span: Span, note: Option<&str>) {
-    let (line, col) = line_col(source, span.lo);
-    let text = source.lines().nth(line - 1).unwrap_or("");
-    let gutter = line.to_string().len();
-    let pad = " ".repeat(gutter);
-    let width = (span.hi.saturating_sub(span.lo) as usize)
-        .clamp(1, text.len().saturating_sub(col - 1).max(1));
-    let _ = writeln!(out, "{pad}--> {path}:{line}:{col}");
-    let _ = writeln!(out, "{pad} |");
-    let _ = writeln!(out, "{line} | {text}");
-    let marks = "^".repeat(width);
-    match note {
-        Some(note) => {
-            let _ = writeln!(out, "{pad} | {}{marks} {note}", " ".repeat(col - 1));
-        }
-        None => {
-            let _ = writeln!(out, "{pad} | {}{marks}", " ".repeat(col - 1));
-        }
-    }
 }
 
 #[cfg(test)]
