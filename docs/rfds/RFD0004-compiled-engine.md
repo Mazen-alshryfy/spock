@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-28
-- Updated: 2026-11-28
+- Updated: 2026-11-29
 
 ## Summary
 
@@ -16,8 +16,9 @@ proposes the engine that makes spock fast:
 - `Init`, `Next`, the invariants and the constraints compile to code.
 - Every core shares one lock-free set of the states seen so far.
 
-It keeps TLC's exact counts, and the interpreter stays the oracle that checks
-it.
+It gives TLC's answers: the verdict, the distinct states, the depth, and the
+length of the shortest counterexample. The interpreter stays the oracle that
+checks it.
 
 A hand-compiled MCLamportMutex shows the ceiling. It finds TLC's counts in
 0.157 s on one core and 0.030 s on eight. TLC takes 12.9 s and 3.7 s.
@@ -77,9 +78,11 @@ So the search is not the bottleneck. Evaluation is, by two orders of magnitude.
 
 ## Goals
 
-- **The same answers as the interpreter** on every model the engine runs: the
-  verdict, the distinct and generated counts, the depth, and the
-  counterexample.
+- **TLC's answers** on every model the engine runs, checked against the
+  interpreter: the verdict, the distinct states, the depth, and the length of
+  the shortest counterexample. TLC's order is not required: not its generated
+  count, the order it explores successors in, or which of several equally short
+  counterexamples it shows (decided by Leo, 2026-11-29, under Rationale).
 - **Within 3x of hand-compiled code on one core.** On MCLamportMutex, that is
   under 0.5 s.
 - **With all cores, 100x TLC** on the corpus's large models, those TLC takes
@@ -100,8 +103,7 @@ So the search is not the bottleneck. Evaluation is, by two orders of magnitude.
 ## Guide-level explanation
 
 `spock check` runs the compiled engine when it supports everything the model
-uses, and the interpreter otherwise. It says which engine ran, and why the
-interpreter ran if it did. `--engine interp` forces the interpreter.
+uses, and the interpreter otherwise. When the interpreter runs, it says why. `--engine interp` forces the interpreter.
 `--engine compiled` turns an unsupported construct into an error that names it.
 
 A model goes through four steps:
@@ -165,18 +167,27 @@ flowchart LR
 
 ### Architecture and boundaries
 
-A new crate, `spock_engine`, has no dependencies.
-`spock_check` calls it with a loaded `spock_eval::Model`, and falls back to
-the interpreter when the engine declines the model.
+The crate `spock_engine` depends only on `spock_eval` and `spock_check`.
+`spock check` calls `spock_engine::check` with a loaded `spock_eval::Model`,
+and falls back to the interpreter when the engine declines the model. A
+`.spock` file lowers to the same IR as a TLA+ spec (RFD0003), so the engine
+compiles both.
 
-- `seen`: the shared seen set. It exists, with tests.
-- `value`: words, and the table that interns compound values.
-- `compile`: from the IR to typed bytecode, including TLC's walk.
-- `layout`: types, and the fields each type is stored in.
-- `vm`: runs bytecode. It is portable, and it is the reference for the
+As built in slice 2:
+
+- `seen`: the shared seen set.
+- `word`, `store`, `order`: words, the table that interns compound values, and
+  their order.
+- `rt`: the operators on words, mirroring the interpreter's `value.rs` and
+  `builtins.rs`.
+- `convert`: words to the interpreter's values and back.
+- `code`, `compile`: the bytecode, and the compiler from the IR to it,
+  including TLC's walk.
+- `vm`: runs bytecode. It is portable, and it will be the reference for the
   machine code.
-- `native`: the machine-code backend (see Rationale).
 - `search`: the parallel breadth-first search.
+
+Still to come: `layout` (slice 3) and `native` (slice 4).
 
 ### Values are words
 
@@ -193,8 +204,8 @@ A value is a 64-bit word, a tag and a payload.
   are equal exactly when their words are. Equality is one comparison, and a
   state's hash is the hash of its words.
 - **Canonical form.** A compound value is stored as an array of words. A set's
-  elements are sorted in TLC's order, a function stores its domain and values,
-  and a record's fields are sorted by name. Set operations merge sorted arrays,
+  elements are sorted in the interpreter's order, a function stores its domain
+  and values, and a record's fields are sorted by name. Set operations merge sorted arrays,
   as the interpreter's do. Membership is a search over words, and only the
   ordering comparison looks inside compound values.
 - **The table.** It is built like the seen set: per-worker arenas and one
@@ -249,7 +260,11 @@ The compiler reads the IR (`spock_eval::ir`) and the model.
 
 ### The search
 
-The search is the ceiling program's, plus TLC's order:
+The search is the ceiling program's. Slice 2 also keeps TLC's order, which
+parity no longer requires (Rationale). Positions, the sort of each level and
+cutting a level at its first problem in TLC's order can go when they cost
+speed. Any order that keeps breadth-first depth is then correct. As built in
+slice 2:
 
 - **Levels.** The search goes breadth first, one level at a time. Workers claim
   chunks of the frontier and insert successors into the shared seen set
@@ -263,11 +278,11 @@ The search is the ceiling program's, plus TLC's order:
 - **Problems.** A level that meets an invariant violation, a deadlock or an
   error is cut at the first problem in that order. The counts are the counts at
   that point, as in the interpreter's merge (`spock_check::Explorer::merge`).
-- **Initial states in parallel.** `Init`'s first branches (`\E`, `x \in S`,
-  `\/`) are split across workers, and their positions keep TLC's order.
-- **Growing.** The seen set has a fixed size today. It will double between
-  levels, when no worker is inserting, or pause the workers if it fills up
-  within a level.
+- **Initial states.** They are found on one thread. Splitting `Init`'s first
+  branches (`\E`, `x \in S`, `\/`) across workers is still to do.
+- **Growing.** The seen set and the value table double between levels. Within a
+  level, a worker that finds one more than half full asks for growth; every
+  worker parks, and the last one grows the tables.
 
 Each state costs about `4 * words + 32` bytes: its words, its slot in the
 table, its position, and its place in a frontier.
@@ -282,13 +297,14 @@ by the differential tests.
 ### Invariants
 
 - **Same answers.** The engine and the interpreter agree on each model: the
-  verdict, the distinct and generated counts, the depth, and the trace. The
-  conformance suite runs both.
+  verdict, the distinct states, the depth, and the length of the trace. The
+  conformance suite runs both (`conformance --engine compiled`), and
+  `spock_engine/tests/agrees.rs` and the semantics tests compare them.
 - **Same successors.** For states sampled from each corpus model, the two
   engines find the same multiset of successors (differential tests).
 - **One word per value.** Two values are equal exactly when their words are.
-- **Each state once.** The seen set stores each state once, and a state's
-  position is the least position that found it.
+- **Each state once.** The seen set stores each state once. While positions
+  exist, a state's position is the least position that found it.
 
 ### Compatibility and migration
 
@@ -304,9 +320,10 @@ second for each level.
 ### Rollout and validation
 
 1. **Slice 1, done.** The seen set, and the ceilings measured above.
-2. **Slice 2.** Words and interning, the compiler with one generic word per
-   variable, the VM, and the parallel search in TLC's order, with differential
-   tests. Target: 5x faster than the interpreter on one core.
+2. **Slice 2, done.** Words and interning, the compiler with one generic word
+   per variable, the VM, and the parallel search in TLC's order, with
+   differential tests. Target: 5x faster than the interpreter on one core.
+   Results, below.
 3. **Slice 3.** Layouts from types. Target: within 5x of hand-compiled code on
    one core.
 4. **Slice 4.** Machine code. Target: within 3x of hand-compiled code, and 100x
@@ -319,6 +336,30 @@ GameOfLife, Paxos/MCPaxos, TLCSailfish1, cf1s_folklore, SlushMedium and
 MCBoulanger.
 
 A slice merges when the conformance suite passes with both engines.
+
+#### Slice 2's results
+
+- **Correctness.** On the 138 models TLC checks in 10 s or less, the engine
+  gives TLC's exact answers, generated counts included, on all 105 it runs.
+  SpanTreeRandom is the exception both engines share: it uses
+  `RandomElement`, and TLC's counts change from run to run. Twelve models fall
+  back to the interpreter: eleven use `SYMMETRY` or `VIEW`, and VoteProof
+  compiles to more than 4M instructions.
+- **Speed.** One run each, one worker, wall seconds, on a machine others were
+  using:
+
+  | Model | Interpreter | Compiled | TLC at `87ce795` |
+  |---|---|---|---|
+  | MCLamportMutex | 21.8 | 9.8 | 12.9 |
+  | MCBakery | 15.5 | 7.1 | 8.2 |
+  | GameOfLife | 15.0 | 24.5 | 9.1 |
+  | TLCSailfish1, to depth 13 | 15.2 | 31.7 | |
+
+  The engine is 2.2x the interpreter where the model compiles, short of the 5x
+  target. It is slower where a recursive operator is the hot path, because it
+  calls the interpreter for it and converts values each way. Compiling
+  recursive operators as calls removes that cost. A benchmark with repeated
+  runs and committed data comes before slice 3.
 
 ## Drawbacks
 
@@ -339,7 +380,7 @@ The ceiling program shows that words, layouts and compiled code are where the
 the engine doesn't support, and each slice is measured against the same
 baseline.
 
-### The backend (for Leo to decide before slice 4)
+### The backend (decided: our own emitter)
 
 | Option | Code | Compile time | Dependencies | Work |
 |---|---|---|---|---|
@@ -348,23 +389,36 @@ baseline.
 | Generate Rust, run rustc | LLVM's, as in the ceiling program | seconds per spec | a Rust toolchain wherever spock runs | little |
 | The VM only | a dispatch for every instruction | none | none | none |
 
-Suggestion: **our own emitter**, AArch64 first, then x86-64. It needs no
+Decided, 2026-11-28: **our own emitter**, AArch64 first, then x86-64. Leo asked
+for spock to compile `.spock` to native code at run time, on every core, and
+for no new dependencies; this is the only option that does both. It needs no
 dependency (`libc` is already one, for `mmap`). The VM is built anyway, as the
 portable engine and the oracle for the emitter. The hot code is simple integer
 code and calls into the value table, which a small emitter handles well.
 Generating Rust gives the best code, but a toolchain on every machine and
 seconds of compiling per edit don't fit a checker, even with RFD0002's cache.
 
-### TLC's exact order (for Leo to decide)
+### TLC's order (decided: not required)
 
-Keeping TLC's order costs a position for each state (8 bytes) and a sort of
-each level's new states. Without it, the counts still match on a model that
-passes. On a violation, the counts at the violation and the trace could differ
-from TLC's, though the trace is still a shortest one. `VIEW` would keep a
-different state, and so could find different counts.
+Decided by Leo, 2026-11-29: spock must give results equivalent to TLC's, and it
+may give up TLC's order to get there, as long as it is just as correct. Spock
+must match TLC's verdict, distinct states, breadth-first depth and the length
+of the shortest counterexample. It need not match TLC's generated count, its
+order of successors and of new states, its value order, or which of several
+equally short counterexamples it shows.
 
-Suggestion: **keep the order.** The conformance suite depends on it, and it
-costs little. Its cost will be measured in slice 2.
+Keeping the order costs a position for each state (8 bytes) and a sort of each
+level's new states. Slice 2 kept it, and gets TLC's generated counts too. It
+can now go when it costs speed.
+
+Two answers still depend on order when a run stops at a problem, and need a
+rule of spock's own:
+
+- **The distinct count at a violation.** TLC stops part way through a level.
+  Without its order, only complete explorations give the same count.
+- **Which problem is reported** when one level has several, such as a deadlock
+  and an invariant violation. It must be deterministic, for example invariants
+  before deadlock, or the least state in spock's value order.
 
 ### Other alternatives considered
 
@@ -403,15 +457,26 @@ Spock stays slower than TLC, and RFD0001's 100x is not met.
 
 ### Before acceptance
 
-- The backend (above).
-- TLC's exact order (above).
+- Integers. RFD0003 proposes 64-bit integers, with overflow an error, in place
+  of TLC's 32-bit ones. It needs Leo's OK. A word's payload is 56 bits, so
+  integers of 2^55 or more in magnitude would be stored in the value table.
+- The rule for problems that depend on order (Rationale).
 
 ### During implementation
 
-- The bytecode's instructions, and how branches over assigned variables are
-  compiled.
-- How a type invariant is recognized beyond conjunctions of `x \in T`.
-- How the seen set grows within a level.
+- Where layouts come from. For `.spock`, types are declared, so the `State`
+  struct's field types give the layout directly. For TLA+, they still come from
+  conjunctions of `x \in T` in a checked invariant.
+- Compiling recursive operators as calls, with their own frames, in place of
+  leaves.
+
+Answered in slice 2:
+
+- **The bytecode.** Registers, with explicit loops and builders. The code after
+  a branch is a subroutine, compiled once for each combination of conjuncts
+  left, assigned variables and what ends the walk.
+- **Growing the seen set within a level.** The workers park, and the last one
+  grows it.
 
 ### Out of scope
 
