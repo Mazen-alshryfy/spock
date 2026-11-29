@@ -207,5 +207,7 @@
     "unported": ["LM_Inner_LISpec", "LM_Inner_Liveness"] },
   { "spock": "specs/scheduling_allocator.spock", "model": "refinement",
     "tla": "specifications/allocator/AllocatorRefinement.tla", "cfg": "specifications/allocator/AllocatorRefinement.cfg",
-    "unported": ["SimpleAllocator"] }
+    "unported": ["SimpleAllocator"] },
+  { "spock": "specs/find_highest.spock", "model": "mc",
+    "tla": "specifications/LearnProofs/MCFindHighest.tla", "cfg": "specifications/LearnProofs/MCFindHighest.cfg" }
 ]

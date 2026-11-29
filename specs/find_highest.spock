@@ -1,0 +1,93 @@
+// Finding the highest number in a sequence, a loop from "Learn TLA+ Proofs": h keeps the
+// highest number of f before index i. A port of tlaplus/Examples
+// specifications/LearnProofs/FindHighest.tla with MCFindHighest's model, which lets f be
+// any sequence of up to MAX_NAT numbers from 0 to MAX_NAT and its constraint keeps those of
+// up to MAX_LENGTH. The PlusCal label lb is the action of the same name, and i counts from 1
+// as in TLA+.
+
+const MAX_LENGTH: Int;
+
+const MAX_NAT: Int;
+
+type Nat = 0..=MAX_NAT;
+
+type Pc = | Lb | Done
+
+struct State {
+    f: Seq<Nat>,
+    h: Int,
+    i: Int,
+    pc: Pc,
+}
+
+// The sequences of length n.
+fn seqs(n: Int) -> Set<Seq<Nat>> {
+    if n == 0 { {[]} } else { { s.push(x) for s in seqs(n - 1), x: Nat } }
+}
+
+fn max(a: Int, b: Int) -> Int {
+    if a >= b { a } else { b }
+}
+
+impl State {
+    action init() -> State {
+        any n in 0..=MAX_NAT {
+            any f in seqs(n) {
+                State { f, h: -1, i: 1, pc: Lb }
+            }
+        }
+    }
+
+    action lb(self) -> State {
+        require self.pc == Lb;
+        if self.i <= self.f.len() {
+            self with { h = max(self.h, self.f[self.i - 1]), i = self.i + 1 }
+        } else {
+            self with { pc = Done }
+        }
+    }
+
+    action terminating(self) -> State {
+        require self.pc == Done;
+        self
+    }
+
+    action next(self) -> State {
+        any { self.lb(), self.terminating() }
+    }
+
+    fn constraint(self) -> Bool {
+        self.f.len() <= MAX_LENGTH
+    }
+
+    fn type_ok(self) -> Bool {
+        1 <= self.i && self.i <= self.f.len() + 1 && self.i <= MAX_NAT
+            && -1 <= self.h && self.h <= MAX_NAT
+    }
+
+    fn inductive_invariant(self) -> Bool {
+        all idx in 0..self.i - 1 { self.f[idx] <= self.h }
+    }
+
+    fn done_index_value(self) -> Bool {
+        self.pc == Done ==> self.i == self.f.len() + 1
+    }
+
+    fn correctness(self) -> Bool {
+        self.pc == Done ==> all x in self.f.elements() { x <= self.h }
+    }
+}
+
+model mc {
+    const MAX_LENGTH = 3;
+    const MAX_NAT = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::inductive_invariant,
+        State::done_index_value,
+        State::correctness,
+    ];
+    constraints = [State::constraint];
+}
