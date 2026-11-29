@@ -6,6 +6,7 @@
 use spock_ir::{ConstId, Program, Ty, Type, TypeDef, TypeDefKind, TypeId};
 
 use crate::{
+    layout::Layout,
     order::{data_of, int_of},
     rt::Error,
     store::Store,
@@ -34,11 +35,20 @@ enum DefPlan {
     Variant(Vec<Vec<(usize, Plan)>>),
 }
 
+/// What to check in a field of the state, in its slots.
+enum Check {
+    /// A field in one slot.
+    Slot(usize, Plan),
+    /// A map with a slot per key. Its keys are its key type's values, so only its values may
+    /// need checking, in the slots that hold one.
+    Slots(std::ops::Range<usize>, Option<Plan>),
+}
+
 /// The checks of a model's state.
 pub(crate) struct TypeChecks {
     /// Each state field whose type holds a range: its index, the name a violation is
     /// reported by, and what to check.
-    fields: Vec<(usize, String, Plan)>,
+    fields: Vec<(usize, String, Check)>,
     /// Each constant whose declared type holds a range, by index, with what to check.
     consts: Vec<(usize, Plan)>,
     /// The plan of each named type that holds a range, by type id.
@@ -46,8 +56,13 @@ pub(crate) struct TypeChecks {
 }
 
 impl TypeChecks {
-    /// The checks of `program`'s state, with `bound` the value of each range bound.
-    pub(crate) fn new(program: &Program, bound: impl Fn(ConstId) -> i64) -> TypeChecks {
+    /// The checks of `program`'s state, laid out by `layout`, with `bound` the value of each
+    /// range bound.
+    pub(crate) fn new(
+        program: &Program,
+        layout: &Layout,
+        bound: impl Fn(ConstId) -> i64,
+    ) -> TypeChecks {
         // A named type holds a range if one of its fields' types does. Types refer to each
         // other and to themselves, so this grows until nothing changes.
         let mut holds = vec![false; program.types.len()];
@@ -73,7 +88,14 @@ impl TypeChecks {
         let state = &program.def(program.state).name;
         let fields = program.state_fields().iter().enumerate().filter_map(|(i, field)| {
             let name = format!("{state}.{}: {}", field.name, program.show(field.ty));
-            planner.plan(field.ty).map(|plan| (i, name, plan))
+            let slot = layout.fields[i].slot as usize;
+            let check = match (planner.plan(field.ty)?, layout.fields[i].keys) {
+                (Plan::Map(_, values), Some(_)) => {
+                    Check::Slots(slot..slot + layout.width(i), values.map(|p| *p))
+                }
+                (plan, _) => Check::Slot(slot, plan),
+            };
+            Some((i, name, check))
         });
         let consts = program.consts.iter().enumerate();
         let consts = consts.filter_map(|(i, c)| planner.plan(c.ty).map(|plan| (i, plan)));
@@ -101,7 +123,37 @@ impl TypeChecks {
     /// The name of the first of `state`'s fields that holds a value outside its type.
     pub(crate) fn failing(&self, store: &Store, state: &[Word]) -> Option<&str> {
         let mut fields = self.fields.iter();
-        fields.find(|(i, _, plan)| !self.holds(store, state[*i], plan)).map(|(_, name, _)| &**name)
+        fields.find(|(_, _, check)| !self.passes(store, state, check)).map(|(_, name, _)| &**name)
+    }
+
+    /// The name of the first field that holds a value outside its type, in a state whose map
+    /// fields in `overflow` hold a key outside their slots, and so outside their key type.
+    pub(crate) fn overflowing(
+        &self,
+        store: &Store,
+        state: &[Word],
+        overflow: &[Option<Word>],
+    ) -> Option<&str> {
+        let mut fields = self.fields.iter();
+        fields
+            .find(|(i, _, check)| overflow[*i].is_some() || !self.passes(store, state, check))
+            .map(|(_, name, _)| &**name)
+    }
+
+    fn passes(&self, store: &Store, state: &[Word], check: &Check) -> bool {
+        match check {
+            Check::Slot(slot, plan) => self.holds(store, state[*slot], plan),
+            Check::Slots(slots, values) => values.as_ref().is_none_or(|plan| {
+                let mut held = state[slots.clone()].iter().filter(|w| **w != Word::ABSENT);
+                match plan {
+                    Plan::Range(lo, hi) => held.all(|w| match w.as_small() {
+                        Some(n) => (*lo..=*hi).contains(&n),
+                        None => self.holds(store, *w, plan),
+                    }),
+                    _ => held.all(|w| self.holds(store, *w, plan)),
+                }
+            }),
+        }
     }
 
     fn holds(&self, store: &Store, w: Word, plan: &Plan) -> bool {

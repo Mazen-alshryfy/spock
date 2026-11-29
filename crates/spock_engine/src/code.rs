@@ -9,9 +9,16 @@
 
 use spock_ir::Span;
 
-use crate::{types::TypeChecks, word::Word};
+use crate::{layout::Layout, types::TypeChecks, word::Word};
 
 pub(crate) type Reg = u32;
+
+/// Which state code reads: the current one, or the next one, being built or checked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Src {
+    Cur,
+    Next,
+}
 
 /// A position in the code: an index into the label table while compiling, an instruction
 /// index once the code is finished.
@@ -105,17 +112,58 @@ pub(crate) enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// Loads slot `var` of the current state.
     LoadCur {
         dst: Reg,
         var: u32,
     },
+    /// Loads slot `var` of the next state.
     LoadNext {
         dst: Reg,
         var: u32,
     },
+    /// Stores slot `var` of the next state.
     StoreNext {
         var: u32,
         src: Reg,
+    },
+    /// Starts building the next state: forgets the maps the last one kept whole.
+    Fresh,
+    /// The map field `field`'s value at `key`, in the state `src`. An error if the map lacks
+    /// the key.
+    GetSlot {
+        dst: Reg,
+        src: Src,
+        field: u32,
+        key: Reg,
+    },
+    /// Whether the map field `field` has `key`, in the state `src`.
+    HasSlot {
+        dst: Reg,
+        src: Src,
+        field: u32,
+        key: Reg,
+    },
+    /// Sets the next state's map field `field` at `key` to `src`.
+    PutSlot {
+        field: u32,
+        key: Reg,
+        src: Reg,
+    },
+    /// The map field `field` of the state `src`, as a map.
+    LoadField {
+        dst: Reg,
+        src: Src,
+        field: u32,
+    },
+    /// Lays the map `src` out in the next state's map field `field`.
+    StoreField {
+        field: u32,
+        src: Reg,
+    },
+    /// Copies the map field `field` from the current state into the next one.
+    CopyField {
+        field: u32,
     },
     Jump {
         to: Label,
@@ -130,8 +178,8 @@ pub(crate) enum Inst {
         to: Label,
     },
     Ret,
-    /// Hands the state being built to the search, copying the variables in `masks[mask]`
-    /// from the current state. `sites[site]` says which action made it.
+    /// Hands the state being built to the search, copying the slots in `masks[mask]` from
+    /// the current state. `sites[site]` says which action made it.
     Emit {
         mask: u32,
         site: u32,
@@ -291,6 +339,8 @@ pub(crate) struct Code {
     pub messages: Vec<String>,
     pub args: Vec<Reg>,
     pub functions: Vec<FnCode>,
+    /// Where each field of the state lives.
+    pub layout: Layout,
     pub regs: u32,
     pub iters: u32,
     pub builders: u32,
@@ -316,7 +366,7 @@ impl Code {
 /// A compiled model: its code, and the entries the search runs.
 pub(crate) struct Compiled {
     pub code: Code,
-    /// The words in a state, one per field of the state struct.
+    /// The slots in a state: `code.layout`'s.
     pub vars: usize,
     pub init: Entry,
     pub next: Entry,

@@ -21,10 +21,13 @@ use std::{
 use spock_ir::{ActionId, Program};
 
 use crate::{
-    code::{Arg, Compiled, Entry},
+    code::{Arg, Compiled, Entry, Src},
     compile::compile,
     hash,
-    report::{Options, Outcome, Report, State, Value, decode, decode_fields, decode_state},
+    report::{
+        Options, Outcome, Report, State, Value, decode, decode_fields, decode_overflowing,
+        decode_state,
+    },
     rt::{Error, Heap},
     seen::{Inserted, SeenSet, StateId},
     split::Splitter,
@@ -56,8 +59,12 @@ fn as_words(words: &[u32]) -> &[Word] {
 
 enum Problem {
     /// A state the constraints exclude fails its types or an invariant: RFD0001 checks it,
-    /// as TLC does, though it isn't counted or explored.
-    Invariant(String, Vec<Word>),
+    /// as TLC does, though it isn't counted or explored. Its name, and its fields.
+    Invariant(String, Vec<Value>),
+    /// A state the constraints let in, outside its types because a map field holds a key
+    /// outside its slots, so the seen set can't hold it: the name of its first field outside
+    /// its type, and its fields. It counts as found, as a new state that breaks an invariant.
+    Overflow(String, Vec<Value>),
     StepProperty(String, Vec<Word>),
     Deadlock,
     Error(Error),
@@ -123,6 +130,11 @@ struct Shared<'a> {
 }
 
 impl Shared<'_> {
+    /// The fields of the state whose slots are `slots`.
+    fn fields(&self, store: &Store, slots: &[Word]) -> Vec<Value> {
+        decode_fields(self.program, &self.compiled.code.layout, store, slots)
+    }
+
     fn needs_growth(&self) -> bool {
         self.seen.len() * 2 > self.seen.capacity() || self.store.len() * 2 > self.store.capacity()
     }
@@ -206,6 +218,23 @@ fn violated<'s>(
         return Ok(Some(name.to_owned()));
     }
     failing(vm, heap, &compiled.invariants, state, None)
+}
+
+/// The problem of a state outside its types whose map fields in `overflow` hold a key outside
+/// their slots, and which the constraints let in or not.
+fn overflowing(
+    shared: &Shared,
+    heap: &Heap,
+    state: &[Word],
+    overflow: &[Option<Word>],
+    in_model: bool,
+) -> Problem {
+    let (compiled, store) = (shared.compiled, heap.store);
+    let name = compiled.types.overflowing(store, state, overflow);
+    let name = name.expect("an overflowing field has a range in its key type").to_owned();
+    let layout = &compiled.code.layout;
+    let fields = decode_overflowing(shared.program, layout, store, state, overflow);
+    if in_model { Problem::Overflow(name, fields) } else { Problem::Invariant(name, fields) }
 }
 
 /// Compiles `program` and checks it on `options.workers` cores.
@@ -408,11 +437,13 @@ impl Search<'_, '_> {
             return Some((outcome, 1));
         }
         let (pos, problem) = event.expect("an event");
-        self.distinct = new.partition_point(|(m, _)| *m < *pos);
-        self.generated = before(*pos) + u64::from(matches!(problem, Problem::Invariant(..)));
+        let counted = matches!(problem, Problem::Overflow(..));
+        self.distinct = new.partition_point(|(m, _)| *m < *pos) + usize::from(counted);
+        self.generated = before(*pos)
+            + u64::from(matches!(problem, Problem::Invariant(..) | Problem::Overflow(..)));
         let outcome = match problem {
-            Problem::Invariant(name, state) => {
-                let trace = vec![decode_state(shared.program, shared.store, state)];
+            Problem::Invariant(name, fields) | Problem::Overflow(name, fields) => {
+                let trace = vec![State { action: None, args: Vec::new(), fields: fields.clone() }];
                 Outcome::InvariantViolated { name: name.clone(), trace }
             }
             Problem::Error(err) => error(err, Vec::new()),
@@ -489,17 +520,23 @@ impl Search<'_, '_> {
         let shared = self.shared;
         // SAFETY: every id here came from this set.
         let words = &as_words(unsafe { shared.seen.get(id) })[..shared.compiled.vars];
-        decode_state(shared.program, shared.store, words)
+        decode_state(shared.program, &shared.compiled.code.layout, shared.store, words)
     }
 
-    /// The `k`th successor of `parent` as a trace step: the action that made it, with its
-    /// arguments, found by running `next` on `parent` again up to that successor.
-    fn step_of(&mut self, parent: StateId, k: u64, words: &[Word]) -> State {
+    /// The fields of the state whose slots are `words`.
+    fn fields(&self, words: &[Word]) -> Vec<Value> {
+        let shared = self.shared;
+        decode_fields(shared.program, &shared.compiled.code.layout, shared.store, words)
+    }
+
+    /// The `k`th successor of `parent`, whose fields are `fields`, as a trace step: the action
+    /// that made it, with its arguments, found by running `next` on `parent` again up to that
+    /// successor.
+    fn step_of(&mut self, parent: StateId, k: u64, fields: Vec<Value>) -> State {
         let shared = self.shared;
         let (program, store) = (shared.program, shared.store);
         // SAFETY: every id here came from this set.
         let cur = as_words(unsafe { shared.seen.get(parent) })[..shared.compiled.vars].to_vec();
-        let fields = decode_fields(program, store, words);
         let (mut i, mut site) = (0, None);
         let _ = self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, _, emitted| {
             if i == k {
@@ -517,20 +554,21 @@ impl Search<'_, '_> {
         let action = &program.actions[site.action as usize];
         let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
         let params = &action.locals[skip..action.params as usize];
-        let state =
-            |words: &[Word]| Value::Struct(program.state, decode_fields(program, store, words));
+        let layout = &shared.compiled.code.layout;
+        let parent = Value::Struct(program.state, decode_fields(program, layout, store, &cur));
         let args = site.args.iter().zip(params).map(|(arg, param)| match arg {
             Arg::Reg(reg) => decode(program, store, self.walk.regs[*reg as usize], param.ty),
-            Arg::Cur => state(&cur),
-            Arg::Next => state(words),
+            Arg::Cur => parent.clone(),
+            Arg::Next => Value::Struct(program.state, fields.clone()),
         });
         State { action: Some(ActionId(site.action)), args: args.collect(), fields }
     }
 
-    /// The state found at `pos` in the frontier `level`, as a trace step.
-    fn step_at(&mut self, frontier: &[StateId], pos: u64, words: &[Word]) -> State {
+    /// The state found at `pos` in the frontier `level`, whose fields are `fields`, as a
+    /// trace step.
+    fn step_at(&mut self, frontier: &[StateId], pos: u64, fields: Vec<Value>) -> State {
         let parent = frontier[(pos >> SUCC_BITS) as usize];
-        self.step_of(parent, pos & ((1 << SUCC_BITS) - 1), words)
+        self.step_of(parent, pos & ((1 << SUCC_BITS) - 1), fields)
     }
 
     /// The states from an initial state to `id`, a state of level `level`, each with the
@@ -542,7 +580,8 @@ impl Search<'_, '_> {
             let frontier = self.frontiers[level - 1].clone();
             // SAFETY: every id here came from this set.
             let words = &as_words(unsafe { self.shared.seen.get(id) })[..self.shared.compiled.vars];
-            trace.push(self.step_at(&frontier, mark, words));
+            let fields = self.fields(words);
+            trace.push(self.step_at(&frontier, mark, fields));
             id = frontier[(mark >> SUCC_BITS) as usize];
             level -= 1;
         }
@@ -585,7 +624,8 @@ impl Search<'_, '_> {
             let mut trace = self.trace(depth, parent_of(mark));
             // SAFETY: the id came from this set.
             let words = &as_words(unsafe { seen.get(id) })[..self.shared.compiled.vars];
-            trace.push(self.step_at(&level.frontier, mark, words));
+            let fields = self.fields(words);
+            trace.push(self.step_at(&level.frontier, mark, fields));
             let outcome = match result {
                 Ok(name) => Outcome::InvariantViolated { name: name.clone(), trace },
                 Err(err) => Outcome::Error { message: err.message.clone(), span: err.span, trace },
@@ -596,6 +636,9 @@ impl Search<'_, '_> {
         let index = pos & ((1 << SUCC_BITS) - 1);
         let found_before = match problem {
             Problem::StepProperty(..) => marks.partition_point(|m| *m <= *pos),
+            // A state outside its types counts as found, as a new state that breaks an
+            // invariant does.
+            Problem::Overflow(..) => marks.partition_point(|m| *m < *pos) + 1,
             _ => marks.partition_point(|m| *m < *pos),
         };
         self.distinct += found_before;
@@ -607,12 +650,13 @@ impl Search<'_, '_> {
             };
         let mut trace = self.trace(depth, parent_of(*pos));
         let outcome = match problem {
-            Problem::Invariant(name, state) => {
-                trace.push(self.step_at(&level.frontier, *pos, state));
+            Problem::Invariant(name, fields) | Problem::Overflow(name, fields) => {
+                trace.push(self.step_at(&level.frontier, *pos, fields.clone()));
                 Outcome::InvariantViolated { name: name.clone(), trace }
             }
             Problem::StepProperty(name, state) => {
-                trace.push(self.step_at(&level.frontier, *pos, state));
+                let fields = self.fields(state);
+                trace.push(self.step_at(&level.frontier, *pos, fields));
                 Outcome::PropertyViolated { name: name.clone(), trace }
             }
             Problem::Deadlock => Outcome::Deadlock { trace },
@@ -686,11 +730,22 @@ fn find_initial<'c, 's>(
         if shared.grow.requested.load(Ordering::Acquire) {
             shared.park();
         }
+        if let Some(overflow) = emit.overflow {
+            let in_model = checks
+                .with_overflow(Src::Cur, overflow, |vm| {
+                    failing(vm, heap, &compiled.constraints, state, None)
+                })?
+                .is_none();
+            found.event = Some((emit.pos, overflowing(shared, heap, state, overflow, in_model)));
+            cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
+            return Ok(false);
+        }
         let in_model = failing(checks, heap, &compiled.constraints, state, None)?.is_none();
         if !in_model {
             // RFD0001, as TLC: a state the constraints exclude is still checked.
             if let Some(name) = violated(checks, heap, compiled, state)? {
-                found.event = Some((emit.pos, Problem::Invariant(name, state.to_vec())));
+                let fields = shared.fields(heap.store, state);
+                found.event = Some((emit.pos, Problem::Invariant(name, fields)));
                 cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
                 return Ok(false);
             }
@@ -749,17 +804,32 @@ fn expand_level<'s>(
             let cur = &as_words(unsafe { seen.get(level.frontier[p]) })[..vars];
             let mut k = 0u32;
             let mut event = None;
-            let result = walk.run(heap, &compiled.next, cur, &mut |heap, succ, _action| {
+            let result = walk.run(heap, &compiled.next, cur, &mut |heap, succ, emitted| {
                 let at = k;
                 k += 1;
                 assert!(at < 1 << SUCC_BITS, "a state with more than 2^24 successors");
+                if let Some(overflow) = emitted.overflow {
+                    // RFD0001's order still holds: the constraints, then the state's types.
+                    let in_model = checks
+                        .with_overflow(Src::Cur, overflow, |vm| {
+                            failing(vm, heap, &compiled.constraints, succ, None)
+                        })?
+                        .is_none()
+                        && checks
+                            .with_overflow(Src::Next, overflow, |vm| {
+                                failing(vm, heap, &compiled.step_constraints, cur, Some(succ))
+                            })?
+                            .is_none();
+                    event = Some((at, overflowing(shared, heap, succ, overflow, in_model)));
+                    return Ok(false);
+                }
                 let in_model = failing(checks, heap, &compiled.constraints, succ, None)?.is_none()
                     && failing(checks, heap, &compiled.step_constraints, cur, Some(succ))?
                         .is_none();
                 // RFD0001, as TLC: a successor the constraints exclude is checked, and so is
                 // the step to it, below, but it isn't counted or explored.
                 if !in_model && let Some(name) = violated(checks, heap, compiled, succ)? {
-                    event = Some((at, Problem::Invariant(name, succ.to_vec())));
+                    event = Some((at, Problem::Invariant(name, shared.fields(heap.store, succ))));
                     return Ok(false);
                 }
                 if in_model {

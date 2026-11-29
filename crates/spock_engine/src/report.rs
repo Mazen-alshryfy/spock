@@ -5,6 +5,7 @@ use std::time::Duration;
 use spock_ir::{ActionId, Program, Span, Ty, Type, TypeDefKind, TypeId};
 
 use crate::{
+    layout::Layout,
     order::{data_of, int_of},
     store::Store,
     word::Word,
@@ -147,13 +148,51 @@ pub(crate) fn decode(program: &Program, store: &Store, w: Word, ty: Ty) -> Value
     }
 }
 
-/// The fields of the state whose words are `words`.
-pub(crate) fn decode_fields(program: &Program, store: &Store, words: &[Word]) -> Vec<Value> {
-    let fields = program.state_fields().iter().zip(words);
-    fields.map(|(f, w)| decode(program, store, *w, f.ty)).collect()
+/// The fields of the state whose slots, laid out by `layout`, are `slots`.
+pub(crate) fn decode_fields(
+    program: &Program,
+    layout: &Layout,
+    store: &Store,
+    slots: &[Word],
+) -> Vec<Value> {
+    decode_overflowing(program, layout, store, slots, &[])
 }
 
-/// The initial state whose words are `words`.
-pub(crate) fn decode_state(program: &Program, store: &Store, words: &[Word]) -> State {
-    State { action: None, args: Vec::new(), fields: decode_fields(program, store, words) }
+/// The fields of a state outside its types: from its slots, except for the map fields that
+/// `overflow` holds whole because they hold a key outside their slots.
+pub(crate) fn decode_overflowing(
+    program: &Program,
+    layout: &Layout,
+    store: &Store,
+    slots: &[Word],
+    overflow: &[Option<Word>],
+) -> Vec<Value> {
+    let fields = program.state_fields().iter().enumerate();
+    fields
+        .map(|(i, f)| {
+            if let Some(Some(map)) = overflow.get(i) {
+                return decode(program, store, *map, f.ty);
+            }
+            let at = layout.fields[i];
+            let (Some(keys), Type::Map(k, v)) = (at.keys, program.ty(f.ty)) else {
+                return decode(program, store, slots[at.slot as usize], f.ty);
+            };
+            let keys = &layout.domains[keys as usize].keys;
+            let held = keys.iter().zip(layout.slots(i, slots)).filter(|(_, w)| **w != Word::ABSENT);
+            let pair = |(key, w): (&Word, &Word)| {
+                (decode(program, store, *key, *k), decode(program, store, *w, *v))
+            };
+            Value::Map(held.map(pair).collect())
+        })
+        .collect()
+}
+
+/// The initial state whose slots are `slots`.
+pub(crate) fn decode_state(
+    program: &Program,
+    layout: &Layout,
+    store: &Store,
+    slots: &[Word],
+) -> State {
+    State { action: None, args: Vec::new(), fields: decode_fields(program, layout, store, slots) }
 }

@@ -2,22 +2,65 @@
 
 use crate::{
     code::*,
+    layout::Domain,
     rt::{Arith, Error, Heap, Result, SetOp},
     split::{Enter, Splitter},
     word::Word,
 };
 
-/// What `Emit` hands a state to, with the action that made it: whether to keep going.
+/// The map fields of a state that hold a key outside their slots, each held whole. The
+/// state is outside its types then (`crate::layout`).
+struct Overflow {
+    fields: Vec<Option<Word>>,
+    /// Whether any field may be held whole: false on the fast path.
+    any: bool,
+}
+
+impl Overflow {
+    fn new(fields: usize) -> Overflow {
+        Overflow { fields: vec![None; fields], any: false }
+    }
+
+    #[inline]
+    fn get(&self, field: u32) -> Option<Word> {
+        if self.any { self.fields[field as usize] } else { None }
+    }
+
+    fn set(&mut self, field: u32, map: Option<Word>) {
+        if map.is_some() || self.any {
+            self.fields[field as usize] = map;
+            self.any |= map.is_some();
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.any {
+            self.fields.fill(None);
+            self.any = false;
+        }
+    }
+
+    /// The fields held whole, if any are.
+    fn fields(&self) -> Option<&[Option<Word>]> {
+        (self.any && self.fields.iter().any(Option::is_some)).then_some(&self.fields[..])
+    }
+}
+
 /// Where the VM hands each state it emits, with what made it. It returns whether to go on.
-pub(crate) type Sink<'a, 's> = &'a mut dyn FnMut(&mut Heap<'s>, &[Word], Emitted) -> Result<bool>;
+pub(crate) type Sink<'a, 's> =
+    &'a mut dyn FnMut(&mut Heap<'s>, &[Word], Emitted<'_>) -> Result<bool>;
 
 /// What made an emitted state.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Emitted {
+pub(crate) struct Emitted<'o> {
     /// Where it was emitted: `code.sites[site]`.
     pub site: u32,
     /// Its position among `init`'s states, when `init` is split among workers; 0 otherwise.
     pub pos: u64,
+    /// For a state outside its types, whose map field holds a key its slots don't: each
+    /// field's whole map, for the fields that do.
+    pub overflow: Option<&'o [Option<Word>]>,
 }
 
 /// How deep recursive calls may go before it is an error (RFD0001).
@@ -74,6 +117,10 @@ pub(crate) struct Vm<'c, 's> {
     args: Vec<Word>,
     /// The state being built, or the next state of a step being checked.
     pub next: Vec<Word>,
+    /// The map fields of the next state that hold a key outside their slots.
+    next_overflow: Overflow,
+    /// The same for the current state, when checking a state outside its types.
+    cur_overflow: Overflow,
     /// When running `init` on several workers: which of its units are this worker's.
     pub split: Option<Splitter<'c>>,
 }
@@ -90,6 +137,8 @@ impl<'c, 's> Vm<'c, 's> {
             frames: Vec::new(),
             args: Vec::new(),
             next: vec![Word::FALSE; vars],
+            next_overflow: Overflow::new(code.layout.fields.len()),
+            cur_overflow: Overflow::new(code.layout.fields.len()),
             split: None,
         }
     }
@@ -125,6 +174,108 @@ impl<'c, 's> Vm<'c, 's> {
         Ok(heap.as_bool(self.regs[entry.result as usize]))
     }
 
+    /// The slots of the map field `field`, and its keys.
+    #[inline]
+    fn map_field(&self, field: u32) -> (std::ops::Range<usize>, &'c Domain) {
+        let layout = &self.code.layout;
+        let f = layout.fields[field as usize];
+        let domain = &layout.domains[f.keys.expect("a map field with a slot per key") as usize];
+        let start = f.slot as usize;
+        (start..start + domain.keys.len(), domain)
+    }
+
+    /// The map field `field` of the state `src`, if it holds a key outside its slots.
+    #[inline]
+    fn overflowed(&self, src: Src, field: u32) -> Option<Word> {
+        match src {
+            Src::Cur => self.cur_overflow.get(field),
+            Src::Next => self.next_overflow.get(field),
+        }
+    }
+
+    /// The slots of the state `src`.
+    #[inline]
+    fn state<'v>(&'v self, cur: &'v [Word], src: Src) -> &'v [Word] {
+        match src {
+            Src::Cur => cur,
+            Src::Next => &self.next,
+        }
+    }
+
+    fn get_slot(&self, heap: &Heap, cur: &[Word], src: Src, field: u32, key: Word) -> Result<Word> {
+        if let Some(map) = self.overflowed(src, field) {
+            return heap.get(map, key);
+        }
+        let (slots, domain) = self.map_field(field);
+        match domain.index(heap.store, key).map(|i| self.state(cur, src)[slots.start + i]) {
+            Some(w) if w != Word::ABSENT => Ok(w),
+            _ => Err(Error::new("the key isn't in the map")),
+        }
+    }
+
+    fn has_slot(&self, heap: &Heap, cur: &[Word], src: Src, field: u32, key: Word) -> bool {
+        if let Some(map) = self.overflowed(src, field) {
+            return heap.has_key(map, key);
+        }
+        let (slots, domain) = self.map_field(field);
+        let state = self.state(cur, src);
+        domain.index(heap.store, key).is_some_and(|i| state[slots.start + i] != Word::ABSENT)
+    }
+
+    fn put_slot(&mut self, heap: &mut Heap, field: u32, key: Word, v: Word) {
+        if let Some(map) = self.next_overflow.get(field) {
+            let map = heap.put(map, key, v);
+            self.next_overflow.set(field, Some(map));
+            return;
+        }
+        let (slots, domain) = self.map_field(field);
+        match domain.index(heap.store, key) {
+            Some(i) => self.next[slots.start + i] = v,
+            None => {
+                // A key outside the slots: the state is outside its types, and this field is
+                // kept as a whole map while it is built.
+                let map = domain.map(heap, &self.next[slots]);
+                let map = heap.put(map, key, v);
+                self.next_overflow.set(field, Some(map));
+            }
+        }
+    }
+
+    fn load_field(&self, heap: &mut Heap, cur: &[Word], src: Src, field: u32) -> Word {
+        if let Some(map) = self.overflowed(src, field) {
+            return map;
+        }
+        let (slots, domain) = self.map_field(field);
+        domain.map(heap, &self.state(cur, src)[slots])
+    }
+
+    fn store_field(&mut self, heap: &mut Heap, field: u32, map: Word) {
+        let (slots, domain) = self.map_field(field);
+        let fits = domain.spread(heap.store, map, &mut self.next[slots]);
+        self.next_overflow.set(field, (!fits).then_some(map));
+    }
+
+    /// Runs `f` with the map fields in `overflow`, which hold a key outside their slots, read
+    /// whole in the state `src`: to check a state outside its types.
+    pub fn with_overflow<T>(
+        &mut self,
+        src: Src,
+        overflow: &[Option<Word>],
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let table = match src {
+            Src::Cur => &mut self.cur_overflow,
+            Src::Next => &mut self.next_overflow,
+        };
+        for (field, map) in overflow.iter().enumerate() {
+            table.set(field as u32, *map);
+        }
+        let result = f(self);
+        self.cur_overflow.clear();
+        self.next_overflow.clear();
+        result
+    }
+
     fn exec(
         &mut self,
         heap: &mut Heap<'s>,
@@ -153,6 +304,32 @@ impl<'c, 's> Vm<'c, 's> {
                 Inst::LoadCur { dst, var } => self.regs[dst as usize] = cur[var as usize],
                 Inst::LoadNext { dst, var } => self.regs[dst as usize] = self.next[var as usize],
                 Inst::StoreNext { var, src } => self.next[var as usize] = self.regs[src as usize],
+                Inst::Fresh => self.next_overflow.clear(),
+                Inst::GetSlot { dst, src, field, key } => {
+                    let key = self.regs[key as usize];
+                    self.regs[dst as usize] = tri!(self.get_slot(heap, cur, src, field, key));
+                }
+                Inst::HasSlot { dst, src, field, key } => {
+                    let key = self.regs[key as usize];
+                    let has = self.has_slot(heap, cur, src, field, key);
+                    self.regs[dst as usize] = Word::bool(has);
+                }
+                Inst::PutSlot { field, key, src } => {
+                    let (key, v) = (self.regs[key as usize], self.regs[src as usize]);
+                    self.put_slot(heap, field, key, v);
+                }
+                Inst::LoadField { dst, src, field } => {
+                    self.regs[dst as usize] = self.load_field(heap, cur, src, field);
+                }
+                Inst::StoreField { field, src } => {
+                    let map = self.regs[src as usize];
+                    self.store_field(heap, field, map);
+                }
+                Inst::CopyField { field } => {
+                    let (slots, _) = self.map_field(field);
+                    self.next[slots.clone()].copy_from_slice(&cur[slots]);
+                    self.next_overflow.set(field, None);
+                }
                 Inst::Jump { to } => pc = to.0 as usize,
                 Inst::Test { cond, when, to } => {
                     if (self.regs[cond as usize] == Word::TRUE) == when {
@@ -181,7 +358,8 @@ impl<'c, 's> Vm<'c, 's> {
                     for &v in &code.masks[mask as usize] {
                         self.next[v as usize] = cur[v as usize];
                     }
-                    if !tri!(emit(heap, &self.next, Emitted { site, pos })) {
+                    let overflow = self.next_overflow.fields();
+                    if !tri!(emit(heap, &self.next, Emitted { site, pos, overflow })) {
                         return Ok(false);
                     }
                 }

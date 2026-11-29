@@ -16,6 +16,7 @@ use spock_ir::{
 
 use crate::{
     code::*,
+    layout::Layout,
     order::int_of,
     rt::{Error, Heap, MAX_ELEMENTS},
     types::TypeChecks,
@@ -31,12 +32,6 @@ const MAX_INSTS: usize = 1 << 23;
 const MAX_INLINED: usize = 256;
 /// The most elements of a finite type whose sets `Domain::Type` enumerates.
 const MAX_SET_ELEMENTS: usize = 20;
-/// Which state a state-typed local reads its fields from.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Src {
-    Cur,
-    Next,
-}
 
 /// What a local is bound to.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +54,17 @@ impl Scope {
     fn set(&mut self, id: LocalId, bind: Bind) {
         self.locals[id.index()] = Some(bind);
     }
+}
+
+/// How the next state gets a field.
+#[derive(Clone, Copy)]
+enum Write {
+    /// Copied from the current state when the state is emitted.
+    Copy,
+    /// Stored from a register when the state is emitted.
+    Reg(Reg),
+    /// Already written into the next state.
+    Done,
 }
 
 /// Where a step's yields go.
@@ -89,7 +95,10 @@ pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
     }
     let mut c = Compiler::new(program, heap);
     c.constants()?;
-    let types = TypeChecks::new(program, |bound| int_of(c.heap.store, c.consts[bound.index()]));
+    c.code.layout = Layout::new(program, c.heap, &c.consts);
+    let types = TypeChecks::new(program, &c.code.layout, |bound| {
+        int_of(c.heap.store, c.consts[bound.index()])
+    });
     types.constants(program, c.heap.store, &c.consts)?;
     c.splits = true;
     let init = c.action_entry(model.init, false)?;
@@ -106,9 +115,10 @@ pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
     let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next])?;
     c.functions()?;
     c.code.resolve();
+    let vars = c.code.layout.slots;
     Ok(Compiled {
         code: c.code,
-        vars: program.state_fields().len(),
+        vars,
         init,
         next,
         types,
@@ -462,12 +472,20 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let saved = std::mem::replace(&mut self.span, e.span);
         match y {
             Yield::Emit => {
+                self.emit(Inst::Fresh);
                 let fields = self.next_fields(e, scope)?;
                 let mut copied = Vec::new();
-                for (var, field) in fields.iter().enumerate() {
-                    match field {
-                        Some(src) => self.emit(Inst::StoreNext { var: var as u32, src: *src }),
-                        None => copied.push(var as u32),
+                for (i, write) in fields.into_iter().enumerate() {
+                    let layout = &self.code.layout;
+                    let (f, width) = (layout.fields[i], layout.width(i) as u32);
+                    let field = i as u32;
+                    match write {
+                        Write::Copy => copied.extend(f.slot..f.slot + width),
+                        Write::Reg(src) if f.keys.is_some() => {
+                            self.emit(Inst::StoreField { field, src })
+                        }
+                        Write::Reg(src) => self.emit(Inst::StoreNext { var: f.slot, src }),
+                        Write::Done => {}
                     }
                 }
                 let mask = self.mask(copied);
@@ -488,8 +506,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.emit(Inst::Call { to: at });
             }
             Yield::Flag { reg, mark, done } => {
-                // The successor must exist, so it is computed: an error in it is an error.
-                self.next_fields(e, scope)?;
+                // The successor must exist, so it is computed: an error in it is an error. It
+                // is built as a value, since `enabled` can run while a state is being built.
+                self.expr(e, scope)?;
                 self.emit(Inst::Const { dst: reg, w: Word::TRUE });
                 self.emit(Inst::StackReset { src: mark });
                 self.emit(Inst::Jump { to: done });
@@ -499,39 +518,52 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(())
     }
 
-    /// The registers holding a yielded state's fields, or `None` for a field it copies from
-    /// the current state.
-    fn next_fields(&mut self, e: &Expr, scope: &mut Scope) -> R<Vec<Option<Reg>>> {
+    /// How the next state gets each field of the yielded state `e`. A key of a map field
+    /// with a slot per key is written into the next state at once.
+    fn next_fields(&mut self, e: &Expr, scope: &mut Scope) -> R<Vec<Write>> {
         let p = self.p;
         let n = p.state_fields().len();
         if self.state_of(e, scope) == Some(Src::Cur) {
-            return Ok(vec![None; n]);
+            return Ok(vec![Write::Copy; n]);
         }
         match &e.kind {
             ExprKind::Struct(_, fields) => {
-                fields.iter().map(|f| self.expr(f, scope).map(Some)).collect()
+                fields.iter().map(|f| self.expr(f, scope).map(Write::Reg)).collect()
             }
             ExprKind::Update { base, updates } if self.state_of(base, scope) == Some(Src::Cur) => {
-                let mut fields = vec![None; n];
+                let mut fields = vec![Write::Copy; n];
                 for (path, value) in updates {
                     let Some((PathStep::Field(i), rest)) = path.split_first() else {
                         return Err(self.error("an update of the state that doesn't name a field"));
                     };
                     let i = *i as usize;
                     if rest.is_empty() {
-                        fields[i] = Some(self.expr(value, scope)?);
+                        fields[i] = Write::Reg(self.expr(value, scope)?);
+                        continue;
+                    }
+                    let ty = p.state_fields()[i].ty;
+                    if let (Some(_), Some((PathStep::Index(key), rest)), Type::Map(_, vty)) =
+                        (self.code.layout.fields[i].keys, rest.split_first(), p.ty(ty))
+                    {
+                        self.start_field(i, &mut fields[i]);
+                        let field = i as u32;
+                        let key = self.expr(key, scope)?;
+                        let src = if rest.is_empty() {
+                            self.expr(value, scope)?
+                        } else {
+                            let entry = self.reg();
+                            self.emit(Inst::GetSlot { dst: entry, src: Src::Next, field, key });
+                            self.update_path(entry, *vty, rest, value, scope)?
+                        };
+                        self.emit(Inst::PutSlot { field, key, src });
                         continue;
                     }
                     let current = match fields[i] {
-                        Some(r) => r,
-                        None => {
-                            let r = self.reg();
-                            self.emit(Inst::LoadCur { dst: r, var: i as u32 });
-                            r
-                        }
+                        Write::Reg(r) => r,
+                        Write::Copy => self.load_field(Src::Cur, i as u32),
+                        Write::Done => self.load_field(Src::Next, i as u32),
                     };
-                    let ty = p.state_fields()[i].ty;
-                    fields[i] = Some(self.update_path(current, ty, rest, value, scope)?);
+                    fields[i] = Write::Reg(self.update_path(current, ty, rest, value, scope)?);
                 }
                 Ok(fields)
             }
@@ -541,11 +573,42 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     .map(|i| {
                         let dst = self.reg();
                         self.emit(Inst::Field { dst, src: v, index: i as u32 });
-                        Some(dst)
+                        Write::Reg(dst)
                     })
                     .collect())
             }
         }
+    }
+
+    /// Before a key of the map field `i` is written into the next state: the field's slots
+    /// there, copied from the current state or laid out from a value assigned to it before.
+    fn start_field(&mut self, i: usize, write: &mut Write) {
+        let field = i as u32;
+        match *write {
+            Write::Copy => self.emit(Inst::CopyField { field }),
+            Write::Reg(src) => self.emit(Inst::StoreField { field, src }),
+            Write::Done => {}
+        }
+        *write = Write::Done;
+    }
+
+    /// Field `i` of an unbuilt state, as a value: a map with a slot per key is built.
+    fn load_field(&mut self, src: Src, i: u32) -> Reg {
+        let dst = self.reg();
+        let f = self.code.layout.fields[i as usize];
+        self.emit(match (f.keys, src) {
+            (Some(_), _) => Inst::LoadField { dst, src, field: i },
+            (None, Src::Cur) => Inst::LoadCur { dst, var: f.slot },
+            (None, Src::Next) => Inst::LoadNext { dst, var: f.slot },
+        });
+        dst
+    }
+
+    /// The unbuilt state and the field that `e` reads, if it is a map with a slot per key.
+    fn map_field_of(&self, e: &Expr, scope: &Scope) -> Option<(Src, u32)> {
+        let ExprKind::Field(base, i) = &e.kind else { return None };
+        let src = self.state_of(base, scope)?;
+        self.code.layout.fields[*i as usize].keys.map(|_| (src, *i))
     }
 
     // Expressions.
@@ -574,12 +637,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let n = self.p.state_fields().len();
         let b = self.builder();
         self.emit(Inst::BuildStart { b });
-        for var in 0..n as u32 {
-            let r = self.reg();
-            self.emit(match src {
-                Src::Cur => Inst::LoadCur { dst: r, var },
-                Src::Next => Inst::LoadNext { dst: r, var },
-            });
+        for i in 0..n as u32 {
+            let r = self.load_field(src, i);
             self.emit(Inst::BuildPush { b, src: r });
         }
         let dst = self.reg();
@@ -613,22 +672,27 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 Bind::Reg(r) => r,
                 Bind::State(src) => self.build_state(src),
             },
-            ExprKind::Field(base, i) => {
-                let dst = self.reg();
-                match self.state_of(base, scope) {
-                    Some(Src::Cur) => self.emit(Inst::LoadCur { dst, var: *i }),
-                    Some(Src::Next) => self.emit(Inst::LoadNext { dst, var: *i }),
-                    None => {
-                        let src = self.expr(base, scope)?;
-                        self.emit(Inst::Field { dst, src, index: *i });
-                    }
+            ExprKind::Field(base, i) => match self.state_of(base, scope) {
+                Some(src) => self.load_field(src, *i),
+                None => {
+                    let src = self.expr(base, scope)?;
+                    let dst = self.reg();
+                    self.emit(Inst::Field { dst, src, index: *i });
+                    dst
                 }
-                dst
-            }
+            },
             ExprKind::Component(base, i) => {
                 let src = self.expr(base, scope)?;
                 let dst = self.reg();
                 self.emit(Inst::Field { dst, src, index: *i });
+                dst
+            }
+            ExprKind::Index(base, key)
+                if let Some((src, field)) = self.map_field_of(base, scope) =>
+            {
+                let key = self.expr(key, scope)?;
+                let dst = self.reg();
+                self.emit(Inst::GetSlot { dst, src, field, key });
                 dst
             }
             ExprKind::Index(base, key) => {
@@ -879,6 +943,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     fn builtin(&mut self, b: Builtin, args: &[Expr], scope: &mut Scope) -> R<Reg> {
+        if let (Builtin::HasKey, [map, key]) = (b, args)
+            && let Some((src, field)) = self.map_field_of(map, scope)
+        {
+            let key = self.expr(key, scope)?;
+            let dst = self.reg();
+            self.emit(Inst::HasSlot { dst, src, field, key });
+            return Ok(dst);
+        }
         let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
         let arg = |i: usize| regs[i];
         Ok(match b {

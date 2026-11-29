@@ -44,6 +44,9 @@ pub const SMALL_MAX: i64 = (1 << 55) - 1;
 impl Word {
     pub const FALSE: Word = Word(0);
     pub const TRUE: Word = Word(1);
+    /// The slot of a key that a map field with a slot per key lacks (`crate::layout`). No
+    /// value has this word.
+    pub const ABSENT: Word = Word(2);
 
     pub const fn bool(b: bool) -> Word {
         Word(b as u64)
@@ -163,6 +166,7 @@ impl Word {
 impl std::fmt::Debug for Word {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.tag() {
+            Tag::Bool if *self == Word::ABSENT => write!(f, "absent"),
             Tag::Bool => write!(f, "{}", self.0 == 1),
             Tag::Int => write!(f, "{}", self.as_small().unwrap()),
             Tag::Atom => write!(f, "atom{}#{}", self.type_id(), self.index()),

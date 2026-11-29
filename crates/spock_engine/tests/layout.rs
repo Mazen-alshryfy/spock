@@ -1,0 +1,278 @@
+//! A map field of the state whose key type is small and finite has a slot for each key
+//! (RFD0004, slice 4): reads and updates of a key go to its slot. A key outside the slots
+//! puts the state outside its types, and the search reports it as it reports any state
+//! outside its types: after the constraints, which decide whether it counts. Every count
+//! and trace here is by hand.
+
+mod common;
+
+use spock_engine::{Outcome, Report, Value};
+use spock_ir::{Program, TypeId};
+
+use common::{check_capped, load};
+
+/// `m` gains the key `m.len()` at each step: 1, then 2, which is outside `0..2`.
+fn growing(extra: &str, model: &str) -> Report {
+    let source = format!(
+        "struct State {{ m: Map<0..2, Int> }}
+        impl State {{
+            action init() -> State {{ State {{ m: {{0 -> 0}} }} }}
+            action next(self) -> State {{ self with {{ m[self.m.len()] = 1 }} }}
+            {extra}
+        }}
+        {model}"
+    );
+    check_capped(&load(&source, "m"), 1_000)
+}
+
+fn map(pairs: &[(i64, i64)]) -> Value {
+    Value::Map(pairs.iter().map(|(k, v)| (Value::Int(*k), Value::Int(*v))).collect())
+}
+
+#[test]
+fn a_key_outside_the_slots_is_reported_with_the_whole_map() {
+    let report = growing("", "model m { init = State::init; next = State::next; }");
+    let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+        panic!("not a violation: {:?}", report.outcome)
+    };
+    assert_eq!(name, "State.m: Map<0..=1, Int>");
+    let states: Vec<_> = trace.iter().map(|s| s.fields.clone()).collect();
+    assert_eq!(
+        states,
+        [vec![map(&[(0, 0)])], vec![map(&[(0, 0), (1, 1)])], vec![map(&[(0, 0), (1, 1), (2, 1)])]]
+    );
+    // The state outside its types counts, as a new state that breaks an invariant does.
+    assert_eq!((report.distinct, report.generated, report.depth), (3, 3, 3));
+}
+
+#[test]
+fn the_constraints_decide_whether_a_state_outside_its_types_counts() {
+    let counts = |constraint: &str, kind: &str| {
+        let report = growing(
+            &format!("fn c(self, next: State) -> Bool {{ {constraint} }}"),
+            &format!("model m {{ init = State::init; next = State::next; {kind} = [State::c]; }}"),
+        );
+        let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+            panic!("not a violation: {:?}", report.outcome)
+        };
+        assert_eq!((name.as_str(), trace.len()), ("State.m: Map<0..=1, Int>", 3));
+        (report.distinct, report.depth)
+    };
+    // The step constraints read the next state's map whole: {0 -> 0, 1 -> 1, 2 -> 1}.
+    assert_eq!(counts("next.m.len() < 3", "step_constraints"), (2, 2), "excluded");
+    assert_eq!(counts("!next.m.contains_key(2)", "step_constraints"), (2, 2), "excluded");
+    assert_eq!(counts("next.m.len() < 3 || next.m[2] == 1", "step_constraints"), (3, 3));
+    assert_eq!(counts("next.m.len() < 3 || next.m[2] == 0", "step_constraints"), (2, 2));
+}
+
+#[test]
+fn a_state_constraint_reads_a_state_outside_its_types_whole() {
+    let counts = |constraint: &str| {
+        let report = growing(
+            &format!("fn c(self) -> Bool {{ {constraint} }}"),
+            "model m { init = State::init; next = State::next; constraints = [State::c]; }",
+        );
+        assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }), "{report:?}");
+        (report.distinct, report.depth)
+    };
+    assert_eq!(counts("self.m.len() < 3"), (2, 2), "excluded");
+    assert_eq!(counts("!self.m.contains_key(2)"), (2, 2), "excluded");
+    assert_eq!(counts("self.m.len() < 3 || self.m[2] == 1"), (3, 3));
+    assert_eq!(counts("self.m.keys() == {0, 1} || self.m.keys() == {0}"), (2, 2), "excluded");
+}
+
+#[test]
+fn an_error_in_a_constraint_comes_before_the_types() {
+    // RFD0001: the constraints are evaluated first; m[5] is missing in the third state.
+    let report = growing(
+        "fn c(self) -> Bool { self.m.len() < 3 || self.m[5] == 0 }",
+        "model m { init = State::init; next = State::next; constraints = [State::c]; }",
+    );
+    let Outcome::Error { message, .. } = &report.outcome else {
+        panic!("not an error: {:?}", report.outcome)
+    };
+    assert!(message.contains("the key isn't in the map"), "{message}");
+}
+
+fn type_id(program: &Program, name: &str) -> TypeId {
+    TypeId(program.types.iter().position(|t| t.name == name).expect("the type") as u32)
+}
+
+#[test]
+fn updates_through_slots() {
+    let program = load(
+        "type K = 0..3;
+        struct Cell { x: Int, y: Int }
+        struct State { cells: Map<K, Cell>, grid: Map<K, Map<K, Int>>, n: Int }
+        impl State {
+            action init() -> State {
+                State { cells: { k -> Cell { x: 0, y: 0 } for k: K }, grid: { k -> {0 -> 0} for k: K }, n: 0 }
+            }
+            action next(self) -> State {
+                if self.n == 0 {
+                    self with { cells[1].x = 5, n = 1 }
+                } else if self.n == 1 {
+                    self with { grid[2][0] = 7, n = 2 }
+                } else if self.n == 2 {
+                    self with { cells[0] = Cell { x: 1, y: 1 }, cells[2].y = self.cells[1].x, n = 3 }
+                } else if self.n == 3 {
+                    self with { cells = self.cells.remove(0), n = 4 }
+                } else {
+                    require !self.cells.contains_key(0) && self.cells.contains_key(1);
+                    self with { cells = { k -> Cell { x: 2, y: 2 } for k: K }, cells[0] = Cell { x: 9, y: 9 }, n = 5 }
+                }
+            }
+            fn short(self) -> Bool { self.n < 5 }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::short]; }",
+        "m",
+    );
+    let report = check_capped(&program, 1_000);
+    let Outcome::InvariantViolated { trace, .. } = &report.outcome else {
+        panic!("not a violation: {:?}", report.outcome)
+    };
+    let cell_ty = type_id(&program, "Cell");
+    let cell = |x, y| Value::Struct(cell_ty, vec![Value::Int(x), Value::Int(y)]);
+    let cells = |cs: Vec<(i64, Value)>| {
+        Value::Map(cs.into_iter().map(|(k, c)| (Value::Int(k), c)).collect())
+    };
+    let grid = |g: [i64; 3]| {
+        Value::Map((0..3).map(|k| (Value::Int(k), map(&[(0, g[k as usize])]))).collect())
+    };
+    let removed = vec![(1, cell(5, 0)), (2, cell(0, 5))];
+    // After the remove, key 0 is missing: its slot is absent, and the map lacks it.
+    assert_eq!(trace[4].fields, [cells(removed), grid([0, 0, 7]), Value::Int(4)]);
+    // A field assigned whole and then updated at a key: the update applies to the new value.
+    let last = vec![(0, cell(9, 9)), (1, cell(2, 2)), (2, cell(2, 2))];
+    assert_eq!(trace[5].fields, [cells(last), grid([0, 0, 7]), Value::Int(5)]);
+    assert_eq!((trace.len(), report.distinct, report.depth), (6, 6, 6));
+}
+
+#[test]
+fn an_update_through_a_missing_key_is_an_error() {
+    let program = load(
+        "struct Cell { x: Int }
+        struct State { cells: Map<0..2, Cell> }
+        impl State {
+            action init() -> State { State { cells: {0 -> Cell { x: 0 }} } }
+            action next(self) -> State { self with { cells[1].x = 1 } }
+        }
+        model m { init = State::init; next = State::next; }",
+        "m",
+    );
+    let report = check_capped(&program, 1_000);
+    let Outcome::Error { message, .. } = &report.outcome else {
+        panic!("not an error: {:?}", report.outcome)
+    };
+    assert!(message.contains("the key isn't in the map"), "{message}");
+}
+
+#[test]
+fn maps_keyed_by_tuples_variants_atoms_and_bools_have_slots() {
+    // Each step sets any key still at 0 to 1: with n keys, 2^n states, the deepest with
+    // every key set, which has no successor.
+    let check = |key: &str| {
+        let source = format!(
+            "type Q = | A | B | C
+            type P;
+            struct State {{ m: Map<{key}, Int> }}
+            impl State {{
+                action init() -> State {{ State {{ m: {{ k -> 0 for k: {key} }} }} }}
+                action next(self) -> State {{
+                    any k: {key} {{ require self.m[k] == 0; self with {{ m[k] = 1 }} }}
+                }}
+            }}
+            model m {{ type P = {{a, b}}; init = State::init; next = State::next; }}"
+        );
+        let report = check_capped(&load(&source, "m"), 1_000);
+        (report.distinct, report.depth, matches!(report.outcome, Outcome::Deadlock { .. }))
+    };
+    assert_eq!(check("(0..2, Bool)"), (16, 5, true));
+    assert_eq!(check("Q"), (8, 4, true));
+    assert_eq!(check("P"), (4, 3, true));
+    assert_eq!(check("Bool"), (4, 3, true));
+}
+
+#[test]
+fn a_step_property_reads_both_states_slots() {
+    let program = load(
+        "struct State { m: Map<0..2, Int> }
+        impl State {
+            action init() -> State { State { m: {0 -> 0, 1 -> 0} } }
+            action next(self) -> State {
+                if self.m[0] < 2 { self with { m[0] = self.m[0] + 1 } } else { self with { m[0] = 0, m[1] = 1 } }
+            }
+            fn rises(self, next: State) -> Bool { next.m[0] >= self.m[0] }
+        }
+        model m { init = State::init; next = State::next; step_properties = [State::rises]; }",
+        "m",
+    );
+    let report = check_capped(&program, 1_000);
+    let Outcome::PropertyViolated { name, trace } = &report.outcome else {
+        panic!("not a property violation: {:?}", report.outcome)
+    };
+    // m[0] goes 0, 1, 2, then back to 0.
+    assert_eq!((name.as_str(), trace.len()), ("State::rises", 4));
+    assert_eq!(trace[3].fields, [map(&[(0, 0), (1, 1)])]);
+}
+
+#[test]
+fn each_key_has_its_own_slot() {
+    let program = load(
+        "type R = -1..=1;
+        struct State { t: Map<(0..2, Bool), Int>, r: Map<R, Int>, n: Int }
+        impl State {
+            action init() -> State {
+                State { t: { k -> 0 for k: (0..2, Bool) }, r: { k -> 0 for k: R }, n: 0 }
+            }
+            action next(self) -> State {
+                if self.n == 0 {
+                    self with { t[(1, false)] = 5, r[-1] = 7, n = 1 }
+                } else {
+                    self with { t[(0, true)] = self.t[(1, false)] + 1, r[1] = self.r[-1] + 1, n = 2 }
+                }
+            }
+            fn short(self) -> Bool { self.n < 2 }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::short]; }",
+        "m",
+    );
+    let report = check_capped(&program, 1_000);
+    let Outcome::InvariantViolated { trace, .. } = &report.outcome else {
+        panic!("not a violation: {:?}", report.outcome)
+    };
+    let key = |i, b| Value::Tuple(vec![Value::Int(i), Value::Bool(b)]);
+    let t = Value::Map(vec![
+        (key(0, false), Value::Int(0)),
+        (key(0, true), Value::Int(6)),
+        (key(1, false), Value::Int(5)),
+        (key(1, true), Value::Int(0)),
+    ]);
+    assert_eq!(trace[2].fields, [t, map(&[(-1, 7), (0, 0), (1, 8)]), Value::Int(2)]);
+}
+
+#[test]
+fn an_initial_state_outside_its_types_counts_unless_a_constraint_excludes_it() {
+    let check = |constraints: &str| {
+        let source = format!(
+            "struct State {{ m: Map<0..2, Int> }}
+            impl State {{
+                action init() -> State {{ State {{ m: {{ k -> k for k in {{0, 1, 2}} }} }} }}
+                action next(self) -> State {{ self }}
+                fn small(self) -> Bool {{ self.m.len() < 3 }}
+                fn has_two(self) -> Bool {{ self.m[2] == 2 }}
+            }}
+            model m {{ init = State::init; next = State::next; constraints = [{constraints}]; }}"
+        );
+        let report = check_capped(&load(&source, "m"), 1_000);
+        let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+            panic!("not a violation: {:?}", report.outcome)
+        };
+        assert_eq!(name, "State.m: Map<0..=1, Int>");
+        assert_eq!(trace[0].fields, [map(&[(0, 0), (1, 1), (2, 2)])]);
+        (report.distinct, report.generated, report.depth)
+    };
+    assert_eq!(check(""), (1, 1, 1));
+    assert_eq!(check("State::has_two"), (1, 1, 1));
+    assert_eq!(check("State::small"), (0, 1, 0), "excluded");
+}
