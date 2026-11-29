@@ -433,8 +433,10 @@ literals (`{}`, `[]`, `None`) need such a position, or another branch of their `
 `match`: `if done { None } else { Some(x) }`. Two types are compatible if they are equal
 once ranges are read as `Int`. There are no implicit conversions.
 
-`match` must cover every value of its scrutinee's type; the checker says which
-constructor is missing.
+`match` must cover every value of its scrutinee's type, with its arms together:
+`match (a, b)` may list the four pairs of `Some(_)` and `None`. The checker names a value
+no arm covers, as a pattern: "this `match` doesn't cover `(Some(_), false)`". Only `_` or a
+name covers an `Int` or a range.
 
 A `fn` may not call an action, except inside `enabled(..)`. An action may call functions
 and actions. Functions may be recursive; actions may not, since a step that takes a step of

@@ -2219,50 +2219,91 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// A value the patterns don't cover, described, if there is one.
+    /// A value the patterns don't cover, written as a pattern, if there is one.
     fn missing(&self, ty: Ty, patterns: &[&ir::Pattern]) -> Option<String> {
-        let mut flat = Vec::new();
-        for p in patterns {
-            flatten_or(p, &mut flat);
-        }
-        if flat.iter().any(|p| irrefutable(p)) {
-            return None;
-        }
-        match self.program.ty(ty) {
-            Type::Bool => {
-                for v in [false, true] {
-                    if !flat.iter().any(|p| **p == ir::Pattern::Bool(v)) {
-                        return Some(format!("`{v}`"));
-                    }
-                }
-                None
+        let rows = patterns.iter().map(|p| vec![*p]).collect();
+        let value = self.uncovered(&[ty], rows)?.remove(0);
+        Some(if value == "_" { "every value".into() } else { format!("`{value}`") })
+    }
+
+    /// Values of `tys`, one for each column, that no row of patterns matches, written as
+    /// patterns, if there are such values. This is Maranget's check that a row of wildcards is
+    /// useful ("Warnings for pattern matching", 2007), keeping the constructors that make it so.
+    fn uncovered(&self, tys: &[Ty], rows: Vec<Vec<&ir::Pattern>>) -> Option<Vec<String>> {
+        let Some((&ty, tys)) = tys.split_first() else {
+            return rows.is_empty().then(Vec::new);
+        };
+        let mut split = Vec::new();
+        for row in rows {
+            let mut alts = Vec::new();
+            flatten_or(row[0], &mut alts);
+            for alt in alts {
+                let mut alt_row = row.clone();
+                alt_row[0] = alt;
+                split.push(alt_row);
             }
-            Type::Def(id) => match &self.program.def(*id).kind {
-                TypeDefKind::Variant(ctors) => {
-                    for (i, ctor) in ctors.iter().enumerate() {
-                        let rows: Vec<&Vec<ir::Pattern>> = flat
-                            .iter()
-                            .filter_map(|p| match p {
-                                ir::Pattern::Ctor(_, c, subs) if *c as usize == i => Some(subs),
-                                _ => None,
-                            })
-                            .collect();
-                        let covered = rows.iter().any(|subs| subs.iter().all(irrefutable))
-                            || (ctor.fields.len() == 1 && {
-                                let column: Vec<&ir::Pattern> =
-                                    rows.iter().map(|subs| &subs[0]).collect();
-                                !column.is_empty()
-                                    && self.missing(ctor.fields[0].ty, &column).is_none()
-                            });
-                        if !covered {
-                            return Some(format!("`{}`", ctor.name));
-                        }
+        }
+        let wild = |p: &ir::Pattern| matches!(p, ir::Pattern::Wild | ir::Pattern::Bind(_));
+        let Some(heads) = self.heads(ty) else {
+            // Only a wildcard covers every value of a type without constructors, such as `Int`.
+            let rows = split.iter().filter(|row| wild(row[0])).map(|row| row[1..].to_vec());
+            let mut witness = self.uncovered(tys, rows.collect())?;
+            witness.insert(0, "_".into());
+            return Some(witness);
+        };
+        for head in heads {
+            let arity = head.fields.len();
+            let rows = split.iter().filter_map(|row| {
+                let mut out: Vec<&ir::Pattern> = match (row[0], &head.kind) {
+                    (p, _) if wild(p) => vec![&WILD; arity],
+                    (ir::Pattern::Bool(b), HeadKind::Bool(h)) if b == h => Vec::new(),
+                    (ir::Pattern::Ctor(_, c, subs), HeadKind::Ctor(h)) if c == h => {
+                        subs.iter().collect()
                     }
-                    None
-                }
-                _ => Some("every value".into()),
+                    (ir::Pattern::Tuple(items), HeadKind::Tuple) => items.iter().collect(),
+                    _ => return None,
+                };
+                out.extend(&row[1..]);
+                Some(out)
+            });
+            let fields: Vec<Ty> =
+                head.fields.iter().map(|f| f.1).chain(tys.iter().copied()).collect();
+            if let Some(mut witness) = self.uncovered(&fields, rows.collect()) {
+                let rest = witness.split_off(arity);
+                return Some(std::iter::once(head.write(&witness)).chain(rest).collect());
+            }
+        }
+        None
+    }
+
+    /// The constructors of a type's values that patterns can name, if it has any.
+    fn heads(&self, ty: Ty) -> Option<Vec<Head>> {
+        match self.program.ty(ty) {
+            Type::Bool => Some(
+                [false, true]
+                    .map(|b| Head { kind: HeadKind::Bool(b), name: b.to_string(), fields: vec![] })
+                    .into(),
+            ),
+            Type::Tuple(items) => Some(vec![Head {
+                kind: HeadKind::Tuple,
+                name: String::new(),
+                fields: items.iter().enumerate().map(|(i, t)| (i.to_string(), *t)).collect(),
+            }]),
+            Type::Def(id) => match &self.program.def(*id).kind {
+                TypeDefKind::Variant(ctors) => Some(
+                    ctors
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| Head {
+                            kind: HeadKind::Ctor(i as u32),
+                            name: c.name.clone(),
+                            fields: c.fields.iter().map(|f| (f.name.clone(), f.ty)).collect(),
+                        })
+                        .collect(),
+                ),
+                _ => None,
             },
-            _ => Some("every value".into()),
+            _ => None,
         }
     }
 
@@ -3051,12 +3092,41 @@ fn flatten_or<'p>(p: &'p ir::Pattern, out: &mut Vec<&'p ir::Pattern>) {
     }
 }
 
-fn irrefutable(p: &ir::Pattern) -> bool {
-    match p {
-        ir::Pattern::Wild | ir::Pattern::Bind(_) => true,
-        ir::Pattern::Tuple(items) => items.iter().all(irrefutable),
-        ir::Pattern::Or(alts) => alts.iter().any(irrefutable),
-        _ => false,
+static WILD: ir::Pattern = ir::Pattern::Wild;
+
+/// A constructor of a type's values, as exhaustiveness checking sees it.
+struct Head {
+    kind: HeadKind,
+    name: String,
+    /// The name and type of each field, in order. Positional fields are named `0`, `1`, ...
+    fields: Vec<(String, Ty)>,
+}
+
+enum HeadKind {
+    Bool(bool),
+    Ctor(u32),
+    Tuple,
+}
+
+impl Head {
+    /// This constructor applied to patterns for its fields, as a pattern.
+    fn write(&self, fields: &[String]) -> String {
+        match self.kind {
+            HeadKind::Bool(_) => self.name.clone(),
+            HeadKind::Tuple => format!("({})", fields.join(", ")),
+            HeadKind::Ctor(_) if fields.is_empty() => self.name.clone(),
+            HeadKind::Ctor(_) if self.fields[0].0 == "0" => {
+                format!("{}({})", self.name, fields.join(", "))
+            }
+            HeadKind::Ctor(_) => {
+                let named: Vec<String> = (self.fields.iter().zip(fields))
+                    .filter(|(_, w)| *w != "_")
+                    .map(|((name, _), w)| format!("{name}: {w}"))
+                    .chain((fields.iter().any(|w| w == "_")).then(|| "..".to_string()))
+                    .collect();
+                format!("{} {{ {} }}", self.name, named.join(", "))
+            }
+        }
     }
 }
 

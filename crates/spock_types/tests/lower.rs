@@ -93,6 +93,28 @@ fn ok(extra: &str, model: &str) {
 
 #[test]
 fn well_typed_constructs_lower() {
+    // A match on a tuple covers every value when its arms do, together.
+    ok(
+        "impl State { fn f(self, p: Proc) -> Int {
+            let a: Option<Int> = if self.n > 0 { Some(self.n) } else { None };
+            match (a, Some(self.pc[p])) {
+                (Some(_), Some(_)) => 0,
+                (Some(_), None) => 1,
+                (None, Some(Idle)) => 2,
+                (None, Some(Busy { job })) => job,
+                (None, None) => 3,
+            }
+        } }",
+        "",
+    );
+    ok(
+        "impl State { fn f(self) -> Int { match (self.n > 0, self.n > 1) {
+            (true, true) | (false, false) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+        } } }",
+        "",
+    );
     ok("impl State { fn busy(self) -> Int { { 0 for p: Proc } .len() } }", "");
     ok(
         "impl State {
@@ -304,7 +326,47 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(
         error("impl State { fn f(self, p: Proc) -> Int { match self.pc[p] { Idle => 0 } } }", ""),
-        "this `match` doesn't cover `Busy`; add an arm or `_`"
+        "this `match` doesn't cover `Busy { .. }`; add an arm or `_`"
+    );
+    let pair = "let o: Option<Int> = if self.n > 0 { Some(self.n) } else { None };";
+    assert_eq!(
+        error(
+            &format!(
+                "impl State {{ fn f(self) -> Int {{ {pair} match (o, self.n > 1) {{
+                    (Some(_), true) => 0,
+                    (None, _) => 1,
+                }} }} }}"
+            ),
+            ""
+        ),
+        "this `match` doesn't cover `(Some(_), false)`; add an arm or `_`"
+    );
+    assert_eq!(
+        error(
+            "impl State { fn f(self, p: Proc) -> Int { match Some(self.pc[p]) {
+                Some(Idle) | None => 0,
+            } } }",
+            ""
+        ),
+        "this `match` doesn't cover `Some(Busy { .. })`; add an arm or `_`"
+    );
+    assert_eq!(
+        error(
+            "impl State { fn f(self) -> Int { match (self.n, self.n > 0) { (0, _) => 0, (_, true) => 1 } } }",
+            ""
+        ),
+        "this `match` doesn't cover `(_, false)`; add an arm or `_`"
+    );
+    assert_eq!(
+        error("impl State { fn f(self) -> Int { match self.n { 0 => 0, 1 => 1 } } }", ""),
+        "this `match` doesn't cover every value; add an arm or `_`"
+    );
+    assert_eq!(
+        error(
+            "impl State { action a(self) -> State { require let (x, y) = (self.n, 1); self } }",
+            ""
+        ),
+        "this pattern matches every value, so it guards nothing; write `let`"
     );
     assert_eq!(
         error("impl State { fn f(self) -> Bool { all n: Int { n > 0 } } }", ""),
