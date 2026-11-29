@@ -305,5 +305,7 @@
   { "spock": "specs/dining_philosophers.spock", "model": "anim",
     "tla": "specifications/DiningPhilosophers/DiningPhilosophers_anim.tla", "cfg": "specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg" },
   { "spock": "specs/reachable.spock", "model": "mc",
-    "tla": "specifications/MisraReachability/MCReachable.tla", "cfg": "specifications/MisraReachability/MCReachable.cfg" }
+    "tla": "specifications/MisraReachability/MCReachable.tla", "cfg": "specifications/MisraReachability/MCReachable.cfg" },
+  { "spock": "specs/real_time_hour_clock.spock", "model": "mc",
+    "tla": "specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.tla", "cfg": "specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg" }
 ]

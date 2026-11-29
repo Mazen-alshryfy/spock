@@ -1,0 +1,60 @@
+// The hour clock with real time, from Specifying Systems chapter 9: `now` advances, a timer
+// measures the time since the last tick, and the clock ticks between SECONDS_PER_HOUR - RHO
+// and SECONDS_PER_HOUR + RHO after it. A port of tlaplus/Examples
+// specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.tla with its cfg, which
+// checks ErrorTemporal, a property that doesn't hold: without fairness, `now` can stop at 4.
+
+const RHO: Int;
+
+const MAX_REAL: Int;
+
+const SECONDS_PER_HOUR: Int;
+
+type Real = 0..=MAX_REAL;
+
+struct State {
+    hr: 1..=12,
+    now: Real,
+    // The time since the last tick.
+    t: Int,
+}
+
+fn next_hour(hr: Int) -> Int {
+    if hr != 12 { hr + 1 } else { 1 }
+}
+
+impl State {
+    action init() -> State {
+        any hr in 1..=12, now: Real { State { hr, now, t: 0 } }
+    }
+
+    action tick(self) -> State {
+        require self.t >= SECONDS_PER_HOUR - RHO;
+        self with { hr = next_hour(self.hr), t = 0 }
+    }
+
+    // Time passes, or nothing changes, as long as the clock isn't late.
+    action advance(self, now: Real) -> State {
+        require now >= self.now;
+        let t = self.t + (now - self.now);
+        require t <= SECONDS_PER_HOUR + RHO;
+        self with { now = now, t = t }
+    }
+
+    action next(self) -> State {
+        any { self.tick(), any now: Real { self.advance(now) } }
+    }
+
+    fn error_temporal() -> Temporal {
+        always((|s: State| s.now != 4) ==> eventually(always(|s: State| s.now != 4)))
+    }
+}
+
+model mc {
+    const RHO = 1;
+    const MAX_REAL = 5;
+    const SECONDS_PER_HOUR = 2;
+    init = State::init;
+    next = State::next;
+    properties = [State::error_temporal];
+}
