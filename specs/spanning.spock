@@ -1,0 +1,86 @@
+// A spanning tree built by messages: the root sends to its neighbours, a process that
+// receives its first message takes the sender as its parent and sends on, and reports once
+// it has a parent. A port of tlaplus/Examples specifications/spanning/spanning.tla with
+// MC_spanning's model, whose neighbour relation isn't symmetric, so a parent is not always a
+// neighbour and TypeOK breaks. TypeOK is the declared types and `type_ok`. Spec's fairness
+// matters only to Termination, which the model leaves out, so the port leaves it out too.
+
+const N: Int;
+
+type Proc = 1..=N;
+
+const ROOT: Proc;
+
+// Process i may send to j.
+const NBRS: Set<(Proc, Proc)>;
+
+struct State {
+    // None is TLA+'s NoPrnt.
+    prnt: Map<Proc, Option<Proc>>,
+    rpt: Map<Proc, Bool>,
+    msg: Set<(Proc, Proc)>,
+}
+
+impl State {
+    action init() -> State {
+        State { prnt: { i -> None for i: Proc }, rpt: { i -> false for i: Proc }, msg: {} }
+    }
+
+    fn can_send(self, i: Proc, j: Proc) -> Bool {
+        (i, j) in NBRS && (i == ROOT || self.prnt[i] != None)
+    }
+
+    action update(self, i: Proc, j: Proc) -> State {
+        self with { prnt[i] = Some(j) }
+    }
+
+    action send(self, i: Proc) -> State {
+        any k: Proc {
+            require self.can_send(i, k) && !((i, k) in self.msg);
+            self with { msg = self.msg | {(i, k)} }
+        }
+    }
+
+    action parent(self, i: Proc) -> State {
+        require self.prnt[i] != None && !self.rpt[i];
+        self with { rpt[i] = true }
+    }
+
+    // A process without a parent that has a message takes its sender as its parent; the
+    // others may send, report, or do nothing.
+    action next(self) -> State {
+        any i: Proc, j: Proc {
+            if i != ROOT && self.prnt[i] == None && (j, i) in self.msg {
+                self.update(i, j)
+            } else {
+                any { self.send(i), self.parent(i), self }
+            }
+        }
+    }
+
+    // A parent is a neighbour.
+    fn type_ok(self) -> Bool {
+        all i: Proc {
+            match self.prnt[i] {
+                None => true,
+                Some(j) => (i, j) in NBRS,
+            }
+        }
+    }
+
+    // A process without a parent has sent nothing.
+    fn snt_msg(self) -> Bool {
+        all i: Proc {
+            i != ROOT && self.prnt[i] == None ==> all j: Proc { !((i, j) in self.msg) }
+        }
+    }
+}
+
+model mc {
+    const N = 3;
+    const ROOT = 1;
+    const NBRS = {(1, 2), (1, 3)};
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::snt_msg];
+}

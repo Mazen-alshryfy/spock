@@ -231,5 +231,7 @@
   { "spock": "specs/sliding_puzzles.spock", "model": "klotski",
     "tla": "specifications/SlidingPuzzles/SlidingPuzzles.tla", "cfg": "specifications/SlidingPuzzles/SlidingPuzzles.cfg" },
   { "spock": "specs/queens_pluscal.spock", "model": "four",
-    "tla": "specifications/N-Queens/QueensPluscal.toolbox/FourQueens/MC.tla", "cfg": "specifications/N-Queens/QueensPluscal.toolbox/FourQueens/MC.cfg" }
+    "tla": "specifications/N-Queens/QueensPluscal.toolbox/FourQueens/MC.tla", "cfg": "specifications/N-Queens/QueensPluscal.toolbox/FourQueens/MC.cfg" },
+  { "spock": "specs/spanning.spock", "model": "mc",
+    "tla": "specifications/spanning/MC_spanning.tla", "cfg": "specifications/spanning/MC_spanning.cfg" }
 ]
