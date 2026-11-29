@@ -110,5 +110,7 @@
   { "spock": "specs/binary_search.spock", "model": "five_values",
     "tla": "specifications/LoopInvariance/MCBinarySearch.tla", "cfg": "specifications/LoopInvariance/MCBinarySearch.cfg" },
   { "spock": "specs/quicksort.spock", "model": "three_values",
-    "tla": "specifications/LoopInvariance/MCQuicksort.tla", "cfg": "specifications/LoopInvariance/MCQuicksort.cfg" }
+    "tla": "specifications/LoopInvariance/MCQuicksort.tla", "cfg": "specifications/LoopInvariance/MCQuicksort.cfg" },
+  { "spock": "specs/prisoners.spock", "model": "four",
+    "tla": "specifications/Prisoners/Prisoners.tla", "cfg": "specifications/Prisoners/Prisoners.cfg" }
 ]

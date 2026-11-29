@@ -1,0 +1,97 @@
+// The prisoners and the two switches: one prisoner counts, the others each turn switch A up
+// twice, and when the counter has seen it up 2 * (n - 1) times, every prisoner has been in
+// the room. A port of tlaplus/Examples specifications/Prisoners/Prisoners.tla with
+// Prisoners.cfg. TypeOK is the declared types.
+
+type Prisoner;
+
+const COUNTER: Prisoner;
+
+const OTHER_PRISONERS: Set<Prisoner> = { p for p: Prisoner } - {COUNTER};
+
+const PRISONERS: Int = { p for p: Prisoner }.len();
+
+struct State {
+    switch_a_up: Bool,
+    switch_b_up: Bool,
+    // How often each prisoner but the counter has turned switch A up.
+    times_switched: Map<Prisoner, 0..=2>,
+    count: 0..2 * PRISONERS,
+}
+
+impl State {
+    action init() -> State {
+        any switch_a_up in {false, true}, switch_b_up in {false, true} {
+            State {
+                switch_a_up,
+                switch_b_up,
+                times_switched: { i -> 0 for i in OTHER_PRISONERS },
+                count: 0,
+            }
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.count == 2 * (PRISONERS - 1)
+    }
+
+    action non_counter_step(self, i: Prisoner) -> State {
+        if !self.switch_a_up && self.times_switched[i] < 2 {
+            self with { switch_a_up = true, times_switched[i] = self.times_switched[i] + 1 }
+        } else {
+            self with { switch_b_up = !self.switch_b_up }
+        }
+    }
+
+    action counter_step(self) -> State {
+        if self.switch_a_up {
+            self with { switch_a_up = false, count = self.count + 1 }
+        } else {
+            self with { switch_b_up = !self.switch_b_up }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.counter_step(),
+            any i in OTHER_PRISONERS { self.non_counter_step(i) },
+        }
+    }
+
+    // When the counter is done, every other prisoner has turned switch A up.
+    fn safety(self) -> Bool {
+        self.done() ==> all i in OTHER_PRISONERS { self.times_switched[i] > 0 }
+    }
+
+    fn liveness() -> Temporal {
+        eventually(State::done)
+    }
+
+    fn sum(self, s: Set<Prisoner>) -> Int {
+        if s.is_empty() {
+            0
+        } else {
+            let p = choose p in s { true };
+            self.times_switched[p] + self.sum(s - {p})
+        }
+    }
+
+    fn count_invariant(self) -> Bool {
+        let total = self.sum(OTHER_PRISONERS);
+        let one_if_up = if self.switch_a_up { 1 } else { 0 };
+        self.count in {total - one_if_up, total - one_if_up + 1}
+    }
+}
+
+model four {
+    type Prisoner = {p1, p2, p3, p4};
+    const COUNTER = p1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::count_invariant, State::safety];
+    properties = [State::liveness];
+    fairness = [
+        weakly_fair(State::counter_step),
+        all i in OTHER_PRISONERS { weakly_fair(|s: State| s.non_counter_step(i)) },
+    ];
+}
