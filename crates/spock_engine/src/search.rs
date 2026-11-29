@@ -21,7 +21,7 @@ use std::{
 use spock_ir::{ActionId, Program};
 
 use crate::{
-    code::{Arg, Compiled, Entry, Src},
+    code::{Arg, Compiled, Fields, Predicate, Src},
     compile::compile,
     hash,
     report::{
@@ -191,17 +191,37 @@ impl Shared<'_> {
     }
 }
 
-/// The first of the checks that fails, in `cur` or on the step to `next`.
+/// The first of the checks that fails, in `cur` or on the step to `next`. A check of one
+/// state that reads none of the fields in `changed` is skipped: those of a successor, when
+/// the state it came from holds every check, as a state the search explores does.
+#[inline]
 fn failing<'s>(
     vm: &mut Vm<'_, 's>,
     heap: &mut Heap<'s>,
-    checks: &[(String, Entry)],
+    checks: &[Predicate],
     cur: &[Word],
     next: Option<&[Word]>,
+    changed: Fields,
 ) -> Result<Option<String>, Error> {
-    for (name, entry) in checks {
-        if !vm.holds(heap, entry, cur, next).map_err(|e| e.context(name))? {
-            return Ok(Some(name.clone()));
+    // Most models leave most kinds of checks out, and this runs several times a successor.
+    if checks.is_empty() {
+        return Ok(None);
+    }
+    failing_among(vm, heap, checks, cur, next, changed)
+}
+
+fn failing_among<'s>(
+    vm: &mut Vm<'_, 's>,
+    heap: &mut Heap<'s>,
+    checks: &[Predicate],
+    cur: &[Word],
+    next: Option<&[Word]>,
+    changed: Fields,
+) -> Result<Option<String>, Error> {
+    for check in checks.iter().filter(|check| check.reads.meets(changed)) {
+        let held = vm.holds(heap, &check.entry, cur, next).map_err(|e| e.context(&check.name))?;
+        if !held {
+            return Ok(Some(check.name.clone()));
         }
     }
     Ok(None)
@@ -219,7 +239,23 @@ fn violated<'s>(
     if let Some(name) = compiled.types.failing(heap.store, state, parent) {
         return Ok(Some(name.to_owned()));
     }
-    failing(vm, heap, &compiled.invariants, state, None)
+    let changed = changes(compiled, &compiled.invariants, state, parent);
+    failing(vm, heap, &compiled.invariants, state, None, changed)
+}
+
+/// The fields of `state` that `checks` of one state must look at again: those the step from
+/// its `parent`, a state the search explores, changed, and all of them in an initial state.
+/// Nothing is worked out for no checks.
+fn changes(
+    compiled: &Compiled,
+    checks: &[Predicate],
+    state: &[Word],
+    parent: Option<&[Word]>,
+) -> Fields {
+    match parent {
+        Some(parent) if !checks.is_empty() => compiled.code.layout.changed(parent, state),
+        _ => Fields::ALL,
+    }
 }
 
 /// The problem of a state outside its types whose map fields in `overflow` hold a key outside
@@ -735,14 +771,15 @@ fn find_initial<'c, 's>(
         if let Some(overflow) = emit.overflow {
             let in_model = checks
                 .with_overflow(Src::Cur, overflow, |vm| {
-                    failing(vm, heap, &compiled.constraints, state, None)
+                    failing(vm, heap, &compiled.constraints, state, None, Fields::ALL)
                 })?
                 .is_none();
             found.event = Some((emit.pos, overflowing(shared, heap, state, overflow, in_model)));
             cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
             return Ok(false);
         }
-        let in_model = failing(checks, heap, &compiled.constraints, state, None)?.is_none();
+        let in_model =
+            failing(checks, heap, &compiled.constraints, state, None, Fields::ALL)?.is_none();
         if !in_model {
             // RFD0001, as TLC: a state the constraints exclude is still checked.
             if let Some(name) = violated(checks, heap, compiled, state, None)? {
@@ -814,20 +851,30 @@ fn expand_level<'s>(
                     // RFD0001's order still holds: the constraints, then the state's types.
                     let in_model = checks
                         .with_overflow(Src::Cur, overflow, |vm| {
-                            failing(vm, heap, &compiled.constraints, succ, None)
+                            failing(vm, heap, &compiled.constraints, succ, None, Fields::ALL)
                         })?
                         .is_none()
                         && checks
                             .with_overflow(Src::Next, overflow, |vm| {
-                                failing(vm, heap, &compiled.step_constraints, cur, Some(succ))
+                                let checks = &compiled.step_constraints;
+                                failing(vm, heap, checks, cur, Some(succ), Fields::ALL)
                             })?
                             .is_none();
                     event = Some((at, overflowing(shared, heap, succ, overflow, in_model)));
                     return Ok(false);
                 }
-                let in_model = failing(checks, heap, &compiled.constraints, succ, None)?.is_none()
-                    && failing(checks, heap, &compiled.step_constraints, cur, Some(succ))?
-                        .is_none();
+                let changed = changes(compiled, &compiled.constraints, succ, Some(cur));
+                let in_model = failing(checks, heap, &compiled.constraints, succ, None, changed)?
+                    .is_none()
+                    && failing(
+                        checks,
+                        heap,
+                        &compiled.step_constraints,
+                        cur,
+                        Some(succ),
+                        Fields::ALL,
+                    )?
+                    .is_none();
                 // RFD0001, as TLC: a successor the constraints exclude is checked, and so is
                 // the step to it, below, but it isn't counted or explored.
                 if !in_model && let Some(name) = violated(checks, heap, compiled, succ, Some(cur))?
@@ -861,8 +908,14 @@ fn expand_level<'s>(
                 // A state that violates a step property still counts as found, and a step that
                 // doesn't change the state satisfies every step property (RFD0001).
                 if succ != cur
-                    && let Some(name) =
-                        failing(checks, heap, &compiled.step_properties, cur, Some(succ))?
+                    && let Some(name) = failing(
+                        checks,
+                        heap,
+                        &compiled.step_properties,
+                        cur,
+                        Some(succ),
+                        Fields::ALL,
+                    )?
                 {
                     event = Some((at, Problem::StepProperty(name, succ.to_vec())));
                     return Ok(false);

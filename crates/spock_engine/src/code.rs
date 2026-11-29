@@ -363,6 +363,34 @@ impl Code {
     }
 }
 
+/// Fields of the state: bit `i` for field `i`, the fields past the 63rd sharing bit 63.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Fields(pub u64);
+
+impl Fields {
+    pub const NONE: Fields = Fields(0);
+    pub const ALL: Fields = Fields(u64::MAX);
+
+    pub fn of(field: usize) -> Fields {
+        Fields(1 << field.min(63))
+    }
+
+    pub fn meets(self, other: Fields) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+/// A predicate the search checks.
+#[derive(Clone, Debug)]
+pub(crate) struct Predicate {
+    pub name: String,
+    pub entry: Entry,
+    /// The fields of the state it reads, `Fields::ALL` for one on a step. A predicate of one
+    /// state that holds in a state holds in a successor that changes none of them, since it
+    /// reads nothing else that can differ.
+    pub reads: Fields,
+}
+
 /// A compiled model: its code, and the entries the search runs.
 pub(crate) struct Compiled {
     pub code: Code,
@@ -373,13 +401,13 @@ pub(crate) struct Compiled {
     /// Checked in every state found, before the invariants.
     pub types: TypeChecks,
     /// Checked in every state found, in this order.
-    pub invariants: Vec<(String, Entry)>,
+    pub invariants: Vec<Predicate>,
     /// Checked on every step that changes the state.
-    pub step_properties: Vec<(String, Entry)>,
+    pub step_properties: Vec<Predicate>,
     /// A successor that fails one isn't reached.
-    pub constraints: Vec<(String, Entry)>,
+    pub constraints: Vec<Predicate>,
     /// A step that fails one isn't taken.
-    pub step_constraints: Vec<(String, Entry)>,
+    pub step_constraints: Vec<Predicate>,
     /// Whether a state without successors is a deadlock.
     pub deadlock: bool,
 }

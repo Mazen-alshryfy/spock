@@ -104,9 +104,12 @@ pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
     let init = c.action_entry(model.init, false)?;
     c.splits = false;
     let next = c.action_entry(model.next, true)?;
-    let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<(String, Entry)>> {
+    let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<Predicate>> {
         fns.iter()
-            .map(|f| Ok((program.fns[f.index()].name.clone(), c.predicate(*f, srcs)?)))
+            .map(|f| {
+                let (entry, reads) = c.predicate(*f, srcs)?;
+                Ok(Predicate { name: program.fns[f.index()].name.clone(), entry, reads })
+            })
             .collect()
     };
     let invariants = checks(&model.invariants, &[Src::Cur])?;
@@ -140,6 +143,8 @@ struct Compiler<'p, 'h, 's> {
     pending: Vec<FnId>,
     type_values: HashMap<Ty, Word>,
     masks: HashMap<Vec<u32>, u32>,
+    /// While compiling a predicate of one state: the fields of it the code reads.
+    reads: Option<Fields>,
     /// Where an error in the code emitted now is reported.
     span: Span,
     /// The actions being compiled, inside one another, with their arguments after `self`:
@@ -161,6 +166,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             pending: Vec::new(),
             type_values: HashMap::new(),
             masks: HashMap::new(),
+            reads: None,
             span: p.model.span,
             actions: Vec::new(),
             inlined: 0,
@@ -283,7 +289,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     /// A check on the state, or on a step: `self`, and `next`, read the fields of `srcs`.
-    fn predicate(&mut self, f: FnId, srcs: &[Src]) -> R<Entry> {
+    /// A predicate's code, and the fields of the state it reads: all of them for one on a
+    /// step.
+    fn predicate(&mut self, f: FnId, srcs: &[Src]) -> R<(Entry, Fields)> {
         let p = self.p;
         let func = &p.fns[f.index()];
         self.span = func.span;
@@ -293,10 +301,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         for (i, src) in srcs.iter().enumerate() {
             scope.set(LocalId(i as u32), Bind::State(*src));
         }
+        self.reads = (srcs == [Src::Cur]).then_some(Fields::NONE);
         let result = self.expr(&func.body, &mut scope)?;
+        let reads = self.reads.take().unwrap_or(Fields::ALL);
         self.emit(Inst::Ret);
         self.check_size()?;
-        Ok(Entry { at, result })
+        Ok((Entry { at, result }, reads))
+    }
+
+    /// Notes that the code reads field `i` of the state `src`, for the predicate being
+    /// compiled. Every read of a state goes through here: a field loaded or built whole, or
+    /// a key of a map field read from its slots.
+    fn read(&mut self, src: Src, i: u32) {
+        if let (Src::Cur, Some(reads)) = (src, &mut self.reads) {
+            reads.0 |= Fields::of(i as usize).0;
+        }
     }
 
     /// Compiles the recursive functions called so far, each into registers of its own.
@@ -594,6 +613,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     /// Field `i` of an unbuilt state, as a value: a map with a slot per key is built.
     fn load_field(&mut self, src: Src, i: u32) -> Reg {
+        self.read(src, i);
         let dst = self.reg();
         let f = self.code.layout.fields[i as usize];
         self.emit(match (f.keys, src) {
@@ -692,6 +712,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             {
                 let key = self.expr(key, scope)?;
                 let dst = self.reg();
+                self.read(src, field);
                 self.emit(Inst::GetSlot { dst, src, field, key });
                 dst
             }
@@ -948,6 +969,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         {
             let key = self.expr(key, scope)?;
             let dst = self.reg();
+            self.read(src, field);
             self.emit(Inst::HasSlot { dst, src, field, key });
             return Ok(dst);
         }

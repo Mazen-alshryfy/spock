@@ -13,6 +13,7 @@
 use spock_ir::{Program, Ty, Type, TypeDefKind};
 
 use crate::{
+    code::Fields,
     order::int_of,
     rt::Heap,
     store::Store,
@@ -62,13 +63,15 @@ pub(crate) struct Layout {
     pub domains: Vec<Domain>,
     /// The slots in a state.
     pub slots: usize,
+    /// The bit of each slot's field in `Fields`.
+    owners: Vec<u8>,
 }
 
 impl Layout {
     /// The layout of `program`'s state, with `consts` the constants' values.
     pub(crate) fn new(program: &Program, heap: &mut Heap, consts: &[Word]) -> Layout {
         let mut layout = Layout::default();
-        for field in program.state_fields() {
+        for (i, field) in program.state_fields().iter().enumerate() {
             let slot = layout.slots as u32;
             let keys = match program.ty(field.ty) {
                 Type::Map(k, _) => domain(program, heap, consts, *k),
@@ -87,6 +90,7 @@ impl Layout {
                     layout.fields.push(FieldLayout { slot, keys: None });
                 }
             }
+            layout.owners.resize(layout.slots, Fields::of(i).0.trailing_zeros() as u8);
         }
         layout
     }
@@ -95,6 +99,12 @@ impl Layout {
     pub(crate) fn slots<'w>(&self, field: usize, state: &'w [Word]) -> &'w [Word] {
         let f = self.fields[field];
         &state[f.slot as usize..][..self.width(field)]
+    }
+
+    /// The fields whose slots differ between the states `a` and `b`.
+    pub(crate) fn changed(&self, a: &[Word], b: &[Word]) -> Fields {
+        let slots = a.iter().zip(b).zip(&self.owners);
+        Fields(slots.fold(0, |bits, ((x, y), owner)| bits | (u64::from(x != y) << owner)))
     }
 
     /// How many slots field `field` has.
