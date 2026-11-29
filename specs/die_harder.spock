@@ -1,0 +1,71 @@
+// Die Hard with any jugs: fill a jug, empty it, or pour one into another until the goal is
+// in some jug. A port of tlaplus/Examples specifications/DieHard/DieHarder.tla with
+// MCDieHarder's model, the 3 and 5 gallon jugs of DieHard.tla. The "invariant" that no jug
+// holds the goal is violated, and its counterexample is the solution. TypeOK is the declared
+// types.
+
+type Jug;
+
+const CAPACITY: Map<Jug, Int>;
+
+const GOAL: Int;
+
+struct State {
+    contents: Map<Jug, Int>,
+}
+
+fn min(m: Int, n: Int) -> Int {
+    if m < n { m } else { n }
+}
+
+impl State {
+    action init() -> State {
+        State { contents: { j -> 0 for j: Jug } }
+    }
+
+    action fill_jug(self, j: Jug) -> State {
+        self with { contents[j] = CAPACITY[j] }
+    }
+
+    action empty_jug(self, j: Jug) -> State {
+        self with { contents[j] = 0 }
+    }
+
+    action jug_to_jug(self, j: Jug, k: Jug) -> State {
+        let poured = min(self.contents[j], CAPACITY[k] - self.contents[k]);
+        self with {
+            contents[j] = self.contents[j] - poured,
+            contents[k] = self.contents[k] + poured,
+        }
+    }
+
+    action next(self) -> State {
+        any j: Jug {
+            any {
+                self.fill_jug(j),
+                self.empty_jug(j),
+                any k: Jug {
+                    require k != j;
+                    self.jug_to_jug(j, k)
+                },
+            }
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all j: Jug { self.contents[j] >= 0 }
+    }
+
+    fn not_solved(self) -> Bool {
+        all j: Jug { self.contents[j] != GOAL }
+    }
+}
+
+model three_and_five {
+    type Jug = {j1, j2};
+    const CAPACITY = {j1 -> 3, j2 -> 5};
+    const GOAL = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::not_solved];
+}

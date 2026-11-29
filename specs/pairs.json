@@ -120,5 +120,9 @@
   { "spock": "specs/prisoner.spock", "model": "solo",
     "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla", "cfg": "specifications/Prisoners_Single_Switch/PrisonerSolo.cfg" },
   { "spock": "specs/prisoner.spock", "model": "solo_light_unknown",
-    "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla", "cfg": "specifications/Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg" }
+    "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla", "cfg": "specifications/Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg" },
+  { "spock": "specs/die_harder.spock", "model": "three_and_five",
+    "tla": "specifications/DieHard/MCDieHarder.tla", "cfg": "specifications/DieHard/MCDieHarder.cfg" },
+  { "spock": "specs/die_hardest.spock", "model": "five_three_three",
+    "tla": "specifications/DieHard/MCDieHardest.tla", "cfg": "specifications/DieHard/MCDieHardest.cfg" }
 ]

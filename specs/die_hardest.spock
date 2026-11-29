@@ -1,0 +1,74 @@
+// Two Die Hard puzzles side by side, one step of either at a time, until both have the goal
+// in some jug: the shortest counterexample solves both at once. A port of tlaplus/Examples
+// specifications/DieHard/DieHardest.tla with MCDieHardest's model, a 5 and a 3 gallon jug
+// against a 5 and two 3 gallon jugs. Jugs outside a configuration's capacities aren't in
+// its contents. The step counters grow without bound, so only the violation ends the check.
+
+type Jug;
+
+const CAPACITY1: Map<Jug, Int>;
+
+const CAPACITY2: Map<Jug, Int>;
+
+const GOAL: Int;
+
+struct State {
+    c1: Map<Jug, Int>,
+    c2: Map<Jug, Int>,
+    // The steps each configuration has taken.
+    s1: Int,
+    s2: Int,
+}
+
+fn min(m: Int, n: Int) -> Int {
+    if m < n { m } else { n }
+}
+
+fn pour(contents: Map<Jug, Int>, capacity: Map<Jug, Int>, j: Jug, k: Jug) -> Map<Jug, Int> {
+    let poured = min(contents[j], capacity[k] - contents[k]);
+    contents with { [j] = contents[j] - poured, [k] = contents[k] + poured }
+}
+
+// DieHarder's Next: the contents one step can lead to.
+fn steps(contents: Map<Jug, Int>, capacity: Map<Jug, Int>) -> Set<Map<Jug, Int>> {
+    let jugs = capacity.keys();
+    { contents with { [j] = capacity[j] } for j in jugs }
+        | { contents with { [j] = 0 } for j in jugs }
+        | { pour(contents, capacity, j, k) for j in jugs, k in jugs if j != k }
+}
+
+fn solved(contents: Map<Jug, Int>) -> Bool {
+    any j in contents.keys() { contents[j] == GOAL }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            c1: { j -> 0 for j in CAPACITY1.keys() },
+            c2: { j -> 0 for j in CAPACITY2.keys() },
+            s1: 0,
+            s2: 0,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any c in steps(self.c1, CAPACITY1) { self with { c1 = c, s1 = self.s1 + 1 } },
+            any c in steps(self.c2, CAPACITY2) { self with { c2 = c, s2 = self.s2 + 1 } },
+        }
+    }
+
+    fn not_solved(self) -> Bool {
+        !(solved(self.c1) && solved(self.c2))
+    }
+}
+
+model five_three_three {
+    type Jug = {j1, j2, j3};
+    const CAPACITY1 = {j1 -> 5, j2 -> 3};
+    const CAPACITY2 = {j1 -> 5, j2 -> 3, j3 -> 3};
+    const GOAL = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_solved];
+}
