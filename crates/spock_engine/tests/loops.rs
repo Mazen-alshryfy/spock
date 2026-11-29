@@ -1,0 +1,232 @@
+//! What an action's loops don't change is worked out less often: a statement that reads no
+//! local of a loop leaves it when nobody can tell, and a costly value that has to stay is
+//! computed once each time the loop around it starts. Neither may change the successors,
+//! their order or the errors. These specs would tell: a statement moved past what can fail,
+//! or a value kept after what it reads has changed, changes their answer. Every count is by
+//! hand.
+
+mod common;
+
+use spock_engine::{Outcome, Report, Value};
+
+use common::{check_both, load};
+
+/// One step from a state with `z = 0`, `m` and `s` empty and `n = 99999999`, by `next`,
+/// logging triples.
+fn check(next: &str) -> Report {
+    let source = format!(
+        "struct State {{
+            z: Int,
+            done: Bool,
+            log: Set<(Int, Int, Int)>,
+            m: Map<Int, Int>,
+            s: Seq<Int>,
+            n: Int,
+        }}
+        const LOW: Int = -9223372036854775807 - 1;
+        fn same(x: Int) -> Int {{ x }}
+        fn tenth(x: Int) -> Int {{ 10 / x }}
+        impl State {{
+            action init() -> State {{
+                State {{ z: 0, done: false, log: {{}}, m: {{}}, s: [], n: 99999999 }}
+            }}
+            action put(self, a: Int, b: Int) -> State {{
+                let p = same(a) + 0;
+                self with {{ done = true, log = {{(p, b, 0)}} }}
+            }}
+            action next(self) -> State {{
+                require !self.done;
+                {next}
+            }}
+            fn calm(self) -> Bool {{ all t in self.log {{ t.0 + t.1 != 3 }} }}
+        }}
+        model m {{
+            init = State::init;
+            next = State::next;
+            invariants = [State::calm];
+            deadlock = false;
+        }}"
+    );
+    check_both(&load(&source, "m"))
+}
+
+/// The distinct states and the depth of a run that ends well.
+fn counts(report: &Report) -> (u64, u32) {
+    assert_eq!(report.outcome, Outcome::Ok, "{:?}", report.outcome);
+    (report.distinct, report.depth)
+}
+
+/// The message of a run's error.
+fn error(report: &Report) -> &str {
+    match &report.outcome {
+        Outcome::Error { message, .. } => message,
+        outcome => panic!("not an error: {outcome:?}"),
+    }
+}
+
+#[test]
+fn a_require_on_outer_locals_rules_out_the_same_successors() {
+    // a < b: (0, 1), (0, 2), (1, 2), each with c in 0..=1.
+    let report = check(
+        "any a in 0..=2, b in 0..=2, c in 0..=1 {
+            require a < b;
+            self with { done = true, log = {(a, b + 3, c)} }
+        }",
+    );
+    assert_eq!(counts(&report), (7, 2));
+}
+
+#[test]
+fn a_require_stays_behind_a_statement_that_can_fail() {
+    // With c = 0 the division fails before the require would rule the branch out.
+    let report = check(
+        "any c in 0..=1 {
+            let q = 10 / (self.z + c);
+            require self.z == 1;
+            self with { done = true, log = {(q, c, 0)} }
+        }",
+    );
+    assert_eq!(error(&report), "computing the successors of a state: division by zero");
+}
+
+#[test]
+fn a_require_stays_inside_a_loop_whose_domain_can_fail() {
+    let report = check(
+        "any c in 0..=(10 / self.z) {
+            require self.z == 1;
+            self with { done = true, log = {(c, 0, 0)} }
+        }",
+    );
+    assert_eq!(error(&report), "computing the successors of a state: division by zero");
+}
+
+#[test]
+fn a_statement_that_can_fail_stays_in_a_loop_that_doesnt_run() {
+    // 1..=0 is empty: the division never runs, and only the second branch steps.
+    let report = check(
+        "any {
+            any c in 1..=0 {
+                let q = 10 / self.z;
+                self with { done = true, log = {(q, c, 0)} }
+            },
+            self with { done = true },
+        }",
+    );
+    assert_eq!(counts(&report), (2, 2));
+}
+
+#[test]
+fn every_operation_that_can_fail_stays_in_a_loop_that_doesnt_run() {
+    for e in [
+        "self.m[1]",
+        "self.s[0]",
+        "self.s.head()",
+        "self.s.tail().len()",
+        "self.m.keys().min()",
+        "self.m.keys().max()",
+        "10 % self.z",
+        "-(self.z - 9223372036854775807 - 1)",
+        "self.z + 9223372036854775807 + 1",
+        "(self.z + 2) * 9223372036854775807",
+        "choose x in self.m.keys() { true }",
+        "self.s.slice(0, 1).len()",
+        "(0..=(self.z + 99999999)).len()",
+        "(0..=99999999).len()",
+        "(0..=self.n).len()",
+        "-LOW",
+        "tenth(self.z)",
+    ] {
+        let report = check(&format!(
+            "any {{
+                any c in 1..=0 {{
+                    let q = {e};
+                    self with {{ done = true, log = {{(q, c, 0)}} }}
+                }},
+                self with {{ done = true }},
+            }}"
+        ));
+        assert_eq!(counts(&report), (2, 2), "{e}");
+    }
+}
+
+#[test]
+fn a_statement_reading_a_local_that_stays_stays_too() {
+    let report = check(
+        "any c in 0..=2 {
+            let q = same(c) + 0;
+            require q < 2;
+            self with { done = true, log = {(q + 4, 0, 0)} }
+        }",
+    );
+    assert_eq!(counts(&report), (3, 2));
+}
+
+#[test]
+fn a_value_kept_in_a_loop_follows_the_loop_around_it() {
+    // `same(a) + 0` can fail, so it stays, and is kept while b's loop runs. The loops are over
+    // sets here and over ranges below, which start in two ways.
+    let report = check(
+        "any a in {0, 1, 2} {
+            any b in {0, 1} {
+                let p = same(a) + 0;
+                self with { done = true, log = {(p + 4, b, 0)} }
+            }
+        }",
+    );
+    assert_eq!(counts(&report), (7, 2));
+}
+
+#[test]
+fn a_value_kept_in_the_innermost_loop_follows_the_middle_one() {
+    let report = check(
+        "any a in 0..=1 {
+            any b in 0..=1 {
+                any c in 0..=1 {
+                    let p = same(b) + 0;
+                    self with { done = true, log = {(a + 4, p, c)} }
+                }
+            }
+        }",
+    );
+    assert_eq!(counts(&report), (9, 2));
+}
+
+#[test]
+fn a_value_of_a_kept_value_follows_the_loop_the_first_follows() {
+    let report = check(
+        "any a in 0..=2 {
+            any b in 0..=1 {
+                let p = same(a) + 0;
+                let r = same(p) + 0;
+                self with { done = true, log = {(r + 4, b, 0)} }
+            }
+        }",
+    );
+    assert_eq!(counts(&report), (7, 2));
+}
+
+#[test]
+fn a_value_kept_in_a_called_action_follows_its_arguments() {
+    // put(a, b) logs (a, b, 0): (1, 2, 0) and (2, 1, 0) break calm, so a stays below 1.
+    let report = check("any a in 0..=0, b in 0..=1 { self.put(a + 4, b) }");
+    assert_eq!(counts(&report), (3, 2));
+    let report = check("any a in 4..=6, b in 0..=1 { self.put(a, b) }");
+    assert_eq!(counts(&report), (7, 2));
+}
+
+#[test]
+fn the_first_violation_in_order_is_still_reported() {
+    // In order: (0, 1), (0, 2), (1, 0), then (1, 2), the first whose sum is 3.
+    let report = check(
+        "any a in 0..=2, b in 0..=2 {
+            require a != b;
+            self with { done = true, log = {(a, b, 0)} }
+        }",
+    );
+    let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+        panic!("not a violation: {:?}", report.outcome);
+    };
+    assert_eq!((name.as_str(), trace.len()), ("State::calm", 2));
+    let tuple = |a, b| Value::Tuple(vec![Value::Int(a), Value::Int(b), Value::Int(0)]);
+    assert_eq!(trace[1].fields[2], Value::Set(vec![tuple(1, 2)]));
+}

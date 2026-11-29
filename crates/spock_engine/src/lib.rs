@@ -10,6 +10,7 @@ pub mod word;
 
 pub(crate) mod code;
 pub(crate) mod compile;
+pub(crate) mod hoist;
 pub(crate) mod layout;
 pub(crate) mod order;
 pub(crate) mod rt;

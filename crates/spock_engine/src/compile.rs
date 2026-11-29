@@ -7,7 +7,7 @@
 //! and run first, so the rest of the code uses their values as literals. The state is never
 //! built as a value unless the code uses it as one: `self.f` reads the field.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use spock_ir::{
     ActionId, BinOp, Builtin, Domain, Expr, ExprKind, FnId, LocalId, PathStep, Pattern, Program,
@@ -16,6 +16,7 @@ use spock_ir::{
 
 use crate::{
     code::*,
+    hoist::Hoist,
     layout::Layout,
     order::int_of,
     rt::{Error, Heap, MAX_ELEMENTS},
@@ -44,16 +45,58 @@ enum Bind {
 /// The locals of the body being compiled, by id.
 struct Scope {
     locals: Vec<Option<Bind>>,
+    /// The depth of each local: the level of the deepest loop of the action being compiled
+    /// whose iterations can change its value, 0 for none, `UNKNOWN` when not worked out.
+    depths: Vec<u32>,
 }
+
+/// The depth of a local whose value may change anywhere.
+const UNKNOWN: u32 = u32::MAX;
 
 impl Scope {
     fn new(n: usize) -> Scope {
-        Scope { locals: vec![None; n] }
+        Scope { locals: vec![None; n], depths: vec![UNKNOWN; n] }
     }
 
     fn set(&mut self, id: LocalId, bind: Bind) {
-        self.locals[id.index()] = Some(bind);
+        self.set_at(id, bind, UNKNOWN);
     }
+
+    fn set_at(&mut self, id: LocalId, bind: Bind, depth: u32) {
+        self.locals[id.index()] = Some(bind);
+        self.depths[id.index()] = depth;
+    }
+
+    /// The depth of `e`: the deepest of the locals it reads. A local it binds itself isn't
+    /// bound yet, and doesn't count.
+    fn depth(&self, e: &Expr) -> u32 {
+        let mut depth = 0;
+        e.visit(&mut |e| {
+            if let ExprKind::Local(l) = e.kind
+                && self.locals[l.index()].is_some()
+            {
+                depth = depth.max(self.depths[l.index()]);
+            }
+        });
+        depth
+    }
+}
+
+/// Whether `e` loops or calls, so that computing it once is worth a cache.
+fn costly(e: &Expr) -> bool {
+    let mut costly = false;
+    e.visit(&mut |e| {
+        costly |= matches!(
+            e.kind,
+            ExprKind::Quant { .. }
+                | ExprKind::SetOf { .. }
+                | ExprKind::MapOf { .. }
+                | ExprKind::Choose { .. }
+                | ExprKind::Call(..)
+                | ExprKind::Enabled(..)
+        );
+    });
+    costly
 }
 
 /// How the next state gets a field.
@@ -95,6 +138,7 @@ pub(crate) fn compile(program: &Program, heap: &mut Heap) -> R<Compiled> {
     }
     let mut c = Compiler::new(program, heap);
     c.constants()?;
+    c.hoist.ints = c.consts.iter().map(|w| w.as_small()).collect();
     c.code.layout = Layout::new(program, c.heap, &c.consts);
     let types = TypeChecks::new(program, &c.code.layout, |bound| {
         int_of(c.heap.store, c.consts[bound.index()])
@@ -147,6 +191,12 @@ struct Compiler<'p, 'h, 's> {
     pool: HashMap<Word, Reg>,
     /// While compiling a predicate of one state: the fields of it the code reads.
     reads: Option<Fields>,
+    /// The loops of the action being compiled that enclose the code being compiled, outside
+    /// in: the iterator of each. A local the loop at level `n` binds has depth `n`.
+    loops: Vec<u32>,
+    hoist: Hoist<'p>,
+    /// Each action's body with what can leave its loops moved out of them.
+    bodies: HashMap<ActionId, Rc<Step>>,
     /// Where an error in the code emitted now is reported.
     span: Span,
     /// The actions being compiled, inside one another, with their arguments after `self`:
@@ -170,6 +220,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             masks: HashMap::new(),
             pool: HashMap::new(),
             reads: None,
+            loops: Vec::new(),
+            hoist: Hoist::new(p),
+            bodies: HashMap::new(),
             span: p.model.span,
             actions: Vec::new(),
             inlined: 0,
@@ -296,10 +349,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.place(at);
         let mut scope = Scope::new(a.locals.len());
         if has_self {
-            scope.set(LocalId(0), Bind::State(Src::Cur));
+            scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
         }
         self.actions.push((id, Vec::new()));
-        self.step(&a.body, &mut scope, Yield::Emit)?;
+        let body = self.body(id);
+        self.step(&body, &mut scope, Yield::Emit)?;
         self.actions.pop();
         self.emit(Inst::Ret);
         self.check_size()?;
@@ -376,8 +430,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Step::Yield(e) => self.yield_state(e, scope, y),
             Step::Stop => Ok(()),
             Step::Let { local, value, then } => {
-                let bind = self.bind_value(value, scope)?;
-                scope.set(*local, bind);
+                let depth = scope.depth(value);
+                let bind = match self.cache_level(value, depth) {
+                    Some(level) => Bind::Reg(self.cached(value, scope, level)?),
+                    None => self.bind_value(value, scope)?,
+                };
+                scope.set_at(*local, bind, depth);
                 self.step(then, scope, y)
             }
             Step::OneOf { local, domain, then } if self.splits => {
@@ -386,17 +444,25 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.each(domain, scope, |c, scope, elem| {
                     let skip = c.label();
                     c.emit(Inst::Split { it, nested, skip });
-                    scope.set(*local, Bind::Reg(elem));
+                    c.loops.push(it);
+                    scope.set_at(*local, Bind::Reg(elem), c.loops.len() as u32);
                     c.step(then, scope, y)?;
+                    c.loops.pop();
                     c.emit(Inst::Unsplit);
                     c.place(skip);
                     Ok(())
                 })
             }
-            Step::OneOf { local, domain, then } => self.each(domain, scope, |c, scope, elem| {
-                scope.set(*local, Bind::Reg(elem));
-                c.step(then, scope, y)
-            }),
+            Step::OneOf { local, domain, then } => {
+                let it = self.code.iters;
+                self.each(domain, scope, |c, scope, elem| {
+                    c.loops.push(it);
+                    scope.set_at(*local, Bind::Reg(elem), c.loops.len() as u32);
+                    c.step(then, scope, y)?;
+                    c.loops.pop();
+                    Ok(())
+                })
+            }
             Step::Any(branches) => {
                 for b in branches {
                     self.step(b, scope, y)?;
@@ -404,7 +470,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 Ok(())
             }
             Step::If { cond, then, otherwise } => {
-                let c = self.expr(cond, scope)?;
+                let c = match self.cache_level(cond, scope.depth(cond)) {
+                    Some(level) => self.cached(cond, scope, level)?,
+                    None => self.expr(cond, scope)?,
+                };
                 let (other, end) = (self.label(), self.label());
                 self.emit(Inst::Test { cond: c, when: false, to: other });
                 self.step(then, scope, y)?;
@@ -438,6 +507,35 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.bind_action(*local, *action, args, then, scope, y)
             }
         }
+    }
+
+    /// The body of action `id`, with what can leave its loops moved out of them.
+    fn body(&mut self, id: ActionId) -> Rc<Step> {
+        if let Some(body) = self.bodies.get(&id) {
+            return body.clone();
+        }
+        let body = Rc::new(self.hoist.step(&self.p.actions[id.index()].body));
+        self.bodies.insert(id, body.clone());
+        body
+    }
+
+    /// The loop that `e`, of depth `depth`, is computed once in each time it starts, if it is
+    /// worth it: the outermost loop around the code whose iterations don't change `e`.
+    fn cache_level(&self, e: &Expr, depth: u32) -> Option<usize> {
+        ((depth as usize) < self.loops.len() && costly(e)).then_some(depth as usize)
+    }
+
+    /// Compiles `e` to be computed once each time the loop at `level` starts. Each evaluation
+    /// gives the value `e` would have, since none of the loop's iterations change what it
+    /// reads; evaluations stay where they were, so an error is still where it was.
+    fn cached(&mut self, e: &Expr, scope: &mut Scope, level: usize) -> R<Reg> {
+        let it = self.loops[level];
+        let (dst, epoch, have) = (self.reg(), self.reg(), self.label());
+        self.emit(Inst::Cached { epoch, it, to: have });
+        let src = self.expr(e, scope)?;
+        self.emit(Inst::Cache { dst, src, epoch, it });
+        self.place(have);
+        Ok(dst)
     }
 
     /// Whether `step` holds a choice of `init`'s that can be split: a `one_of`, here or in
@@ -476,7 +574,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let mut binds = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             let bind = self.bind_value(arg, scope)?;
-            inner.set(LocalId(i as u32), bind);
+            inner.set_at(LocalId(i as u32), bind, scope.depth(arg));
             binds.push(bind);
         }
         // A trace names the action whose body yields a state, with its arguments after `self`.
@@ -487,7 +585,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             matches!(then, Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == local);
         if tail {
             self.actions.push((action, binds));
-            self.step(&a.body, &mut inner, y)?;
+            let body = self.body(action);
+            self.step(&body, &mut inner, y)?;
             self.actions.pop();
             return Ok(());
         }
@@ -500,7 +599,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::Ret);
         self.place(over);
         self.actions.push((action, binds));
-        self.step(&a.body, &mut inner, Yield::Cont { reg, at: rest })?;
+        let body = self.body(action);
+        self.step(&body, &mut inner, Yield::Cont { reg, at: rest })?;
         self.actions.pop();
         Ok(())
     }
@@ -1081,7 +1181,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let done = self.label();
         self.emit(Inst::StackMark { dst: mark });
         self.actions.push((action, Vec::new()));
-        self.step(&a.body, &mut inner, Yield::Flag { reg, mark, done })?;
+        let body = self.body(action);
+        self.step(&body, &mut inner, Yield::Flag { reg, mark, done })?;
         self.actions.pop();
         self.place(done);
         Ok(reg)

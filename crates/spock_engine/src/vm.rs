@@ -111,6 +111,9 @@ pub(crate) struct Vm<'c, 's> {
     code: &'c Code,
     pub regs: Vec<Word>,
     iters: Vec<Iter<'s>>,
+    /// How many times each loop has started: a value cached in a loop's iterations is good
+    /// until it starts again.
+    epochs: Vec<u64>,
     builders: Vec<Vec<Word>>,
     stack: Vec<u32>,
     frames: Vec<Frame<'s>>,
@@ -136,6 +139,7 @@ impl<'c, 's> Vm<'c, 's> {
             code,
             regs,
             iters: (0..code.iters).map(|_| Iter::empty()).collect(),
+            epochs: vec![0; code.iters as usize],
             builders: vec![Vec::new(); code.builders as usize],
             stack: Vec::with_capacity(64),
             frames: Vec::new(),
@@ -387,11 +391,13 @@ impl<'c, 's> Vm<'c, 's> {
                     );
                 }
                 Inst::IterStart { it, src } => {
+                    self.epochs[it as usize] += 1;
                     let words = heap.store.words(self.regs[src as usize]);
                     self.iters[it as usize] =
                         Iter { n: words.len(), source: Source::Slice(words), pos: 0 };
                 }
                 Inst::IterRange { it, lo, hi } => {
+                    self.epochs[it as usize] += 1;
                     let (lo, hi) = (self.regs[lo as usize], self.regs[hi as usize]);
                     self.iters[it as usize] = match (lo.as_small(), hi.as_small()) {
                         (Some(l), Some(h)) => {
@@ -409,6 +415,17 @@ impl<'c, 's> Vm<'c, 's> {
                     Some(w) => self.regs[dst as usize] = w,
                     None => pc = done.0 as usize,
                 },
+                Inst::Cached { epoch, it, to } => {
+                    // A loop has started at least once inside it, and registers start as
+                    // false, raw 0: nothing is cached at first.
+                    if self.regs[epoch as usize] == Word::from_bits(self.epochs[it as usize]) {
+                        pc = to.0 as usize;
+                    }
+                }
+                Inst::Cache { dst, src, epoch, it } => {
+                    self.regs[dst as usize] = self.regs[src as usize];
+                    self.regs[epoch as usize] = Word::from_bits(self.epochs[it as usize]);
+                }
                 Inst::BuildStart { b } => self.builders[b as usize].clear(),
                 Inst::BuildPush { b, src } => {
                     let w = self.regs[src as usize];

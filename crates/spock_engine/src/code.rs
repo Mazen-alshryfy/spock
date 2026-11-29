@@ -213,6 +213,20 @@ pub(crate) enum Inst {
         dst: Reg,
         done: Label,
     },
+    /// Jumps to `to` if the value cached with `epoch` is still good: if the loop over `it`
+    /// hasn't started again since.
+    Cached {
+        epoch: Reg,
+        it: u32,
+        to: Label,
+    },
+    /// Caches `src` in `dst`, until the loop over `it` starts again.
+    Cache {
+        dst: Reg,
+        src: Reg,
+        epoch: Reg,
+        it: u32,
+    },
     BuildStart {
         b: u32,
     },
@@ -281,9 +295,17 @@ pub(crate) enum Inst {
 }
 
 impl Inst {
-    /// The register the instruction writes, if any. A `CallFn` also sets its function's
-    /// parameters, and a `RetFn` puts back the registers its call saved.
-    fn writes(&self) -> Option<Reg> {
+    /// The registers the instruction writes. A `CallFn` also sets its function's parameters,
+    /// and a `RetFn` puts back the registers its call saved.
+    fn writes(&self) -> impl Iterator<Item = Reg> {
+        let (first, second) = match *self {
+            Inst::Cache { dst, epoch, .. } => (Some(dst), Some(epoch)),
+            other => (other.writes_one(), None),
+        };
+        first.into_iter().chain(second)
+    }
+
+    fn writes_one(&self) -> Option<Reg> {
         match *self {
             Inst::Const { dst, .. }
             | Inst::Move { dst, .. }
@@ -320,7 +342,9 @@ impl Inst {
             | Inst::BuildStart { .. }
             | Inst::BuildPush { .. }
             | Inst::RetFn { .. }
-            | Inst::StackReset { .. } => None,
+            | Inst::StackReset { .. }
+            | Inst::Cached { .. } => None,
+            Inst::Cache { .. } => unreachable!("Inst::writes takes Cache's two registers"),
         }
     }
 
@@ -328,6 +352,7 @@ impl Inst {
         match self {
             Inst::Jump { to } | Inst::Test { to, .. } | Inst::Call { to } => Some(to),
             Inst::IterNext { done, .. } => Some(done),
+            Inst::Cached { to, .. } => Some(to),
             Inst::Split { skip, .. } => Some(skip),
             _ => None,
         }
@@ -403,7 +428,7 @@ impl Code {
         }
         self.labels = labels;
         let consts: std::collections::HashSet<Reg> = self.consts.iter().map(|(r, _)| *r).collect();
-        let written = self.insts.iter().filter_map(Inst::writes).find(|r| consts.contains(r));
+        let written = self.insts.iter().flat_map(Inst::writes).find(|r| consts.contains(r));
         assert!(written.is_none(), "an instruction writes the constant register {written:?}");
     }
 
