@@ -1,0 +1,231 @@
+//! The parser on every spec in `specs/`, on RFD0001's precedence table, and on its errors.
+
+use spock_syntax::{ast::*, parse, parse_expr};
+
+/// An expression as an s-expression, to test its shape.
+fn sexp(e: &Expr) -> String {
+    let list = |items: &[Expr]| items.iter().map(sexp).collect::<Vec<_>>().join(" ");
+    match &e.kind {
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Int(n) => n.to_string(),
+        ExprKind::Path(p) => p.text(),
+        ExprKind::SelfValue => "self".into(),
+        ExprKind::Tuple(items) => format!("(tuple {})", list(items)),
+        ExprKind::Set(items) => format!("(set {})", list(items)),
+        ExprKind::Seq(items) => format!("(seq {})", list(items)),
+        ExprKind::Map(pairs) => {
+            let pairs: Vec<String> =
+                pairs.iter().map(|(k, v)| format!("{} {}", sexp(k), sexp(v))).collect();
+            format!("(map {})", pairs.join(" "))
+        }
+        ExprKind::SetOf { value, binders, filter } => format!(
+            "(set-of {} {}{})",
+            sexp(value),
+            binders.iter().map(binder).collect::<Vec<_>>().join(" "),
+            filter.as_ref().map_or(String::new(), |f| format!(" if {}", sexp(f)))
+        ),
+        ExprKind::MapOf { key, value, binders } => format!(
+            "(map-of {} {} {})",
+            sexp(key),
+            sexp(value),
+            binders.iter().map(binder).collect::<Vec<_>>().join(" ")
+        ),
+        ExprKind::Struct { path, fields, base } => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(f, v)| match v {
+                    Some(v) => format!("{}: {}", f.text, sexp(v)),
+                    None => f.text.clone(),
+                })
+                .collect();
+            let base = base.as_ref().map_or(String::new(), |b| format!(" ..{}", sexp(b)));
+            format!("({} {{{}}}{base})", path.text(), fields.join(", "))
+        }
+        ExprKind::Call { callee, args } => format!("(call {} {})", sexp(callee), self::args(args)),
+        ExprKind::Method { receiver, method, args } => {
+            format!("(.{} {} {})", method.text, sexp(receiver), self::args(args))
+        }
+        ExprKind::Field { base, field } => format!("(. {} {})", sexp(base), field.text),
+        ExprKind::Component { base, index, .. } => format!("(. {} {index})", sexp(base)),
+        ExprKind::Index { base, index } => format!("([] {} {})", sexp(base), sexp(index)),
+        ExprKind::Unary { op, operand } => {
+            format!("({} {})", if *op == UnaryOp::Not { "!" } else { "neg" }, sexp(operand))
+        }
+        ExprKind::Binary { op, lhs, rhs } => format!("({} {} {})", op.text(), sexp(lhs), sexp(rhs)),
+        ExprKind::Range { lo, hi, inclusive } => {
+            format!("({} {} {})", if *inclusive { "..=" } else { ".." }, sexp(lo), sexp(hi))
+        }
+        ExprKind::With { base, updates } => format!("(with {} {})", sexp(base), updates.len()),
+        ExprKind::If { cond, then, otherwise } => format!(
+            "(if {} {}{})",
+            sexp(cond),
+            block(then),
+            otherwise.as_ref().map_or(String::new(), |o| format!(" {}", sexp(o)))
+        ),
+        ExprKind::Match { scrutinee, arms } => {
+            format!("(match {} {})", sexp(scrutinee), arms.len())
+        }
+        ExprKind::Block(b) => block(b),
+        ExprKind::Quant { quant, binders, body } => format!(
+            "({quant:?} {} {})",
+            binders.iter().map(binder).collect::<Vec<_>>().join(" "),
+            block(body)
+        ),
+        ExprKind::AnyOf(branches) => format!("(any-of {})", list(branches)),
+        ExprKind::Closure { params, body } => format!("(closure {} {})", params.len(), sexp(body)),
+    }
+}
+
+fn args(args: &[Arg]) -> String {
+    args.iter()
+        .map(|a| match &a.name {
+            Some(name) => format!("{}: {}", name.text, sexp(&a.value)),
+            None => sexp(&a.value),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn binder(b: &Binder) -> String {
+    let name = match &b.pattern.kind {
+        PatternKind::Path(p) => p.text(),
+        _ => "pat".into(),
+    };
+    match &b.domain {
+        Domain::In(e) => format!("[{name} in {}]", sexp(e)),
+        Domain::Type(_) => format!("[{name}: type]"),
+    }
+}
+
+fn block(b: &Block) -> String {
+    if b.stmts.is_empty() {
+        format!("{{{}}}", sexp(&b.tail))
+    } else {
+        format!("{{{} stmts; {}}}", b.stmts.len(), sexp(&b.tail))
+    }
+}
+
+fn shape(source: &str) -> String {
+    sexp(&parse_expr(source).unwrap_or_else(|e| panic!("{source}: {e}")))
+}
+
+fn error(source: &str) -> String {
+    match parse(source) {
+        Ok(_) => panic!("{source} parsed"),
+        Err(e) => e.message,
+    }
+}
+
+#[test]
+fn every_spec_parses() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs");
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "spock") {
+            let source = std::fs::read_to_string(&path).unwrap();
+            if let Err(e) = parse(&source) {
+                panic!("{}", e.render(&path.display().to_string(), &source));
+            }
+            count += 1;
+        }
+    }
+    assert!(count > 0, "no specs in {dir}");
+}
+
+#[test]
+fn precedence_follows_rfd0001() {
+    assert_eq!(shape("a ==> b ==> c"), "(==> a (==> b c))");
+    assert_eq!(shape("a || b && c"), "(|| a (&& b c))");
+    assert_eq!(shape("!a && b"), "(&& (! a) b)");
+    assert_eq!(shape("x in s | t"), "(in x (| s t))");
+    assert_eq!(shape("s | t & u"), "(| s (& t u))");
+    assert_eq!(shape("x in 0..n + 1"), "(in x (.. 0 (+ n 1)))");
+    assert_eq!(shape("a - b - c"), "(- (- a b) c)");
+    assert_eq!(shape("a + b * c % d"), "(+ a (% (* b c) d))");
+    assert_eq!(shape("-x.f[i]"), "(neg ([] (. x f) i))");
+    assert_eq!(shape("s ++ [x] == t"), "(== (++ s (seq x)) t)");
+    assert_eq!(shape("self.pc[p] == Read"), "(== ([] (. self pc) p) Read)");
+}
+
+#[test]
+fn braces_are_sets_maps_comprehensions_or_blocks() {
+    assert_eq!(shape("{}"), "(set )");
+    assert_eq!(shape("{m}"), "(set m)");
+    assert_eq!(shape("{a, b,}"), "(set a b)");
+    assert_eq!(shape("{a -> 1, b -> 2}"), "(map a 1 b 2)");
+    assert_eq!(shape("{p -> Read for p: Proc}"), "(map-of p Read [p: type])");
+    assert_eq!(shape("{x + 1 for x in s if x > 0}"), "(set-of (+ x 1) [x in s] if (> x 0))");
+    assert_eq!(shape("{ let y = 1; y }"), "{1 stmts; y}");
+}
+
+#[test]
+fn struct_literals_and_their_restriction() {
+    assert_eq!(shape("State { x: 0, pc, ..self }"), "(State {x: 0, pc} ..self)");
+    assert_eq!(shape("Prepared { rm }"), "(Prepared {rm})");
+    // After `if`, `{` starts the block, as in Rust.
+    assert_eq!(shape("if x == y { a } else { b }"), "(if (== x y) {a} {b})");
+    assert_eq!(shape("all p in procs { ok(p) }"), "(All [p in procs] {(call ok p)})");
+    assert_eq!(shape("any p: Proc { self.step(p) }"), "(Any [p: type] {(.step self p)})");
+    assert_eq!(shape("choose x in s { x > 0 }"), "(Choose [x in s] {(> x 0)})");
+}
+
+#[test]
+fn steps_updates_closures_and_calls() {
+    assert_eq!(
+        shape("any { self.a(), { require ok; self } }"),
+        "(any-of (.a self ) {1 stmts; self})"
+    );
+    assert_eq!(shape("self with { x = 1, procs[p].pc = Done }"), "(with self 2)");
+    assert_eq!(shape("|s: State| s.x > 0"), "(closure 1 (> (. s x) 0))");
+    assert_eq!(
+        shape("weakly_fair(|s: State| s.next(), changes: v)"),
+        "(call weakly_fair (closure 1 (.next s )) changes: v)"
+    );
+    assert_eq!(shape("Pc::Read"), "Pc::Read");
+    assert_eq!(shape("t.0.1"), "(. (. t 0) 1)");
+    assert_eq!(shape("(a, b)"), "(tuple a b)");
+    assert_eq!(shape("match m { Some(x) => x, None => 0 }"), "(match m 2)");
+}
+
+#[test]
+fn items_parse() {
+    let file = parse(
+        "const N: Int;
+         const LAST: Int = N - 1;
+         type Node = 0..N;
+         type Two = 1..=2;
+         type Msg = | Prepared { rm: Node } | Commit | Value(Int, Bool)
+         type Pair = (Int, Set<Node>);
+         type Proc;
+         fn f(x: Int) -> Int { x }",
+    )
+    .unwrap();
+    assert_eq!(file.items.len(), 8);
+    let Item::Type(TypeItem { def: TypeDef::Variant(ctors), .. }) = &file.items[4] else {
+        panic!("a variant")
+    };
+    assert_eq!(ctors.len(), 3);
+    let Item::Type(TypeItem { def: TypeDef::Alias(ty), .. }) = &file.items[2] else {
+        panic!("an alias")
+    };
+    assert!(matches!(ty.kind, TypeExprKind::Range { inclusive: false, .. }));
+}
+
+#[test]
+fn errors_say_what_to_write() {
+    assert_eq!(error("const N;"), "constant N needs a type: `const N: Int;`");
+    assert_eq!(error("fn f(x) -> Int { x }"), "parameter x needs a type: `x: Int`");
+    assert_eq!(error("fn f() { 1 }"), "f needs a result type: `-> Bool`");
+    assert_eq!(
+        error("fn f() -> Int { 1; }"),
+        "only `let` and `require` end with `;`: a block ends with its value"
+    );
+    assert_eq!(error("fn f() -> Bool { a < b < c }"), "comparisons don't chain: add parentheses");
+    assert_eq!(error("struct S { x: Int y: Int }"), "expected `,` or `}`, found `y`");
+    assert_eq!(
+        error("let x = 1;"),
+        "expected `const`, `type`, `struct`, `impl`, `fn`, `action` or `model`, found `let`"
+    );
+    assert_eq!(error("fn f(n: Int) -> Int { let in = 1; in }"), "expected a pattern, found `in`");
+}

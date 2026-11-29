@@ -1,0 +1,969 @@
+//! The parser of `.spock` files (RFD0001, Grammar): recursive descent, with precedence
+//! climbing for binary operators.
+
+use crate::{
+    Diagnostic, Span,
+    ast::*,
+    lexer::{Keyword, Punct, Tok, Token, lex},
+};
+
+type Result<T> = std::result::Result<T, Diagnostic>;
+
+/// Parses a whole file.
+pub fn parse(source: &str) -> Result<File> {
+    let mut parser = Parser { tokens: lex(source)?, pos: 0 };
+    let mut items = Vec::new();
+    while !parser.at_eof() {
+        items.push(parser.item()?);
+    }
+    Ok(File { items })
+}
+
+/// Parses one expression, for tests and tools.
+pub fn parse_expr(source: &str) -> Result<Expr> {
+    let mut parser = Parser { tokens: lex(source)?, pos: 0 };
+    let expr = parser.expr()?;
+    if !parser.at_eof() {
+        return Err(parser.unexpected("the end of the expression"));
+    }
+    Ok(expr)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+/// Binary operators: their level (RFD0001's table) and associativity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Assoc {
+    Left,
+    Right,
+    None,
+}
+
+const PREFIX_LEVEL: u8 = 10;
+/// The level of a binder's domain and a range's bounds: `|` and tighter.
+const DOMAIN_LEVEL: u8 = 5;
+const SUM_LEVEL: u8 = 8;
+
+enum Infix {
+    Binary(BinaryOp),
+    Range { inclusive: bool },
+}
+
+fn infix(tok: &Tok) -> Option<(Infix, u8, Assoc)> {
+    use BinaryOp::*;
+    let binary = |op, level, assoc| Some((Infix::Binary(op), level, assoc));
+    match tok {
+        Tok::Punct(p) => match p {
+            Punct::Implies => binary(Implies, 1, Assoc::Right),
+            Punct::OrOr => binary(Or, 2, Assoc::Left),
+            Punct::AndAnd => binary(And, 3, Assoc::Left),
+            Punct::EqEq => binary(Eq, 4, Assoc::None),
+            Punct::Ne => binary(Ne, 4, Assoc::None),
+            Punct::Lt => binary(Lt, 4, Assoc::None),
+            Punct::Le => binary(Le, 4, Assoc::None),
+            Punct::Gt => binary(Gt, 4, Assoc::None),
+            Punct::Ge => binary(Ge, 4, Assoc::None),
+            Punct::Pipe => binary(Union, 5, Assoc::Left),
+            Punct::Amp => binary(Intersect, 6, Assoc::Left),
+            Punct::DotDot => Some((Infix::Range { inclusive: false }, 7, Assoc::None)),
+            Punct::DotDotEq => Some((Infix::Range { inclusive: true }, 7, Assoc::None)),
+            Punct::Plus => binary(Add, 8, Assoc::Left),
+            Punct::Minus => binary(Sub, 8, Assoc::Left),
+            Punct::PlusPlus => binary(Concat, 8, Assoc::Left),
+            Punct::Star => binary(Mul, 9, Assoc::Left),
+            Punct::Slash => binary(Div, 9, Assoc::Left),
+            Punct::Percent => binary(Rem, 9, Assoc::Left),
+            _ => None,
+        },
+        Tok::Keyword(Keyword::In) => binary(In, 4, Assoc::None),
+        _ => None,
+    }
+}
+
+/// Where an expression is: some positions can't hold a struct literal, because the `{`
+/// after a name there starts a block (`if x { .. }`, `any p in procs { .. }`).
+#[derive(Clone, Copy)]
+struct Restrict {
+    no_struct: bool,
+}
+
+const FREE: Restrict = Restrict { no_struct: false };
+const NO_STRUCT: Restrict = Restrict { no_struct: true };
+
+impl Parser {
+    // Tokens.
+
+    fn peek(&self) -> &Tok {
+        &self.tokens[self.pos].tok
+    }
+
+    fn peek_at(&self, n: usize) -> &Tok {
+        &self.tokens[(self.pos + n).min(self.tokens.len() - 1)].tok
+    }
+
+    fn span(&self) -> Span {
+        self.tokens[self.pos].span
+    }
+
+    fn prev_span(&self) -> Span {
+        self.tokens[self.pos.saturating_sub(1)].span
+    }
+
+    fn at_eof(&self) -> bool {
+        *self.peek() == Tok::Eof
+    }
+
+    fn bump(&mut self) -> Token {
+        let token = self.tokens[self.pos].clone();
+        if self.pos < self.tokens.len() - 1 {
+            self.pos += 1;
+        }
+        token
+    }
+
+    fn at(&self, p: Punct) -> bool {
+        *self.peek() == Tok::Punct(p)
+    }
+
+    fn at_kw(&self, k: Keyword) -> bool {
+        *self.peek() == Tok::Keyword(k)
+    }
+
+    fn eat(&mut self, p: Punct) -> bool {
+        let at = self.at(p);
+        if at {
+            self.bump();
+        }
+        at
+    }
+
+    fn eat_kw(&mut self, k: Keyword) -> bool {
+        let at = self.at_kw(k);
+        if at {
+            self.bump();
+        }
+        at
+    }
+
+    fn unexpected(&self, expected: &str) -> Diagnostic {
+        Diagnostic::new(
+            self.span(),
+            format!("expected {expected}, found {}", self.peek().describe()),
+        )
+    }
+
+    fn expect(&mut self, p: Punct) -> Result<Span> {
+        if self.at(p) {
+            Ok(self.bump().span)
+        } else {
+            Err(self.unexpected(&format!("`{}`", p.text())))
+        }
+    }
+
+    fn expect_kw(&mut self, k: Keyword) -> Result<Span> {
+        if self.at_kw(k) {
+            Ok(self.bump().span)
+        } else {
+            Err(self.unexpected(&format!("`{}`", k.text())))
+        }
+    }
+
+    fn ident(&mut self, what: &str) -> Result<Ident> {
+        match self.peek().clone() {
+            Tok::Ident(text) => Ok(Ident { text, span: self.bump().span }),
+            Tok::Keyword(k) => Err(Diagnostic::new(
+                self.span(),
+                format!("expected {what}, found the keyword `{}`", k.text()),
+            )),
+            _ => Err(self.unexpected(what)),
+        }
+    }
+
+    /// `a` or `A::b::C`.
+    fn path(&mut self, what: &str) -> Result<Path> {
+        let first = self.ident(what)?;
+        let mut span = first.span;
+        let mut segments = vec![first];
+        while self.at(Punct::ColonColon) {
+            self.bump();
+            let next = self.ident("a name after `::`")?;
+            span = span.to(next.span);
+            segments.push(next);
+        }
+        Ok(Path { segments, span })
+    }
+
+    /// Items separated by `sep` until `close`, which is consumed. A trailing `sep` is allowed.
+    fn list<T>(
+        &mut self,
+        sep: Punct,
+        close: Punct,
+        mut item: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut items = Vec::new();
+        while !self.eat(close) {
+            items.push(item(self)?);
+            if !self.eat(sep) {
+                self.expect(close).map_err(|_| {
+                    self.unexpected(&format!("`{}` or `{}`", sep.text(), close.text()))
+                })?;
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    // Items.
+
+    fn item(&mut self) -> Result<Item> {
+        match self.peek() {
+            Tok::Keyword(Keyword::Const) => self.const_item().map(Item::Const),
+            Tok::Keyword(Keyword::Type) => self.type_item().map(Item::Type),
+            Tok::Keyword(Keyword::Struct) => self.struct_item().map(Item::Struct),
+            Tok::Keyword(Keyword::Impl) => self.impl_item().map(Item::Impl),
+            Tok::Keyword(Keyword::Fn | Keyword::Action) => self.fn_item().map(Item::Fn),
+            Tok::Keyword(Keyword::Model) => self.model_item().map(Item::Model),
+            _ => {
+                Err(self.unexpected("`const`, `type`, `struct`, `impl`, `fn`, `action` or `model`"))
+            }
+        }
+    }
+
+    fn const_item(&mut self) -> Result<ConstItem> {
+        let start = self.expect_kw(Keyword::Const)?;
+        let name = self.ident("the constant's name")?;
+        self.expect(Punct::Colon).map_err(|_| {
+            Diagnostic::new(
+                self.span(),
+                format!("constant {} needs a type: `const {}: Int;`", name.text, name.text),
+            )
+        })?;
+        let ty = self.type_expr()?;
+        let value = if self.eat(Punct::Eq) { Some(self.expr()?) } else { None };
+        let end = self.expect(Punct::Semi)?;
+        Ok(ConstItem { name, ty, value, span: start.to(end) })
+    }
+
+    fn type_item(&mut self) -> Result<TypeItem> {
+        let start = self.expect_kw(Keyword::Type)?;
+        let name = self.ident("the type's name")?;
+        if self.eat(Punct::Semi) {
+            return Ok(TypeItem { name, def: TypeDef::Atoms, span: start.to(self.prev_span()) });
+        }
+        self.expect(Punct::Eq).map_err(|_| self.unexpected("`=` or `;`"))?;
+        let variant = self.at(Punct::Pipe)
+            || (matches!(self.peek(), Tok::Ident(_))
+                && matches!(
+                    self.peek_at(1),
+                    Tok::Punct(Punct::Pipe | Punct::LBrace | Punct::LParen)
+                ));
+        if variant {
+            self.eat(Punct::Pipe);
+            let mut ctors = vec![self.ctor_decl()?];
+            while self.eat(Punct::Pipe) {
+                ctors.push(self.ctor_decl()?);
+            }
+            self.eat(Punct::Semi);
+            return Ok(TypeItem {
+                name,
+                def: TypeDef::Variant(ctors),
+                span: start.to(self.prev_span()),
+            });
+        }
+        let ty = self.type_expr()?;
+        let end = self.expect(Punct::Semi)?;
+        Ok(TypeItem { name, def: TypeDef::Alias(ty), span: start.to(end) })
+    }
+
+    fn ctor_decl(&mut self) -> Result<CtorDecl> {
+        let name = self.ident("a constructor")?;
+        let payload = if self.eat(Punct::LParen) {
+            Payload::Positional(self.list(Punct::Comma, Punct::RParen, |p| p.type_expr())?)
+        } else if self.eat(Punct::LBrace) {
+            Payload::Named(self.list(Punct::Comma, Punct::RBrace, |p| p.field_decl())?)
+        } else {
+            Payload::None
+        };
+        let span = name.span.to(self.prev_span());
+        Ok(CtorDecl { name, payload, span })
+    }
+
+    fn field_decl(&mut self) -> Result<FieldDecl> {
+        let name = self.ident("a field")?;
+        self.expect(Punct::Colon).map_err(|_| {
+            Diagnostic::new(
+                self.span(),
+                format!("field {} needs a type: `{}: Int`", name.text, name.text),
+            )
+        })?;
+        let ty = self.type_expr()?;
+        let span = name.span.to(ty.span);
+        Ok(FieldDecl { name, ty, span })
+    }
+
+    fn struct_item(&mut self) -> Result<StructItem> {
+        let start = self.expect_kw(Keyword::Struct)?;
+        let name = self.ident("the struct's name")?;
+        self.expect(Punct::LBrace)?;
+        let fields = self.list(Punct::Comma, Punct::RBrace, |p| p.field_decl())?;
+        Ok(StructItem { name, fields, span: start.to(self.prev_span()) })
+    }
+
+    fn impl_item(&mut self) -> Result<ImplItem> {
+        let start = self.expect_kw(Keyword::Impl)?;
+        let ty = self.ident("the type")?;
+        self.expect(Punct::LBrace)?;
+        let mut items = Vec::new();
+        while !self.eat(Punct::RBrace) {
+            if !self.at_kw(Keyword::Fn) && !self.at_kw(Keyword::Action) {
+                return Err(self.unexpected("`fn`, `action` or `}`"));
+            }
+            items.push(self.fn_item()?);
+        }
+        Ok(ImplItem { ty, items, span: start.to(self.prev_span()) })
+    }
+
+    fn fn_item(&mut self) -> Result<FnItem> {
+        let start = self.span();
+        let kind = if self.eat_kw(Keyword::Fn) {
+            FnKind::Fn
+        } else {
+            self.expect_kw(Keyword::Action)?;
+            FnKind::Action
+        };
+        let name = self.ident("a name")?;
+        self.expect(Punct::LParen)?;
+        let mut self_param = None;
+        if self.at_kw(Keyword::SelfValue) {
+            self_param = Some(self.bump().span);
+            if !self.at(Punct::RParen) {
+                self.expect(Punct::Comma)?;
+            }
+        }
+        let params = self.list(Punct::Comma, Punct::RParen, |p| p.param())?;
+        if !self.at(Punct::Arrow) {
+            return Err(Diagnostic::new(
+                self.span(),
+                format!(
+                    "{} needs a result type: `-> {}`",
+                    name.text,
+                    if kind == FnKind::Action { "State" } else { "Bool" }
+                ),
+            ));
+        }
+        self.bump();
+        let ret = self.type_expr()?;
+        let body = self.block()?;
+        Ok(FnItem { kind, name, self_param, params, ret, span: start.to(body.span), body })
+    }
+
+    fn param(&mut self) -> Result<Param> {
+        if self.at_kw(Keyword::SelfValue) {
+            return Err(Diagnostic::new(self.span(), "`self` is the first parameter or none"));
+        }
+        let name = self.ident("a parameter")?;
+        self.expect(Punct::Colon).map_err(|_| {
+            Diagnostic::new(
+                self.span(),
+                format!("parameter {} needs a type: `{}: Int`", name.text, name.text),
+            )
+        })?;
+        let ty = self.type_expr()?;
+        let span = name.span.to(ty.span);
+        Ok(Param { name, ty, span })
+    }
+
+    fn model_item(&mut self) -> Result<ModelItem> {
+        let start = self.expect_kw(Keyword::Model)?;
+        let name = self.ident("the model's name")?;
+        self.expect(Punct::LBrace)?;
+        let mut entries = Vec::new();
+        while !self.eat(Punct::RBrace) {
+            let entry_start = self.span();
+            let entry = if self.eat_kw(Keyword::Type) {
+                let ty = self.ident("an abstract type")?;
+                self.expect(Punct::Eq)?;
+                self.expect(Punct::LBrace)?;
+                let atoms = self.list(Punct::Comma, Punct::RBrace, |p| p.ident("an atom"))?;
+                let span = entry_start.to(self.expect(Punct::Semi)?);
+                ModelEntry::Atoms { ty, atoms, span }
+            } else if self.eat_kw(Keyword::Const) {
+                let name = self.ident("a constant")?;
+                self.expect(Punct::Eq)?;
+                let value = self.expr()?;
+                let span = entry_start.to(self.expect(Punct::Semi)?);
+                ModelEntry::Const { name, value, span }
+            } else {
+                let key = self.ident("`type`, `const`, a setting such as `init`, or `}`")?;
+                self.expect(Punct::Eq)?;
+                let value = self.expr()?;
+                let span = entry_start.to(self.expect(Punct::Semi)?);
+                ModelEntry::Set { key, value, span }
+            };
+            entries.push(entry);
+        }
+        Ok(ModelItem { name, entries, span: start.to(self.prev_span()) })
+    }
+
+    // Types.
+
+    fn type_expr(&mut self) -> Result<TypeExpr> {
+        if let Some(range) = self.try_range_type() {
+            return Ok(range);
+        }
+        let start = self.span();
+        if self.eat(Punct::LParen) {
+            let mut items = self.list(Punct::Comma, Punct::RParen, |p| p.type_expr())?;
+            let span = start.to(self.prev_span());
+            return Ok(match items.len() {
+                1 => items.pop().expect("one item"),
+                0 => return Err(Diagnostic::new(span, "spock has no `()` type")),
+                _ => TypeExpr { kind: TypeExprKind::Tuple(items), span },
+            });
+        }
+        let path = self.path("a type")?;
+        let mut args = Vec::new();
+        if self.eat(Punct::Lt) {
+            args = self.list(Punct::Comma, Punct::Gt, |p| p.type_expr())?;
+        }
+        Ok(TypeExpr { span: start.to(self.prev_span()), kind: TypeExprKind::Path(path, args) })
+    }
+
+    /// `lo..hi` or `lo..=hi` in a type, if that's what comes next.
+    fn try_range_type(&mut self) -> Option<TypeExpr> {
+        if !matches!(
+            self.peek(),
+            Tok::Int(_) | Tok::Ident(_) | Tok::Punct(Punct::Minus | Punct::LParen)
+        ) {
+            return None;
+        }
+        let save = self.pos;
+        let attempt = (|| {
+            let lo = self.binary(SUM_LEVEL, NO_STRUCT).ok()?;
+            let inclusive = match self.peek() {
+                Tok::Punct(Punct::DotDot) => false,
+                Tok::Punct(Punct::DotDotEq) => true,
+                _ => return None,
+            };
+            self.bump();
+            let hi = self.binary(SUM_LEVEL, NO_STRUCT).ok()?;
+            let span = lo.span.to(hi.span);
+            Some(TypeExpr {
+                kind: TypeExprKind::Range { lo: Box::new(lo), hi: Box::new(hi), inclusive },
+                span,
+            })
+        })();
+        if attempt.is_none() {
+            self.pos = save;
+        }
+        attempt
+    }
+
+    // Blocks and statements.
+
+    fn block(&mut self) -> Result<Block> {
+        let start = self.expect(Punct::LBrace)?;
+        self.block_rest(start)
+    }
+
+    /// A block after its `{`.
+    fn block_rest(&mut self, start: Span) -> Result<Block> {
+        let mut stmts = Vec::new();
+        loop {
+            if self.at_kw(Keyword::Let) {
+                let let_start = self.bump().span;
+                let pattern = self.pattern()?;
+                let ty = if self.eat(Punct::Colon) { Some(self.type_expr()?) } else { None };
+                self.expect(Punct::Eq)?;
+                let value = self.expr()?;
+                let end = self.expect(Punct::Semi)?;
+                stmts.push(Stmt::Let { pattern, ty, value, span: let_start.to(end) });
+            } else if self.at_kw(Keyword::Require) {
+                let req_start = self.bump().span;
+                let cond = self.expr()?;
+                let end = self.expect(Punct::Semi)?;
+                stmts.push(Stmt::Require { cond, span: req_start.to(end) });
+            } else if self.at(Punct::RBrace) {
+                return Err(Diagnostic::new(self.span(), "a block ends with its value"));
+            } else {
+                let tail = self.expr()?;
+                if self.at(Punct::Semi) {
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        "only `let` and `require` end with `;`: a block ends with its value",
+                    ));
+                }
+                let end = self.expect(Punct::RBrace).map_err(|_| self.unexpected("`}`"))?;
+                return Ok(Block { stmts, tail: Box::new(tail), span: start.to(end) });
+            }
+        }
+    }
+
+    // Expressions.
+
+    fn expr(&mut self) -> Result<Expr> {
+        self.binary(0, FREE)
+    }
+
+    fn expr_restricted(&mut self, r: Restrict) -> Result<Expr> {
+        self.binary(0, r)
+    }
+
+    /// An expression whose operators are all at `min_level` or tighter.
+    fn binary(&mut self, min_level: u8, r: Restrict) -> Result<Expr> {
+        let mut lhs = self.prefix(r)?;
+        let mut last_level = None;
+        while let Some((op, level, assoc)) = infix(self.peek()) {
+            if level < min_level {
+                break;
+            }
+            if assoc == Assoc::None && last_level == Some(level) {
+                let what = if level == 4 { "comparisons" } else { "ranges" };
+                return Err(Diagnostic::new(
+                    self.span(),
+                    format!("{what} don't chain: add parentheses"),
+                ));
+            }
+            self.bump();
+            let next = if assoc == Assoc::Right { level } else { level + 1 };
+            let rhs = self.binary(next, r)?;
+            let span = lhs.span.to(rhs.span);
+            let kind = match op {
+                Infix::Binary(op) => {
+                    ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }
+                }
+                Infix::Range { inclusive } => {
+                    ExprKind::Range { lo: Box::new(lhs), hi: Box::new(rhs), inclusive }
+                }
+            };
+            lhs = Expr { kind, span };
+            last_level = Some(level);
+        }
+        Ok(lhs)
+    }
+
+    fn prefix(&mut self, r: Restrict) -> Result<Expr> {
+        let op = match self.peek() {
+            Tok::Punct(Punct::Bang) => UnaryOp::Not,
+            Tok::Punct(Punct::Minus) => UnaryOp::Neg,
+            _ => return self.postfix(r),
+        };
+        let start = self.bump().span;
+        let operand = self.binary(PREFIX_LEVEL, r)?;
+        Ok(Expr {
+            span: start.to(operand.span),
+            kind: ExprKind::Unary { op, operand: Box::new(operand) },
+        })
+    }
+
+    fn postfix(&mut self, r: Restrict) -> Result<Expr> {
+        let mut expr = self.primary(r)?;
+        loop {
+            let start = expr.span;
+            if self.eat(Punct::Dot) {
+                match self.peek().clone() {
+                    Tok::Int(index) => {
+                        let index_span = self.bump().span;
+                        let kind = ExprKind::Component {
+                            base: Box::new(expr),
+                            index: index as u32,
+                            index_span,
+                        };
+                        expr = Expr { kind, span: start.to(index_span) };
+                    }
+                    _ => {
+                        let name = self.ident("a field or a method")?;
+                        if self.eat(Punct::LParen) {
+                            let args = self.args()?;
+                            let kind =
+                                ExprKind::Method { receiver: Box::new(expr), method: name, args };
+                            expr = Expr { kind, span: start.to(self.prev_span()) };
+                        } else {
+                            let span = start.to(name.span);
+                            expr = Expr {
+                                kind: ExprKind::Field { base: Box::new(expr), field: name },
+                                span,
+                            };
+                        }
+                    }
+                }
+            } else if self.eat(Punct::LBracket) {
+                let index = self.expr()?;
+                let end = self.expect(Punct::RBracket)?;
+                expr = Expr {
+                    kind: ExprKind::Index { base: Box::new(expr), index: Box::new(index) },
+                    span: start.to(end),
+                };
+            } else if self.at(Punct::LParen) {
+                self.bump();
+                let args = self.args()?;
+                expr = Expr {
+                    kind: ExprKind::Call { callee: Box::new(expr), args },
+                    span: start.to(self.prev_span()),
+                };
+            } else if self.at_kw(Keyword::With) {
+                self.bump();
+                self.expect(Punct::LBrace)?;
+                let updates = self.list(Punct::Comma, Punct::RBrace, |p| p.update())?;
+                expr = Expr {
+                    kind: ExprKind::With { base: Box::new(expr), updates },
+                    span: start.to(self.prev_span()),
+                };
+            } else {
+                return Ok(expr);
+            }
+        }
+    }
+
+    /// Call arguments after `(`: `e` or `name: e`.
+    fn args(&mut self) -> Result<Vec<Arg>> {
+        self.list(Punct::Comma, Punct::RParen, |p| {
+            let named =
+                matches!(p.peek(), Tok::Ident(_)) && *p.peek_at(1) == Tok::Punct(Punct::Colon);
+            let name = if named {
+                let name = p.ident("an argument name")?;
+                p.bump();
+                Some(name)
+            } else {
+                None
+            };
+            Ok(Arg { name, value: p.expr()? })
+        })
+    }
+
+    fn update(&mut self) -> Result<Update> {
+        let first = self.ident("a field to update")?;
+        let start = first.span;
+        let mut target = vec![UpdateStep::Field(first)];
+        loop {
+            if self.eat(Punct::Dot) {
+                match self.peek().clone() {
+                    Tok::Int(i) => {
+                        let span = self.bump().span;
+                        target.push(UpdateStep::Component(i as u32, span));
+                    }
+                    _ => target.push(UpdateStep::Field(self.ident("a field")?)),
+                }
+            } else if self.eat(Punct::LBracket) {
+                target.push(UpdateStep::Index(self.expr()?));
+                self.expect(Punct::RBracket)?;
+            } else {
+                break;
+            }
+        }
+        self.expect(Punct::Eq).map_err(|_| self.unexpected("`=` and the new value"))?;
+        let value = self.expr()?;
+        Ok(Update { span: start.to(value.span), target, value })
+    }
+
+    fn primary(&mut self, r: Restrict) -> Result<Expr> {
+        let start = self.span();
+        let expr = |kind, end: Span| Expr { kind, span: start.to(end) };
+        match self.peek().clone() {
+            Tok::Int(n) => Ok(expr(ExprKind::Int(n), self.bump().span)),
+            Tok::Keyword(Keyword::True) => Ok(expr(ExprKind::Bool(true), self.bump().span)),
+            Tok::Keyword(Keyword::False) => Ok(expr(ExprKind::Bool(false), self.bump().span)),
+            Tok::Keyword(Keyword::SelfValue) => Ok(expr(ExprKind::SelfValue, self.bump().span)),
+            Tok::Ident(_) => {
+                let path = self.path("a name")?;
+                if self.at(Punct::LBrace) && !r.no_struct {
+                    self.bump();
+                    return self.struct_literal(path);
+                }
+                Ok(Expr { span: path.span, kind: ExprKind::Path(path) })
+            }
+            Tok::Punct(Punct::LParen) => {
+                self.bump();
+                if self.at(Punct::RParen) {
+                    return Err(Diagnostic::new(start.to(self.span()), "spock has no `()` value"));
+                }
+                let first = self.expr()?;
+                if self.eat(Punct::RParen) {
+                    return Ok(Expr { span: start.to(self.prev_span()), ..first });
+                }
+                self.expect(Punct::Comma).map_err(|_| self.unexpected("`,` or `)`"))?;
+                let mut items = vec![first];
+                items.extend(self.list(Punct::Comma, Punct::RParen, |p| p.expr())?);
+                Ok(expr(ExprKind::Tuple(items), self.prev_span()))
+            }
+            Tok::Punct(Punct::LBracket) => {
+                self.bump();
+                let items = self.list(Punct::Comma, Punct::RBracket, |p| p.expr())?;
+                Ok(expr(ExprKind::Seq(items), self.prev_span()))
+            }
+            Tok::Punct(Punct::LBrace) => {
+                self.bump();
+                self.braces(start)
+            }
+            Tok::Punct(Punct::Pipe) => self.closure(),
+            Tok::Keyword(Keyword::If) => self.if_expr(),
+            Tok::Keyword(Keyword::Match) => self.match_expr(),
+            Tok::Keyword(Keyword::All) => {
+                self.bump();
+                self.quant(Quant::All, start)
+            }
+            Tok::Keyword(Keyword::Choose) => {
+                self.bump();
+                self.quant(Quant::Choose, start)
+            }
+            Tok::Keyword(Keyword::Any) => {
+                self.bump();
+                if self.eat(Punct::LBrace) {
+                    let branches = self.list(Punct::Comma, Punct::RBrace, |p| p.branch())?;
+                    if branches.is_empty() {
+                        return Err(Diagnostic::new(
+                            start.to(self.prev_span()),
+                            "`any { }` needs a branch",
+                        ));
+                    }
+                    return Ok(expr(ExprKind::AnyOf(branches), self.prev_span()));
+                }
+                self.quant(Quant::Any, start)
+            }
+            _ => Err(self.unexpected("an expression")),
+        }
+    }
+
+    /// An arm's or a branch's body: a block if it starts with `{`, else an expression.
+    fn branch(&mut self) -> Result<Expr> {
+        if self.at(Punct::LBrace) {
+            let block = self.block()?;
+            Ok(Expr { span: block.span, kind: ExprKind::Block(block) })
+        } else {
+            self.expr()
+        }
+    }
+
+    /// After `{` in an expression: a block, a set, a map or a comprehension.
+    fn braces(&mut self, start: Span) -> Result<Expr> {
+        let expr = |kind, end: Span| Expr { kind, span: start.to(end) };
+        if self.at_kw(Keyword::Let) || self.at_kw(Keyword::Require) {
+            let block = self.block_rest(start)?;
+            return Ok(Expr { span: block.span, kind: ExprKind::Block(block) });
+        }
+        if self.eat(Punct::RBrace) {
+            return Ok(expr(ExprKind::Set(Vec::new()), self.prev_span()));
+        }
+        let first = self.expr()?;
+        if self.eat(Punct::Arrow) {
+            let value = self.expr()?;
+            if self.eat_kw(Keyword::For) {
+                let binders = self.binders()?;
+                let end = self.expect(Punct::RBrace)?;
+                return Ok(expr(
+                    ExprKind::MapOf { key: Box::new(first), value: Box::new(value), binders },
+                    end,
+                ));
+            }
+            let mut pairs = vec![(first, value)];
+            if self.eat(Punct::Comma) {
+                pairs.extend(self.list(Punct::Comma, Punct::RBrace, |p| {
+                    let key = p.expr()?;
+                    p.expect(Punct::Arrow)?;
+                    Ok((key, p.expr()?))
+                })?);
+            } else {
+                self.expect(Punct::RBrace).map_err(|_| self.unexpected("`,`, `for` or `}`"))?;
+            }
+            return Ok(expr(ExprKind::Map(pairs), self.prev_span()));
+        }
+        if self.eat_kw(Keyword::For) {
+            let binders = self.binders()?;
+            let filter = if self.eat_kw(Keyword::If) { Some(Box::new(self.expr()?)) } else { None };
+            let end = self.expect(Punct::RBrace)?;
+            return Ok(expr(ExprKind::SetOf { value: Box::new(first), binders, filter }, end));
+        }
+        let mut items = vec![first];
+        if self.eat(Punct::Comma) {
+            items.extend(self.list(Punct::Comma, Punct::RBrace, |p| p.expr())?);
+        } else {
+            self.expect(Punct::RBrace).map_err(|_| self.unexpected("`,`, `->`, `for` or `}`"))?;
+        }
+        Ok(expr(ExprKind::Set(items), self.prev_span()))
+    }
+
+    /// After `Path {`: `S { f: e, g, ..base }`.
+    fn struct_literal(&mut self, path: Path) -> Result<Expr> {
+        let mut fields = Vec::new();
+        let mut base = None;
+        while !self.eat(Punct::RBrace) {
+            if self.eat(Punct::DotDot) {
+                base = Some(Box::new(self.expr()?));
+                self.expect(Punct::RBrace).map_err(|_| self.unexpected("`}` after `..base`"))?;
+                break;
+            }
+            let name = self.ident("a field")?;
+            let value = if self.eat(Punct::Colon) { Some(self.expr()?) } else { None };
+            fields.push((name, value));
+            if !self.eat(Punct::Comma) {
+                self.expect(Punct::RBrace).map_err(|_| self.unexpected("`,` or `}`"))?;
+                break;
+            }
+        }
+        let span = path.span.to(self.prev_span());
+        Ok(Expr { kind: ExprKind::Struct { path, fields, base }, span })
+    }
+
+    fn closure(&mut self) -> Result<Expr> {
+        let start = self.expect(Punct::Pipe)?;
+        let params = self.list(Punct::Comma, Punct::Pipe, |p| p.param())?;
+        let body = self.expr()?;
+        Ok(Expr {
+            span: start.to(body.span),
+            kind: ExprKind::Closure { params, body: Box::new(body) },
+        })
+    }
+
+    fn if_expr(&mut self) -> Result<Expr> {
+        let start = self.expect_kw(Keyword::If)?;
+        let cond = self.expr_restricted(NO_STRUCT)?;
+        let then = self.block()?;
+        let otherwise = if self.eat_kw(Keyword::Else) {
+            if self.at_kw(Keyword::If) {
+                Some(Box::new(self.if_expr()?))
+            } else {
+                let block = self.block()?;
+                Some(Box::new(Expr { span: block.span, kind: ExprKind::Block(block) }))
+            }
+        } else {
+            None
+        };
+        let end = otherwise.as_ref().map_or(then.span, |e| e.span);
+        Ok(Expr {
+            kind: ExprKind::If { cond: Box::new(cond), then, otherwise },
+            span: start.to(end),
+        })
+    }
+
+    fn match_expr(&mut self) -> Result<Expr> {
+        let start = self.expect_kw(Keyword::Match)?;
+        let scrutinee = self.expr_restricted(NO_STRUCT)?;
+        self.expect(Punct::LBrace)?;
+        let mut arms = Vec::new();
+        while !self.eat(Punct::RBrace) {
+            let pattern = self.pattern()?;
+            self.expect(Punct::FatArrow)?;
+            let block_body = self.at(Punct::LBrace);
+            let body = self.branch()?;
+            let span = pattern.span.to(body.span);
+            arms.push(Arm { pattern, body, span });
+            if !self.eat(Punct::Comma) && !block_body && !self.at(Punct::RBrace) {
+                return Err(self.unexpected("`,` or `}`"));
+            }
+        }
+        Ok(Expr {
+            kind: ExprKind::Match { scrutinee: Box::new(scrutinee), arms },
+            span: start.to(self.prev_span()),
+        })
+    }
+
+    fn quant(&mut self, quant: Quant, start: Span) -> Result<Expr> {
+        let binders = self.binders()?;
+        if quant == Quant::Choose && binders.len() != 1 {
+            return Err(Diagnostic::new(start, "`choose` takes one binder"));
+        }
+        let body = self.block()?;
+        Ok(Expr { span: start.to(body.span), kind: ExprKind::Quant { quant, binders, body } })
+    }
+
+    fn binders(&mut self) -> Result<Vec<Binder>> {
+        let mut binders = vec![self.binder()?];
+        while self.eat(Punct::Comma) {
+            binders.push(self.binder()?);
+        }
+        Ok(binders)
+    }
+
+    fn binder(&mut self) -> Result<Binder> {
+        let pattern = self.pattern_one()?;
+        let domain = if self.eat_kw(Keyword::In) {
+            Domain::In(self.binary(DOMAIN_LEVEL, NO_STRUCT)?)
+        } else if self.eat(Punct::Colon) {
+            Domain::Type(self.type_expr()?)
+        } else {
+            return Err(self.unexpected("`in` and a set, or `:` and a type"));
+        };
+        let end = match &domain {
+            Domain::In(e) => e.span,
+            Domain::Type(t) => t.span,
+        };
+        Ok(Binder { span: pattern.span.to(end), pattern, domain })
+    }
+
+    // Patterns.
+
+    /// A pattern, with alternatives: `A | B`.
+    fn pattern(&mut self) -> Result<Pattern> {
+        let first = self.pattern_one()?;
+        if !self.at(Punct::Pipe) {
+            return Ok(first);
+        }
+        let mut alternatives = vec![first];
+        while self.eat(Punct::Pipe) {
+            alternatives.push(self.pattern_one()?);
+        }
+        let span = alternatives[0].span.to(alternatives.last().expect("two").span);
+        Ok(Pattern { kind: PatternKind::Or(alternatives), span })
+    }
+
+    fn pattern_one(&mut self) -> Result<Pattern> {
+        let start = self.span();
+        let pattern = |kind, end: Span| Pattern { kind, span: start.to(end) };
+        match self.peek().clone() {
+            Tok::Punct(Punct::Underscore) => Ok(pattern(PatternKind::Wild, self.bump().span)),
+            Tok::Int(n) => Ok(pattern(PatternKind::Int(n), self.bump().span)),
+            Tok::Punct(Punct::Minus) => {
+                self.bump();
+                match self.peek().clone() {
+                    Tok::Int(n) => Ok(pattern(PatternKind::Int(-n), self.bump().span)),
+                    _ => Err(self.unexpected("a number")),
+                }
+            }
+            Tok::Keyword(Keyword::True) => Ok(pattern(PatternKind::Bool(true), self.bump().span)),
+            Tok::Keyword(Keyword::False) => Ok(pattern(PatternKind::Bool(false), self.bump().span)),
+            Tok::Punct(Punct::LParen) => {
+                self.bump();
+                let mut items = self.list(Punct::Comma, Punct::RParen, |p| p.pattern())?;
+                if items.len() == 1 {
+                    return Ok(items.pop().expect("one"));
+                }
+                Ok(pattern(PatternKind::Tuple(items), self.prev_span()))
+            }
+            Tok::Ident(_) => {
+                let path = self.path("a pattern")?;
+                if self.eat(Punct::LParen) {
+                    let items = self.list(Punct::Comma, Punct::RParen, |p| p.pattern())?;
+                    return Ok(pattern(PatternKind::Positional(path, items), self.prev_span()));
+                }
+                if self.eat(Punct::LBrace) {
+                    let mut fields = Vec::new();
+                    let mut rest = false;
+                    while !self.eat(Punct::RBrace) {
+                        if self.eat(Punct::DotDot) {
+                            rest = true;
+                            self.expect(Punct::RBrace)?;
+                            break;
+                        }
+                        let name = self.ident("a field")?;
+                        let sub = if self.eat(Punct::Colon) { Some(self.pattern()?) } else { None };
+                        fields.push((name, sub));
+                        if !self.eat(Punct::Comma) {
+                            self.expect(Punct::RBrace)
+                                .map_err(|_| self.unexpected("`,` or `}`"))?;
+                            break;
+                        }
+                    }
+                    return Ok(pattern(
+                        PatternKind::Named { path, fields, rest },
+                        self.prev_span(),
+                    ));
+                }
+                Ok(Pattern { span: path.span, kind: PatternKind::Path(path) })
+            }
+            _ => Err(self.unexpected("a pattern")),
+        }
+    }
+}

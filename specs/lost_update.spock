@@ -1,0 +1,64 @@
+// Two processes each add one to a shared counter, by reading it into a register and then
+// writing the register plus one. Their steps interleave, so one update can be lost.
+
+type Proc;
+
+type Pc = | Read | Write | Done
+
+struct State {
+    x: Int,
+    pc: Map<Proc, Pc>,
+    reg: Map<Proc, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            x: 0,
+            pc: { p -> Read for p: Proc },
+            reg: { p -> 0 for p: Proc },
+        }
+    }
+
+    action read(self, p: Proc) -> State {
+        require self.pc[p] == Read;
+        self with { reg[p] = self.x, pc[p] = Write }
+    }
+
+    action write(self, p: Proc) -> State {
+        require self.pc[p] == Write;
+        self with { x = self.reg[p] + 1, pc[p] = Done }
+    }
+
+    action next(self) -> State {
+        any p: Proc {
+            any { self.read(p), self.write(p) }
+        }
+    }
+
+    fn no_lost_update(self) -> Bool {
+        all p: Proc { self.pc[p] == Done } ==> self.x == self.pc.len()
+    }
+
+    fn terminated(self) -> Bool {
+        all p: Proc { self.pc[p] == Done }
+    }
+}
+
+// The lost update: the invariant fails after both processes read 0.
+model two_procs {
+    type Proc = {a, b};
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_lost_update];
+    deadlock = false;
+}
+
+// Only one process, so nothing is lost: 4 states.
+model one_proc {
+    type Proc = {a};
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_lost_update];
+    deadlock = false;
+}
