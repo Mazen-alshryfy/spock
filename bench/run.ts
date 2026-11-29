@@ -147,12 +147,13 @@ const noAnswer = (kind: string): Answer => ({
 });
 
 /** Each binary's flag to check without its cache (RFD0002), so every run explores; builds
- * from before the cache have none. */
+ * from before the cache have none. `check`'s own help lists it: the top-level help of the
+ * current command line lists only the subcommands. */
 const noCacheFlags = new Map<string, string[]>();
 function noCache(bin: string): string[] {
   let flags = noCacheFlags.get(bin);
   if (!flags) {
-    const usage = spawnSync(bin, ["help"], { encoding: "utf8" }).stdout ?? "";
+    const usage = spawnSync(bin, ["check", "--help"], { encoding: "utf8" }).stdout ?? "";
     flags = usage.includes("--no-cache") ? ["--no-cache"] : [];
     noCacheFlags.set(bin, flags);
   }
