@@ -1,0 +1,65 @@
+// The life cycle of a voucher in the Voucher Transaction System of RFC 3506: it is issued,
+// transferred any number of times, and then redeemed or cancelled. A port of tlaplus/Examples
+// specifications/byihive/VoucherLifeCycle.tla with its cfg. VTypeOK is the declared types.
+
+type Voucher;
+
+type VState = | Phantom | Valid | Redeemed | Cancelled
+
+type VlcState = | Init | Working | Done
+
+struct State {
+    v_state: Map<Voucher, VState>,
+    // Where each voucher is in its life cycle.
+    vlc_state: Map<Voucher, VlcState>,
+}
+
+impl State {
+    action init() -> State {
+        State { v_state: { v -> Phantom for v: Voucher }, vlc_state: { v -> Init for v: Voucher } }
+    }
+
+    action issue(self, v: Voucher) -> State {
+        require self.v_state[v] == Phantom && self.vlc_state[v] == Init;
+        self with { v_state[v] = Valid, vlc_state[v] = Working }
+    }
+
+    action transfer(self, v: Voucher) -> State {
+        require self.v_state[v] == Valid;
+        self
+    }
+
+    action redeem(self, v: Voucher) -> State {
+        require self.v_state[v] == Valid && self.vlc_state[v] == Working;
+        self with { v_state[v] = Redeemed, vlc_state[v] = Done }
+    }
+
+    action cancel(self, v: Voucher) -> State {
+        require self.v_state[v] == Valid && self.vlc_state[v] == Working;
+        self with { v_state[v] = Cancelled, vlc_state[v] = Done }
+    }
+
+    action next(self) -> State {
+        any v: Voucher {
+            any { self.issue(v), self.redeem(v), self.transfer(v), self.cancel(v) }
+        }
+    }
+
+    fn consistent(self) -> Bool {
+        all v: Voucher {
+            match self.vlc_state[v] {
+                Done => self.v_state[v] in {Redeemed, Cancelled},
+                Init => self.v_state[v] == Phantom,
+                Working => self.v_state[v] == Valid,
+            }
+        }
+    }
+}
+
+model three_vouchers {
+    type Voucher = {v1, v2, v3};
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    deadlock = false;
+}

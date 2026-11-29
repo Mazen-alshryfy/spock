@@ -1,0 +1,237 @@
+// The four transactions of the Voucher Transaction System of RFC 3506, each a two-phase
+// commit: the voucher transaction provider (VTP) waits until every holder and every
+// counterparty is prepared, then commits the transaction and changes the voucher, or aborts.
+// Ports of tlaplus/Examples specifications/byihive's VoucherIssue, VoucherTransfer,
+// VoucherRedeem and VoucherCancel with their cfgs.
+//
+// The four specs differ only in the names of their states and in how the transaction changes
+// the voucher, so here they are one spec whose models name the voucher's states before and
+// after. TLA+'s holders are H, or SH in a transfer, and its counterparties are the issuers I,
+// the collectors C or the destination holders DH; its participants' states are Start
+// ("waiting", or "holding" for a holder that has the voucher), Prepared, Finished ("holding",
+// "issued", "transferred", "redeemed" or "cancelled") and Aborted. VTPTypeOK is the declared
+// types and `type_ok`. The refinement of VoucherLifeCycle (VSpec), which VoucherIssue's cfg
+// checks, waits for refinement in spock.
+
+type Voucher;
+
+type Holder;
+
+type Counterparty;
+
+type VState = | Phantom | Valid | Redeemed | Cancelled
+
+type VlcState = | Init | Working | Done
+
+// The voucher's states before and after the transaction.
+const BEFORE: VState;
+
+const AFTER: VState;
+
+const LC_BEFORE: VlcState;
+
+const LC_AFTER: VlcState;
+
+type Phase = | Start | Prepared | Finished | Aborted
+
+type VtpState = | Open | Closed
+
+type Msg = | HolderPrepared(Holder) | CounterpartyPrepared(Counterparty) | Commit | Abort
+
+struct State {
+    v_state: Map<Voucher, VState>,
+    vlc_state: Map<Voucher, VlcState>,
+    h_state: Map<Holder, Phase>,
+    c_state: Map<Counterparty, Phase>,
+    // TLA+'s "init" and "done".
+    vtp_state: VtpState,
+    // The participants whose Prepared messages the VTP has received.
+    vtp_prepared_h: Set<Holder>,
+    vtp_prepared_c: Set<Counterparty>,
+    msgs: Set<Msg>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            v_state: { v -> BEFORE for v: Voucher },
+            vlc_state: { v -> LC_BEFORE for v: Voucher },
+            h_state: { h -> Start for h: Holder },
+            c_state: { c -> Start for c: Counterparty },
+            vtp_state: Open,
+            vtp_prepared_h: {},
+            vtp_prepared_c: {},
+            msgs: {},
+        }
+    }
+
+    fn unchanged(self, v: Voucher) -> Bool {
+        self.v_state[v] == BEFORE && self.vlc_state[v] == LC_BEFORE
+    }
+
+    // No voucher has changed yet.
+    fn before(self) -> Bool {
+        all v: Voucher { self.unchanged(v) }
+    }
+
+    action vtp_rcv_prepared(self, h: Holder, c: Counterparty) -> State {
+        require self.before() && self.vtp_state == Open;
+        require Msg::HolderPrepared(h) in self.msgs && Msg::CounterpartyPrepared(c) in self.msgs;
+        self with {
+            vtp_prepared_h = self.vtp_prepared_h | {h},
+            vtp_prepared_c = self.vtp_prepared_c | {c},
+        }
+    }
+
+    action vtp_commit(self, v: Voucher) -> State {
+        require self.unchanged(v) && self.vtp_state == Open;
+        require self.vtp_prepared_h == { h for h: Holder };
+        require self.vtp_prepared_c == { c for c: Counterparty };
+        self with {
+            vtp_state = Closed,
+            v_state[v] = AFTER,
+            vlc_state[v] = LC_AFTER,
+            msgs = self.msgs | {Commit},
+        }
+    }
+
+    action vtp_abort(self, v: Voucher) -> State {
+        require self.unchanged(v) && self.vtp_state == Open;
+        self with { vtp_state = Closed, msgs = self.msgs | {Abort} }
+    }
+
+    action h_prepare(self, h: Holder) -> State {
+        require self.before() && self.h_state[h] == Start;
+        self with { h_state[h] = Prepared, msgs = self.msgs | {Msg::HolderPrepared(h)} }
+    }
+
+    action h_choose_to_abort(self, h: Holder) -> State {
+        require self.before() && self.h_state[h] == Start;
+        self with { h_state[h] = Aborted }
+    }
+
+    action h_rcv_commit(self, h: Holder) -> State {
+        require self.type_ok() && self.h_state[h] == Start && Commit in self.msgs;
+        self with { h_state[h] = Finished }
+    }
+
+    action h_rcv_abort(self, h: Holder) -> State {
+        require self.before() && self.h_state[h] == Start && Abort in self.msgs;
+        self with { h_state[h] = Aborted }
+    }
+
+    action c_prepare(self, c: Counterparty) -> State {
+        require self.before() && self.c_state[c] == Start;
+        self with { c_state[c] = Prepared, msgs = self.msgs | {Msg::CounterpartyPrepared(c)} }
+    }
+
+    action c_choose_to_abort(self, c: Counterparty) -> State {
+        require self.before() && self.c_state[c] == Start;
+        self with { c_state[c] = Aborted }
+    }
+
+    action c_rcv_commit(self, c: Counterparty) -> State {
+        require self.type_ok() && self.c_state[c] == Start && Commit in self.msgs;
+        self with { c_state[c] = Finished }
+    }
+
+    action c_rcv_abort(self, c: Counterparty) -> State {
+        require self.before() && self.c_state[c] == Start && Abort in self.msgs;
+        self with { c_state[c] = Aborted }
+    }
+
+    action next(self) -> State {
+        any {
+            any v: Voucher {
+                any { self.vtp_commit(v), self.vtp_abort(v) }
+            },
+            any h: Holder, c: Counterparty { self.vtp_rcv_prepared(h, c) },
+            any h: Holder {
+                any {
+                    self.h_prepare(h),
+                    self.h_choose_to_abort(h),
+                    self.h_rcv_abort(h),
+                    self.h_rcv_commit(h),
+                }
+            },
+            any c: Counterparty {
+                any {
+                    self.c_prepare(c),
+                    self.c_choose_to_abort(c),
+                    self.c_rcv_abort(c),
+                    self.c_rcv_commit(c),
+                }
+            },
+        }
+    }
+
+    // Each voucher is as it was before the transaction or as it is after.
+    fn type_ok(self) -> Bool {
+        all v: Voucher {
+            self.v_state[v] in {BEFORE, AFTER} && self.vlc_state[v] in {LC_BEFORE, LC_AFTER}
+        }
+    }
+
+    fn consistent(self) -> Bool {
+        all h: Holder, c: Counterparty {
+            !(self.h_state[h] == Finished && self.c_state[c] == Aborted)
+                && !(self.h_state[h] == Aborted && self.c_state[c] == Finished)
+        }
+    }
+}
+
+model issue {
+    type Voucher = {v1, v2, v3};
+    type Holder = {holder1, holder2, holder3};
+    type Counterparty = {issuer1, issuer2, issuer3};
+    const BEFORE = Phantom;
+    const AFTER = Valid;
+    const LC_BEFORE = Init;
+    const LC_AFTER = Working;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::consistent];
+    deadlock = false;
+}
+
+model transfer {
+    type Voucher = {v1, v2, v3};
+    type Holder = {src1, src2, src3};
+    type Counterparty = {dst1, dst2, dst3};
+    const BEFORE = Valid;
+    const AFTER = Valid;
+    const LC_BEFORE = Working;
+    const LC_AFTER = Working;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::consistent];
+    deadlock = false;
+}
+
+model redeem {
+    type Voucher = {v1, v2, v3};
+    type Holder = {holder1, holder2, holder3};
+    type Counterparty = {collector1, collector2, collector3};
+    const BEFORE = Valid;
+    const AFTER = Redeemed;
+    const LC_BEFORE = Working;
+    const LC_AFTER = Done;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::consistent];
+    deadlock = false;
+}
+
+model cancel {
+    type Voucher = {v1, v2, v3};
+    type Holder = {holder1, holder2, holder3};
+    type Counterparty = {issuer1, issuer2, issuer3};
+    const BEFORE = Valid;
+    const AFTER = Cancelled;
+    const LC_BEFORE = Working;
+    const LC_AFTER = Done;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok, State::consistent];
+    deadlock = false;
+}
