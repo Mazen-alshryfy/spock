@@ -445,7 +445,14 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
   helper or another block could read them, was tried on 2026-11-30 and was slower: the
   whole model is one function, so Cranelift kept the variables in stack slots of their own
   across the function, and the prologue zeroed them (bakery and boulanger 0.81x). Without
-  the zeroing it was 0.92x to 1.03x, so it was dropped.
+  the zeroing it was 0.92x to 1.03x, so it was dropped. Instead each kind of memory access
+  has an alias region of its own, so Cranelift's alias analysis forwards a register stored
+  to a load of it after, with no store to the same region between: the registers (64
+  regions, by number), the context, the current state, the next state, the loops and their
+  epochs, the builders and their words, the whole-field flags, and the store. The current
+  state, the context and the store's entries are read-only during a run. An instruction
+  that sets a register on a fast path and through a helper joins with the value as a block
+  parameter. Apple's cores forward a store to a load well, so it gains 1% to 4%.
 - **Calls.** A function's registers, loops and builders are its own. A call saves them
   only when the function is already running, a recursive call, and its return puts them
   back. The VM counts the calls of each function on its frames.
