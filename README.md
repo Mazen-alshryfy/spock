@@ -17,6 +17,8 @@ language that reads like a little Rust.
   TLC on the same cores, and it checks a model with 59 million states in 36 seconds on a
   12-core laptop.
 - **Never checks the same thing twice.** If nothing changed, the answer comes from the cache.
+- **Checks your code against the spec.** `spock trace` reads a log of a real run and finds a
+  behavior of the spec that matches it, or the first step the spec doesn't allow.
 - **Ready for CI.** The exit code says what was found, and `--json` gives the full report.
 
 ## Install
@@ -164,6 +166,48 @@ $ spock check counter.spock --model finishes
 finishes: ok, 13 distinct states, depth 5 (15 generated in 0.01 s)
 ```
 
+## Check a run of your code
+
+Once the spec is right, check that the code follows it. Have the code log each step as a
+line of JSON: the action, its arguments, and what it can see of the state after it. It may
+leave out any part of the state. Here `b` read after `a` wrote, but still wrote 1:
+
+```json
+{"state":{"x":0}}
+{"action":"read","args":["a"]}
+{"action":"write","args":["a"],"state":{"x":1}}
+{"action":"read","args":["b"]}
+{"action":"write","args":["b"],"state":{"x":1}}
+```
+
+```console
+$ spock trace counter.spock run.jsonl --model two_procs
+error: no behavior of two_procs matches line 5 of run.jsonl
+ --> run.jsonl:5:1
+  |
+5 | {"action":"write","args":["b"],"state":{"x":1}}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+the spec's State::write(b) gives x = 2, and the line says x = 1
+a behavior that matches lines 1 to 4, 4 states:
+  1  State::init  // line 1
+       x = 0
+       pc = {a -> Read, b -> Read}
+       reg = {a -> 0, b -> 0}
+  2  State::read(a)  // line 2
+       pc[a] = Write
+  3  State::write(a)  // line 3
+       x = 1
+       pc[a] = Done
+  4  State::read(b)  // line 4
+       pc[b] = Write
+       reg[b] = 1
+two_procs: a behavior matches 4 of 5 states of run.jsonl (at most 1 candidate state, 7 generated in 0.00 s)
+```
+
+A line without an action is any step, or none. A behavior `spock check` prints is a trace
+too. When the code takes steps it can't log, such as a lost message, list their actions in
+the model, `hidden = [State::lose];`, and any number of them may come between two lines.
+
 ## Coming from TLA+
 
 | TLA+ | spock |
@@ -188,7 +232,10 @@ finishes: ok, 13 distinct states, depth 5 (15 generated in 0.01 s)
 - `spock check --help` lists the options: `--model`, `--workers`, `--json`, `--no-cache`
   and more.
 - The exit code is 0 when everything holds, 10 for a false assumption, 11 for a deadlock, 12
-  for an invariant, 13 for a property, and 150 for an error in the spec.
+  for an invariant, 13 for a property, and 150 for an error in the spec. `spock trace`
+  exits 0 when a behavior matches, and 14 when none does.
+- [Trace validation](docs/rfds/RFD0008-trace-validation.md) says how `spock trace` matches
+  a run against the spec.
 
 ## License
 
