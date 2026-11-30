@@ -253,9 +253,9 @@ impl SeenSet {
         self.arenas[worker].published.load(Ordering::Acquire)
     }
 
-    /// Whether the set has an entry with the key of `entry`, an entry of the set's width
-    /// whose key's hash is `hash`. An entry being stored meanwhile may or may not be found.
-    pub fn contains(&self, entry: &[u32], hash: u64) -> bool {
+    /// The entry with the key of `entry`, an entry of the set's width whose key's hash is
+    /// `hash`, if the set has one. An entry being stored meanwhile may or may not be found.
+    pub fn find(&self, entry: &[u32], hash: u64) -> Option<StateId> {
         debug_assert_eq!(entry.len(), self.width);
         let (slots, mask) = self.table();
         let tag = (hash >> TAG_SHIFT) | 1;
@@ -263,12 +263,12 @@ impl SeenSet {
         loop {
             let slot = slots[i].load(Ordering::Acquire);
             if slot == 0 {
-                return false;
+                return None;
             }
             if slot >> TAG_SHIFT == tag {
                 let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
                 if self.published(id)[self.key_at..] == entry[self.key_at..] {
-                    return true;
+                    return Some(id);
                 }
             }
             i = (i + 1) & mask;
@@ -429,9 +429,13 @@ mod tests {
             assert_eq!(w.insert(&[i, i + 1], 42, 0), Inserted::Seen(*id));
         }
         // Found past the others with its hash, and not mistaken for one of them.
-        assert!((0..20).all(|i| set.contains(&[i, i + 1], 42)));
-        assert!(!set.contains(&[20, 21], 42) && !set.contains(&[0, 2], 42));
-        assert!(!set.contains(&[0, 1], 43) && !SeenSet::new(2, 6, 1).contains(&[0, 1], 42));
+        for (i, id) in ids.iter().enumerate() {
+            let i = i as u32;
+            assert_eq!(set.find(&[i, i + 1], 42), Some(*id));
+        }
+        assert_eq!((set.find(&[20, 21], 42), set.find(&[0, 2], 42)), (None, None));
+        assert_eq!(set.find(&[0, 1], 43), None);
+        assert_eq!(SeenSet::new(2, 6, 1).find(&[0, 1], 42), None);
     }
 
     #[test]

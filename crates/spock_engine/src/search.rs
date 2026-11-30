@@ -1302,12 +1302,10 @@ impl<'s> Look<'_, '_, '_, 's> {
         // and they read only the state: most successors are seen, so this saves running them.
         // Under a symmetry the state stored is a renaming of this one, which may not hold
         // them.
-        let known = || {
-            compiled.symmetry.is_none()
-                && !compiled.constraints.is_empty()
-                && seen.contains(as_u32(entry), hash)
-        };
-        let in_model = (known()
+        let known = (compiled.symmetry.is_none() && !compiled.constraints.is_empty())
+            .then(|| seen.find(as_u32(entry), hash))
+            .flatten();
+        let in_model = (known.is_some()
             || failing(checks, heap, &compiled.constraints, succ, None, changed())?.is_none())
             && failing(checks, heap, &compiled.step_constraints, cur, Some(succ), Fields::ALL)?
                 .is_none();
@@ -1322,7 +1320,11 @@ impl<'s> Look<'_, '_, '_, 's> {
         if in_model {
             let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
             let found = &mut *self.found;
-            match self.writer.insert(as_u32(entry), hash, pos) {
+            let inserted = match known {
+                Some(id) => Inserted::Seen(id),
+                None => self.writer.insert(as_u32(entry), hash, pos),
+            };
+            match inserted {
                 Inserted::New(id) => {
                     found.new.push(id);
                     if shared.record {
