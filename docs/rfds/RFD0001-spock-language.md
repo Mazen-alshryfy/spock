@@ -471,7 +471,8 @@ scrutinee, or a binder's domain, without parentheses.
 
 - A file is one module. Types and constructors share a namespace, and so do constants,
   functions and actions. A constructor is written bare (`Read`) when its name is unique in
-  the module, and qualified (`Pc::Read`) otherwise.
+  the module or the type expected where it stands says which, and qualified (`Pc::Read`)
+  otherwise.
 - `impl S { .. }` puts functions and actions in `S`'s namespace: `State::init`. A method's
   first parameter is `self: S`, written `self`.
 - Locals shadow everything; a `let` may shadow an earlier one.

@@ -180,14 +180,15 @@ finishes: 44 distinct states, depth 7 (97 generated in 0.00 s)
 - `type Worker;` is a set of atoms, which each model lists: `type Worker = {w1, w2};`.
   Atoms only compare for equality.
 - `type Status = | Idle | Busy(Job) | Wait { since: Int }` is a variant. A constructor is
-  written bare (`Idle`) when its name is unique in the file, and as `Status::Idle` if not.
+  written bare (`Idle`) when its name is unique in the file or the type expected where it
+  stands says which, as in `self.status[w] == Idle`, and as `Status::Idle` otherwise.
 - `struct State { .. }` is a struct. A model's state type is the struct its `init` returns.
 - `const N: Int;` is given by each model. `const LAST: Int = N - 1;` is derived, and may
   call functions.
 - `type Job = 0..N;` is a range, 0 to N - 1, and `0..=N` includes N.
 - `use other { type T = T; const N = N; }` uses `other.spock`, from the same directory,
   with those values. Its names then take its prefix, as in `other::State` and
-  `other::min(a, b)`.
+  `other::min(a, b)`, or a shorter one: `use random_access_file as raf { .. }`.
 
 Every declaration writes its type: struct fields, constants, and the parameters and result
 of every function and action. A `let` takes the type of its value. An empty `{}`, `[]` or
@@ -378,7 +379,8 @@ finishes: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate sta
 The worker `w1` took a second job while it was busy, which the spec doesn't allow.
 
 - A line without an action is any step, or none. A field may be `null`, which is unknown,
-  and a line may give one key of a map as a path: `{"status[w1]": "Idle"}`.
+  but in an `Option`, where `null` is `None`. A line may give one key of a map as a path:
+  `{"status[w1]": "Idle"}`.
 - Steps the system can't log, such as a lost message, go in the model's `hidden`. Any
   number of them may come between two lines.
 - Log a step while the code still holds what makes it atomic, such as its lock. Otherwise
