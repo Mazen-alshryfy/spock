@@ -54,7 +54,7 @@ model two_procs {
     deadlock = false;
 }
 
-// Only one process, so nothing is lost: 4 states.
+// Only one process, so nothing is lost: 3 states.
 model one_proc {
     type Proc = {a};
     init = State::init;
