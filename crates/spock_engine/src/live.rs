@@ -668,8 +668,8 @@ impl Bits {
         Bits((0..len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
     }
 
-    fn set(&self, i: usize) {
-        self.0[i / 64].fetch_or(1 << (i % 64), Ordering::Relaxed);
+    fn set_word(&self, word: usize, mask: u64) {
+        self.0[word].fetch_or(mask, Ordering::Relaxed);
     }
 
     fn get(&self, i: usize) -> bool {
@@ -709,9 +709,51 @@ impl Eval {
         }
     }
 
+    /// The bits of predicate `k`: the states', then the steps', as in `what`.
+    fn bits(&self, k: usize) -> &Bits {
+        match k.checked_sub(self.state_bits.len()) {
+            None => &self.state_bits[k],
+            Some(k) => &self.step_bits[k],
+        }
+    }
+
     /// The values found so far.
     pub fn values(&self) -> Values<'_> {
         Values { graph: &self.graph, states: &self.state_bits, steps: &self.step_bits }
+    }
+}
+
+/// The bits a worker sets, kept a word for each predicate until it moves on to another
+/// word. Workers claim neighbouring units, whose bits share words and cache lines, so setting
+/// each bit on its own makes them fight over the lines.
+pub(crate) struct LocalBits(Vec<(usize, u64)>);
+
+impl LocalBits {
+    pub fn new(eval: &Eval) -> LocalBits {
+        LocalBits(vec![(0, 0); eval.what.len()])
+    }
+
+    /// Sets bit `i` of predicate `k`, as in [`Eval::bits`].
+    fn set(&mut self, eval: &Eval, k: usize, i: usize) {
+        let (word, mask) = (i / 64, 1 << (i % 64));
+        let pending = &mut self.0[k];
+        if pending.0 != word {
+            if pending.1 != 0 {
+                eval.bits(k).set_word(pending.0, pending.1);
+            }
+            *pending = (word, 0);
+        }
+        pending.1 |= mask;
+    }
+
+    /// Sets the bits kept, which the other workers and the check then see.
+    pub fn flush(&mut self, eval: &Eval) {
+        for (k, pending) in self.0.iter_mut().enumerate() {
+            if pending.1 != 0 {
+                eval.bits(k).set_word(pending.0, pending.1);
+            }
+            *pending = (0, 0);
+        }
     }
 }
 
@@ -772,7 +814,9 @@ impl Job {
         self.cut.store(0, Ordering::Relaxed);
     }
 
-    /// Evaluates unit `i`: `words` gives a state's words.
+    /// Evaluates unit `i`: `words` gives a state's words. The bits it sets are in `bits`
+    /// until it is flushed.
+    #[allow(clippy::too_many_arguments)]
     pub fn run<'s>(
         &self,
         i: usize,
@@ -781,11 +825,12 @@ impl Job {
         vm: &mut Vm<'_, 's>,
         heap: &mut Heap<'s>,
         words: &dyn Fn(u32) -> &'s [Word],
+        bits: &mut LocalBits,
     ) {
         if i > self.cut.load(Ordering::Relaxed) {
             return;
         }
-        let mut run = Run { eval, params, vm, heap, words };
+        let mut run = Run { eval, params, vm, heap, words, bits };
         let done = match &self.work {
             Work::Formulas { states, steps } => run.formulas(i as u32, states, steps),
             Work::Fairness { states: at, steps, enabled, taken } => match at.get(i) {
@@ -819,6 +864,7 @@ struct Run<'r, 'c, 's> {
     vm: &'r mut Vm<'c, 's>,
     heap: &'r mut Heap<'s>,
     words: &'r dyn Fn(u32) -> &'s [Word],
+    bits: &'r mut LocalBits,
 }
 
 impl Run<'_, '_, '_> {
@@ -833,7 +879,7 @@ impl Run<'_, '_, '_> {
         for &k in preds {
             let eval = self.eval;
             if self.value(&eval.states[k as usize], s, None).map_err(|e| (k as usize, e))? {
-                eval.state_bits[k as usize].set(s as usize);
+                self.bits.set(eval, k as usize, s as usize);
             }
         }
         Ok(())
@@ -845,7 +891,7 @@ impl Run<'_, '_, '_> {
         for &k in preds {
             let what = eval.states.len() + k as usize;
             if self.value(&eval.steps[k as usize], s, Some(t)).map_err(|e| (what, e))? {
-                eval.step_bits[k as usize].set(e as usize);
+                self.bits.set(eval, what, e as usize);
             }
         }
         Ok(())

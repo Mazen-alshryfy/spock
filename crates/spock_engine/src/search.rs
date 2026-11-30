@@ -1176,6 +1176,7 @@ fn evaluate_live<'s>(
 ) {
     let (seen, vars) = (shared.seen, shared.compiled.vars);
     let ids = &task.ids;
+    let mut bits = live::LocalBits::new(&task.eval);
     while let Some(units) = task.job.claim(&task.eval) {
         for i in units {
             if shared.grow.requested.load(Ordering::Acquire) {
@@ -1184,11 +1185,13 @@ fn evaluate_live<'s>(
             // SAFETY: every id here came from this set, and no one grows it until this worker
             // parks, after the unit.
             let words = |n: u32| &as_words(unsafe { seen.get(ids[n as usize]) })[..vars];
-            task.job.run(i, &task.eval, &shared.compiled.params, vm, heap, &words);
+            let params = &shared.compiled.params;
+            task.job.run(i, &task.eval, params, vm, heap, &words, &mut bits);
             if i % 16 == 0 && shared.needs_growth() {
                 shared.grow.requested.store(true, Ordering::Release);
             }
         }
+        bits.flush(&task.eval);
     }
 }
 
