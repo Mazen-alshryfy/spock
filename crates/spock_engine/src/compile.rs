@@ -145,6 +145,12 @@ enum Yield {
     Flag { reg: Reg, mark: Reg, done: Label },
 }
 
+/// Machine code for `code`, run from the instructions `entries` (RFD0004, slice 5).
+fn machine_code(code: &Code, entries: &[usize], store: &crate::store::Store) -> R<Native> {
+    Native::compile(code, entries, store)
+        .map_err(|e| Error::new(format!("the engine couldn't make machine code: {e}")))
+}
+
 /// Compiles `program` for the search, with `initial` checked on every initial state, and
 /// `live`, each with how many states it takes and how many arguments after them, for the
 /// liveness check. Its constants are run, and interned in `heap`.
@@ -195,27 +201,16 @@ pub(crate) fn compile(
     }
     c.functions()?;
     c.code.resolve();
-    // Every entry the search, the checks and the liveness check run. `SPOCK_VM` keeps the
-    // VM, to compare the two while machine code replaces it (RFD0004, slice 5).
-    if std::env::var_os("SPOCK_VM").is_none() {
-        let predicates = [
-            &assumptions,
-            &invariants,
-            &initial,
-            &step_properties,
-            &constraints,
-            &step_constraints,
-        ];
-        let entries = [init, next]
-            .into_iter()
-            .chain(predicates.into_iter().flatten().map(|p| p.entry))
-            .chain(params.values().map(|p| p.entry))
-            .map(|e| c.code.pos(e.at))
-            .collect::<Vec<_>>();
-        let native = Native::compile(&c.code, &entries, c.heap.store)
-            .map_err(|e| Error::new(format!("the engine couldn't make machine code: {e}")))?;
-        c.code.native = Some(native);
-    }
+    // Every entry the search, the checks and the liveness check run.
+    let predicates =
+        [&assumptions, &invariants, &initial, &step_properties, &constraints, &step_constraints];
+    let entries = [init, next]
+        .into_iter()
+        .chain(predicates.into_iter().flatten().map(|p| p.entry))
+        .chain(params.values().map(|p| p.entry))
+        .map(|e| c.code.pos(e.at))
+        .collect::<Vec<_>>();
+    c.code.native = Some(machine_code(&c.code, &entries, c.heap.store)?);
     let vars = c.code.layout.slots;
     Ok(Compiled {
         code: c.code,
@@ -389,9 +384,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             self.emit(Inst::Ret);
             self.functions()?;
             self.code.resolve();
-            let code = std::mem::replace(&mut self.code, main);
+            let mut code = std::mem::replace(&mut self.code, main);
             self.fns = fns;
             self.pool = pool;
+            code.native = Some(machine_code(&code, &[code.pos(at)], self.heap.store)?);
             let mut vm = Vm::new(&code, 0);
             vm.run(self.heap, &Entry { at, result }, &[], &mut |_, _, _| Ok(true))
                 .map_err(|e| e.context(&format!("the constant {}", k.name)))?;

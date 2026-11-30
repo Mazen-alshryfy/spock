@@ -1,12 +1,12 @@
 //! Machine code for the bytecode, by Cranelift (RFD0004, slice 5).
 //!
 //! The whole of a model's code becomes one function, which starts at any entry the search
-//! runs and returns where the VM's `exec` would. Each instruction a jump can reach starts a
-//! block, so nothing dispatches on instructions. Registers live where the VM keeps them, in
-//! its register file, so the code and the runtime share them. Moves, constants, the state's
-//! slots, tests, equality and the arithmetic and comparisons of small integers are machine
-//! code. Everything else calls a helper below, which does what `exec` does with the VM's own
-//! state and the runtime.
+//! runs, and so does each constant's. Each instruction a jump can reach starts a block, so
+//! nothing dispatches on instructions. Registers live in the VM's register file, so the code
+//! and the runtime share them. Moves, constants, the state's slots, tests, equality, loops,
+//! building values and the arithmetic and comparisons of small integers are machine code,
+//! among others. Everything else calls a helper below, which does the instruction with the
+//! VM's own state and the runtime.
 //!
 //! A subroutine's return goes back through a jump table over the places a `Call` or a
 //! `CallFn` returns to, numbered densely, and so does the start of a run: the VM's stack holds
@@ -882,7 +882,7 @@ impl Gen<'_, '_> {
                 self.b.switch_to_block(done);
             }
             Inst::IterNext { it, dst, done } => {
-                // As `Iter::next`: the next word of a store entry, or the next small integer.
+                // The next word of a store entry, or the next small integer.
                 let flags = self.mem.iters;
                 let iter = self.b.ins().iadd_imm_s(self.iters, i64::from(it) * ITER_SIZE);
                 let pos = self.b.ins().load(I64, flags, iter, ITER_POS);

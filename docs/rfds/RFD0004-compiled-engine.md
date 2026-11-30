@@ -393,8 +393,8 @@ Still to come in slice 4:
 
 ### Compiling
 
-- **Constants**, in order. Each is compiled as an expression without a state, and run
-  once by the VM. Its value is a word, a literal in the rest of the code.
+- **Constants**, in order. Each is compiled as an expression without a state, made machine
+  code, and run once. Its value is a word, a literal in the rest of the code.
 - **Steps.** `Yield` emits a state and `Stop` returns. `Let` binds and `OneOf` loops. `Any`
   runs each branch in turn, and `If` and `Match` branch. `Bind` compiles the called action
   in place, with its yields continuing into `then`. If `then` only yields what the action
@@ -435,7 +435,7 @@ Still to come in slice 4:
 Cranelift translates the finished bytecode into one function (`vm/native.rs`, slice 5).
 
 - **Starting a run.** A run starts at any entry the search, the checks or the liveness
-  check runs. It returns where the VM's loop would.
+  check runs, and returns when the run ends, stops or fails.
 - **Blocks.** Every instruction a jump can reach starts a block, so nothing dispatches on
   instructions.
 - **Returns.** A `Call` or `CallFn` returns through a jump table over the instructions
@@ -481,8 +481,8 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
   field whole and the key is one of the field's keys. Otherwise a helper does it, and
   reports a missing key. A larger set or map is searched by a helper too, which compares
   immediates inline.
-- **Helpers.** Everything else calls an `extern "C"` helper that does what the VM's loop
-  does, with the VM's own state and the runtime.
+- **Helpers.** Everything else calls an `extern "C"` helper that does the instruction, with
+  the VM's own state and the runtime.
 - **Profiles.** With `SPOCK_PERF_MAP=1`, the engine writes where each instruction's machine
   code is to `/tmp/perf-<pid>.map`, the format profilers read for code made at run time, so
   a profile names the bytecode instructions that take the time. Code Cranelift adds
@@ -495,11 +495,11 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
   code. The run raises the panic again in Rust, so the search reports it as it reports any
   other.
 
-The first cut was implemented on 2026-11-29. It passes every engine test, and the oracle
-sweep gives the VM's answers on every pair. Next come registers in machine registers,
-helpers inlined where the profile says so, then the timing table. Until machine code
-replaces the VM, `SPOCK_VM=1` runs the VM instead, to compare the two. The VM still runs
-constants while compiling.
+The first cut was implemented on 2026-11-29. It passed every engine test, and the oracle
+sweep gave the VM's answers on every pair. On 2026-11-30, after every engine test and the
+oracle's 179 models gave the same answers on both, the VM's loop was removed: machine code
+runs everything, constants included. The VM's state (registers, loops, builders, frames)
+and its operations stay, as what machine code and the helpers share.
 
 ### The search
 
@@ -649,8 +649,8 @@ compile time, the layout of each field, and states per second for each level.
    hand-compiled code on one core.
 5. **Slice 5, in progress.** Machine code, through Cranelift (The backend, Machine code).
    Target: within 3x of hand-compiled code, and 100x TLC with all cores on the large
-   models. The VM stays until machine code gives the same answers on every pair, as the
-   oracle checks.
+   models. The VM's loop was removed on 2026-11-30, once machine code gave the same
+   answers on every pair, as the oracle checks.
 6. **Symmetry and views** (RFD0007), from 2026-11-29, before slice 5. Liveness under
    fairness, refinement's fairness included, is RFD0006's.
 
@@ -666,7 +666,6 @@ symmetry, as its port is.
 - Interned values aren't freed during a run.
 - Cranelift is a large dependency, and its compile time is milliseconds per model, where
   an emitter of our own would take microseconds.
-- Until machine code replaces it, the VM is a second implementation of the bytecode.
 - Keeping TLC's order costs a position for each state, an atomic minimum when a state is
   found twice in a level, and a sort of each level's new states.
 - With one engine, nothing in the tree checks the engine's meaning but its tests. The
@@ -698,8 +697,8 @@ compile time are small next to a check.
 
 This replaces the decision of 2026-11-28, **our own emitter**, AArch64 first. That one
 followed from Leo's rule then of no new dependencies, which was the only reason to prefer
-it. The VM stays as the reference for the machine code until the two give the same
-answers.
+it. The VM stayed as the reference for the machine code until the two gave the same
+answers, and its loop was removed then (2026-11-30).
 
 ### TLC's order (not required, kept for now)
 

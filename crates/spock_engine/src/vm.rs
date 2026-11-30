@@ -9,7 +9,7 @@ use crate::{
     code::*,
     layout::Domain,
     rt::{Arith, Error, Heap, Result, SetOp},
-    split::{Enter, Splitter},
+    split::Splitter,
     word::Word,
 };
 
@@ -99,21 +99,6 @@ impl<'s> Iter<'s> {
         let _words = std::marker::PhantomData;
         Iter { pos: 0, n, words: std::ptr::null(), lo, _words }
     }
-
-    #[inline]
-    fn next(&mut self) -> Option<Word> {
-        if self.pos == self.n {
-            return None;
-        }
-        let i = self.pos;
-        self.pos += 1;
-        Some(if self.words.is_null() {
-            Word::small(self.lo + i as i64).expect("a small integer")
-        } else {
-            // SAFETY: `words` holds `n` words of a store entry, which lives as long as `'s`.
-            unsafe { *self.words.add(i) }
-        })
-    }
 }
 
 /// A call: where to return, and, for a call to a function already running, the running
@@ -154,10 +139,6 @@ impl Default for Builder {
 }
 
 impl Builder {
-    fn clear(&mut self) {
-        self.len = 0;
-    }
-
     #[inline]
     fn push(&mut self, w: Word) {
         if self.len == self.cap {
@@ -252,10 +233,8 @@ impl<'c, 's> Vm<'c, 's> {
         let base = self.stack.len();
         let code = self.code;
         let pc = code.pos(entry.at);
-        let r = match &code.native {
-            Some(native) => native.run(self, heap, pc, cur, emit, base),
-            None => self.exec(heap, pc, cur, emit, base),
-        };
+        let native = code.native.as_ref().expect("the code was made machine code");
+        let r = native.run(self, heap, pc, cur, emit, base);
         self.stack.truncate(base);
         for frame in self.frames.drain(..) {
             self.running[frame.func as usize] -= 1;
@@ -449,203 +428,6 @@ impl<'c, 's> Vm<'c, 's> {
         self.cur_overflow.clear();
         self.next_overflow.clear();
         result
-    }
-
-    fn exec(
-        &mut self,
-        heap: &mut Heap<'s>,
-        mut pc: usize,
-        cur: &[Word],
-        emit: Sink<'_, 's>,
-        base: usize,
-    ) -> Result<bool> {
-        let code = self.code;
-        loop {
-            let at = pc;
-            let inst = code.insts[pc];
-            pc += 1;
-            // An operation that fails reports where its instruction came from.
-            macro_rules! tri {
-                ($e:expr) => {
-                    match $e {
-                        Ok(v) => v,
-                        Err(e) => return Err(e.at(code.spans[at])),
-                    }
-                };
-            }
-            match inst {
-                Inst::Const { dst, w } => self.regs[dst as usize] = w,
-                Inst::Move { dst, src } => self.regs[dst as usize] = self.regs[src as usize],
-                Inst::LoadCur { dst, var } => self.regs[dst as usize] = cur[var as usize],
-                Inst::LoadNext { dst, var } => self.regs[dst as usize] = self.next[var as usize],
-                Inst::StoreNext { var, src } => self.next[var as usize] = self.regs[src as usize],
-                Inst::Fresh => self.next_overflow.clear(),
-                Inst::GetSlot { dst, src, field, key } => {
-                    let key = self.regs[key as usize];
-                    self.regs[dst as usize] = tri!(self.get_slot(heap, cur, src, field, key));
-                }
-                Inst::HasSlot { dst, src, field, key } => {
-                    let key = self.regs[key as usize];
-                    let has = self.has_slot(heap, cur, src, field, key);
-                    self.regs[dst as usize] = Word::bool(has);
-                }
-                Inst::PutSlot { field, key, src } => {
-                    let (key, v) = (self.regs[key as usize], self.regs[src as usize]);
-                    self.put_slot(heap, field, key, v);
-                }
-                Inst::LoadField { dst, src, field } => {
-                    self.regs[dst as usize] = self.load_field(heap, cur, src, field);
-                }
-                Inst::StoreField { field, src } => {
-                    let map = self.regs[src as usize];
-                    self.store_field(heap, field, map);
-                }
-                Inst::CopyField { field } => {
-                    let (slots, _) = self.map_field(field);
-                    self.next[slots.clone()].copy_from_slice(&cur[slots]);
-                    self.next_overflow.set(field, None);
-                }
-                Inst::Jump { to } => pc = to.0 as usize,
-                Inst::Test { cond, when, to } => {
-                    if (self.regs[cond as usize] == Word::TRUE) == when {
-                        pc = to.0 as usize;
-                    }
-                }
-                Inst::Call { to } => {
-                    self.stack.push(pc as u32);
-                    pc = to.0 as usize;
-                }
-                Inst::Ret => {
-                    if self.stack.len() == base {
-                        return Ok(true);
-                    }
-                    pc = self.stack.pop().expect("a return address") as usize;
-                }
-                Inst::Emit { mask, site } => {
-                    let mut pos = 0;
-                    if let Some(split) = &mut self.split {
-                        match split.emit() {
-                            Ok(p) => pos = p,
-                            Err(Enter::Skip) => continue,
-                            Err(_) => return Ok(false),
-                        }
-                    }
-                    for &v in &code.masks[mask as usize] {
-                        self.next[v as usize] = cur[v as usize];
-                    }
-                    let overflow = self.next_overflow.fields();
-                    if !tri!(emit(heap, &self.next, Emitted { site, pos, overflow })) {
-                        return Ok(false);
-                    }
-                }
-                Inst::Split { it, nested, skip } => {
-                    if let Some(split) = &mut self.split {
-                        match split.enter(self.iters[it as usize].n, nested) {
-                            Enter::Run => {}
-                            Enter::Skip => pc = skip.0 as usize,
-                            Enter::Stop => return Ok(false),
-                        }
-                    }
-                }
-                Inst::Unsplit => {
-                    if let Some(split) = &mut self.split {
-                        split.leave();
-                    }
-                }
-                Inst::Fail { message } => {
-                    return Err(
-                        Error::new(code.messages[message as usize].clone()).at(code.spans[at])
-                    );
-                }
-                Inst::IterStart { it, src } => {
-                    self.epochs[it as usize] += 1;
-                    let words = heap.store.words(self.regs[src as usize]);
-                    self.iters[it as usize] = Iter::slice(words);
-                }
-                Inst::IterRange { it, lo, hi } => {
-                    self.epochs[it as usize] += 1;
-                    let (lo, hi) = (self.regs[lo as usize], self.regs[hi as usize]);
-                    self.iters[it as usize] = match (lo.as_small(), hi.as_small()) {
-                        (Some(l), Some(h)) => {
-                            Iter::range(l, if h < l { 0 } else { (h - l + 1) as usize })
-                        }
-                        _ => {
-                            let set = tri!(heap.range(lo, hi));
-                            Iter::slice(heap.store.words(set))
-                        }
-                    };
-                }
-                Inst::IterNext { it, dst, done } => match self.iters[it as usize].next() {
-                    Some(w) => self.regs[dst as usize] = w,
-                    None => pc = done.0 as usize,
-                },
-                Inst::Cached { epoch, it, to } => {
-                    // A loop has started at least once inside it, and registers start as
-                    // false, raw 0: nothing is cached at first.
-                    if self.regs[epoch as usize] == Word::from_bits(self.epochs[it as usize]) {
-                        pc = to.0 as usize;
-                    }
-                }
-                Inst::Cache { dst, src, epoch, it } => {
-                    self.regs[dst as usize] = self.regs[src as usize];
-                    self.regs[epoch as usize] = Word::from_bits(self.epochs[it as usize]);
-                }
-                Inst::BuildStart { b } => self.builders[b as usize].clear(),
-                Inst::BuildPush { b, src } => {
-                    let w = self.regs[src as usize];
-                    self.builders[b as usize].push(w);
-                }
-                Inst::BuildFinish { b, dst, kind } => {
-                    let w = tri!(build(heap, kind, &mut self.builders[b as usize]));
-                    self.regs[dst as usize] = w;
-                }
-                Inst::Op1 { op, dst, a } => {
-                    self.regs[dst as usize] = tri!(op1(heap, op, self.regs[a as usize]));
-                }
-                Inst::Op2 { op, dst, a, b } => {
-                    let (a, b) = (self.regs[a as usize], self.regs[b as usize]);
-                    self.regs[dst as usize] = tri!(op2(heap, op, a, b));
-                }
-                Inst::Op3 { op, dst, a, b, c } => {
-                    let (a, b, c) =
-                        (self.regs[a as usize], self.regs[b as usize], self.regs[c as usize]);
-                    self.regs[dst as usize] = match op {
-                        Op3::Put => heap.put(a, b, c),
-                        Op3::SetIndex => tri!(heap.set_index(a, b, c)),
-                        Op3::Slice => tri!(heap.slice(a, b, c)),
-                    };
-                }
-                Inst::Field { dst, src, index } => {
-                    self.regs[dst as usize] = heap.field(self.regs[src as usize], index);
-                }
-                Inst::SetField { dst, src, index, value } => {
-                    let (t, v) = (self.regs[src as usize], self.regs[value as usize]);
-                    self.regs[dst as usize] = heap.set_field(t, index, v);
-                }
-                Inst::Payload { dst, src, index } => {
-                    self.regs[dst as usize] = heap.payload(self.regs[src as usize], index);
-                }
-                Inst::CallFn { func, args, dst } => {
-                    if self.frames.len() >= MAX_DEPTH {
-                        return Err(Error::new(format!(
-                            "a recursion deeper than {MAX_DEPTH} calls"
-                        ))
-                        .at(code.spans[at]));
-                    }
-                    pc = self.enter(func, args, dst, pc);
-                }
-                Inst::RetFn { src } => {
-                    pc = self.leave(src);
-                }
-                Inst::StackMark { dst } => {
-                    self.regs[dst as usize] = Word::int(self.stack.len() as i32);
-                }
-                Inst::StackReset { src } => {
-                    let depth = self.regs[src as usize].as_small().expect("a stack depth");
-                    self.stack.truncate(depth as usize);
-                }
-            }
-        }
     }
 }
 

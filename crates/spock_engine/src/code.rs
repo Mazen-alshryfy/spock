@@ -428,8 +428,7 @@ pub(crate) struct Code {
     pub regs: u32,
     pub iters: u32,
     pub builders: u32,
-    /// The machine code of the finished program (RFD0004, slice 5), which runs in place of
-    /// the VM's loop.
+    /// The machine code of the finished program (RFD0004, slice 5), which every run runs.
     pub native: Option<crate::vm::Native>,
 }
 
