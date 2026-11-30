@@ -269,23 +269,11 @@ pub struct StoreWriter<'s> {
     next_chunk: usize,
 }
 
-const K0: u64 = 0xa076_1d64_78bd_642f;
-const K1: u64 = 0xe703_7ed1_a0b4_28db;
-
-#[inline(always)]
-fn fold(a: u64, b: u64) -> u64 {
-    let m = u128::from(a) * u128::from(b);
-    (m as u64) ^ ((m >> 64) as u64)
-}
-
 /// The hash of an entry.
 #[inline]
 pub fn entry_hash(kind: Kind, words: &[Word]) -> u64 {
-    let mut h = K0 ^ ((kind as u64) << 32) ^ words.len() as u64;
-    for w in words {
-        h = fold(h ^ w.raw(), K1);
-    }
-    fold(h, K0 ^ K1)
+    let seed = 0xa076_1d64_78bd_642f ^ ((kind as u64) << 32) ^ words.len() as u64;
+    crate::hash::words64(seed, words.len(), |i| words[i].raw())
 }
 
 impl<'s> StoreWriter<'s> {

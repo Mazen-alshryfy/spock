@@ -25,7 +25,9 @@ use cranelift_codegen::{
     Context,
     ir::{
         AbiParam, Block, BlockArg, FuncRef, InstBuilder, JumpTableData, MemFlagsData, SourceLoc,
-        Value, condcodes::IntCC, types::{I8, I64},
+        Value,
+        condcodes::IntCC,
+        types::{I8, I64},
     },
     settings::{self, Configurable},
 };

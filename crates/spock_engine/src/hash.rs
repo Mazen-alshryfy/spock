@@ -1,8 +1,10 @@
-//! Hashing words. A folded 64x64->128 multiply per 8 bytes, as wyhash does: two
-//! instructions on AArch64 (`mul`, `umulh`), and good enough spread for linear probing.
+//! Hashing words, as wyhash does: a folded 64x64->128 multiply per 16 bytes, two
+//! instructions on AArch64 (`mul`, `umulh`), in two lanes that don't wait for each other.
+//! Good enough spread for linear probing.
 
 const K0: u64 = 0xa076_1d64_78bd_642f;
 const K1: u64 = 0xe703_7ed1_a0b4_28db;
+const K2: u64 = 0x8ebc_6af0_9c88_c6e3;
 
 #[inline(always)]
 fn fold(a: u64, b: u64) -> u64 {
@@ -10,17 +12,76 @@ fn fold(a: u64, b: u64) -> u64 {
     (m as u64) ^ ((m >> 64) as u64)
 }
 
-/// The hash of `words`.
+/// The hash of `words`, read as 64-bit words, the last one alone if their number is odd.
 #[inline]
 pub fn words(words: &[u32]) -> u64 {
-    let mut h = K0 ^ words.len() as u64;
-    let (pairs, rest) = words.as_chunks::<2>();
-    for [lo, hi] in pairs {
-        let v = u64::from(*lo) | (u64::from(*hi) << 32);
-        h = fold(h ^ v, K1);
-    }
-    if let [last] = rest {
-        h = fold(h ^ u64::from(*last), K1);
-    }
+    let (pairs, last) = words.as_chunks::<2>();
+    let at = |i: usize| u64::from(pairs[i][0]) | (u64::from(pairs[i][1]) << 32);
+    let h = mix(K0 ^ words.len() as u64, pairs.len(), at);
+    let h = match last {
+        [last] => fold(h ^ u64::from(*last), K1),
+        _ => h,
+    };
     fold(h, K0 ^ K1)
+}
+
+/// The hash of `n` words, `at(0)` to `at(n - 1)`, from `seed`.
+#[inline(always)]
+pub(crate) fn words64(seed: u64, n: usize, at: impl Fn(usize) -> u64) -> u64 {
+    fold(mix(seed, n, at), K0 ^ K1)
+}
+
+/// Mixes `n` words into `seed`: wyhash's multiply of two words, each folding in what came
+/// before, in two lanes four words at a time, then in one, two at a time, and the last word
+/// alone. A multiply waits for the one before in its lane, so two lanes take half the time.
+#[inline(always)]
+fn mix(seed: u64, n: usize, at: impl Fn(usize) -> u64) -> u64 {
+    let (mut a, mut b) = (seed, seed ^ K2);
+    let mut i = 0;
+    while i + 4 <= n {
+        a = fold(at(i) ^ K1, at(i + 1) ^ a);
+        b = fold(at(i + 2) ^ K2, at(i + 3) ^ b);
+        i += 4;
+    }
+    let mut h = fold(a ^ K0, b ^ K1);
+    while i + 2 <= n {
+        h = fold(at(i) ^ K1, at(i + 1) ^ h);
+        i += 2;
+    }
+    if i < n {
+        h = fold(h ^ at(i), K1);
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::words;
+
+    /// Words that differ in one bit, one word, their order or their number hash apart.
+    #[test]
+    fn near_words_hash_apart() {
+        let mut seen = std::collections::HashSet::new();
+        let mut count = 0;
+        for n in 0..20u32 {
+            let base: Vec<u32> = (0..n).map(|i| i * 7 + 1).collect();
+            assert!(seen.insert(words(&base)));
+            count += 1;
+            for i in 0..n as usize {
+                for bit in [0, 1, 31] {
+                    let mut flipped = base.clone();
+                    flipped[i] ^= 1 << bit;
+                    assert!(seen.insert(words(&flipped)), "{n} words, word {i}, bit {bit}");
+                    count += 1;
+                }
+                if i + 1 < n as usize {
+                    let mut swapped = base.clone();
+                    swapped.swap(i, i + 1);
+                    assert!(seen.insert(words(&swapped)), "{n} words, swapped at {i}");
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(seen.len(), count);
+    }
 }

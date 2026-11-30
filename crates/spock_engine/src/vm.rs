@@ -281,7 +281,9 @@ impl<'c, 's> Vm<'c, 's> {
                 iters: (i.0..i.1)
                     .map(|i| std::mem::replace(&mut self.iters[i as usize], Iter::empty()))
                     .collect(),
-                builders: (b.0..b.1).map(|b| std::mem::take(&mut self.builders[b as usize])).collect(),
+                builders: (b.0..b.1)
+                    .map(|b| std::mem::take(&mut self.builders[b as usize]))
+                    .collect(),
             }
         });
         self.running[func as usize] += 1;
