@@ -161,6 +161,10 @@ Leaving out MCPaxos, whose 25 states leave only the start of each command:
   including spock's own workers. TLC's one-worker times are 0 to 15% slower than in the
   quieter run at cf38bef, so the ratios lean somewhat in spock's favour. Each run records
   its load. MCBoulanger's VM point on 12 workers is noisy, with runs of 5.8, 7.5 and 11.1 s.
+  MCBoulanger's everystate points come from a rebuild of the same source, after the first
+  binary was deleted during its 12-worker run, and that point ran twice: the first, a
+  median of 44.8 s from a run started at load 58, is kept in the file's `supersededPoints`,
+  and the table has the rerun, 29.1 s.
 - **Against the goals**, MCLamportMutex takes 1.86 s on one core, 12 times the
   hand-compiled 0.157 s, against a target of 3 times. With all cores, the large models
   are 6.6 to 25 times TLC with all cores, against a target of 100 times.
