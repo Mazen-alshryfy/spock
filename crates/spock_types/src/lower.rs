@@ -371,6 +371,7 @@ const SETTINGS: &[&str] = &[
     "symmetry",
     "view",
     "deadlock",
+    "hidden",
 ];
 
 impl<'a> Lowerer<'a> {
@@ -3156,6 +3157,49 @@ impl<'a> Lowerer<'a> {
         Ok((init_id, next_id, ret))
     }
 
+    /// The actions `next` reaches that a system doesn't log (RFD0008): each an action of the
+    /// state, once, that `next` takes steps of, directly or through other actions.
+    fn hidden(&self, value: &Expr, init: ActionId, next: ActionId, state: Ty) -> R<Vec<ActionId>> {
+        let actions = &self.program.actions;
+        let mut reached = vec![false; actions.len()];
+        let mut todo = vec![next];
+        while let Some(id) = todo.pop() {
+            actions[id.index()].body.visit(&mut |_| {}, &mut |a| {
+                if !std::mem::replace(&mut reached[a.index()], true) {
+                    todo.push(a);
+                }
+            });
+        }
+        let mut ids = Vec::new();
+        for e in self.list(value) {
+            if !matches!(e.kind, ExprKind::Path(_)) {
+                return err(e.span, "hidden lists actions: `hidden = [State::lose]`");
+            }
+            let (name, callable) = self.callable(e, "hidden")?;
+            let Callable::Action { id, params, ret } = callable else {
+                return err(e.span, format!("{name} isn't an action, and hidden lists actions"));
+            };
+            let problem = if id == init {
+                Some(format!("{name} makes initial states, so it is no step to hide"))
+            } else if id == next {
+                Some(format!("{name} is next; hidden lists actions next takes steps of"))
+            } else if params.first() != Some(&state) || ret != state {
+                Some(format!("{name} must take `self` and return the state to be hidden"))
+            } else if !reached[id.index()] {
+                Some(format!("next never takes a step of {name}, so hiding it hides nothing"))
+            } else if ids.contains(&id) {
+                Some(format!("{name} is hidden twice"))
+            } else {
+                None
+            };
+            if let Some(message) = problem {
+                return err(e.span, message);
+            }
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
     /// The behavior of a model that checks only its assumptions: `init` yields nothing, so it
     /// has no states. They are the file's `State`s, or those of an empty struct if it has
     /// none. Any other setting would check nothing, so it is an error.
@@ -3308,6 +3352,9 @@ impl<'a> Lowerer<'a> {
         };
         m.init = init;
         m.next = next;
+        if let Some(value) = settings.get("hidden") {
+            m.hidden = self.hidden(value, init, next, ret)?;
+        }
         if let Some(value) = settings.get("assumptions") {
             let bool_ty = self.program.intern(Type::Bool);
             for e in self.list(value) {

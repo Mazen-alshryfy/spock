@@ -361,6 +361,7 @@ model name {
     symmetry = [Proc];
     view = State::view;
     deadlock = false;              // true by default
+    hidden = [State::lose];        // steps a system's traces don't log
 }
 ```
 
@@ -374,6 +375,10 @@ renaming count as one (RFD0007). Spock refuses a constant that a renaming change
 as TLC, doesn't check that the spec treats the atoms alike. `choose` among several atoms
 of such a type is one place it may not: `choose` answers the least atom, which a renaming
 changes, so the model can check fewer states than it should, unnoticed, as in TLC.
+
+`hidden` lists actions that `next` takes steps of but a system doesn't log, as a lost
+message. When spock checks a trace of the system against the model, any number of their
+steps may come between two lines (RFD0008). Checking the model ignores them.
 
 `spock check spec.spock --model name` checks one model; a file with one model needs no
 `--model`. `--workers N` sets how many cores the engine uses (all of them by default), and

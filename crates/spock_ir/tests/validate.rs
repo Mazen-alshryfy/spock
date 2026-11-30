@@ -379,6 +379,15 @@ fn validate_rejects_wrong_shapes() {
     bad_local.actions[1].params = 1;
     assert!(bad_local.validate().unwrap_err().message.contains("local 1 is out of range in read"));
 
+    // A hidden action is a step of the state, not the model's init or next.
+    let mut hidden = lost_update();
+    hidden.model.hidden = vec![ActionId(1)];
+    assert_eq!(hidden.validate(), Ok(()));
+    hidden.model.hidden = vec![ActionId(0)];
+    assert!(hidden.validate().unwrap_err().message.contains("hidden action init must take self"));
+    hidden.model.hidden = vec![ActionId(3)];
+    assert!(hidden.validate().unwrap_err().message.contains("not be init or next"));
+
     let mut not_a_predicate = lost_update();
     not_a_predicate.model.invariants.push(FnId(9));
     assert!(not_a_predicate.validate().unwrap_err().message.contains("function 9"));

@@ -316,3 +316,51 @@ _
     let Seen::Fields(parts) = &trace.events[1].state else { panic!() };
     assert_eq!(parts[2], Seen::Fields(vec![Seen::Is(Value::Int(1)), Seen::Unknown]));
 }
+
+const NETWORK: &str = "type Msg;
+struct State { sent: Set<Msg>, got: Set<Msg> }
+impl State {
+    action init() -> State { State { sent: {}, got: {} } }
+    action send(self, m: Msg) -> State { self with { sent = self.sent | {m} } }
+    action lose(self, m: Msg) -> State {
+        require m in self.sent;
+        self with { sent = self.sent - {m} }
+    }
+    action deliver(self, m: Msg) -> State {
+        require m in self.sent;
+        self with { sent = self.sent - {m}, got = self.got | {m} }
+    }
+    action fail(self) -> State { any m in self.sent { self.lose(m) } }
+    action unused(self) -> State { self }
+    action next(self) -> State {
+        any { any m: Msg { self.send(m) }, self.fail(), any m in self.sent { self.deliver(m) } }
+    }
+}
+model m { type Msg = {a, b}; init = State::init; next = State::next; HIDDEN }
+";
+
+fn network(hidden: &str) -> Result<Program, String> {
+    let source = NETWORK.replace("HIDDEN", hidden);
+    spock_types::load("network.spock", &source, None).map_err(|e| e.message)
+}
+
+#[test]
+fn a_model_names_the_actions_a_system_does_not_log() {
+    let program = network("hidden = [State::fail, State::lose];").expect("it loads");
+    let fail = action(&program, "State::fail");
+    assert_eq!(program.model.hidden, vec![fail, action(&program, "State::lose")]);
+    assert_eq!(program.validate(), Ok(()));
+    assert!(network("").expect("it loads").model.hidden.is_empty());
+    let cases = [
+        ("hidden = [State::init];", "makes initial states"),
+        ("hidden = [State::next];", "State::next is next"),
+        ("hidden = [State::unused];", "next never takes a step of State::unused"),
+        ("hidden = [State::lose, State::lose];", "State::lose is hidden twice"),
+        ("hidden = [State::gone];", "there's no function State::gone"),
+        ("hidden = [1];", "hidden lists actions"),
+    ];
+    for (setting, expected) in cases {
+        let message = network(setting).expect_err(setting);
+        assert!(message.contains(expected), "for {setting}: {message}");
+    }
+}

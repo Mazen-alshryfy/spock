@@ -448,11 +448,17 @@ pub enum Pattern {
 /// - invariants and constraints: `fn(self: State) -> Bool`.
 /// - step properties and step constraints: `fn(self: State, next: State) -> Bool`.
 /// - `view`: `fn(self: State) -> T`.
+/// - `hidden`: actions with `self: State`, but `init` and `next`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
     pub name: String,
     pub init: ActionId,
     pub next: ActionId,
+    /// The actions of `next` a system doesn't log, as a lost message: when the engine checks
+    /// a trace, any number of their steps may come between two lines (RFD0008). Checking the
+    /// model ignores them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<ActionId>,
     /// TLA+'s `ASSUME`: functions of the constants alone, each true, checked in this order
     /// before the initial states. A model whose `init` yields nothing checks only these.
     pub assumptions: Vec<FnId>,

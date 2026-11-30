@@ -512,6 +512,18 @@ impl<'p> Validator<'p> {
                 format!("next action {} must take only self: State", next.name),
             ));
         }
+        for id in &m.hidden {
+            let action = self.action_id(*id, m.span)?;
+            if *id == m.init || *id == m.next || !is_state(action.locals.first()) {
+                return Err(invalid(
+                    action.span,
+                    format!(
+                        "hidden action {} must take self: State, and not be init or next",
+                        action.name
+                    ),
+                ));
+            }
+        }
         let bool_ty = p.tys.iter().position(|t| *t == Type::Bool).map(|i| Ty(i as u32));
         let predicate = |id: FnId, states: usize, what: &str| -> Result {
             let f = self.fn_id(id, m.span)?;
