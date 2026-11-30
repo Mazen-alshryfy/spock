@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-28
-- Updated: 2026-11-29 (slice 4: a slot per key; checks of what a step changed; loops; the safety parts of temporal properties)
+- Updated: 2026-11-30 (exact states, not fingerprints, decided by Leo)
 
 ## Summary
 
@@ -617,7 +617,8 @@ support yet is an error at compile time, with its span.
 - **Every read of the state is noted.** A predicate of one state reads only the fields the
   compiler noted for it, so in a successor that changes none of them it holds as it did in
   the parent. `tests/reads.rs` reads a field in each way the code can.
-- **Each state once.** The seen set stores each state once.
+- **Each state once.** The seen set stores each state once, whole, and compares states
+  word for word, so two states are never taken for one.
 - **TLC's answers** on every port, by the oracle (RFD0003).
 
 ### Compatibility and migration
@@ -733,10 +734,27 @@ scheduling. The report would change between runs and with the number of workers,
 cache (RFD0002) would keep whichever came first. Cutting the level at the problem's parent
 costs expanding the frontier states before it, only on failing runs.
 
+### Exact states, not fingerprints (decided by Leo, 2026-11-30)
+
+TLC keeps a 64-bit fingerprint of each state in place of the state. A lookup then compares
+8 bytes and never reads a stored state, and the seen set is smaller. But two states
+can share a fingerprint, and then the second is taken for the first. It isn't explored,
+and neither is anything only it leads to, so a check can miss a bug and its counts are off.
+Among n states, the chance that any two share a fingerprint is about n²/2^65:
+
+| States | Chance of a collision |
+|---|---|
+| 7.9 million (boulanger) | 1 in 600,000 |
+| 59 million (elevator's `safety_large`) | 1 in 10,600 |
+| 1 billion | 3% |
+| 5 billion | 49% |
+
+Decided by Leo, 2026-11-30: no fingerprints, since they affect correctness. The seen set
+compares states word for word. The cost is at most the seen set's share of a check, about
+a tenth in the profiles, and the memory to keep every state found.
+
 ### Other alternatives considered
 
-- **Fingerprints instead of stored states**, as TLC does. That is 8 bytes a state, but two
-  states can collide and a check can miss a state. Spock stores exact states.
 - **Caching transitions**, as LTSmin's PINS does. It remembers each action's result for
   the fields it reads. That helps when actions read little of the state, and it needs the
   dependency analysis this compiler does anyway. It could come later, on top.
