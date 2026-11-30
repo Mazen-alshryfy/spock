@@ -56,3 +56,10 @@ one. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
 [RFD0005](docs/rfds/RFD0005-refinement.md) for refinement and specs in several files,
 [RFD0006](docs/rfds/RFD0006-liveness.md) for liveness and
 [RFD0007](docs/rfds/RFD0007-symmetry-and-views.md) for symmetry and views.
+
+## License
+
+MIT, in [`LICENSE`](LICENSE). The specs in [`specs/`](specs/) are ports of
+[tlaplus/Examples](https://github.com/tlaplus/Examples), MIT-licensed by the TLA+ project and
+its contributors. [`crates/everystate`](crates/everystate/) is Matt Carey's everystate, MIT,
+with its own [`LICENSE`](crates/everystate/LICENSE).
