@@ -3,8 +3,8 @@
 //! `spock check X.spock [--model NAME] [--workers N] [--max-distinct N] [--json]` checks a model
 //! of a `.spock` file with the compiled engine (RFD0001, RFD0004), and prints what it found:
 //! for people, or as RFD0003's JSON report. `--ir` prints the model's IR instead, for working on
-//! the engine. The exit codes are TLC's: 0 when nothing is violated, 11 a deadlock, 12 an
-//! invariant, 13 a property, 150 an error in the spec.
+//! the engine. The exit codes are TLC's: 0 when nothing is violated, 10 a false assumption, 11
+//! a deadlock, 12 an invariant, 13 a property, 150 an error in the spec or while checking it.
 //!
 //! A check is answered from the cache when the same build checked the same model with the same
 //! options before (RFD0002): the output and exit code are the same, and a line on stderr says
@@ -31,9 +31,10 @@ const SPEC_ERROR: u8 = 150;
 enum Command {
     /// Check a model of a `.spock` file.
     ///
-    /// The exit code is TLC's: 0 when nothing is violated, 11 a deadlock, 12 an invariant, 13
-    /// a property, 150 an error in the spec. A check is answered from the cache when the same
-    /// build checked the same model with the same options before (RFD0002).
+    /// The exit code is TLC's: 0 when nothing is violated, 10 a false assumption, 11 a
+    /// deadlock, 12 an invariant, 13 a property, 150 an error in the spec or while checking it.
+    /// A check is answered from the cache when the same build checked the same model with the
+    /// same options before (RFD0002).
     Check(CheckArgs),
 }
 
