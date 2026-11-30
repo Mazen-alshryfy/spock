@@ -236,6 +236,8 @@ the model, `hidden = [State::lose];`, and any number of them may come between tw
   exits 0 when a behavior matches, and 14 when none does.
 - [Trace validation](docs/rfds/RFD0008-trace-validation.md) says how `spock trace` matches
   a run against the spec.
+- `spock skill` prints a skill that teaches coding agents to write, check and trace specs.
+  Install it with `mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.md`.
 
 ## License
 

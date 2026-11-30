@@ -11,6 +11,9 @@
 //! first state of the trace no behavior explains, and why. It exits 0 when one matches, 14
 //! when none does, and 150 for an error in the spec or the trace, or while checking it.
 //!
+//! `spock skill` prints spock's skill for coding agents, `SKILL.md`: how to write, check and
+//! trace specs, with when to use them.
+//!
 //! A check is answered from the cache when the same build checked the same model with the same
 //! options before (RFD0002): the output and exit code are the same, and a line on stderr says
 //! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
@@ -31,6 +34,9 @@ use spock_syntax::{Span, line_col};
 /// The exit code for an error in the spec, as TLC's.
 const SPEC_ERROR: u8 = 150;
 
+/// spock's skill for coding agents, which `spock skill` prints.
+const SKILL: &str = include_str!("../SKILL.md");
+
 /// Spock checks models of `.spock` files: TLA's logic of actions, in a small Rust.
 #[derive(clap::Parser)]
 #[command(name = "spock", version)]
@@ -50,6 +56,11 @@ enum Command {
     /// the trace, 14 when none does, and 150 for an error in the spec or the trace, or while
     /// checking it.
     Trace(trace::TraceArgs),
+    /// Print spock's skill for coding agents: how to write, check and trace specs.
+    ///
+    /// It is a SKILL.md, whose name and description tell an agent when to read it. To install
+    /// it: mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.md
+    Skill,
 }
 
 #[derive(clap::Args)]
@@ -83,6 +94,10 @@ fn main() -> ExitCode {
     match Command::parse() {
         Command::Check(args) => check(args),
         Command::Trace(args) => trace::run(args),
+        Command::Skill => {
+            print!("{SKILL}");
+            ExitCode::SUCCESS
+        }
     }
 }
 
