@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-30
-- Updated: 2026-11-30 (slice 1's engine side built; hidden actions are a model setting)
+- Updated: 2026-11-30 (slice 1 built: `validate`, `spock_trace` and `spock trace`)
 
 ## Summary
 
@@ -150,31 +150,32 @@ A run where both processes read before either writes logs:
 
 The first line is the initial state. A later line names the step's action and arguments,
 and what the system saw after it. A field it leaves out, here `done`, can be anything the
-spec allows. spock finds no behavior of `two` that matches all three lines. The output is
-the CLI's to settle, but it says this:
+spec allows. spock finds no behavior of `two` that matches all three lines, and exits
+with 14:
 
 ```console
 $ spock trace counter.spock run.jsonl
 error: no behavior of two matches line 3 of run.jsonl
-  --> run.jsonl:3
-   |
- 3 | {"action":"incr","args":["b"],"state":{"x":1}}
-   |
+ --> run.jsonl:3:1
+  |
+3 | {"action":"incr","args":["b"],"state":{"x":1}}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 the spec's State::incr(b) gives x = 2, and the line says x = 1
-a behavior that matches lines 1 to 2:
-  1  State::init
+a behavior that matches lines 1 to 2, 2 states:
+  1  State::init  // line 1
        x = 0
        done = {}
-  2  State::incr(a)
+  2  State::incr(a)  // line 2
        x = 1
        done = {a}
+two: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate state, 4 generated in 0.00 s)
 ```
 
 With a lock around the read and the write, every run's trace matches:
 
 ```console
 $ spock trace counter.spock run.jsonl
-run.jsonl: ok, a behavior of two matches all 3 lines
+two: ok, a behavior matches all 3 states of run.jsonl (at most 1 candidate state, 4 generated in 0.00 s)
 ```
 
 In a Rust test, the same check is one call:
@@ -435,9 +436,11 @@ pub enum Select {
 }
 ```
 
-`State` is the report's: an action, its arguments, and the fields. The CLI prints a
-divergence like a counterexample, with the line, the matched behavior, and each miss's
-differences as `path: the line says v, the spec gives w`.
+`State` is the report's: an action, its arguments, and the fields. `spock trace` prints a
+divergence as an error at the line, then each miss's reason, then the matched behavior as
+`spock check` prints one, with `// line N` or `// hidden` on each state, so it reads back as
+a trace. It exits with 0 when a behavior matches, 14 when none does, and 150 on an error.
+Its `--json` report is RFD0003's "The trace report".
 
 ### The library
 
@@ -526,11 +529,11 @@ pub struct Rejected { pub line: Option<u32>, /* the reason */ }
 
 ### Rollout
 
-1. **Slice 1:**
-   - The contract, and `validate` with named and unnamed lines, partial states, stutters,
-     hidden actions and misses.
-   - The parser and `spock trace`.
-   - `spock_trace` with `check`.
+1. **Slice 1, built on 2026-11-30:**
+   - The contract (0005d09), and `validate` with named and unnamed lines, partial states,
+     stutters, hidden actions and misses (41c4f90).
+   - The parser (1e41480), the model's `hidden` (ce7eac6), and `spock trace` (11deebe).
+   - `spock_trace` with `check` (9b1b3da).
 2. **Slice 2:** logs in a system's own terms, mapped to steps by a spock action, checked
    against TLC on EWD998ChanTrace.
 3. **Slice 3:** several logs merged in their causal order by vector clocks, and a depth-first
