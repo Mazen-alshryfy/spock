@@ -2,12 +2,12 @@
 // replication (Guanzhou Hu). Replicas elect a leader by ballot, the leader proposes commands
 // for slots of the log, and a command commits in a slot once a majority accepts it there.
 // A port of tlaplus/Examples specifications/MultiPaxos-SMR/MultiPaxos.tla with
-// MultiPaxos_MC's small model.
+// MultiPaxos_MC's two configs: MultiPaxos_MC_small's one write, and MultiPaxos_MC's two.
 //
 // TLA+ keeps one set of records with a `type` field; here each kind of message has its own
 // set, which determines the same state graph. TypeOK is the declared types and type_ok.
-// "nil" and "none" are None. MultiPaxos_MC_small's symmetry, ConditionalPerm of each set,
-// is `symmetry = [Replica, Write, Read]`: a type of one atom adds only the identity.
+// "nil" and "none" are None. The configs' symmetry, ConditionalPerm of each set, is
+// `symmetry = [Replica, Write, Read]`: a type of one atom adds only the identity.
 
 type Replica;
 
@@ -486,6 +486,18 @@ impl State {
 model small {
     type Replica = {s1, s2, s3};
     type Write = {w1};
+    type Read = {r1};
+    const MAX_BALLOT = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [replicas_assumption, writes_assumption, max_ballot_assumption];
+    invariants = [State::type_ok, State::linearizable];
+    symmetry = [Replica, Write, Read];
+}
+
+model mc {
+    type Replica = {s1, s2, s3};
+    type Write = {w1, w2};
     type Read = {r1};
     const MAX_BALLOT = 2;
     init = State::init;

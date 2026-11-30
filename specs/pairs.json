@@ -35,6 +35,8 @@
     "tla": "specifications/Paxos/MCPaxos.tla", "cfg": "specifications/Paxos/MCPaxos.cfg" },
   { "spock": "specs/multi_paxos.spock", "model": "small",
     "tla": "specifications/MultiPaxos-SMR/MultiPaxos_MC.tla", "cfg": "specifications/MultiPaxos-SMR/MultiPaxos_MC_small.cfg" },
+  { "spock": "specs/multi_paxos.spock", "model": "mc",
+    "tla": "specifications/MultiPaxos-SMR/MultiPaxos_MC.tla", "cfg": "specifications/MultiPaxos-SMR/MultiPaxos_MC.cfg" },
   { "spock": "specs/vote_proof.spock", "model": "three_acceptors",
     "tla": "specifications/byzpaxos/VoteProof.tla", "cfg": "specifications/byzpaxos/VoteProof.cfg" },
   { "spock": "specs/sailfish.spock", "model": "three_nodes",
