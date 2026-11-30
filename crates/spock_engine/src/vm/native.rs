@@ -33,7 +33,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 
-use super::{Builder, Emitted, Frame, Iter, MAX_DEPTH, Sink, Vm, build, op1, op2};
+use super::{Builder, Emitted, Iter, MAX_DEPTH, Sink, Vm, build, op1, op2};
 use crate::{
     code::*,
     layout::Immediate,
@@ -1694,58 +1694,22 @@ extern "C" fn h_payload(ctx: *mut Ctx, dst: i64, src: i64, index: i64) -> i64 {
     })
 }
 
-/// Saves the caller's frame and sets the parameters; machine code then jumps to the body.
-/// The frame returns to the dispatch number `ret`.
+/// Enters the function, as [`Vm::enter`] says; machine code then jumps to the body. The
+/// frame returns to the dispatch number `ret`.
 extern "C" fn h_call_fn(ctx: *mut Ctx, func: i64, args: i64, dst: i64, ret: i64, at: i64) -> i64 {
     helper(ctx, |r| {
         if r.vm.frames.len() >= MAX_DEPTH {
             let e = Error::new(format!("a recursion deeper than {MAX_DEPTH} calls"));
             return r.fail(e, at);
         }
-        let vm = &mut *r.vm;
-        let code = vm.code;
-        let f = &code.functions[func as usize];
-        vm.args.clear();
-        for i in 0..f.params.len() {
-            vm.args.push(vm.regs[code.args[args as usize + i] as usize]);
-        }
-        let (rg, it, bd) = (f.regs, f.iters, f.builders);
-        let frame = Frame {
-            func: func as u32,
-            ret: ret as usize,
-            dst: dst as Reg,
-            regs: vm.regs[rg.0 as usize..rg.1 as usize].to_vec(),
-            iters: (it.0..it.1)
-                .map(|i| std::mem::replace(&mut vm.iters[i as usize], Iter::empty()))
-                .collect(),
-            builders: (bd.0..bd.1).map(|b| std::mem::take(&mut vm.builders[b as usize])).collect(),
-        };
-        vm.frames.push(frame);
-        for (p, v) in f.params.iter().zip(&vm.args) {
-            vm.regs[*p as usize] = *v;
-        }
+        r.vm.enter(func as u32, args as u32, dst as Reg, ret as usize);
         0
     })
 }
 
-/// Restores the caller's frame, sets the result, and returns the dispatch number to go to.
+/// Leaves the function, as [`Vm::leave`] says, and returns the dispatch number to go to.
 extern "C" fn h_ret_fn(ctx: *mut Ctx, src: i64) -> i64 {
-    helper(ctx, |r| {
-        let vm = &mut *r.vm;
-        let v = vm.regs[src as usize];
-        let frame = vm.frames.pop().expect("a frame");
-        let f = &vm.code.functions[frame.func as usize];
-        let (rg, it, bd) = (f.regs, f.iters, f.builders);
-        vm.regs[rg.0 as usize..rg.1 as usize].copy_from_slice(&frame.regs);
-        for (k, iter) in (it.0..it.1).zip(frame.iters) {
-            vm.iters[k as usize] = iter;
-        }
-        for (k, builder) in (bd.0..bd.1).zip(frame.builders) {
-            vm.builders[k as usize] = builder;
-        }
-        vm.regs[frame.dst as usize] = v;
-        frame.ret as i64
-    })
+    helper(ctx, |r| r.vm.leave(src as Reg) as i64)
 }
 
 extern "C" fn h_stack_mark(ctx: *mut Ctx, dst: i64) -> i64 {

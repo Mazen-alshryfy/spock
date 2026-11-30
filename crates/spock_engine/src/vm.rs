@@ -116,11 +116,17 @@ impl<'s> Iter<'s> {
     }
 }
 
-/// A recursive call: where to return, and the caller's values its body overwrites.
+/// A call: where to return, and, for a call to a function already running, the running
+/// call's values the new one's body overwrites.
 struct Frame<'s> {
     func: u32,
     ret: usize,
     dst: Reg,
+    saved: Option<Saved<'s>>,
+}
+
+/// A function's registers, loops and builders, of a call another call to it interrupts.
+struct Saved<'s> {
     regs: Vec<Word>,
     iters: Vec<Iter<'s>>,
     builders: Vec<Builder>,
@@ -197,6 +203,8 @@ pub(crate) struct Vm<'c, 's> {
     builders: Vec<Builder>,
     stack: Vec<u32>,
     frames: Vec<Frame<'s>>,
+    /// How many of the frames are calls to each function.
+    running: Vec<u32>,
     args: Vec<Word>,
     /// The state being built, or the next state of a step being checked.
     pub next: Vec<Word>,
@@ -223,6 +231,7 @@ impl<'c, 's> Vm<'c, 's> {
             builders: (0..code.builders).map(|_| Builder::default()).collect(),
             stack: Vec::with_capacity(64),
             frames: Vec::new(),
+            running: vec![0; code.functions.len()],
             args: Vec::new(),
             next: vec![Word::FALSE; vars],
             next_overflow: Overflow::new(code.layout.fields.len()),
@@ -248,8 +257,59 @@ impl<'c, 's> Vm<'c, 's> {
             None => self.exec(heap, pc, cur, emit, base),
         };
         self.stack.truncate(base);
-        self.frames.clear();
+        for frame in self.frames.drain(..) {
+            self.running[frame.func as usize] -= 1;
+        }
         r
+    }
+
+    /// Calls function `func` with the arguments at `args`, to return to `ret` with the result
+    /// in `dst`, and returns where its body starts. Only a function's own body uses its
+    /// registers, loops and builders, so they are kept for its return only when the function
+    /// is already running: a recursive call.
+    pub(crate) fn enter(&mut self, func: u32, args: u32, dst: Reg, ret: usize) -> usize {
+        let code = self.code;
+        let f = &code.functions[func as usize];
+        self.args.clear();
+        for i in 0..f.params.len() {
+            self.args.push(self.regs[code.args[args as usize + i] as usize]);
+        }
+        let saved = (self.running[func as usize] > 0).then(|| {
+            let (r, i, b) = (f.regs, f.iters, f.builders);
+            Saved {
+                regs: self.regs[r.0 as usize..r.1 as usize].to_vec(),
+                iters: (i.0..i.1)
+                    .map(|i| std::mem::replace(&mut self.iters[i as usize], Iter::empty()))
+                    .collect(),
+                builders: (b.0..b.1).map(|b| std::mem::take(&mut self.builders[b as usize])).collect(),
+            }
+        });
+        self.running[func as usize] += 1;
+        self.frames.push(Frame { func, ret, dst, saved });
+        for (p, v) in f.params.iter().zip(&self.args) {
+            self.regs[*p as usize] = *v;
+        }
+        code.pos(f.at)
+    }
+
+    /// Returns from the last call with the result in `src`, and returns where to go on.
+    pub(crate) fn leave(&mut self, src: Reg) -> usize {
+        let v = self.regs[src as usize];
+        let frame = self.frames.pop().expect("a frame");
+        self.running[frame.func as usize] -= 1;
+        if let Some(saved) = frame.saved {
+            let f = &self.code.functions[frame.func as usize];
+            let (r, i, b) = (f.regs, f.iters, f.builders);
+            self.regs[r.0 as usize..r.1 as usize].copy_from_slice(&saved.regs);
+            for (k, iter) in (i.0..i.1).zip(saved.iters) {
+                self.iters[k as usize] = iter;
+            }
+            for (k, builder) in (b.0..b.1).zip(saved.builders) {
+                self.builders[k as usize] = builder;
+            }
+        }
+        self.regs[frame.dst as usize] = v;
+        frame.ret
     }
 
     /// Whether a check holds: in `cur`, or on the step from `cur` to `next`.
@@ -570,44 +630,10 @@ impl<'c, 's> Vm<'c, 's> {
                         ))
                         .at(code.spans[at]));
                     }
-                    let f = &code.functions[func as usize];
-                    self.args.clear();
-                    for i in 0..f.params.len() {
-                        self.args.push(self.regs[code.args[args as usize + i] as usize]);
-                    }
-                    let (r, i, b) = (f.regs, f.iters, f.builders);
-                    let frame = Frame {
-                        func,
-                        ret: pc,
-                        dst,
-                        regs: self.regs[r.0 as usize..r.1 as usize].to_vec(),
-                        iters: (i.0..i.1)
-                            .map(|i| std::mem::replace(&mut self.iters[i as usize], Iter::empty()))
-                            .collect(),
-                        builders: (b.0..b.1)
-                            .map(|b| std::mem::take(&mut self.builders[b as usize]))
-                            .collect(),
-                    };
-                    self.frames.push(frame);
-                    for (p, v) in f.params.iter().zip(&self.args) {
-                        self.regs[*p as usize] = *v;
-                    }
-                    pc = code.pos(f.at);
+                    pc = self.enter(func, args, dst, pc);
                 }
                 Inst::RetFn { src } => {
-                    let v = self.regs[src as usize];
-                    let frame = self.frames.pop().expect("a frame");
-                    let f = &code.functions[frame.func as usize];
-                    let (r, i, b) = (f.regs, f.iters, f.builders);
-                    self.regs[r.0 as usize..r.1 as usize].copy_from_slice(&frame.regs);
-                    for (k, iter) in (i.0..i.1).zip(frame.iters) {
-                        self.iters[k as usize] = iter;
-                    }
-                    for (k, builder) in (b.0..b.1).zip(frame.builders) {
-                        self.builders[k as usize] = builder;
-                    }
-                    self.regs[frame.dst as usize] = v;
-                    pc = frame.ret;
+                    pc = self.leave(src);
                 }
                 Inst::StackMark { dst } => {
                     self.regs[dst as usize] = Word::int(self.stack.len() as i32);
