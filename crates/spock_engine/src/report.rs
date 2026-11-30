@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use spock_ir::{ActionId, Program, Span, Ty, Type, TypeDefKind, TypeId};
+pub use spock_ir::Value;
+use spock_ir::{ActionId, Program, Span, Ty, Type, TypeDefKind};
 
 use crate::{
     layout::Layout,
@@ -129,25 +130,6 @@ pub struct State {
     pub args: Vec<Value>,
     /// The fields of the state struct, in declared order.
     pub fields: Vec<Value>,
-}
-
-/// A value, decoded from words, to be printed with the program's names. It mirrors the IR's
-/// literals.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Value {
-    Bool(bool),
-    Int(i64),
-    Atom(TypeId, u32),
-    /// A struct's fields, in declared order.
-    Struct(TypeId, Vec<Value>),
-    /// A constructor by index, and its payload.
-    Ctor(TypeId, u32, Vec<Value>),
-    Tuple(Vec<Value>),
-    /// In spock's order.
-    Set(Vec<Value>),
-    Seq(Vec<Value>),
-    /// Sorted by key.
-    Map(Vec<(Value, Value)>),
 }
 
 /// The value the word `w`, of type `ty`, is.

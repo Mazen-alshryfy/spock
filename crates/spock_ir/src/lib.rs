@@ -15,14 +15,22 @@
 //! [`Program::tys`], and so on. A [`LocalId`] indexes the `locals` of the body it appears in.
 //! [`Program::validate`] checks that every id is in range and that the model's functions have
 //! the shapes it needs.
+//!
+//! Besides the program, the contract holds what passes between the two sides around a check:
+//! a [`Value`], as the engine reports one and spock writes it, and a [`Trace`] of a system's
+//! run, which the front end reads and the engine checks against the model (RFD0008).
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+mod trace;
 mod validate;
+mod value;
 
+pub use trace::{Event, Seen, Trace};
 pub use validate::Invalid;
+pub use value::{Value, positional};
 
 /// A model and everything it uses, closed over: no free names, no unbound constants.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]

@@ -3,9 +3,7 @@
 
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use spock_engine::{Ending, Outcome, Report, State, Value};
-use spock_ir::{Field, Program, TypeDefKind};
-
-use crate::show::positional;
+use spock_ir::{Field, Program, TypeDefKind, positional};
 
 /// Where an error is: a file, and a 1-based line and column.
 #[derive(Serialize)]
