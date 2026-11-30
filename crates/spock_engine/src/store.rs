@@ -93,7 +93,7 @@ unsafe impl Sync for Store {}
 // SAFETY: as above; nothing in the store belongs to a thread.
 unsafe impl Send for Store {}
 
-fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
+pub(crate) fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
     let n = 1usize << log2;
     let layout = Layout::array::<AtomicU64>(n).expect("a table this size");
     // SAFETY: the layout isn't empty, and zero is a valid AtomicU64. Zeroed pages come from
@@ -182,29 +182,29 @@ impl Store {
         }
     }
 
-    /// Doubles the table until it has `2^log2` slots or more, rehashing every entry.
+    /// Doubles the table until it has `2^log2` slots or more, rehashing every entry on up to
+    /// `threads` threads.
     ///
     /// # Safety
     ///
     /// No other thread may use the store while this runs.
-    pub unsafe fn grow(&self, log2: u32) {
+    pub unsafe fn grow(&self, log2: u32, threads: usize) {
         if self.slots().len() >= 1 << log2 {
             return;
         }
         let new = zeroed_slots(log2);
         let mask = new.len() - 1;
-        for slot in self.slots() {
-            let raw = slot.load(Ordering::Relaxed);
-            if raw == 0 {
-                continue;
+        let old = self.slots();
+        in_parallel(threads, old.len().div_ceil(REHASH_RUN), |run| {
+            let end = (run * REHASH_RUN + REHASH_RUN).min(old.len());
+            for slot in &old[run * REHASH_RUN..end] {
+                let raw = slot.load(Ordering::Relaxed);
+                if raw != 0 {
+                    let (kind, words) = self.entry(raw & ID_MASK);
+                    put_rehashed(&new, mask, entry_hash(kind, words), raw);
+                }
             }
-            let (kind, words) = self.entry(raw & ID_MASK);
-            let mut i = entry_hash(kind, words) as usize & mask;
-            while new[i].load(Ordering::Relaxed) != 0 {
-                i = (i + 1) & mask;
-            }
-            new[i].store(raw, Ordering::Relaxed);
-        }
+        });
         // SAFETY: the caller guarantees nothing else reads the slots meanwhile.
         unsafe { *self.slots.get() = new };
     }
@@ -222,6 +222,40 @@ impl Drop for Store {
                 }
             }
         }
+    }
+}
+
+/// Entries or slots one thread rehashes at a time while a table grows.
+pub(crate) const REHASH_RUN: usize = 1 << 14;
+
+/// Runs `job` on each of `0..jobs`, on up to `threads` threads, this one included: a table
+/// grows while every worker waits, so the waiting cores do the work. A few jobs run here.
+pub(crate) fn in_parallel(threads: usize, jobs: usize, job: impl Fn(usize) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let j = next.fetch_add(1, Ordering::Relaxed);
+            if j >= jobs {
+                return;
+            }
+            job(j);
+        }
+    };
+    let threads = threads.min(jobs / 4).max(1);
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            s.spawn(work);
+        }
+        work();
+    });
+}
+
+/// Puts `raw`, whose hash is `hash`, in the first free slot from its own, in a table that
+/// several threads fill at once with distinct entries.
+pub(crate) fn put_rehashed(slots: &[AtomicU64], mask: usize, hash: u64, raw: u64) {
+    let mut i = hash as usize & mask;
+    while slots[i].compare_exchange(0, raw, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        i = (i + 1) & mask;
     }
 }
 
@@ -403,13 +437,54 @@ mod tests {
     }
 
     #[test]
+    fn threads_filling_a_table_at_once_lose_no_entry_that_collides() {
+        // Every entry starts probing at slot 0, so the threads race for the same slots.
+        let slots = zeroed_slots(14);
+        let mask = slots.len() - 1;
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let slots = &slots;
+                s.spawn(move || {
+                    for i in 0..1_000 {
+                        put_rehashed(slots, mask, 0, t << 32 | (i + 1));
+                    }
+                });
+            }
+        });
+        let mut found: Vec<u64> =
+            slots.iter().map(|s| s.load(Ordering::Relaxed)).filter(|r| *r != 0).collect();
+        found.sort_unstable();
+        let mut put: Vec<u64> =
+            (0..8u64).flat_map(|t| (1..=1_000).map(move |i| t << 32 | i)).collect();
+        put.sort_unstable();
+        assert_eq!(found, put);
+    }
+
+    #[test]
+    fn growing_on_several_threads_keeps_every_value() {
+        let store = Store::new(20, 1);
+        let mut w = store.writer(0);
+        let n = 300_000;
+        let words: Vec<Word> =
+            (0..n).map(|i| w.intern(Kind::Seq, &[Word::int(i), Word::int(-i)])).collect();
+        // SAFETY: nothing else uses the store.
+        unsafe { store.grow(21, 4) };
+        assert_eq!(store.capacity(), 1 << 21);
+        for (i, word) in words.iter().enumerate() {
+            let i = i as i32;
+            assert_eq!(w.intern(Kind::Seq, &[Word::int(i), Word::int(-i)]), *word);
+        }
+        assert_eq!(store.len(), n as usize);
+    }
+
+    #[test]
     fn growing_keeps_every_value() {
         let store = Store::new(4, 1);
         let mut w = store.writer(0);
         let words: Vec<Word> =
             (0..6).map(|i| w.intern(Kind::Seq, &[Word::int(i), Word::int(i * 7)])).collect();
         // SAFETY: nothing else uses the store.
-        unsafe { store.grow(12) };
+        unsafe { store.grow(12, 1) };
         assert_eq!(store.capacity(), 1 << 12);
         for (i, word) in words.iter().enumerate() {
             let i = i as i32;

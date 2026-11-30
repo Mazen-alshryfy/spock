@@ -194,14 +194,15 @@ impl Shared<'_> {
     ///
     /// No other thread may use the tables until it returns.
     unsafe fn grow_tables(&self) {
+        // Every worker waits meanwhile, so the rehashing goes on as many threads.
         while self.seen.len() * 2 > self.seen.capacity() {
             // SAFETY: the caller guarantees no one else uses the tables.
-            unsafe { self.seen.grow() };
+            unsafe { self.seen.grow(self.workers) };
         }
         while self.store.len() * 2 > self.store.capacity() {
             let log2 = self.store.capacity().trailing_zeros() + 1;
             // SAFETY: as above.
-            unsafe { self.store.grow(log2) };
+            unsafe { self.store.grow(log2, self.workers) };
         }
     }
 

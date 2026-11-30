@@ -30,7 +30,10 @@ use std::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
-use crate::hash;
+use crate::{
+    hash,
+    store::{REHASH_RUN, in_parallel, put_rehashed, zeroed_slots},
+};
 
 /// States per arena chunk.
 const CHUNK: usize = 1 << 16;
@@ -180,10 +183,6 @@ pub struct SeenSet {
 unsafe impl Sync for SeenSet {}
 unsafe impl Send for SeenSet {}
 
-fn zeroed(log2: u32) -> Box<[AtomicU64]> {
-    (0..1usize << log2).map(|_| AtomicU64::new(0)).collect()
-}
-
 impl SeenSet {
     /// A set of states of `width` words, with `2^capacity_log2` slots and an arena for each
     /// of `workers` writers. Keep it at most half full, or probes get long.
@@ -209,7 +208,7 @@ impl SeenSet {
             key_at,
             stride: mark_at + 2,
             mark_at,
-            slots: UnsafeCell::new(zeroed(capacity_log2)),
+            slots: UnsafeCell::new(zeroed_slots(capacity_log2)),
             mask: UnsafeCell::new((1 << capacity_log2) - 1),
             arenas,
         }
@@ -323,27 +322,31 @@ impl SeenSet {
         unsafe { std::ptr::copy_nonoverlapping(state.as_ptr(), self.entry(id), state.len()) };
     }
 
-    /// Doubles the table, rehashing every state.
+    /// Doubles the table, rehashing every state on up to `threads` threads.
     ///
     /// # Safety
     ///
     /// No other thread may use the set until it returns.
-    pub unsafe fn grow(&self) {
+    pub unsafe fn grow(&self, threads: usize) {
         let log2 = self.capacity().trailing_zeros() + 1;
-        let slots = zeroed(log2);
+        let slots = zeroed_slots(log2);
         let mask = (1usize << log2) - 1;
-        for (worker, arena) in self.arenas.iter().enumerate() {
-            for index in 0..arena.published.load(Ordering::Acquire) {
+        // Runs of each arena's states, in order.
+        let runs: Vec<(usize, usize, usize)> = (self.arenas.iter().enumerate())
+            .flat_map(|(worker, arena)| {
+                let n = arena.published.load(Ordering::Acquire);
+                (0..n).step_by(REHASH_RUN).map(move |at| (worker, at, (at + REHASH_RUN).min(n)))
+            })
+            .collect();
+        in_parallel(threads, runs.len(), |run| {
+            let (worker, from, to) = runs[run];
+            for index in from..to {
                 let id = StateId::new(worker, index);
                 let hash = hash::words(&self.published(id)[self.key_at..]);
                 let tag = (hash >> TAG_SHIFT) | 1;
-                let mut i = hash as usize & mask;
-                while slots[i].load(Ordering::Relaxed) != 0 {
-                    i = (i + 1) & mask;
-                }
-                slots[i].store((tag << TAG_SHIFT) | id.0, Ordering::Relaxed);
+                put_rehashed(&slots, mask, hash, (tag << TAG_SHIFT) | id.0);
             }
-        }
+        });
         // SAFETY: the caller guarantees no one else uses the set.
         unsafe {
             *self.slots.get() = slots;
@@ -462,7 +465,7 @@ mod tests {
         assert_eq!(set.mark(ids[3]), 103);
         assert_eq!(set.len(), 7);
         // SAFETY: nothing else uses the set.
-        unsafe { set.grow() };
+        unsafe { set.grow(1) };
         assert_eq!(set.capacity(), 32);
         for (i, id) in ids.iter().enumerate() {
             let i = i as u32;
@@ -470,6 +473,33 @@ mod tests {
             assert_eq!(w.insert(&state, hash::words(&state), 0), Inserted::Seen(*id));
         }
         assert_eq!(set.mark(ids[2]), 5, "a mark survives growing");
+    }
+
+    #[test]
+    fn growing_on_several_threads_keeps_every_state_of_every_arena() {
+        // Enough states for runs on several threads, in two arenas.
+        let set = SeenSet::new(2, 20, 2);
+        let mut writers = [set.writer(0), set.writer(1)];
+        let n = 300_000u32;
+        let ids: Vec<StateId> = (0..n)
+            .map(|i| {
+                let state = [i, !i];
+                match writers[(i % 2) as usize].insert(&state, hash::words(&state), u64::from(i)) {
+                    Inserted::New(id) => id,
+                    seen => panic!("{seen:?}"),
+                }
+            })
+            .collect();
+        // SAFETY: nothing else uses the set.
+        unsafe { set.grow(4) };
+        assert_eq!(set.capacity(), 1 << 21);
+        for (i, id) in ids.iter().enumerate() {
+            let i = i as u32;
+            let state = [i, !i];
+            assert_eq!(writers[0].insert(&state, hash::words(&state), 0), Inserted::Seen(*id));
+            assert_eq!(set.mark(*id), u64::from(i));
+        }
+        assert_eq!(set.len(), n as usize);
     }
 
     #[test]
@@ -493,7 +523,7 @@ mod tests {
         let c = [1, 2, 8, 8];
         assert!(matches!(w.insert(&c, key(&c), 0), Inserted::New(_)), "another key");
         // SAFETY: nothing else uses the set.
-        unsafe { set.grow() };
+        unsafe { set.grow(1) };
         assert_eq!(w.insert(&a, key(&a), 0), Inserted::Seen(id), "growing hashes the key");
         assert_eq!(set.mark(id), 5);
     }

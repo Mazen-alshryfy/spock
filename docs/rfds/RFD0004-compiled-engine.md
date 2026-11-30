@@ -521,7 +521,9 @@ The search goes breadth first, one level at a time:
   iterations per worker, counting the loops around it, isn't split; its inner choice is.
 - **Growing.** The seen set and the value table double between levels. Within a level, a
   worker that finds either more than half full asks for growth. Every worker parks, and
-  the last one grows the tables.
+  the last one grows the tables. The rehash runs on as many threads as there are workers,
+  since their cores would wait otherwise: threads claim runs of entries, and put each in
+  the new table with a compare-and-swap on its slot.
 
 Reports are deterministic, and in TLC's order:
 
