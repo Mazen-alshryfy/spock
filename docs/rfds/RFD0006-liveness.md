@@ -141,7 +141,10 @@ For a property `P`:
    leaves, a step predicate reads the step.
 2. **The predicates' values.** The workers evaluate every atom of every part on every state
    and step of the graph, as TLC does during its search, into a bit per state or step. An
-   error is the one in the first state, in the graph's order.
+   error is the one in the first state, in the graph's order. Workers claim neighbouring
+   states, whose bits share words, so each keeps a word per predicate and sets it in the
+   shared bits when it moves on to another word or ends a claim: setting each bit with an
+   atomic of its own made them fight over cache lines (2026-11-30).
 3. **The product.** Nodes are pairs of a graph state and an automaton state, from the
    initial states with the automaton's initial states. It is built as it is searched, and
    not stored apart from the nodes it visits.

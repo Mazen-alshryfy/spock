@@ -440,8 +440,15 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
   instructions.
 - **Returns.** A `Call` or `CallFn` returns through a jump table over the instructions
   after calls, numbered densely. The start of a run goes through the same table.
-- **Registers.** For now they live in the VM's register file, which machine code and the
-  runtime share.
+- **Registers.** They live in the VM's register file, which machine code and the runtime
+  share. Keeping a block's registers in machine registers, and writing them back before a
+  helper or another block could read them, was tried on 2026-11-30 and was slower: the
+  whole model is one function, so Cranelift kept the variables in stack slots of their own
+  across the function, and the prologue zeroed them (bakery and boulanger 0.81x). Without
+  the zeroing it was 0.92x to 1.03x, so it was dropped.
+- **Calls.** A function's registers, loops and builders are its own. A call saves them
+  only when the function is already running, a recursive call, and its return puts them
+  back. The VM counts the calls of each function on its frames.
 - **What is machine code:**
   - moves, constants, the state's slots, tests and equality
   - the comparisons and sums of small integers
@@ -461,8 +468,8 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
   - membership in a constant set: a bit mask when its elements are atoms or
     constructors of one type, or small integers, within 64 of each other, and otherwise
     a compare with each of up to 8 elements
-  - membership in a set of up to 32 elements, and a lookup or key test in a map of up to
-    32 pairs, by a scan for the word: equal values have equal words
+  - membership in a set of up to 128 elements, four words to a branch, and a lookup or key
+    test in a map of up to 32 pairs, by a scan for the word: equal values have equal words
 - **The slow paths.** A slot is read in machine code only if the state doesn't hold the
   field whole and the key is one of the field's keys. Otherwise a helper does it, and
   reports a missing key. A larger set or map is searched by a helper too, which compares
@@ -471,7 +478,9 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
   does, with the VM's own state and the runtime.
 - **Profiles.** With `SPOCK_PERF_MAP=1`, the engine writes where each instruction's machine
   code is to `/tmp/perf-<pid>.map`, the format profilers read for code made at run time, so
-  a profile names the bytecode instructions that take the time. It writes the code itself
+  a profile names the bytecode instructions that take the time. Code Cranelift adds
+  without a source location (moves, spills, values moved out of their instruction) goes
+  with the instruction before it. It writes the code itself
   to `/tmp/perf-<pid>.code`, after its address, so a disassembler can annotate it. macOS's
   `sample` merges the addresses in machine code, and Instruments' Time Profiler
   (`xctrace`) doesn't: each sample's frames have exact addresses.
@@ -524,6 +533,8 @@ The search goes breadth first, one level at a time:
   the last one grows the tables. The rehash runs on as many threads as there are workers,
   since their cores would wait otherwise: threads claim runs of entries, and put each in
   the new table with a compare-and-swap on its slot.
+- **Hashes.** The seen set and the value table hash words as wyhash does: a multiply folds
+  two words, and two lanes of four words don't wait for each other.
 
 Reports are deterministic, and in TLC's order:
 
