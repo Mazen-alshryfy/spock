@@ -9,7 +9,7 @@ use spock_engine::{
 };
 use spock_ir::{Field, Program, TypeDefKind, positional};
 
-use crate::show;
+use spock_report::show;
 
 /// Where an error is: a file, and a 1-based line and column.
 #[derive(Serialize)]

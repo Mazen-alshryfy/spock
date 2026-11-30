@@ -923,6 +923,7 @@ dependencies = [
  "spock_check",
  "spock_engine",
  "spock_ir",
+ "spock_report",
  "spock_syntax",
  "spock_types",
  "tempfile",
@@ -987,6 +988,15 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "spock_report"
+version = "0.1.0"
+dependencies = [
+ "spock_engine",
+ "spock_ir",
+ "spock_syntax",
 ]
 
 [[package]]

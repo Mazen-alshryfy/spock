@@ -19,6 +19,7 @@ clap = { workspace = true }
 spock_check = { workspace = true }
 spock_engine = { workspace = true }
 spock_ir = { workspace = true }
+spock_report = { workspace = true }
 spock_syntax = { workspace = true }
 spock_types = { workspace = true }
 serde = { workspace = true }

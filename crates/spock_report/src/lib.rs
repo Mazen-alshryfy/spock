@@ -1,0 +1,170 @@
+//! What spock prints for people: the report of a check (RFD0001), the report of a trace's
+//! check (RFD0008), and the values, behaviors and errors in them. The `spock` command prints
+//! these, and spock_trace's rejections are these, so a test that checks a trace fails with
+//! what `spock trace` would print.
+
+pub mod show;
+mod trace;
+
+use spock_engine::{Ending, Outcome, Report};
+use spock_ir::Program;
+use spock_syntax::{Diagnostic, Span};
+
+pub use trace::{TraceFile, trace};
+
+/// The spec a report is about, and how to print it.
+pub struct Sources<'a> {
+    /// The path of the spec checked, and its text. The files it uses are read when an error
+    /// is in one of them.
+    pub spec: &'a str,
+    pub source: &'a str,
+    pub program: &'a Program,
+    /// Whether errors print in a terminal's colors.
+    pub color: bool,
+}
+
+impl Sources<'_> {
+    /// The path and the text of the file `span` points into.
+    pub fn source(&self, span: spock_ir::Span) -> Option<(String, String)> {
+        let path = self.program.files.get(span.file as usize)?;
+        if path == self.spec {
+            return Some((path.clone(), self.source.to_owned()));
+        }
+        Some((path.clone(), std::fs::read_to_string(path).ok()?))
+    }
+
+    /// `error: {message}`, and where, if `span` says.
+    pub fn error(&self, message: String, span: Option<spock_ir::Span>) -> String {
+        match span.and_then(|span| Some((span, self.source(span)?))) {
+            Some((span, (path, source))) => render(
+                &Diagnostic::new(Span { lo: span.lo, hi: span.hi }, message),
+                &path,
+                &source,
+                self.color,
+            ),
+            None => format!("error: {message}\n"),
+        }
+    }
+
+    /// Where the assumption, invariant or property `name` is declared: a function's name in its
+    /// declaration, a temporal property's declaration, or for a field's range check,
+    /// `State.x: 0..=N - 1`, the field.
+    fn function(&self, name: &str) -> Option<spock_ir::Span> {
+        let Some(function) = self.program.fns.iter().find(|f| f.name == name) else {
+            // A part of a temporal property is checked under the property's name.
+            let properties = &self.program.model.properties;
+            if let Some(property) = properties.iter().find(|p| p.name == name) {
+                return Some(property.span);
+            }
+            let (field, _) = name.split_once(": ")?;
+            let (state, field) = field.split_once('.')?;
+            if state != self.program.def(self.program.state).name {
+                return None;
+            }
+            return Some(self.program.state_fields().iter().find(|f| f.name == field)?.span);
+        };
+        let span = function.span;
+        let short = name.rsplit("::").next()?;
+        let (_, source) = self.source(span)?;
+        let declaration = source.get(span.lo as usize..span.hi as usize)?;
+        match declaration.find(&format!("fn {short}")) {
+            Some(at) => {
+                let lo = span.lo + at as u32 + 3;
+                Some(spock_ir::Span { lo, hi: lo + short.len() as u32, ..span })
+            }
+            None => Some(span),
+        }
+    }
+}
+
+/// An error as rustc prints one, in color or not.
+fn render(diagnostic: &Diagnostic, path: &str, source: &str, color: bool) -> String {
+    match color {
+        true => diagnostic.render_in_color(path, source),
+        false => diagnostic.render(path, source),
+    }
+}
+
+/// The errors of loading a spec, or of reading a trace, at `path`: each in its file, which is
+/// `path` unless it says, and how many when there are several.
+pub fn diagnostics(errors: &[Diagnostic], path: &str, source: &str, color: bool) -> String {
+    let rendered: Vec<String> = errors
+        .iter()
+        .map(|d| match &d.file {
+            Some(file) if file != path => {
+                let text = std::fs::read_to_string(file).unwrap_or_default();
+                render(d, file, &text, color)
+            }
+            _ => render(d, path, source, color),
+        })
+        .collect();
+    let mut out = rendered.join("\n");
+    if errors.len() > 1 {
+        out += &format!("\n{} errors\n", errors.len());
+    }
+    out
+}
+
+/// The report of a check, as `spock check` prints it.
+pub fn check(sources: &Sources, report: &Report) -> String {
+    let program = sources.program;
+    let model = &program.model.name;
+    let behavior = |what: &str, trace: &[spock_engine::State]| {
+        format!("{what}, {}:\n{}", states(trace.len()), show::trace(program, trace))
+    };
+    let mut out = match &report.outcome {
+        Outcome::Ok => String::new(),
+        Outcome::AssumptionViolated { name } => {
+            sources.error(format!("assumption {name} is false"), sources.function(name))
+        }
+        Outcome::InvariantViolated { name, trace } => {
+            sources.error(format!("invariant {name} is violated"), sources.function(name))
+                + &behavior("a shortest behavior to a state that violates it", trace)
+        }
+        Outcome::PropertyViolated { name, trace } => {
+            sources.error(format!("step property {name} is violated"), sources.function(name))
+                + &behavior("a shortest behavior whose last step violates it", trace)
+        }
+        Outcome::TemporalViolated { name, trace, ending } => {
+            let then = match ending {
+                Ending::Prefix => String::new(),
+                Ending::Stutters => ", then stutters forever".to_owned(),
+                Ending::Back { to, .. } => format!(", then back to state {} forever", to + 1),
+            };
+            let back = match ending {
+                Ending::Back { to, step } => show::back(program, *to, step),
+                Ending::Prefix | Ending::Stutters => String::new(),
+            };
+            sources.error(format!("temporal property {name} is violated"), sources.function(name))
+                + &format!(
+                    "a behavior that violates it, {}{then}:\n{}{back}",
+                    states(trace.len()),
+                    show::trace(program, trace)
+                )
+        }
+        Outcome::Deadlock { trace } => {
+            sources.error("deadlock".to_owned(), None)
+                + &behavior("a shortest behavior to a state with no successor", trace)
+        }
+        Outcome::Error { message, span, trace } => {
+            let mut out = sources.error(message.clone(), *span);
+            if !trace.is_empty() {
+                out += &behavior("while exploring the last state of", trace);
+            }
+            out
+        }
+    };
+    out += &format!("{model}: {}\n", show::summary(report));
+    if !report.unchecked.is_empty() {
+        out += &format!(
+            "warning: the check stopped before liveness, so it didn't check all of {}\n",
+            report.unchecked.join(", ")
+        );
+    }
+    out
+}
+
+/// `1 state`, `5 states`.
+fn states(n: usize) -> String {
+    if n == 1 { "1 state".to_owned() } else { format!("{n} states") }
+}

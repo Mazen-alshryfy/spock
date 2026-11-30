@@ -1,0 +1,15 @@
+[package]
+name = "spock_report"
+description = "What spock prints for people: a check's report, a trace's, and the values and errors in them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["model-checking", "tla", "formal-methods", "verification"]
+categories = ["development-tools"]
+
+[dependencies]
+spock_engine = { workspace = true }
+spock_ir = { workspace = true }
+spock_syntax = { workspace = true }
