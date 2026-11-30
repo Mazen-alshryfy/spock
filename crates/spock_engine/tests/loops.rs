@@ -230,3 +230,33 @@ fn the_first_violation_in_order_is_still_reported() {
     let tuple = |a, b| Value::Tuple(vec![Value::Int(a), Value::Int(b), Value::Int(0)]);
     assert_eq!(trace[1].fields[2], Value::Set(vec![tuple(1, 2)]));
 }
+
+#[test]
+fn a_range_goes_over_large_integers_as_over_small_ones() {
+    // 2^55 doesn't fit a word's payload. Each range has four integers, and each makes its
+    // own successor, whose triple's first two numbers never sum to 3.
+    for (lo, hi) in [
+        ("36028797018963966", "36028797018963969"),
+        ("36028797018963968", "36028797018963971"),
+        ("-36028797018963970", "-36028797018963967"),
+        ("2", "5"),
+    ] {
+        let report = check(&format!(
+            "any a in {lo}..={hi} {{
+                let k = (a % 4 + 4) % 4;
+                self with {{ done = true, log = {{(k, 7, a - {lo})}} }}
+            }}"
+        ));
+        assert_eq!(counts(&report), (5, 2), "{lo}..={hi}");
+    }
+    // A range whose end is below its start is empty, with either end large.
+    for (lo, hi) in [("36028797018963968", "2"), ("2", "-36028797018963968"), ("5", "4")] {
+        let report = check(&format!(
+            "any {{
+                any a in {lo}..={hi} {{ self with {{ done = true, log = {{(a, a, a)}} }} }},
+                self with {{ z = 1, done = true }},
+            }}"
+        ));
+        assert_eq!(counts(&report), (2, 2), "{lo}..={hi}");
+    }
+}

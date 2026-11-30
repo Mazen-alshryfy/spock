@@ -301,18 +301,18 @@ impl Violation {
 /// The first check `state` fails: its types (RFD0001), then the invariants, then, for an
 /// initial state, the parts of temporal properties about the first state, as TLC orders them.
 /// Its `parent`, if it has one, is a state the search explores, within its types; a state
-/// without one is initial.
+/// without one is initial. `changed` holds at least the fields the step from `parent` changed.
 fn violated<'s>(
     vm: &mut Vm<'_, 's>,
     heap: &mut Heap<'s>,
     compiled: &Compiled,
     state: &[Word],
     parent: Option<&[Word]>,
+    changed: Fields,
 ) -> Result<Option<Violation>, Error> {
     if let Some(name) = compiled.types.failing(heap.store, state, parent) {
         return Ok(Some(Violation::Invariant(name.to_owned())));
     }
-    let changed = changes(compiled, &compiled.invariants, state, parent);
     if let Some(name) = failing(vm, heap, &compiled.invariants, state, None, changed)? {
         return Ok(Some(Violation::Invariant(name)));
     }
@@ -324,17 +324,13 @@ fn violated<'s>(
     Ok(None)
 }
 
-/// The fields of `state` that `checks` of one state must look at again: those the step from
+/// The fields of `state` that checks of one state must look at again: those the step from
 /// its `parent`, a state the search explores, changed, and all of them in an initial state.
-/// Nothing is worked out for no checks.
-fn changes(
-    compiled: &Compiled,
-    checks: &[Predicate],
-    state: &[Word],
-    parent: Option<&[Word]>,
-) -> Fields {
+/// Nothing is worked out when there are no such checks.
+fn changes(compiled: &Compiled, state: &[Word], parent: Option<&[Word]>) -> Fields {
+    let checks = compiled.constraints.len() + compiled.invariants.len();
     match parent {
-        Some(parent) if !checks.is_empty() => compiled.code.layout.changed(parent, state),
+        Some(parent) if checks > 0 => compiled.code.layout.changed(parent, state),
         _ => Fields::ALL,
     }
 }
@@ -736,12 +732,14 @@ impl Search<'_, '_> {
                 // SAFETY: frontier ids came from this set.
                 as_words(unsafe { seen.get(id) })[..vars].to_vec()
             });
+            let changed = changes(shared.compiled, &state, parent.as_deref());
             let checked = violated(
                 &mut self.walk,
                 &mut self.heap,
                 shared.compiled,
                 &state,
                 parent.as_deref(),
+                changed,
             );
             if !matches!(checked, Ok(None)) {
                 found[0].violations.push((id, checked.map(|v| v.expect("a violation"))));
@@ -1103,7 +1101,7 @@ fn find_initial<'c, 's>(
             failing(checks, heap, &compiled.constraints, state, None, Fields::ALL)?.is_none();
         if !in_model {
             // RFD0001, as TLC: a state the constraints exclude is still checked.
-            if let Some(violation) = violated(checks, heap, compiled, state, None)? {
+            if let Some(violation) = violated(checks, heap, compiled, state, None, Fields::ALL)? {
                 let fields = shared.fields(heap.store, state);
                 found.event = Some((emit.pos, Problem::Invariant(violation, fields)));
                 cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
@@ -1115,7 +1113,7 @@ fn find_initial<'c, 's>(
         match writer.insert(words, hash::words(&words[shared.key_at..]), emit.pos) {
             Inserted::New(id) => {
                 found.new.push(id);
-                let checked = violated(checks, heap, compiled, state, None);
+                let checked = violated(checks, heap, compiled, state, None, Fields::ALL);
                 if !matches!(checked, Ok(None)) {
                     found.violations.push((id, checked.map(|v| v.expect("a violation"))));
                     // Under a symmetry, a state found later may replace this one.
@@ -1243,7 +1241,7 @@ fn expand_level<'s>(
                     event = Some((at, overflowing(shared, heap, succ, overflow, in_model)));
                     return Ok(false);
                 }
-                let changed = changes(compiled, &compiled.constraints, succ, Some(cur));
+                let changed = changes(compiled, succ, Some(cur));
                 let in_model = failing(checks, heap, &compiled.constraints, succ, None, changed)?
                     .is_none()
                     && failing(
@@ -1258,7 +1256,8 @@ fn expand_level<'s>(
                 // RFD0001, as TLC: a successor the constraints exclude is checked, and so is
                 // the step to it, below, but it isn't counted or explored.
                 if !in_model
-                    && let Some(violation) = violated(checks, heap, compiled, succ, Some(cur))?
+                    && let Some(violation) =
+                        violated(checks, heap, compiled, succ, Some(cur), changed)?
                 {
                     let fields = shared.fields(heap.store, succ);
                     event = Some((at, Problem::Invariant(violation, fields)));
@@ -1273,7 +1272,8 @@ fn expand_level<'s>(
                             if shared.record {
                                 found.steps.push((level.frontier[p], id));
                             }
-                            let checked = violated(checks, heap, compiled, succ, Some(cur));
+                            let checked =
+                                violated(checks, heap, compiled, succ, Some(cur), changed);
                             if !matches!(checked, Ok(None)) {
                                 found
                                     .violations
@@ -1302,7 +1302,8 @@ fn expand_level<'s>(
                 }
                 // A state that violates a step property still counts as found, and a step that
                 // doesn't change the state satisfies every step property (RFD0001).
-                if succ != cur
+                if !compiled.step_properties.is_empty()
+                    && succ != cur
                     && let Some(name) = failing(
                         checks,
                         heap,

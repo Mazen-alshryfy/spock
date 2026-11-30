@@ -123,7 +123,68 @@ struct Frame<'s> {
     dst: Reg,
     regs: Vec<Word>,
     iters: Vec<Iter<'s>>,
-    builders: Vec<Vec<Word>>,
+    builders: Vec<Builder>,
+}
+
+/// The words a `BuildStart` to `BuildFinish` collects. Machine code pushes a word itself
+/// while there is room, at these fields' offsets: the words are `buf`'s, whose first `len`
+/// are written, and whose own length stays 0 but while [`Builder::with_words`] runs.
+#[repr(C)]
+pub(crate) struct Builder {
+    ptr: *mut Word,
+    len: usize,
+    cap: usize,
+    buf: Vec<Word>,
+}
+
+// SAFETY: `ptr` points into `buf`, which the builder owns.
+unsafe impl Send for Builder {}
+
+impl Default for Builder {
+    fn default() -> Self {
+        let mut buf = Vec::new();
+        Builder { ptr: buf.as_mut_ptr(), len: 0, cap: buf.capacity(), buf }
+    }
+}
+
+impl Builder {
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    fn push(&mut self, w: Word) {
+        if self.len == self.cap {
+            self.grow();
+        }
+        // SAFETY: `len` is below `cap`, `buf`'s capacity.
+        unsafe { self.ptr.add(self.len).write(w) };
+        self.len += 1;
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        self.with_words(|words| words.reserve(words.len().max(8)));
+    }
+
+    /// The words pushed.
+    fn words(&self) -> &[Word] {
+        // SAFETY: the first `len` words of `buf` are written.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// Runs `f` on the words pushed, as a vector it may change.
+    fn with_words<R>(&mut self, f: impl FnOnce(&mut Vec<Word>) -> R) -> R {
+        // SAFETY: the first `len` words of `buf` are written, and words need no drop.
+        unsafe { self.buf.set_len(self.len) };
+        let r = f(&mut self.buf);
+        self.len = self.buf.len();
+        self.ptr = self.buf.as_mut_ptr();
+        self.cap = self.buf.capacity();
+        // SAFETY: as above.
+        unsafe { self.buf.set_len(0) };
+        r
+    }
 }
 
 pub(crate) struct Vm<'c, 's> {
@@ -133,7 +194,7 @@ pub(crate) struct Vm<'c, 's> {
     /// How many times each loop has started: a value cached in a loop's iterations is good
     /// until it starts again.
     epochs: Vec<u64>,
-    builders: Vec<Vec<Word>>,
+    builders: Vec<Builder>,
     stack: Vec<u32>,
     frames: Vec<Frame<'s>>,
     args: Vec<Word>,
@@ -159,7 +220,7 @@ impl<'c, 's> Vm<'c, 's> {
             regs,
             iters: (0..code.iters).map(|_| Iter::empty()).collect(),
             epochs: vec![0; code.iters as usize],
-            builders: vec![Vec::new(); code.builders as usize],
+            builders: (0..code.builders).map(|_| Builder::default()).collect(),
             stack: Vec::with_capacity(64),
             frames: Vec::new(),
             args: Vec::new(),
@@ -560,9 +621,10 @@ impl<'c, 's> Vm<'c, 's> {
     }
 }
 
-fn build(heap: &mut Heap, kind: Build, words: &mut Vec<Word>) -> Result<Word> {
+fn build(heap: &mut Heap, kind: Build, builder: &mut Builder) -> Result<Word> {
+    let words = builder.words();
     Ok(match kind {
-        Build::Set => heap.set(words),
+        Build::Set => builder.with_words(|words| heap.set(words)),
         Build::Seq => heap.seq(words),
         Build::Map => {
             let mut pairs: Vec<(Word, Word)> =

@@ -445,8 +445,12 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
 - **What is machine code:**
   - moves, constants, the state's slots, tests and equality
   - the comparisons and sums of small integers
-  - stepping through a loop: an `Iter` is a flat `repr(C)` struct, a store entry's words
-    or a run of small integers
+  - starting and stepping through a loop: an `Iter` is a flat `repr(C)` struct, a store
+    entry's words or a run of small integers, and a range with an end outside a payload
+    is the one start a helper makes
+  - building a value: a `Builder` is a `repr(C)` buffer that machine code pushes to while
+    it has room, and only growing it or finishing the value calls a helper
+  - copying the slots an action leaves as they were into the state it emits
   - a loop's cached values
   - reading, testing and writing the slot of a key in a map field with a slot per key,
     when the key's index follows from its word: a range, an atom or constructor type, or
@@ -467,7 +471,10 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
   does, with the VM's own state and the runtime.
 - **Profiles.** With `SPOCK_PERF_MAP=1`, the engine writes where each instruction's machine
   code is to `/tmp/perf-<pid>.map`, the format profilers read for code made at run time, so
-  a profile names the bytecode instructions that take the time.
+  a profile names the bytecode instructions that take the time. It writes the code itself
+  to `/tmp/perf-<pid>.code`, after its address, so a disassembler can annotate it. macOS's
+  `sample` merges the addresses in machine code, and Instruments' Time Profiler
+  (`xctrace`) doesn't: each sample's frames have exact addresses.
 - **Panics.** A helper that panics returns a code instead of unwinding through machine
   code. The run raises the panic again in Rust, so the search reports it as it reports any
   other.

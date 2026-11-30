@@ -33,7 +33,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 
-use super::{Emitted, Frame, Iter, MAX_DEPTH, Sink, Vm, build, op1, op2};
+use super::{Builder, Emitted, Frame, Iter, MAX_DEPTH, Sink, Vm, build, op1, op2};
 use crate::{
     code::*,
     layout::Immediate,
@@ -103,6 +103,7 @@ struct Ctx {
     cur_any: *const bool,
     next_any: *const bool,
     tables: *const *const std::sync::atomic::AtomicPtr<u64>,
+    builders: *mut Builder,
     cur_len: usize,
     /// The VM, the heap and the sink of the run, with their lifetimes erased: a helper uses
     /// them only while the run lasts.
@@ -123,6 +124,13 @@ const EPOCHS: i32 = 32;
 const CUR_ANY: i32 = 40;
 const NEXT_ANY: i32 = 48;
 const TABLES: i32 = 56;
+const BUILDERS: i32 = 64;
+
+// Machine code pushes to a builder at these offsets.
+const BUILDER_SIZE: i64 = 48;
+const BUILDER_PTR: i32 = 0;
+const BUILDER_LEN: i32 = 8;
+const BUILDER_CAP: i32 = 16;
 
 // Machine code steps through a loop at these offsets of its `Iter`.
 const ITER_SIZE: i64 = 32;
@@ -141,6 +149,11 @@ const _: () = {
     assert!(std::mem::offset_of!(Ctx, cur_any) == CUR_ANY as usize);
     assert!(std::mem::offset_of!(Ctx, next_any) == NEXT_ANY as usize);
     assert!(std::mem::offset_of!(Ctx, tables) == TABLES as usize);
+    assert!(std::mem::offset_of!(Ctx, builders) == BUILDERS as usize);
+    assert!(std::mem::size_of::<Builder>() == BUILDER_SIZE as usize);
+    assert!(std::mem::offset_of!(Builder, ptr) == BUILDER_PTR as usize);
+    assert!(std::mem::offset_of!(Builder, len) == BUILDER_LEN as usize);
+    assert!(std::mem::offset_of!(Builder, cap) == BUILDER_CAP as usize);
 };
 
 /// A model's machine code.
@@ -239,6 +252,7 @@ impl Native {
             cur_any: &vm.cur_overflow.any,
             next_any: &vm.next_overflow.any,
             tables: heap.store.chunk_tables(),
+            builders: vm.builders.as_mut_ptr(),
             cur_len: cur.len(),
             vm: std::ptr::from_mut(vm).cast(),
             heap: std::ptr::from_mut(heap).cast(),
@@ -299,6 +313,11 @@ fn perf_map(code: &Code, ctx: &Context, start: *const u8) {
     if let Ok(mut file) = file {
         let _ = file.write_all(lines.as_bytes());
     }
+    // The code itself, after its address, for a disassembler to annotate a profile with.
+    let bytes = compiled.code_buffer();
+    let mut dump = format!("{:x}\n", start as usize).into_bytes();
+    dump.extend_from_slice(bytes);
+    let _ = std::fs::write(format!("/tmp/perf-{}.code", std::process::id()), dump);
 }
 
 /// The places a run may start or a return may go: entries, and the instruction after each
@@ -369,6 +388,7 @@ struct Gen<'f, 'c> {
     cur_any: Value,
     next_any: Value,
     tables: Value,
+    builders: Value,
     exit: Block,
     dispatch: Block,
     /// Each instruction's dispatch number, or `u32::MAX`.
@@ -411,6 +431,7 @@ fn translate(
     let cur_any = b.ins().load(I64, flags, ctx_v, CUR_ANY);
     let next_any = b.ins().load(I64, flags, ctx_v, NEXT_ANY);
     let tables = b.ins().load(I64, flags, ctx_v, TABLES);
+    let builders = b.ins().load(I64, flags, ctx_v, BUILDERS);
     b.ins().jump(dispatch, &[BlockArg::Value(first)]);
     let mut g = Gen {
         b,
@@ -426,6 +447,7 @@ fn translate(
         cur_any,
         next_any,
         tables,
+        builders,
         exit,
         dispatch,
         ids: ids.clone(),
@@ -689,7 +711,13 @@ impl Gen<'_, '_> {
                 return false;
             }
             Inst::Emit { mask, site } => {
-                let s = self.fallible(H::Emit, &[mask.into(), site.into(), at]);
+                // The slots the action left as they were, which machine code copies itself.
+                let code = self.code;
+                for &v in &code.masks[mask as usize] {
+                    let w = self.load(self.cur, v);
+                    self.b.ins().store(MemFlagsData::trusted(), w, self.next, (v * 8) as i32);
+                }
+                let s = self.fallible(H::Emit, &[site.into(), at]);
                 let cont = self.b.create_block();
                 let stop = self.b.ins().icmp_imm_s(IntCC::Equal, s, STOPPED);
                 self.b.ins().brif(stop, self.exit, &[BlockArg::Value(s)], cont, &[]);
@@ -716,10 +744,37 @@ impl Gen<'_, '_> {
                 return false;
             }
             Inst::IterStart { it, src } => {
-                self.call(H::IterStart, &[it.into(), r(src)]);
+                // As `Iter::slice` of the value's words in the store.
+                self.next_epoch(it);
+                let w = self.reg(src);
+                let (entry, len) = self.entry(w);
+                let words = self.b.ins().iadd_imm_s(entry, 8);
+                let zero = self.b.ins().iconst(I64, 0);
+                self.start_iter(it, len, words, zero);
             }
             Inst::IterRange { it, lo, hi } => {
+                // As `Iter::range` when both ends are small integers, and the helper, which
+                // makes the set, otherwise.
+                let (l, h) = (self.reg(lo), self.reg(hi));
+                let (small, slow, done) =
+                    (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                let (small_l, small_h) = (self.is_small(l), self.is_small(h));
+                let ok = self.b.ins().band(small_l, small_h);
+                self.b.ins().brif(ok, small, &[], slow, &[]);
+                self.b.switch_to_block(small);
+                self.next_epoch(it);
+                let (l, h) = (self.small(l), self.small(h));
+                let span = self.b.ins().isub(h, l);
+                let n = self.b.ins().iadd_imm_s(span, 1);
+                let empty = self.b.ins().icmp(IntCC::SignedLessThan, h, l);
+                let zero = self.b.ins().iconst(I64, 0);
+                let n = self.b.ins().select(empty, zero, n);
+                self.start_iter(it, n, zero, l);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(slow);
                 self.fallible(H::IterRange, &[it.into(), r(lo), r(hi), at]);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
             }
             Inst::IterNext { it, dst, done } => {
                 // As `Iter::next`: the next word of a store entry, or the next small integer.
@@ -766,10 +821,34 @@ impl Gen<'_, '_> {
                 self.set(epoch, e);
             }
             Inst::BuildStart { b } => {
-                self.call(H::BuildStart, &[b.into()]);
+                let builder = self.b.ins().iadd_imm_s(self.builders, i64::from(b) * BUILDER_SIZE);
+                let zero = self.b.ins().iconst(I64, 0);
+                self.b.ins().store(MemFlagsData::trusted(), zero, builder, BUILDER_LEN);
             }
             Inst::BuildPush { b, src } => {
+                // The word goes after the others while there is room, and the helper makes
+                // room otherwise.
+                let flags = MemFlagsData::trusted();
+                let builder = self.b.ins().iadd_imm_s(self.builders, i64::from(b) * BUILDER_SIZE);
+                let len = self.b.ins().load(I64, flags, builder, BUILDER_LEN);
+                let cap = self.b.ins().load(I64, flags, builder, BUILDER_CAP);
+                let (room, full, done) =
+                    (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                let has_room = self.b.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+                self.b.ins().brif(has_room, room, &[], full, &[]);
+                self.b.switch_to_block(room);
+                let w = self.reg(src);
+                let ptr = self.b.ins().load(I64, flags, builder, BUILDER_PTR);
+                let at = self.b.ins().ishl_imm_u(len, 3);
+                let at = self.b.ins().iadd(ptr, at);
+                self.b.ins().store(flags, w, at, 0);
+                let len = self.b.ins().iadd_imm_s(len, 1);
+                self.b.ins().store(flags, len, builder, BUILDER_LEN);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(full);
                 self.call(H::BuildPush, &[b.into(), r(src)]);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
             }
             Inst::BuildFinish { b, dst, kind } => {
                 self.fallible(H::BuildFinish, &[b.into(), r(dst), kind as i64, at]);
@@ -977,6 +1056,25 @@ impl Gen<'_, '_> {
         self.b.switch_to_block(done);
     }
 
+    /// Counts a start of loop `it`, which makes the values it cached stale.
+    fn next_epoch(&mut self, it: u32) {
+        let e = self.load(self.epochs, it);
+        let e = self.b.ins().iadd_imm_s(e, 1);
+        self.b.ins().store(MemFlagsData::trusted(), e, self.epochs, (it * 8) as i32);
+    }
+
+    /// Sets loop `it`'s `Iter` to go over `n` words from `words`, or `n` small integers from
+    /// `lo` when `words` is null.
+    fn start_iter(&mut self, it: u32, n: Value, words: Value, lo: Value) {
+        let flags = MemFlagsData::trusted();
+        let iter = self.b.ins().iadd_imm_s(self.iters, i64::from(it) * ITER_SIZE);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.ins().store(flags, zero, iter, ITER_POS);
+        self.b.ins().store(flags, n, iter, ITER_N);
+        self.b.ins().store(flags, words, iter, ITER_WORDS);
+        self.b.ins().store(flags, lo, iter, ITER_LO);
+    }
+
     /// The address of the store entry of the compound word `w`, its header, and its length
     /// in words.
     fn entry(&mut self, w: Value) -> (Value, Value) {
@@ -1178,9 +1276,7 @@ enum H {
     Split,
     Unsplit,
     Fail,
-    IterStart,
     IterRange,
-    BuildStart,
     BuildPush,
     BuildFinish,
     Op1,
@@ -1205,13 +1301,11 @@ const HELPERS: &[Helper] = &[
     ("spock_store_field", h_store_field as *const u8, 2),
     ("spock_push", h_push as *const u8, 1),
     ("spock_ret", h_ret as *const u8, 0),
-    ("spock_emit", h_emit as *const u8, 3),
+    ("spock_emit", h_emit as *const u8, 2),
     ("spock_split", h_split as *const u8, 2),
     ("spock_unsplit", h_unsplit as *const u8, 0),
     ("spock_fail", h_fail as *const u8, 2),
-    ("spock_iter_start", h_iter_start as *const u8, 2),
     ("spock_iter_range", h_iter_range as *const u8, 4),
-    ("spock_build_start", h_build_start as *const u8, 1),
     ("spock_build_push", h_build_push as *const u8, 2),
     ("spock_build_finish", h_build_finish as *const u8, 4),
     ("spock_op1", h_op1 as *const u8, 4),
@@ -1355,8 +1449,9 @@ extern "C" fn h_ret(ctx: *mut Ctx) -> i64 {
     })
 }
 
-/// 0 to go on, `STOPPED` if the sink or the split stopped the run.
-extern "C" fn h_emit(ctx: *mut Ctx, mask: i64, site: i64, at: i64) -> i64 {
+/// 0 to go on, `STOPPED` if the sink or the split stopped the run. Machine code has copied
+/// the slots of the instruction's mask.
+extern "C" fn h_emit(ctx: *mut Ctx, site: i64, at: i64) -> i64 {
     helper(ctx, |r| {
         let mut pos = 0;
         if let Some(split) = &mut r.vm.split {
@@ -1365,10 +1460,6 @@ extern "C" fn h_emit(ctx: *mut Ctx, mask: i64, site: i64, at: i64) -> i64 {
                 Err(Enter::Skip) => return 0,
                 Err(_) => return STOPPED,
             }
-        }
-        let cur = r.cur();
-        for &v in &r.vm.code.masks[mask as usize] {
-            r.vm.next[v as usize] = cur[v as usize];
         }
         let overflow = r.vm.next_overflow.fields();
         let emitted = Emitted { site: site as u32, pos, overflow };
@@ -1413,15 +1504,6 @@ extern "C" fn h_fail(ctx: *mut Ctx, message: i64, at: i64) -> i64 {
     })
 }
 
-extern "C" fn h_iter_start(ctx: *mut Ctx, it: i64, src: i64) -> i64 {
-    helper(ctx, |r| {
-        r.vm.epochs[it as usize] += 1;
-        let words = r.heap.store.words(r.reg(src));
-        r.vm.iters[it as usize] = Iter::slice(words);
-        0
-    })
-}
-
 extern "C" fn h_iter_range(ctx: *mut Ctx, it: i64, lo: i64, hi: i64, at: i64) -> i64 {
     helper(ctx, |r| {
         r.vm.epochs[it as usize] += 1;
@@ -1434,13 +1516,6 @@ extern "C" fn h_iter_range(ctx: *mut Ctx, it: i64, lo: i64, hi: i64, at: i64) ->
             },
         };
         r.vm.iters[it as usize] = iter;
-        0
-    })
-}
-
-extern "C" fn h_build_start(ctx: *mut Ctx, b: i64) -> i64 {
-    helper(ctx, |r| {
-        r.vm.builders[b as usize].clear();
         0
     })
 }
