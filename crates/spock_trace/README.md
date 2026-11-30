@@ -15,7 +15,7 @@ at the first line no behavior explains, and says why.
 
 ```toml
 [dependencies]
-spock_trace = "0.1"
+spock_trace = "0.2"
 serde_json = "1"
 ```
 
