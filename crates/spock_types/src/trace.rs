@@ -5,7 +5,7 @@
 //! A trace is in one of two formats, told apart by its first line that isn't blank or a
 //! comment: one that starts with `{` makes JSON lines.
 //!
-//! - **As spock writes it.** What `spock check` prints reads back as is. A line is `N`, an
+//! - **As spock writes it.** A behavior `spock check` prints reads back as is. A line is `N`, an
 //!   action, or both, which start a state, or updates of the state, as `with` writes them:
 //!
 //!   ```text

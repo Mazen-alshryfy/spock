@@ -6,6 +6,11 @@
 //! the engine. The exit codes are TLC's: 0 when nothing is violated, 10 a false assumption, 11
 //! a deadlock, 12 an invariant, 13 a property, 150 an error in the spec or while checking it.
 //!
+//! `spock trace X.spock RUN [--model NAME] [--json]` checks a trace of a system's run against
+//! the model (RFD0008): whether some behavior of the model matches it, and if none does, the
+//! first state of the trace no behavior explains, and why. It exits 0 when one matches, 14
+//! when none does, and 150 for an error in the spec or the trace, or while checking it.
+//!
 //! A check is answered from the cache when the same build checked the same model with the same
 //! options before (RFD0002): the output and exit code are the same, and a line on stderr says
 //! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
@@ -13,6 +18,7 @@
 
 mod json;
 mod show;
+mod trace;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -36,6 +42,14 @@ enum Command {
     /// A check is answered from the cache when the same build checked the same model with the
     /// same options before (RFD0002).
     Check(CheckArgs),
+    /// Check a trace of a system's run against a model of a `.spock` file (RFD0008).
+    ///
+    /// The trace is JSON lines, as `spock check --json` writes a behavior's steps, or a
+    /// behavior as `spock check` prints one. What a state of the trace leaves out is unknown,
+    /// and so is `_` (`null` in JSON). The exit code is 0 when a behavior of the model matches
+    /// the trace, 14 when none does, and 150 for an error in the spec or the trace, or while
+    /// checking it.
+    Trace(trace::TraceArgs),
 }
 
 #[derive(clap::Args)]
@@ -68,7 +82,56 @@ struct CheckArgs {
 fn main() -> ExitCode {
     match Command::parse() {
         Command::Check(args) => check(args),
+        Command::Trace(args) => trace::run(args),
     }
+}
+
+/// A spec that didn't load: what to print for people, and the first error, for a report.
+struct NotLoaded {
+    /// Every error, rendered.
+    text: String,
+    message: String,
+    location: Option<json::Location>,
+}
+
+/// The spec at `spec`, and its `model` (or its only model) as a program.
+fn load(spec: &str, model: Option<&str>) -> Result<(String, Program), NotLoaded> {
+    let source = std::fs::read_to_string(spec).map_err(|err| NotLoaded {
+        text: format!("{spec}: {err}\n"),
+        message: err.to_string(),
+        location: None,
+    })?;
+    let diagnostics = match spock_types::load_all(spec, &source, model) {
+        Ok(program) => return Ok((source, program)),
+        Err(diagnostics) => diagnostics,
+    };
+    // An error is in the file checked, or in a file it uses.
+    let file_of = |d: &Diagnostic| -> (String, String) {
+        match &d.file {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                (path.clone(), text)
+            }
+            None => (spec.to_owned(), source.clone()),
+        }
+    };
+    let color = in_color(&std::io::stderr());
+    let rendered: Vec<String> = diagnostics
+        .iter()
+        .map(|d| {
+            let (path, text) = file_of(d);
+            if color { d.render_in_color(&path, &text) } else { d.render(&path, &text) }
+        })
+        .collect();
+    let mut text = rendered.join("\n");
+    if diagnostics.len() > 1 {
+        text += &format!("\n{} errors\n", diagnostics.len());
+    }
+    // A report has one outcome, the first error; the text has every one.
+    let first = &diagnostics[0];
+    let (path, source) = file_of(first);
+    let location = Some(location(&path, &source, first.span));
+    Err(NotLoaded { text, message: first.message.clone(), location })
 }
 
 fn check(args: CheckArgs) -> ExitCode {
@@ -80,50 +143,15 @@ fn check(args: CheckArgs) -> ExitCode {
     };
     let cache = if args.no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
     let spec = args.spec.as_str();
-    let source = match std::fs::read_to_string(spec) {
-        Ok(source) => source,
-        Err(err) => {
-            let message = err.to_string();
+    let (source, program) = match load(spec, args.model.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(not) => {
             if args.json {
-                println!("{}", json::spec_error(spec, args.model.as_deref(), &message, None));
-            }
-            eprintln!("{spec}: {message}");
-            return ExitCode::from(SPEC_ERROR);
-        }
-    };
-    let program = match spock_types::load_all(spec, &source, args.model.as_deref()) {
-        Ok(program) => program,
-        Err(diagnostics) => {
-            // An error is in the file checked, or in a file it uses.
-            let file_of = |d: &Diagnostic| -> (String, String) {
-                match &d.file {
-                    Some(path) => {
-                        let text = std::fs::read_to_string(path).unwrap_or_default();
-                        (path.clone(), text)
-                    }
-                    None => (spec.to_owned(), source.clone()),
-                }
-            };
-            // The report has one outcome, the first error; the text has every one.
-            if let (true, Some(first)) = (args.json, diagnostics.first()) {
-                let (path, text) = file_of(first);
-                let location = location(&path, &text, first.span);
                 let json =
-                    json::spec_error(spec, args.model.as_deref(), &first.message, Some(location));
+                    json::spec_error(spec, args.model.as_deref(), &not.message, not.location);
                 println!("{json}");
             }
-            let color = in_color(&std::io::stderr());
-            let rendered: Vec<String> = diagnostics
-                .iter()
-                .map(|d| {
-                    let (path, text) = file_of(d);
-                    if color { d.render_in_color(&path, &text) } else { d.render(&path, &text) }
-                })
-                .collect();
-            eprint!("{}", rendered.join("\n"));
-            if diagnostics.len() > 1 {
-                eprintln!("\n{} errors", diagnostics.len());
-            }
+            eprint!("{}", not.text);
             return ExitCode::from(SPEC_ERROR);
         }
     };

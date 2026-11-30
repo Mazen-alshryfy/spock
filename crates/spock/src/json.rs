@@ -1,9 +1,15 @@
-//! The report `spock check --json` prints (RFD0003, The report). Objects keep declared order:
-//! a state's fields are in the order the state struct declares them.
+//! The reports `spock check --json` and `spock trace --json` print (RFD0003, The report).
+//! Objects keep declared order: a state's fields are in the order the state struct declares
+//! them.
 
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
-use spock_engine::{Ending, Outcome, Report, State, Value};
+use spock_engine::{
+    Ending, Outcome, Report, State, Value,
+    trace::{self, Difference, Matched, Miss, Why},
+};
 use spock_ir::{Field, Program, TypeDefKind, positional};
+
+use crate::show;
 
 /// Where an error is: a file, and a 1-based line and column.
 #[derive(Serialize)]
@@ -163,20 +169,24 @@ struct Step<'a> {
 
 impl Serialize for Step<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let program = self.program;
-        let action = self.state.action.map(|id| program.actions[id.index()].name.as_str());
-        let args: Vec<JsonValue> = each(program, &self.state.args).collect();
         let mut map = s.serialize_map(Some(3))?;
-        map.serialize_entry("action", &action)?;
-        map.serialize_entry("args", &args)?;
-        let fields = Fields {
-            program: self.program,
-            fields: self.program.state_fields(),
-            values: &self.state.fields,
-        };
-        map.serialize_entry("state", &fields)?;
+        step_entries::<S>(&mut map, self.program, self.state)?;
         map.end()
     }
+}
+
+/// A step's `action`, `args` and `state`.
+fn step_entries<S: Serializer>(
+    map: &mut S::SerializeMap,
+    program: &Program,
+    state: &State,
+) -> Result<(), S::Error> {
+    let action = state.action.map(|id| program.actions[id.index()].name.as_str());
+    let args: Vec<JsonValue> = each(program, &state.args).collect();
+    map.serialize_entry("action", &action)?;
+    map.serialize_entry("args", &args)?;
+    let fields = Fields { program, fields: program.state_fields(), values: &state.fields };
+    map.serialize_entry("state", &fields)
 }
 
 struct Fields<'a> {
@@ -254,4 +264,193 @@ impl Serialize for JsonValue<'_> {
 
 fn each<'a>(program: &'a Program, values: &'a [Value]) -> impl Iterator<Item = JsonValue<'a>> {
     values.iter().map(move |value| JsonValue { program, value })
+}
+
+/// The report of `spock trace`: whether a behavior of the model matches the trace.
+#[derive(Serialize)]
+struct TraceJson<'a> {
+    version: u32,
+    spec: &'a str,
+    model: Option<&'a str>,
+    trace: &'a str,
+    outcome: TraceKind<'a>,
+    /// The trace's states.
+    states: usize,
+    /// How many of them, from the first, a behavior matches.
+    matched: usize,
+    /// The most states the run could have been in at one of them.
+    most: usize,
+    generated: u64,
+    seconds: f64,
+    /// A behavior that matches the trace, or the states `matched` of it.
+    behavior: Vec<MatchedStep<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TraceKind<'a> {
+    Matches,
+    /// No behavior matches the trace's state at `line`.
+    Diverges {
+        line: u32,
+        misses: Vec<MissJson<'a>>,
+    },
+    Error {
+        message: &'a str,
+        location: Option<Location>,
+        /// The line of the trace the check had got to.
+        line: Option<u32>,
+    },
+}
+
+/// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's states.
+pub fn trace_report(
+    spec: &str,
+    path: &str,
+    program: &Program,
+    lines: &[u32],
+    report: &trace::Report,
+    location: Option<Location>,
+) -> String {
+    let line = |event: usize| lines[event];
+    let (outcome, behavior) = match &report.outcome {
+        trace::Outcome::Matches { behavior } => (TraceKind::Matches, behavior),
+        trace::Outcome::Diverges { at, behavior, misses } => {
+            let misses = misses.iter().map(|miss| MissJson { program, miss }).collect();
+            (TraceKind::Diverges { line: line(*at), misses }, behavior)
+        }
+        trace::Outcome::Error { message, at, behavior, .. } => {
+            (TraceKind::Error { message, location, line: at.map(line) }, behavior)
+        }
+    };
+    let json = TraceJson {
+        version: 1,
+        spec,
+        model: Some(&program.model.name),
+        trace: path,
+        outcome,
+        states: lines.len(),
+        matched: report.matched,
+        most: report.most,
+        generated: report.generated,
+        seconds: report.elapsed.as_secs_f64(),
+        behavior: behavior
+            .iter()
+            .map(|matched| MatchedStep { program, line: matched.event.map(line), matched })
+            .collect(),
+    };
+    to_string(&json)
+}
+
+/// What `spock trace` reports when it can't check: the spec or the trace has an error.
+pub fn trace_error(
+    spec: &str,
+    model: Option<&str>,
+    path: &str,
+    message: &str,
+    location: Option<Location>,
+) -> String {
+    let json = TraceJson {
+        version: 1,
+        spec,
+        model,
+        trace: path,
+        outcome: TraceKind::Error { message, location, line: None },
+        states: 0,
+        matched: 0,
+        most: 0,
+        generated: 0,
+        seconds: 0.0,
+        behavior: Vec::new(),
+    };
+    to_string(&json)
+}
+
+/// A state of a behavior that matches a trace: the trace's line it matches, or null after a
+/// hidden step, then the step as `--json`'s traces write it.
+struct MatchedStep<'a> {
+    program: &'a Program,
+    line: Option<u32>,
+    matched: &'a Matched,
+}
+
+impl Serialize for MatchedStep<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(4))?;
+        map.serialize_entry("line", &self.line)?;
+        step_entries::<S>(&mut map, self.program, &self.matched.state)?;
+        map.end()
+    }
+}
+
+/// Why the step fails from one of the states the run could be in: `from` it, null at the
+/// first line, and `why`.
+struct MissJson<'a> {
+    program: &'a Program,
+    miss: &'a Miss,
+}
+
+impl Serialize for MissJson<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let program = self.program;
+        let mut map = s.serialize_map(Some(2))?;
+        let from = self.miss.from.as_ref().map(|state| Step { program, state });
+        map.serialize_entry("from", &from)?;
+        map.serialize_entry("why", &WhyJson { program, why: &self.miss.why })?;
+        map.end()
+    }
+}
+
+/// `{"kind": "not_enabled"}`, `{"kind": "arguments", "arguments": [[..], ..]}`, or
+/// `{"kind": "differs", "step": .., "differences": [..]}`, whose step is null for a stutter.
+struct WhyJson<'a> {
+    program: &'a Program,
+    why: &'a Why,
+}
+
+impl Serialize for WhyJson<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let program = self.program;
+        let mut map = s.serialize_map(None)?;
+        match self.why {
+            Why::NotEnabled => map.serialize_entry("kind", "not_enabled")?,
+            Why::Arguments(lists) => {
+                map.serialize_entry("kind", "arguments")?;
+                let lists: Vec<Vec<JsonValue>> =
+                    lists.iter().map(|args| each(program, args).collect()).collect();
+                map.serialize_entry("arguments", &lists)?;
+            }
+            Why::Differs { step, differences } => {
+                map.serialize_entry("kind", "differs")?;
+                map.serialize_entry("step", &step.as_ref().map(|state| Step { program, state }))?;
+                let differences: Vec<DifferenceJson> = differences
+                    .iter()
+                    .map(|difference| DifferenceJson { program, difference })
+                    .collect();
+                map.serialize_entry("differences", &differences)?;
+            }
+        }
+        map.end()
+    }
+}
+
+/// `{"path": "pc[a]", "seen": .., "spec": ..}`: the path as a trace's key writes it, what the
+/// line saw there (null when it saw only parts), and what the spec has (null when its map or
+/// sequence has nothing there).
+struct DifferenceJson<'a> {
+    program: &'a Program,
+    difference: &'a Difference,
+}
+
+impl Serialize for DifferenceJson<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let (program, difference) = (self.program, self.difference);
+        let mut map = s.serialize_map(Some(3))?;
+        map.serialize_entry("path", &show::path(program, &difference.path))?;
+        let seen = difference.seen.as_ref().map(|value| JsonValue { program, value });
+        let spec = difference.spec.as_ref().map(|value| JsonValue { program, value });
+        map.serialize_entry("seen", &seen)?;
+        map.serialize_entry("spec", &spec)?;
+        map.end()
+    }
 }

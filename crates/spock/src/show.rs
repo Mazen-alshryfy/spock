@@ -3,8 +3,8 @@
 
 use std::{fmt::Write as _, time::Duration};
 
-use spock_engine::{Outcome, Report, State, Value};
-use spock_ir::{Program, TypeDefKind};
+use spock_engine::{Outcome, Report, State, Value, trace::Select};
+use spock_ir::{Program, Type, TypeDefKind};
 
 /// `value` as a spock literal.
 pub fn value(program: &Program, value: &Value) -> String {
@@ -48,6 +48,12 @@ fn diff(program: &Program, path: String, before: &Value, after: &Value, out: &mu
 /// A trace, numbered, each state after the first as the updates that reached it, under the
 /// action that took them when the engine knows it.
 pub fn trace(program: &Program, trace: &[State]) -> String {
+    noted(program, trace, |_| None)
+}
+
+/// A trace as [`trace`] prints it, with `note(i)` as a comment on the first line of the
+/// state `i`, if it has one: `  2  State::read(a)  // line 4`.
+pub fn noted(program: &Program, trace: &[State], note: impl Fn(usize) -> Option<String>) -> String {
     let fields = program.state_fields();
     let mut out = String::new();
     let width = trace.len().to_string().len();
@@ -69,13 +75,14 @@ pub fn trace(program: &Program, trace: &[State]) -> String {
             updates.push("(no change)".to_owned());
         }
         let number = format!("{:>width$}", i + 1);
+        let note = note(i).map_or(String::new(), |note| format!("  // {note}"));
         let mut updates = updates.into_iter();
         match action {
             Some(action) => {
-                let _ = writeln!(out, "  {number}  {action}");
+                let _ = writeln!(out, "  {number}  {action}{note}");
             }
             None => {
-                let _ = writeln!(out, "  {number}    {}", updates.next().unwrap_or_default());
+                let _ = writeln!(out, "  {number}    {}{note}", updates.next().unwrap_or_default());
             }
         }
         for update in updates {
@@ -96,12 +103,63 @@ pub fn back(program: &Program, to: usize, step: &State) -> String {
 }
 
 /// An action with its arguments after `self`: `State::read(a)`, or `State::next` without any.
-fn call(program: &Program, name: &str, args: &[Value]) -> String {
+pub fn call(program: &Program, name: &str, args: &[Value]) -> String {
     if args.is_empty() {
         return name.to_owned();
     }
     let args: Vec<String> = args.iter().map(|a| value(program, a)).collect();
     format!("{name}({})", args.join(", "))
+}
+
+/// A path into a state, as a trace or `with` writes it: `pc[a]`, `log[2].term`, `last.1`.
+pub fn path(program: &Program, path: &[Select]) -> String {
+    let mut out = String::new();
+    let mut ty = None;
+    for (i, select) in path.iter().enumerate() {
+        match (select, ty.map(|ty| program.ty(ty))) {
+            (Select::Field(f), None) if i == 0 => {
+                let field = &program.state_fields()[*f as usize];
+                out.push_str(&field.name);
+                ty = Some(field.ty);
+            }
+            (Select::Field(f), Some(Type::Def(id))) => match &program.def(*id).kind {
+                TypeDefKind::Struct(fields) => {
+                    let _ = write!(out, ".{}", fields[*f as usize].name);
+                    ty = Some(fields[*f as usize].ty);
+                }
+                _ => {
+                    let _ = write!(out, ".{f}");
+                    ty = None;
+                }
+            },
+            (Select::Field(f), Some(Type::Tuple(items))) => {
+                let _ = write!(out, ".{f}");
+                ty = items.get(*f as usize).copied();
+            }
+            (Select::Key(key), Some(Type::Map(_, v))) => {
+                let _ = write!(out, "[{}]", value(program, key));
+                ty = Some(*v);
+            }
+            (Select::Item(n), Some(Type::Seq(item))) => {
+                let _ = write!(out, "[{n}]");
+                ty = Some(*item);
+            }
+            // A path the types don't explain: written as it is, without names.
+            (Select::Field(f), _) => {
+                let _ = write!(out, ".{f}");
+                ty = None;
+            }
+            (Select::Key(key), _) => {
+                let _ = write!(out, "[{}]", value(program, key));
+                ty = None;
+            }
+            (Select::Item(n), _) => {
+                let _ = write!(out, "[{n}]");
+                ty = None;
+            }
+        }
+    }
+    out
 }
 
 /// `n` with its thousands separated: 1,146.

@@ -387,6 +387,11 @@ report as JSON (RFD0003). The exit codes are TLC's: 0 when nothing is violated, 
 assumption, 11 a deadlock, 12 an invariant, 13 a property, and 150 an error in the spec or
 while checking it.
 
+`spock trace spec.spock run.jsonl --model name` checks a trace of a system's run against the
+model (RFD0008), as JSON lines or as `spock check` prints a behavior. It exits 0 when a
+behavior of the model matches the trace, 14 when none does, and 150 for an error in the spec
+or the trace.
+
 ## Reference-level explanation
 
 ### Lexical structure

@@ -217,6 +217,73 @@ same options, by the same build prints the report it printed then, with its exit
 says on stderr when it was checked. The report is the same, so the oracle reads it as any
 other, and a `--baseline` run against an unchanged build takes seconds.
 
+### The trace report
+
+`spock trace --json` prints the report of checking a trace of a system's run against a
+model (RFD0008), as one object in the same way. It exits 0 when a behavior of the model
+matches the trace, 14 when none does, and 150 for an error in the spec or the trace, or
+while checking it. The oracle doesn't read it; it is for CI and tools.
+
+```json
+{
+  "version": 1,
+  "spec": "counter.spock",
+  "model": "two",
+  "trace": "run.jsonl",
+  "outcome": {
+    "kind": "diverges",
+    "line": 3,
+    "misses": [
+      {
+        "from": {
+          "action": "State::incr", "args": ["a"], "state": { "x": 1, "done": ["a"] }
+        },
+        "why": {
+          "kind": "differs",
+          "step": {
+            "action": "State::incr", "args": ["b"], "state": { "x": 2, "done": ["a", "b"] }
+          },
+          "differences": [{ "path": "x", "seen": 1, "spec": 2 }]
+        }
+      }
+    ]
+  },
+  "states": 3,
+  "matched": 2,
+  "most": 1,
+  "generated": 4,
+  "seconds": 0.004,
+  "behavior": [
+    { "line": 1, "action": null, "args": [], "state": { "x": 0, "done": [] } },
+    { "line": 2, "action": "State::incr", "args": ["a"], "state": { "x": 1, "done": ["a"] }}
+  ]
+}
+```
+
+- `outcome.kind` is `matches`, `diverges` or `error`.
+  - `diverges` gives the `line` of the trace's first state that no behavior explains, and
+    `misses`: why its step fails from a few of the states the run could be in before it.
+  - `error` has a `message`, a `location` as `spock check`'s, in the spec or the trace, and
+    the `line` of the trace the check had got to, or `null`.
+- A miss's `from` is that state, as a step of `trace` in `spock check`'s report, or `null`
+  at the first line. Its `why` is one of these:
+  - `{ "kind": "not_enabled" }`: the line's action isn't enabled there, or, at the first
+    line, the model has no initial state.
+  - `{ "kind": "arguments", "arguments": [[..], ..] }`: the action is enabled only with
+    other arguments, a few of them.
+  - `{ "kind": "differs", "step", "differences" }`: no step the line allows matches it.
+    `step` is the closest, the one with the fewest differences, or `null` for the stutter.
+    Each difference has a `path` as a trace writes one, `pc[a]`, what the line saw there
+    (`seen`, `null` when it saw only parts) and what the spec has (`spec`, `null` when its
+    map or sequence has nothing there).
+- `states` counts the trace's states, and `matched` those a behavior matches, from the
+  first. `most` is the most states the run could have been in at one of them, hidden steps
+  included: how much the trace left open.
+- `behavior` matches the trace, or its first `matched` states. Each entry is a step as in
+  `spock check`'s `trace`, after the `line` of the trace it matches, `null` after a hidden
+  step.
+- Values are as in `spock check`'s report, and `version` changes as its does.
+
 ### Running TLC
 
 The oracle runs `java -XX:+UseParallelGC -cp <jar and class path> tlc2.TLC -workers 1
