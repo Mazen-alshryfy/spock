@@ -86,8 +86,7 @@ Property tests (`quickcheck`) check the invariants:
 
 ## Where this comes from
 
-Vendored from `crates/oxc_cache` in [oxc](https://github.com/oxc-project/oxc) (MIT, Copyright (c) 2024-present VoidZero Inc. & Contributors, Copyright (c) 2023 Boshen), as of commit `2619fe9c30` on the `feat/oxlint-cache` branch, which builds on the `oxfmt --cache` PR. Changes:
+Leo Ostera wrote it as `crates/oxc_cache` for [oxc](https://github.com/oxc-project/oxc), and it is copied here as of commit `2619fe9c30` on his `feat/oxlint-cache` branch, which builds on the `oxfmt --cache` PR. It is under spock's MIT license, in [`LICENSE`](../../LICENSE). Changes:
 
-- Added oxc's `LICENSE`, whose notice MIT asks copies to keep.
 - Renamed to `spock_cache`, with the `tracing` target to match.
 - Added `Recorder::read`, which records a file from the bytes it returns, so a caller that parses what it reads (spock parses modules) is compared against exactly what it parsed.
