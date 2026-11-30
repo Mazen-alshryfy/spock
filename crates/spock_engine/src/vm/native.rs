@@ -24,8 +24,8 @@ use std::{
 use cranelift_codegen::{
     Context,
     ir::{
-        AbiParam, Block, BlockArg, FuncRef, InstBuilder, JumpTableData, MemFlagsData, SourceLoc,
-        Value,
+        AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, JumpTableData,
+        MemFlagsData, SourceLoc, Value,
         condcodes::IntCC,
         types::{I8, I64},
     },
@@ -408,6 +408,76 @@ struct Gen<'f, 'c> {
     consts: std::collections::HashMap<Reg, Word>,
     /// Where the constants' values are, for code specialized to them.
     store: &'c Store,
+    mem: Mem,
+}
+
+/// How many alias regions the registers take, each register in the one of its number modulo
+/// this.
+const REG_REGIONS: usize = 64;
+
+/// What memory each kind of access touches, for Cranelift's alias analysis. An access in one
+/// region never touches memory an access in another does. So a store leaves what loads in
+/// the other regions read alone, and a load after a store to the same place in a region,
+/// with no store to the region between, is the value stored: a register written by one
+/// instruction and read by the next isn't read from memory. A helper may touch any of it,
+/// and Cranelift knows a call may.
+#[derive(Clone, Copy)]
+struct Mem {
+    /// The registers, by their number modulo [`REG_REGIONS`].
+    regs: [MemFlagsData; REG_REGIONS],
+    /// The context's fields, which machine code only reads.
+    ctx: MemFlagsData,
+    /// The current state, which no one writes during a run. It isn't always there to read:
+    /// code of the constants runs without one.
+    cur: MemFlagsData,
+    next: MemFlagsData,
+    iters: MemFlagsData,
+    epochs: MemFlagsData,
+    /// The `Builder`s.
+    builders: MemFlagsData,
+    /// The words the builders hold.
+    built: MemFlagsData,
+    /// Whether each state holds a map field whole.
+    any: MemFlagsData,
+    /// The store's chunk tables and entries: an entry never changes once its word exists.
+    store: MemFlagsData,
+}
+
+impl Mem {
+    fn new(func: &mut cranelift_codegen::ir::Function) -> Mem {
+        let mut region = |user_id: u32, description: &'static str| {
+            let data = AliasRegionData { user_id, description: description.into() };
+            MemFlagsData::trusted().with_alias_region(Some(func.dfg.alias_regions.insert(data)))
+        };
+        let (ctx, cur, next) = (region(0, "ctx"), region(1, "cur"), region(2, "next"));
+        let (iters, epochs) = (region(3, "iters"), region(4, "epochs"));
+        let (builders, built) = (region(5, "builders"), region(6, "built"));
+        let (any, store) = (region(7, "any"), region(8, "store"));
+        let regs = std::array::from_fn(|i| region(16 + i as u32, "registers"));
+        Mem {
+            regs,
+            ctx: ctx.with_readonly(true),
+            cur: cur.with_readonly(true),
+            next,
+            iters,
+            epochs,
+            builders,
+            built,
+            any,
+            store: store.with_readonly(true),
+        }
+    }
+
+    fn reg(&self, r: Reg) -> MemFlagsData {
+        self.regs[r as usize % REG_REGIONS]
+    }
+
+    fn state(&self, src: Src) -> MemFlagsData {
+        match src {
+            Src::Cur => self.cur,
+            Src::Next => self.next,
+        }
+    }
 }
 
 fn translate(
@@ -433,7 +503,8 @@ fn translate(
     b.switch_to_block(start);
     let ctx_v = b.block_params(start)[0];
     let first = b.block_params(start)[1];
-    let flags = MemFlagsData::trusted();
+    let mem = Mem::new(b.func);
+    let flags = mem.ctx;
     let regs = b.ins().load(I64, flags, ctx_v, REGS);
     let cur = b.ins().load(I64, flags, ctx_v, CUR);
     let next = b.ins().load(I64, flags, ctx_v, NEXT);
@@ -464,6 +535,7 @@ fn translate(
         ids: ids.clone(),
         consts: code.consts.iter().copied().collect(),
         store,
+        mem,
     };
     g.exit_block();
     g.dispatch_block(&ids);
@@ -533,16 +605,43 @@ impl Gen<'_, '_> {
         self.blocks[pc as usize].expect("a jump target starts a block")
     }
 
-    fn load(&mut self, base: Value, slot: u32) -> Value {
-        self.b.ins().load(I64, MemFlagsData::trusted(), base, (slot * 8) as i32)
+    fn load(&mut self, flags: MemFlagsData, base: Value, slot: u32) -> Value {
+        self.b.ins().load(I64, flags, base, (slot * 8) as i32)
     }
 
     fn reg(&mut self, r: Reg) -> Value {
-        self.load(self.regs, r)
+        self.load(self.mem.reg(r), self.regs, r)
     }
 
     fn set(&mut self, r: Reg, v: Value) {
-        self.b.ins().store(MemFlagsData::trusted(), v, self.regs, (r * 8) as i32);
+        self.b.ins().store(self.mem.reg(r), v, self.regs, (r * 8) as i32);
+    }
+
+    /// A block to end an instruction that sets `dst` on more than one path, which each path
+    /// jumps to with the value: so the code after it has the value in a machine register,
+    /// and reads it from no memory (RFD0004, "Registers").
+    fn join(&mut self) -> Block {
+        let done = self.b.create_block();
+        self.b.append_block_param(done, I64);
+        done
+    }
+
+    /// Jumps to the join `done` with `v`.
+    fn give(&mut self, done: Block, v: Value) {
+        self.b.ins().jump(done, &[BlockArg::Value(v)]);
+    }
+
+    /// Jumps to the join `done` with the value a helper just set `dst` to.
+    fn give_back(&mut self, done: Block, dst: Reg) {
+        let v = self.reg(dst);
+        self.give(done, v);
+    }
+
+    /// Goes on in the join `done`, and sets `dst` to its value.
+    fn joined(&mut self, done: Block, dst: Reg) {
+        self.b.switch_to_block(done);
+        let v = self.b.block_params(done)[0];
+        self.set(dst, v);
     }
 
     fn imm(&mut self, n: impl Into<i64>) -> Value {
@@ -604,59 +703,54 @@ impl Gen<'_, '_> {
                 self.set(dst, v);
             }
             Inst::LoadCur { dst, var } => {
-                let v = self.load(self.cur, var);
+                let v = self.load(self.mem.cur, self.cur, var);
                 self.set(dst, v);
             }
             Inst::LoadNext { dst, var } => {
-                let v = self.load(self.next, var);
+                let v = self.load(self.mem.next, self.next, var);
                 self.set(dst, v);
             }
             Inst::StoreNext { var, src } => {
                 let v = self.reg(src);
-                self.b.ins().store(MemFlagsData::trusted(), v, self.next, (var * 8) as i32);
+                self.b.ins().store(self.mem.next, v, self.next, (var * 8) as i32);
             }
             Inst::Fresh => {
                 self.call(H::Fresh, &[]);
             }
             Inst::GetSlot { dst, src, field, key } => {
-                let (slow, done) = (self.b.create_block(), self.b.create_block());
+                let (slow, done) = (self.b.create_block(), self.join());
                 if let Some((addr, off)) = self.slot(src, field, key, slow) {
-                    let w = self.b.ins().load(I64, MemFlagsData::trusted(), addr, off);
+                    let w = self.b.ins().load(I64, self.mem.state(src), addr, off);
                     let absent = self.b.ins().icmp_imm_s(IntCC::Equal, w, ABSENT);
-                    let found = self.b.create_block();
-                    self.b.ins().brif(absent, slow, &[], found, &[]);
-                    self.b.switch_to_block(found);
-                    self.set(dst, w);
-                    self.b.ins().jump(done, &[]);
+                    self.b.ins().brif(absent, slow, &[], done, &[BlockArg::Value(w)]);
                 } else {
                     self.b.ins().jump(slow, &[]);
                 }
                 self.b.switch_to_block(slow);
                 self.fallible(H::GetSlot, &[r(dst), src as i64, field.into(), r(key), at]);
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(done);
+                self.give_back(done, dst);
+                self.joined(done, dst);
             }
             Inst::HasSlot { dst, src, field, key } => {
-                let (slow, done) = (self.b.create_block(), self.b.create_block());
+                let (slow, done) = (self.b.create_block(), self.join());
                 if let Some((addr, off)) = self.slot(src, field, key, slow) {
-                    let w = self.b.ins().load(I64, MemFlagsData::trusted(), addr, off);
+                    let w = self.b.ins().load(I64, self.mem.state(src), addr, off);
                     let has = self.b.ins().icmp_imm_s(IntCC::NotEqual, w, ABSENT);
                     let has = self.bool_word(has);
-                    self.set(dst, has);
-                    self.b.ins().jump(done, &[]);
+                    self.give(done, has);
                 } else {
                     self.b.ins().jump(slow, &[]);
                 }
                 self.b.switch_to_block(slow);
                 self.call(H::HasSlot, &[r(dst), src as i64, field.into(), r(key)]);
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(done);
+                self.give_back(done, dst);
+                self.joined(done, dst);
             }
             Inst::PutSlot { field, key, src } => {
                 let (slow, done) = (self.b.create_block(), self.b.create_block());
                 if let Some((addr, off)) = self.slot(Src::Next, field, key, slow) {
                     let v = self.reg(src);
-                    self.b.ins().store(MemFlagsData::trusted(), v, addr, off);
+                    self.b.ins().store(self.mem.next, v, addr, off);
                     self.b.ins().jump(done, &[]);
                 } else {
                     self.b.ins().jump(slow, &[]);
@@ -681,8 +775,8 @@ impl Gen<'_, '_> {
                 let first = layout.fields[field as usize].slot;
                 let width = layout.width(field as usize) as u32;
                 for slot in first..first + width {
-                    let w = self.load(self.cur, slot);
-                    self.b.ins().store(MemFlagsData::trusted(), w, self.next, (slot * 8) as i32);
+                    let w = self.load(self.mem.cur, self.cur, slot);
+                    self.b.ins().store(self.mem.next, w, self.next, (slot * 8) as i32);
                 }
             }
             Inst::Jump { to } => {
@@ -725,8 +819,8 @@ impl Gen<'_, '_> {
                 // The slots the action left as they were, which machine code copies itself.
                 let code = self.code;
                 for &v in &code.masks[mask as usize] {
-                    let w = self.load(self.cur, v);
-                    self.b.ins().store(MemFlagsData::trusted(), w, self.next, (v * 8) as i32);
+                    let w = self.load(self.mem.cur, self.cur, v);
+                    self.b.ins().store(self.mem.next, w, self.next, (v * 8) as i32);
                 }
                 let s = self.fallible(H::Emit, &[site.into(), at]);
                 let cont = self.b.create_block();
@@ -789,7 +883,7 @@ impl Gen<'_, '_> {
             }
             Inst::IterNext { it, dst, done } => {
                 // As `Iter::next`: the next word of a store entry, or the next small integer.
-                let flags = MemFlagsData::trusted();
+                let flags = self.mem.iters;
                 let iter = self.b.ins().iadd_imm_s(self.iters, i64::from(it) * ITER_SIZE);
                 let pos = self.b.ins().load(I64, flags, iter, ITER_POS);
                 let n = self.b.ins().load(I64, flags, iter, ITER_N);
@@ -806,7 +900,7 @@ impl Gen<'_, '_> {
                 self.b.switch_to_block(slice);
                 let at = self.b.ins().ishl_imm_u(pos, 3);
                 let at = self.b.ins().iadd(words, at);
-                let w = self.b.ins().load(I64, flags, at, 0);
+                let w = self.b.ins().load(I64, self.mem.store, at, 0);
                 self.set(dst, w);
                 self.b.ins().jump(fall, &[]);
                 self.b.switch_to_block(range);
@@ -818,7 +912,7 @@ impl Gen<'_, '_> {
                 return false;
             }
             Inst::Cached { epoch, it, to } => {
-                let e = self.load(self.epochs, it);
+                let e = self.load(self.mem.epochs, self.epochs, it);
                 let cached = self.reg(epoch);
                 let hit = self.b.ins().icmp(IntCC::Equal, cached, e);
                 let (target, fall) = (self.block(to.0), self.block(pc as u32 + 1));
@@ -828,18 +922,18 @@ impl Gen<'_, '_> {
             Inst::Cache { dst, src, epoch, it } => {
                 let v = self.reg(src);
                 self.set(dst, v);
-                let e = self.load(self.epochs, it);
+                let e = self.load(self.mem.epochs, self.epochs, it);
                 self.set(epoch, e);
             }
             Inst::BuildStart { b } => {
                 let builder = self.b.ins().iadd_imm_s(self.builders, i64::from(b) * BUILDER_SIZE);
                 let zero = self.b.ins().iconst(I64, 0);
-                self.b.ins().store(MemFlagsData::trusted(), zero, builder, BUILDER_LEN);
+                self.b.ins().store(self.mem.builders, zero, builder, BUILDER_LEN);
             }
             Inst::BuildPush { b, src } => {
                 // The word goes after the others while there is room, and the helper makes
                 // room otherwise.
-                let flags = MemFlagsData::trusted();
+                let flags = self.mem.builders;
                 let builder = self.b.ins().iadd_imm_s(self.builders, i64::from(b) * BUILDER_SIZE);
                 let len = self.b.ins().load(I64, flags, builder, BUILDER_LEN);
                 let cap = self.b.ins().load(I64, flags, builder, BUILDER_CAP);
@@ -852,7 +946,7 @@ impl Gen<'_, '_> {
                 let ptr = self.b.ins().load(I64, flags, builder, BUILDER_PTR);
                 let at = self.b.ins().ishl_imm_u(len, 3);
                 let at = self.b.ins().iadd(ptr, at);
-                self.b.ins().store(flags, w, at, 0);
+                self.b.ins().store(self.mem.built, w, at, 0);
                 let len = self.b.ins().iadd_imm_s(len, 1);
                 self.b.ins().store(flags, len, builder, BUILDER_LEN);
                 self.b.ins().jump(done, &[]);
@@ -937,18 +1031,17 @@ impl Gen<'_, '_> {
                 // fields. One without has none, and the helper reports it.
                 let w = self.reg(src);
                 let (fast, slow, done) =
-                    (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                    (self.b.create_block(), self.b.create_block(), self.join());
                 let tag = self.b.ins().ushr_imm_u(w, 56);
                 let data = self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::Data as i64);
                 self.b.ins().brif(data, fast, &[], slow, &[]);
                 self.b.switch_to_block(fast);
                 let v = self.entry_word(w, index + 2);
-                self.set(dst, v);
-                self.b.ins().jump(done, &[]);
+                self.give(done, v);
                 self.b.switch_to_block(slow);
                 self.call(H::Payload, &[r(dst), r(src), index.into()]);
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(done);
+                self.give_back(done, dst);
+                self.joined(done, dst);
             }
             Inst::CallFn { func, args, dst } => {
                 let ret = self.code_id(pc + 1);
@@ -1013,21 +1106,19 @@ impl Gen<'_, '_> {
             return;
         }
         let set = self.reg(b);
-        let (scan, slow, done) =
-            (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (scan, slow, done) = (self.b.create_block(), self.b.create_block(), self.join());
         let (entry, len) = self.entry(set);
         let few = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, SCAN_SET as i64);
         self.b.ins().brif(few, scan, &[], slow, &[]);
         self.b.switch_to_block(scan);
         let found = self.contains(entry, len, x);
         let w = self.bool_word(found);
-        self.set(dst, w);
-        self.b.ins().jump(done, &[]);
+        self.give(done, w);
         self.b.switch_to_block(slow);
         let r = |reg: Reg| i64::from(reg);
         self.fallible(H::Op2, &[Op2::In as i64, r(dst), r(a), r(b), at]);
-        self.b.ins().jump(done, &[]);
-        self.b.switch_to_block(done);
+        self.give_back(done, dst);
+        self.joined(done, dst);
     }
 
     /// Whether `index` is set in `mask`, given that `valid` says the word has an index.
@@ -1047,8 +1138,7 @@ impl Gen<'_, '_> {
     /// for the key's word, and the helper does the rest, a missing key's error included.
     fn lookup(&mut self, op: Op2, dst: Reg, a: Reg, b: Reg, at: i64) {
         let (map, key) = (self.reg(a), self.reg(b));
-        let (scan, slow, done) =
-            (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (scan, slow, done) = (self.b.create_block(), self.b.create_block(), self.join());
         let (entry, len) = self.entry(map);
         let few = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, 2 * SCAN as i64);
         self.b.ins().brif(few, scan, &[], slow, &[]);
@@ -1058,8 +1148,7 @@ impl Gen<'_, '_> {
         if op == Op2::HasKey {
             let has = self.b.ins().bxor_imm_u(missing, 1);
             let w = self.bool_word(has);
-            self.set(dst, w);
-            self.b.ins().jump(done, &[]);
+            self.give(done, w);
         } else {
             let hit = self.b.create_block();
             self.b.ins().brif(missing, slow, &[], hit, &[]);
@@ -1067,28 +1156,27 @@ impl Gen<'_, '_> {
             // The value is the word after the key, the key's word index plus one.
             let at_value = self.b.ins().ishl_imm_u(found, 3);
             let at_value = self.b.ins().iadd(entry, at_value);
-            let v = self.b.ins().load(I64, MemFlagsData::trusted(), at_value, 16);
-            self.set(dst, v);
-            self.b.ins().jump(done, &[]);
+            let v = self.b.ins().load(I64, self.mem.store, at_value, 16);
+            self.give(done, v);
         }
         self.b.switch_to_block(slow);
         let r = |reg: Reg| i64::from(reg);
         self.fallible(H::Op2, &[op as i64, r(dst), r(a), r(b), at]);
-        self.b.ins().jump(done, &[]);
-        self.b.switch_to_block(done);
+        self.give_back(done, dst);
+        self.joined(done, dst);
     }
 
     /// Counts a start of loop `it`, which makes the values it cached stale.
     fn next_epoch(&mut self, it: u32) {
-        let e = self.load(self.epochs, it);
+        let e = self.load(self.mem.epochs, self.epochs, it);
         let e = self.b.ins().iadd_imm_s(e, 1);
-        self.b.ins().store(MemFlagsData::trusted(), e, self.epochs, (it * 8) as i32);
+        self.b.ins().store(self.mem.epochs, e, self.epochs, (it * 8) as i32);
     }
 
     /// Sets loop `it`'s `Iter` to go over `n` words from `words`, or `n` small integers from
     /// `lo` when `words` is null.
     fn start_iter(&mut self, it: u32, n: Value, words: Value, lo: Value) {
-        let flags = MemFlagsData::trusted();
+        let flags = self.mem.iters;
         let iter = self.b.ins().iadd_imm_s(self.iters, i64::from(it) * ITER_SIZE);
         let zero = self.b.ins().iconst(I64, 0);
         self.b.ins().store(flags, zero, iter, ITER_POS);
@@ -1101,7 +1189,7 @@ impl Gen<'_, '_> {
     /// in words.
     fn entry(&mut self, w: Value) -> (Value, Value) {
         use crate::store::{CHUNK_BITS, LEN_MASK, OFFSET_BITS, WRITER_SHIFT};
-        let flags = MemFlagsData::trusted();
+        let flags = self.mem.store;
         let id = self.b.ins().band_imm_u(w, ((1u64 << 56) - 1) as i64);
         let writer = self.b.ins().ushr_imm_u(id, i64::from(WRITER_SHIFT));
         let chunk = self.b.ins().ushr_imm_u(id, i64::from(OFFSET_BITS));
@@ -1123,7 +1211,7 @@ impl Gen<'_, '_> {
     /// Whether `x` is one of the entry's `len` words: four at a time, with one branch for
     /// the four, then one at a time.
     fn contains(&mut self, entry: Value, len: Value, x: Value) -> Value {
-        let flags = MemFlagsData::trusted();
+        let flags = self.mem.store;
         let [fours, four, ones, one, done] = std::array::from_fn(|_| self.b.create_block());
         self.b.append_block_param(fours, I64);
         self.b.append_block_param(ones, I64);
@@ -1184,7 +1272,7 @@ impl Gen<'_, '_> {
         self.b.switch_to_block(body);
         let at = self.b.ins().ishl_imm_u(i, 3);
         let at = self.b.ins().iadd(entry, at);
-        let w = self.b.ins().load(I64, MemFlagsData::trusted(), at, 8);
+        let w = self.b.ins().load(I64, self.mem.store, at, 8);
         let hit = self.b.ins().icmp(IntCC::Equal, w, x);
         let next = self.b.ins().iadd_imm_s(i, stride);
         self.b.ins().brif(hit, done, &[BlockArg::Value(i)], head, &[BlockArg::Value(next)]);
@@ -1202,7 +1290,7 @@ impl Gen<'_, '_> {
     /// word 0, as [`Store::chunk_tables`](crate::store::Store::chunk_tables) lays it out.
     fn entry_word(&mut self, w: Value, k: u32) -> Value {
         use crate::store::{CHUNK_BITS, OFFSET_BITS, WRITER_SHIFT};
-        let flags = MemFlagsData::trusted();
+        let flags = self.mem.store;
         let id = self.b.ins().band_imm_u(w, ((1u64 << 56) - 1) as i64);
         let writer = self.b.ins().ushr_imm_u(id, i64::from(WRITER_SHIFT));
         let chunk = self.b.ins().ushr_imm_u(id, i64::from(OFFSET_BITS));
@@ -1235,9 +1323,8 @@ impl Gen<'_, '_> {
             Src::Cur => (self.cur, self.cur_any),
             Src::Next => (self.next, self.next_any),
         };
-        let flags = MemFlagsData::trusted();
         let (keyed, found) = (self.b.create_block(), self.b.create_block());
-        let whole = self.b.ins().uload8(I64, flags, any, 0);
+        let whole = self.b.ins().uload8(I64, self.mem.any, any, 0);
         self.b.ins().brif(whole, slow, &[], keyed, &[]);
         self.b.switch_to_block(keyed);
         let k = self.reg(key);
@@ -1283,8 +1370,7 @@ impl Gen<'_, '_> {
         let (x, y) = (self.reg(a), self.reg(b));
         let (sx, sy) = (self.is_small(x), self.is_small(y));
         let both = self.b.ins().band(sx, sy);
-        let (fast, slow, done) =
-            (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (fast, slow, done) = (self.b.create_block(), self.b.create_block(), self.join());
         self.b.ins().brif(both, fast, &[], slow, &[]);
         self.b.switch_to_block(fast);
         let (nx, ny) = (self.small(x), self.small(y));
@@ -1300,8 +1386,7 @@ impl Gen<'_, '_> {
             Some(cc) => {
                 let c = self.b.ins().icmp(cc, nx, ny);
                 let w = self.bool_word(c);
-                self.set(dst, w);
-                self.b.ins().jump(done, &[]);
+                self.give(done, w);
             }
             None => {
                 let n = if op == Op2::Add {
@@ -1317,14 +1402,13 @@ impl Gen<'_, '_> {
                 self.b.switch_to_block(store);
                 let payload = self.b.ins().band_imm_u(n, ((1u64 << 56) - 1) as i64);
                 let w = self.b.ins().bor_imm_u(payload, (crate::word::Tag::Int as i64) << 56);
-                self.set(dst, w);
-                self.b.ins().jump(done, &[]);
+                self.give(done, w);
             }
         }
         self.b.switch_to_block(slow);
         self.fallible(H::Op2, &[op as i64, i64::from(dst), i64::from(a), i64::from(b), at]);
-        self.b.ins().jump(done, &[]);
-        self.b.switch_to_block(done);
+        self.give_back(done, dst);
+        self.joined(done, dst);
     }
 }
 
