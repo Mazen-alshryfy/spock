@@ -1,0 +1,318 @@
+//! Reading traces (RFD0008): what `spock check` prints, and its JSON, read back; partial
+//! states; and the errors a bad trace gets.
+
+use spock_ir::{ActionId, Program, Seen, Trace, TypeId, Value};
+
+fn lost_update() -> Program {
+    let path = "../../specs/lost_update.spock";
+    let source = std::fs::read_to_string(path).expect("the spec is in specs/");
+    spock_types::load(path, &source, Some("two_procs")).expect("it loads")
+}
+
+fn read(program: &Program, text: &str) -> Trace {
+    match spock_types::trace(program, "trace.txt", text) {
+        Ok(trace) => trace,
+        Err(errors) => {
+            panic!("{}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("\n"))
+        }
+    }
+}
+
+/// The first error's message.
+fn error(program: &Program, text: &str) -> String {
+    match spock_types::trace(program, "trace.txt", text) {
+        Ok(trace) => panic!("expected an error, read {trace:?}"),
+        Err(errors) => errors[0].message.clone(),
+    }
+}
+
+fn type_id(program: &Program, name: &str) -> TypeId {
+    TypeId(program.types.iter().position(|t| t.name == name).expect("the type exists") as u32)
+}
+
+fn action(program: &Program, name: &str) -> ActionId {
+    ActionId(program.actions.iter().position(|a| a.name == name).expect("the action exists") as u32)
+}
+
+struct Names {
+    proc: TypeId,
+    pc: TypeId,
+}
+
+impl Names {
+    fn of(program: &Program) -> Names {
+        Names { proc: type_id(program, "Proc"), pc: type_id(program, "Pc") }
+    }
+
+    fn proc(&self, i: u32) -> Value {
+        Value::Atom(self.proc, i)
+    }
+
+    /// Read, Write or Done.
+    fn pc(&self, i: u32) -> Value {
+        Value::Ctor(self.pc, i, Vec::new())
+    }
+}
+
+const PRINTED: &str = "  1  State::init
+       x = 0
+       pc = {a -> Read, b -> Read}
+       reg = {a -> 0, b -> 0}
+  2  State::read(a)
+       pc[a] = Write
+  3  State::read(b)
+       pc[b] = Write
+  4  State::write(a)
+       x = 1
+       pc[a] = Done
+  5  State::write(b)
+       pc[b] = Done
+";
+
+#[test]
+fn a_trace_spock_printed_reads_back() {
+    let program = lost_update();
+    let n = Names::of(&program);
+    let trace = read(&program, PRINTED);
+    assert_eq!(trace.events.len(), 5);
+    let first = &trace.events[0];
+    assert_eq!(first.action, Some((program.model.init, Vec::new())));
+    let both = |a: Value, b: Value| Value::Map(vec![(n.proc(0), a), (n.proc(1), b)]);
+    assert_eq!(
+        first.state,
+        Seen::Fields(vec![
+            Seen::Is(Value::Int(0)),
+            Seen::Is(both(n.pc(0), n.pc(0))),
+            Seen::Is(both(Value::Int(0), Value::Int(0))),
+        ])
+    );
+    let second = &trace.events[1];
+    assert_eq!(second.line, 5);
+    assert_eq!(second.action, Some((action(&program, "State::read"), vec![Seen::Is(n.proc(0))])));
+    // What the line doesn't print is unknown: x, reg, and pc[b].
+    assert_eq!(
+        second.state,
+        Seen::Fields(vec![
+            Seen::Unknown,
+            Seen::Keys(vec![(n.proc(0), Seen::Is(n.pc(1)))]),
+            Seen::Unknown,
+        ])
+    );
+    let fourth = &trace.events[3];
+    assert_eq!(
+        fourth.state,
+        Seen::Fields(vec![
+            Seen::Is(Value::Int(1)),
+            Seen::Keys(vec![(n.proc(0), Seen::Is(n.pc(2)))]),
+            Seen::Unknown,
+        ])
+    );
+}
+
+#[test]
+fn the_json_of_a_check_reads_back() {
+    let program = lost_update();
+    let n = Names::of(&program);
+    let text = r#"{"action": null, "args": [], "state": {"x": 0, "pc": [["a", "Read"], ["b", "Read"]], "reg": [["a", 0], ["b", 0]]}}
+{"action": "State::read", "args": ["a"], "state": {"x": 0, "pc": [["a", "Write"], ["b", "Read"]], "reg": [["a", 0], ["b", 0]]}}
+{"action": "read", "args": ["b"], "state": {"pc": {"a": "Write", "b": "Write"}}}
+{"action": "write", "state": {"pc[a]": "Done"}}
+{"state": {"x": 2}}
+"#;
+    let trace = read(&program, text);
+    assert_eq!(trace.events.len(), 5);
+    assert_eq!(trace.events[0].action, None);
+    let both = |a: Value, b: Value| Value::Map(vec![(n.proc(0), a), (n.proc(1), b)]);
+    assert_eq!(
+        trace.events[1].state,
+        Seen::Fields(vec![
+            Seen::Is(Value::Int(0)),
+            Seen::Is(both(n.pc(1), n.pc(0))),
+            Seen::Is(both(Value::Int(0), Value::Int(0))),
+        ])
+    );
+    // A last part of an action's name names it, and an object is a whole map.
+    assert_eq!(
+        trace.events[2].action,
+        Some((action(&program, "State::read"), vec![Seen::Is(n.proc(1))]))
+    );
+    assert_eq!(
+        trace.events[2].state,
+        Seen::Fields(vec![Seen::Unknown, Seen::Is(both(n.pc(1), n.pc(1))), Seen::Unknown])
+    );
+    // Without `args`, they're unknown; a path is one key.
+    assert_eq!(
+        trace.events[3].action,
+        Some((action(&program, "State::write"), vec![Seen::Unknown]))
+    );
+    assert_eq!(
+        trace.events[3].state,
+        Seen::Fields(vec![
+            Seen::Unknown,
+            Seen::Keys(vec![(n.proc(0), Seen::Is(n.pc(2)))]),
+            Seen::Unknown
+        ])
+    );
+    // Without an action, the step is any step of next, or a stutter.
+    assert_eq!(trace.events[4].action, None);
+}
+
+#[test]
+fn a_trace_may_leave_arguments_and_states_unknown() {
+    let program = lost_update();
+    let n = Names::of(&program);
+    let text = "// the system logs only its steps
+State::init
+State::read(_)
+_
+    pc[b] = Write, reg[b] = 0
+State::write(b) // done
+";
+    let trace = read(&program, text);
+    assert_eq!(trace.events.len(), 4);
+    assert_eq!(trace.events[0].state, Seen::Fields(vec![Seen::Unknown; 3]));
+    assert_eq!(
+        trace.events[1].action,
+        Some((action(&program, "State::read"), vec![Seen::Unknown]))
+    );
+    assert_eq!(trace.events[2].action, None);
+    assert_eq!(
+        trace.events[2].state,
+        Seen::Fields(vec![
+            Seen::Unknown,
+            Seen::Keys(vec![(n.proc(1), Seen::Is(n.pc(1)))]),
+            Seen::Keys(vec![(n.proc(1), Seen::Is(Value::Int(0)))]),
+        ])
+    );
+}
+
+#[test]
+fn a_bad_trace_says_where_and_why() {
+    let program = lost_update();
+    let cases = [
+        ("State::init\nState::jump(a)\n", "the model has no action State::jump"),
+        ("State::init\nState::read(c)\n", "expected a Proc (a or b), found `c`"),
+        (
+            "State::init\nState::read(a, b)\n",
+            "takes 1 argument after `self`, but the trace gives 2",
+        ),
+        ("State::init\n  y = 1\n", "State has no field `y`; its fields are x, pc and reg"),
+        ("State::init\n  x = 0, x = 1\n", "says this twice in one state, differently"),
+        ("State::init\n  pc = {a -> Read}, pc[a] = Done\n", "gives this whole in the same state"),
+        ("State::init\n  pc[a] = Dne\n", "expected a Pc (Read, Write or Done), found `Dne`"),
+        ("State::read(a)\n", "the first state is an initial state, which State::init makes"),
+        ("State::init\nState::init\n", "State::init makes initial states"),
+        ("  1  State::init\n  back to 1: State::read(a)\n", "a trace is a finite run"),
+        ("// nothing\n\n", "the trace has no states"),
+        ("{\"action\": \"read\", \"args\": [\"a\"]}\n", "the first state is an initial state"),
+        ("{}\n{\"state\": {\"x\": true}}\n", "state.x: expected a value of Int, found true"),
+        ("{}\n{\"when\": 1}\n", "a line has `action`, `args` and `state`, not `when`"),
+    ];
+    for (text, expected) in cases {
+        let message = error(&program, text);
+        assert!(message.contains(expected), "for {text:?}: {message}");
+    }
+}
+
+#[test]
+fn an_error_points_into_the_trace() {
+    let program = lost_update();
+    let text = "State::init\n  pc[a] = Dne\n";
+    let errors = spock_types::trace(&program, "t.trace", text).expect_err("Dne isn't a Pc");
+    let span = errors[0].span;
+    assert_eq!(&text[span.lo as usize..span.hi as usize], "Dne");
+    assert_eq!(errors[0].file.as_deref(), Some("t.trace"));
+}
+
+#[test]
+fn a_spec_has_no_use_for_holes() {
+    let source = "struct State { x: Int }
+impl State {
+    action init() -> State { State { x: _ } }
+    action next(self) -> State { self }
+}
+model m { init = State::init; next = State::next; }
+";
+    let err = spock_types::load("hole.spock", source, None).expect_err("`_` isn't a value");
+    assert!(err.message.contains("`_` isn't a value"), "{}", err.message);
+}
+
+const LOG: &str = "type Proc;
+struct Entry { term: Int, who: Proc }
+struct State { log: Seq<Entry>, leader: Option<Proc>, last: (Int, Bool), votes: Set<Proc> }
+impl State {
+    action init() -> State { State { log: [], leader: None, last: (0, false), votes: {} } }
+    action append(self, p: Proc) -> State {
+        self with { log = self.log ++ [Entry { term: 1, who: p }] }
+    }
+    action next(self) -> State { any p: Proc { self.append(p) } }
+}
+model m { type Proc = {a, b}; init = State::init; next = State::next; }
+";
+
+#[test]
+fn sequences_options_tuples_and_structs_may_be_seen_in_part() {
+    let program = spock_types::load("log.spock", LOG, None).expect("it loads");
+    let proc = type_id(&program, "Proc");
+    let entry = type_id(&program, "Entry");
+    let option = type_id(&program, "Option<Proc>");
+    let some = |p: u32| Value::Ctor(option, 1, vec![Value::Atom(proc, p)]);
+    let text = "State::init
+  log = [], leader = None, last = (0, false), votes = {}
+State::append(a)
+  log[0] = Entry { term: 1, who: _ }
+_
+  log[1].who = b, last.1 = true, leader = Some(a), votes = {b, a, b}
+";
+    let trace = read(&program, text);
+    assert_eq!(
+        trace.events[0].state,
+        Seen::Fields(vec![
+            Seen::Is(Value::Seq(Vec::new())),
+            Seen::Is(Value::Ctor(option, 0, Vec::new())),
+            Seen::Is(Value::Tuple(vec![Value::Int(0), Value::Bool(false)])),
+            Seen::Is(Value::Set(Vec::new())),
+        ])
+    );
+    assert_eq!(
+        trace.events[1].state,
+        Seen::Fields(vec![
+            Seen::Items(vec![(0, Seen::Fields(vec![Seen::Is(Value::Int(1)), Seen::Unknown]))]),
+            Seen::Unknown,
+            Seen::Unknown,
+            Seen::Unknown,
+        ])
+    );
+    assert_eq!(
+        trace.events[2].state,
+        Seen::Fields(vec![
+            Seen::Items(vec![(
+                1,
+                Seen::Fields(vec![Seen::Unknown, Seen::Is(Value::Atom(proc, 1))])
+            )]),
+            Seen::Is(some(0)),
+            Seen::Fields(vec![Seen::Unknown, Seen::Is(Value::Bool(true))]),
+            Seen::Is(Value::Set(vec![Value::Atom(proc, 1), Value::Atom(proc, 0)])),
+        ])
+    );
+    // JSON: an Option as serde writes it, or as --json does, and a tuple with a part unknown.
+    let json = r#"{"state": {"leader": null, "log": [{"term": 1, "who": "a"}]}}
+{"state": {"leader": "a", "last": [1, null]}}
+{"state": {"leader": {"Some": "b"}}}
+"#;
+    let trace = read(&program, json);
+    let leader = |i: usize| match &trace.events[i].state {
+        Seen::Fields(parts) => parts[1].clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(leader(0), Seen::Is(Value::Ctor(option, 0, Vec::new())));
+    assert_eq!(leader(1), Seen::Is(some(0)));
+    assert_eq!(leader(2), Seen::Is(some(1)));
+    let Seen::Fields(parts) = &trace.events[0].state else { panic!() };
+    assert_eq!(
+        parts[0],
+        Seen::Is(Value::Seq(vec![Value::Struct(entry, vec![Value::Int(1), Value::Atom(proc, 0)])]))
+    );
+    let Seen::Fields(parts) = &trace.events[1].state else { panic!() };
+    assert_eq!(parts[2], Seen::Fields(vec![Seen::Is(Value::Int(1)), Seen::Unknown]));
+}

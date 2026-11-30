@@ -10,6 +10,7 @@ fn sexp(e: &Expr) -> String {
         ExprKind::Int(n) => n.to_string(),
         ExprKind::Path(p) => p.text(),
         ExprKind::SelfValue => "self".into(),
+        ExprKind::Hole => "_".into(),
         ExprKind::Tuple(items) => format!("(tuple {})", list(items)),
         ExprKind::Set(items) => format!("(set {})", list(items)),
         ExprKind::Seq(items) => format!("(seq {})", list(items)),
@@ -146,6 +147,12 @@ fn precedence_follows_rfd0001() {
     assert_eq!(shape("-x.f[i]"), "(neg ([] (. x f) i))");
     assert_eq!(shape("s ++ [x] == t"), "(== (++ s (seq x)) t)");
     assert_eq!(shape("self.pc[p] == Read"), "(== ([] (. self pc) p) Read)");
+}
+
+#[test]
+fn an_underscore_is_a_hole_for_traces() {
+    assert_eq!(shape("read(_)"), "(call read _)");
+    assert_eq!(shape("{a -> _}"), "(map a _)");
 }
 
 #[test]

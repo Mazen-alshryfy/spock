@@ -266,6 +266,8 @@ pub enum ExprKind {
     /// A name: a local, a constant, a function, a constructor, `State::init`.
     Path(Path),
     SelfValue,
+    /// `_`: a value a trace doesn't know (RFD0008). A spec has no use for it.
+    Hole,
     /// `(a, b)`.
     Tuple(Vec<Expr>),
     /// `{a, b}`, `{}`.

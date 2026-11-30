@@ -4,14 +4,19 @@
 //! The checker computes each expression's type from its parts, and checks it against the
 //! type its position declares. Nothing is inferred: there are no type variables, and an
 //! empty literal (`{}`, `[]`, `None`) needs a position that says its type.
+//!
+//! [`trace()`] reads a trace of a system's run, typed against a program's model, for the engine
+//! to check (RFD0008).
 
 mod files;
 mod lower;
 mod order;
+mod trace;
 
 use spock_syntax::{Diagnostic, ast};
 
 pub use lower::lower;
+pub use trace::trace;
 
 /// The names of the file's models, in order.
 pub fn models(file: &ast::File) -> Vec<String> {

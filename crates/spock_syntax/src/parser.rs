@@ -764,6 +764,7 @@ impl Parser {
             Tok::Keyword(Keyword::True) => Ok(expr(ExprKind::Bool(true), self.bump().span)),
             Tok::Keyword(Keyword::False) => Ok(expr(ExprKind::Bool(false), self.bump().span)),
             Tok::Keyword(Keyword::SelfValue) => Ok(expr(ExprKind::SelfValue, self.bump().span)),
+            Tok::Punct(Punct::Underscore) => Ok(expr(ExprKind::Hole, self.bump().span)),
             Tok::Ident(_) => {
                 let path = self.path("a name")?;
                 if self.at(Punct::LBrace) && !r.no_struct {

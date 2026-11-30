@@ -10,3 +10,4 @@ repository.workspace = true
 [dependencies]
 spock_ir = { workspace = true }
 spock_syntax = { workspace = true }
+serde_json = { workspace = true }

@@ -1376,6 +1376,9 @@ impl<'a> Lowerer<'a> {
                 let ty = self.int_ty();
                 Ok(self.mk(K::Int(*n), ty, span))
             }
+            ExprKind::Hole => {
+                err(span, "`_` isn't a value: it stands for one a trace doesn't know, in traces")
+            }
             ExprKind::SelfValue => {
                 if !b.has_self {
                     return err(span, "`self` exists only in a method that takes it");
@@ -3949,7 +3952,7 @@ fn names_in<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
                 out.insert(&p.segments[0].text);
             }
         }
-        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::SelfValue => {}
+        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::SelfValue | ExprKind::Hole => {}
         ExprKind::Tuple(items)
         | ExprKind::Set(items)
         | ExprKind::Seq(items)

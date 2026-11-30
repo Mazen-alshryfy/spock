@@ -1001,6 +1001,7 @@ dependencies = [
 name = "spock_types"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "spock_ir",
  "spock_syntax",
 ]
