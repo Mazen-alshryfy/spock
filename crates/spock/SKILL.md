@@ -387,7 +387,7 @@ The worker `w1` took a second job while it was busy, which the spec doesn't allo
   another step can come between the change and its line.
 - A behavior that `spock check` prints is a trace too.
 
-In a Rust test, with `spock_trace = "0.2"` and `serde_json = "1"`:
+In a Rust test, with `spock_trace = "0.3"` and `serde_json = "1"`:
 
 ```rust
 use serde_json::json;
