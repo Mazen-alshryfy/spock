@@ -1191,6 +1191,163 @@ fn evaluate_live<'s>(
     }
 }
 
+/// The most successors a worker finds before it looks them up in the seen set.
+const BATCH: usize = 16;
+
+/// Successors of one state found but not yet looked at, in the order they were found, each
+/// with its position among them and, without a symmetry, its hash. Looking up several
+/// together lets their slots load from memory while the others are found: the seen set is
+/// large, and a state's slot is anywhere in it.
+struct Batch {
+    vars: usize,
+    states: Vec<Word>,
+    found: Vec<(u32, Option<u64>)>,
+}
+
+impl Batch {
+    fn new(vars: usize) -> Self {
+        Batch { vars, states: Vec::with_capacity(BATCH * vars), found: Vec::with_capacity(BATCH) }
+    }
+
+    fn push(&mut self, at: u32, state: &[Word], hash: Option<u64>) {
+        self.states.extend_from_slice(state);
+        self.found.push((at, hash));
+    }
+
+    fn is_full(&self) -> bool {
+        self.found.len() == BATCH
+    }
+
+    fn clear(&mut self) {
+        self.states.clear();
+        self.found.clear();
+    }
+}
+
+/// Why the search of a state's successors stopped: a problem at a position among them, or
+/// none when a new state violates a check, which is recorded with the state.
+struct Stop {
+    event: Option<(u32, Problem)>,
+}
+
+/// What a successor's look says.
+enum Flow {
+    Go,
+    Stop,
+    Problem(Problem),
+}
+
+/// The problem of an error while finding or checking a state's successors.
+fn successor_error(err: Error) -> Problem {
+    let message = format!("computing the successors of a state: {}", err.message);
+    Problem::Error(Error { message, span: err.span })
+}
+
+/// What a worker looks at the successors of frontier state `p`, `cur`, with.
+struct Look<'a, 'w, 'c, 's> {
+    shared: &'a Shared<'s>,
+    level: &'a Level,
+    p: usize,
+    cur: &'a [Word],
+    writer: &'a mut crate::seen::Writer<'w>,
+    checks: &'a mut Vm<'c, 's>,
+    keys: &'a mut Keys,
+    found: &'a mut Found,
+}
+
+impl<'s> Look<'_, '_, '_, 's> {
+    /// Looks at the batch's successors in order, until one stops the search, and empties it.
+    fn flush(&mut self, heap: &mut Heap<'s>, batch: &mut Batch) -> Option<Stop> {
+        let mut stop = None;
+        for (i, &(at, hash)) in batch.found.iter().enumerate() {
+            let succ = &batch.states[i * batch.vars..(i + 1) * batch.vars];
+            let event = match self.look(heap, at, succ, hash) {
+                Ok(Flow::Go) => continue,
+                Ok(Flow::Stop) => None,
+                Ok(Flow::Problem(problem)) => Some((at, problem)),
+                // As an error finding the successors after this one.
+                Err(err) => Some((at + 1, successor_error(err))),
+            };
+            stop = Some(Stop { event });
+            break;
+        }
+        batch.clear();
+        stop
+    }
+
+    /// Checks the successor `succ`, the `at`th of the state, and adds it to the seen set if
+    /// the constraints let it in. `hash` is its key's hash, if worked out already.
+    fn look(
+        &mut self,
+        heap: &mut Heap<'s>,
+        at: u32,
+        succ: &[Word],
+        hash: Option<u64>,
+    ) -> Result<Flow, Error> {
+        let (shared, level, p, cur) = (self.shared, self.level, self.p, self.cur);
+        let (compiled, seen) = (shared.compiled, shared.seen);
+        let checks = &mut *self.checks;
+        let changed = changes(compiled, succ, Some(cur));
+        let in_model = failing(checks, heap, &compiled.constraints, succ, None, changed)?.is_none()
+            && failing(checks, heap, &compiled.step_constraints, cur, Some(succ), Fields::ALL)?
+                .is_none();
+        // RFD0001, as TLC: a successor the constraints exclude is checked, and so is the step
+        // to it, below, but it isn't counted or explored.
+        if !in_model
+            && let Some(violation) = violated(checks, heap, compiled, succ, Some(cur), changed)?
+        {
+            let fields = shared.fields(heap.store, succ);
+            return Ok(Flow::Problem(Problem::Invariant(violation, fields)));
+        }
+        if in_model {
+            let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
+            let words = as_u32(self.keys.entry(compiled, heap, succ));
+            let hash = hash.unwrap_or_else(|| hash::words(&words[shared.key_at..]));
+            let found = &mut *self.found;
+            match self.writer.insert(words, hash, pos) {
+                Inserted::New(id) => {
+                    found.new.push(id);
+                    if shared.record {
+                        found.steps.push((level.frontier[p], id));
+                    }
+                    let checked = violated(checks, heap, compiled, succ, Some(cur), changed);
+                    if !matches!(checked, Ok(None)) {
+                        found.violations.push((id, checked.map(|v| v.expect("a violation"))));
+                        // Under a symmetry, a state found later in the level may replace this
+                        // one, so the level goes on.
+                        if compiled.symmetry.is_none() {
+                            level.cut.fetch_min(p, Ordering::Relaxed);
+                            // Nothing after it in this state's successors comes first.
+                            return Ok(Flow::Stop);
+                        }
+                    }
+                }
+                Inserted::Seen(id) => {
+                    if id.index() >= level.watermarks[id.worker()]
+                        && seen.lower_mark(id, pos)
+                        && compiled.symmetry.is_some()
+                    {
+                        found.kept.push((id, pos, succ.to_vec()));
+                    }
+                    if shared.record {
+                        found.steps.push((level.frontier[p], id));
+                    }
+                }
+            }
+        }
+        // A state that violates a step property still counts as found, and a step that
+        // doesn't change the state satisfies every step property (RFD0001).
+        if !compiled.step_properties.is_empty()
+            && succ != cur
+            && let Some(name) =
+                failing(checks, heap, &compiled.step_properties, cur, Some(succ), Fields::ALL)?
+        {
+            return Ok(Flow::Problem(Problem::StepProperty(name, succ.to_vec())));
+        }
+        Ok(Flow::Go)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_level<'s>(
     shared: &Shared<'s>,
@@ -1205,6 +1362,7 @@ fn expand_level<'s>(
     let (compiled, seen) = (shared.compiled, shared.seen);
     let vars = compiled.vars;
     let n = level.frontier.len();
+    let batch = &mut Batch::new(vars);
     loop {
         let start = level.claim.fetch_add(CLAIM, Ordering::Relaxed);
         if start >= n || start > level.cut.load(Ordering::Relaxed) {
@@ -1219,13 +1377,20 @@ fn expand_level<'s>(
             }
             // SAFETY: frontier ids came from this set.
             let cur = &as_words(unsafe { seen.get(level.frontier[p]) })[..vars];
+            let mut look = Look { shared, level, p, cur, writer, checks, keys, found };
             let mut k = 0u32;
-            let mut event = None;
+            let mut stop = None;
             let result = walk.run(heap, &compiled.next, cur, &mut |heap, succ, emitted| {
                 let at = k;
                 k += 1;
                 assert!(at < 1 << SUCC_BITS, "a state with more than 2^24 successors");
                 if let Some(overflow) = emitted.overflow {
+                    // The successors before it come first.
+                    stop = look.flush(heap, batch);
+                    if stop.is_some() {
+                        return Ok(false);
+                    }
+                    let checks = &mut *look.checks;
                     // RFD0001's order still holds: the constraints, then the state's types.
                     let in_model = checks
                         .with_overflow(Src::Cur, overflow, |vm| {
@@ -1238,95 +1403,38 @@ fn expand_level<'s>(
                                 failing(vm, heap, checks, cur, Some(succ), Fields::ALL)
                             })?
                             .is_none();
-                    event = Some((at, overflowing(shared, heap, succ, overflow, in_model)));
+                    let problem = overflowing(shared, heap, succ, overflow, in_model);
+                    stop = Some(Stop { event: Some((at, problem)) });
                     return Ok(false);
                 }
-                let changed = changes(compiled, succ, Some(cur));
-                let in_model = failing(checks, heap, &compiled.constraints, succ, None, changed)?
-                    .is_none()
-                    && failing(
-                        checks,
-                        heap,
-                        &compiled.step_constraints,
-                        cur,
-                        Some(succ),
-                        Fields::ALL,
-                    )?
-                    .is_none();
-                // RFD0001, as TLC: a successor the constraints exclude is checked, and so is
-                // the step to it, below, but it isn't counted or explored.
-                if !in_model
-                    && let Some(violation) =
-                        violated(checks, heap, compiled, succ, Some(cur), changed)?
-                {
-                    let fields = shared.fields(heap.store, succ);
-                    event = Some((at, Problem::Invariant(violation, fields)));
-                    return Ok(false);
+                // Without a symmetry the key is the state: its slot starts loading now, and
+                // the batch looks it up after more successors are found.
+                let early = compiled.symmetry.is_none().then(|| {
+                    let hash = hash::words(&as_u32(succ)[shared.key_at..]);
+                    seen.prefetch(hash);
+                    hash
+                });
+                batch.push(at, succ, early);
+                if batch.is_full() {
+                    stop = look.flush(heap, batch);
                 }
-                if in_model {
-                    let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
-                    let words = as_u32(keys.entry(compiled, heap, succ));
-                    match writer.insert(words, hash::words(&words[shared.key_at..]), pos) {
-                        Inserted::New(id) => {
-                            found.new.push(id);
-                            if shared.record {
-                                found.steps.push((level.frontier[p], id));
-                            }
-                            let checked =
-                                violated(checks, heap, compiled, succ, Some(cur), changed);
-                            if !matches!(checked, Ok(None)) {
-                                found
-                                    .violations
-                                    .push((id, checked.map(|v| v.expect("a violation"))));
-                                // Under a symmetry, a state found later in the level may
-                                // replace this one, so the level goes on.
-                                if compiled.symmetry.is_none() {
-                                    level.cut.fetch_min(p, Ordering::Relaxed);
-                                    // Nothing after it in this state's successors comes first.
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                        Inserted::Seen(id) => {
-                            if id.index() >= level.watermarks[id.worker()]
-                                && seen.lower_mark(id, pos)
-                                && compiled.symmetry.is_some()
-                            {
-                                found.kept.push((id, pos, succ.to_vec()));
-                            }
-                            if shared.record {
-                                found.steps.push((level.frontier[p], id));
-                            }
-                        }
-                    }
-                }
-                // A state that violates a step property still counts as found, and a step that
-                // doesn't change the state satisfies every step property (RFD0001).
-                if !compiled.step_properties.is_empty()
-                    && succ != cur
-                    && let Some(name) = failing(
-                        checks,
-                        heap,
-                        &compiled.step_properties,
-                        cur,
-                        Some(succ),
-                        Fields::ALL,
-                    )?
-                {
-                    event = Some((at, Problem::StepProperty(name, succ.to_vec())));
-                    return Ok(false);
-                }
-                Ok(true)
+                Ok(stop.is_none())
             });
+            let stop = match (stop, result) {
+                (Some(stop), _) => Some(stop),
+                // The successors found before the error come first.
+                (None, Err(err)) => look
+                    .flush(heap, batch)
+                    .or(Some(Stop { event: Some((k, successor_error(err))) })),
+                (None, Ok(_)) => look.flush(heap, batch).or_else(|| {
+                    (k == 0 && compiled.deadlock)
+                        .then_some(Stop { event: Some((0, Problem::Deadlock)) })
+                }),
+            };
+            // The successors found, some maybe after a stop: a report counts those of the
+            // state it stops at by the stop's position, and only sums the states' before.
             level.counts[p].store(k, Ordering::Relaxed);
-            match result {
-                Err(err) => {
-                    let message = format!("computing the successors of a state: {}", err.message);
-                    event = Some((k, Problem::Error(Error { message, span: err.span })));
-                }
-                Ok(_) if k == 0 && compiled.deadlock => event = Some((0, Problem::Deadlock)),
-                Ok(_) => {}
-            }
+            let event = stop.and_then(|stop| stop.event);
             if let Some((at, problem)) = event {
                 let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
                 if found.event.as_ref().is_none_or(|(old, _)| pos < *old) {

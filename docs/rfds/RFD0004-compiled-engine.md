@@ -497,6 +497,14 @@ The search goes breadth first, one level at a time:
   state has the step properties checked, into new, seen or excluded states. A state whose
   `next` yields nothing, before constraints, is a deadlock when the model checks for
   deadlocks.
+- **Batches of successors.** A worker looks up a state's successors in the seen set up to
+  16 at a time, in the order it found them. Without a symmetry, a successor's key is the
+  state itself, so its slot starts loading from memory when the successor is found, and
+  the lookup comes after the next ones are found. The table is large and a slot is
+  anywhere in it, so a lookup that waits for memory costs more than finding a successor.
+  The first successor that stops the search, by its position, still decides what it
+  reports. An error finding a successor comes after the ones found before it are looked
+  at.
 - **Checks of what a step changed.** A state the search explores is within its types and
   holds every invariant and constraint, since one that doesn't is reported or excluded. So
   a successor is checked only where its step changed it. Its types are checked in the
