@@ -66,6 +66,9 @@ pub(crate) struct Emitted<'o> {
     /// For a state outside its types, whose map field holds a key its slots don't: each
     /// field's whole map, for the fields that do.
     pub overflow: Option<&'o [Option<Word>]>,
+    /// The registers, which hold the arguments of the action that emitted it
+    /// (`code.sites[site].args`).
+    pub regs: &'o [Word],
 }
 
 /// How deep recursive calls may go before it is an error (RFD0001).

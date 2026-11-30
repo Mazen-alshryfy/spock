@@ -1,0 +1,1102 @@
+//! Trace validation (RFD0008): whether some behavior of the model matches a trace of a
+//! system's run, and when none does, the first event no behavior explains and why.
+//!
+//! The check keeps every state the run could be in after each event, without duplicates.
+//! From each, it runs `next` in machine code. A successor joins the states after the next
+//! event if it matches the event, and the states before the event if its action is one the
+//! model's `hidden` lists, which the system doesn't log. The states kept are all those a
+//! behavior that matches the events so far can be in, so an event that no state leads to is
+//! one that no behavior explains.
+//!
+//! Matching compares words. The values a trace saw are interned in the check's store before
+//! it starts, and two interned values are equal exactly when their words are, so a state
+//! matches an event without being decoded.
+
+use std::time::{Duration, Instant};
+
+use rustc_hash::FxHashSet;
+use serde::{Deserialize, Serialize};
+use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
+
+use crate::{
+    code::{Arg, Compiled, Site},
+    compile::compile,
+    layout::Domain,
+    order::cmp,
+    report::{State, Value, decode, decode_fields},
+    rt::{Error, Heap},
+    search::panic_message,
+    store::Store,
+    vm::Vm,
+    word::Word,
+};
+
+/// How to check a trace. The actions the system doesn't log are the model's `hidden`: any
+/// number of their steps may come between two events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Options {
+    /// The most states the run may be in at an event. Past it the check stops with an error:
+    /// the trace says too little to tell the states apart.
+    pub max_states: usize,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options { max_states: 1_000_000 }
+    }
+}
+
+/// What checking a trace found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    /// How many of the trace's events, from the first, a behavior matches.
+    pub matched: usize,
+    /// The most states the run could have been in at one event, hidden steps included: how
+    /// much the trace left open.
+    pub most: usize,
+    /// The successors generated.
+    pub generated: u64,
+    pub elapsed: Duration,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    /// A behavior of the model matches every event: `behavior`, from its initial state to the
+    /// state after the last event, hidden steps included.
+    Matches { behavior: Vec<Matched> },
+    /// No behavior matches the events up to `at`, an index into the trace's events, while
+    /// `behavior` matches those before it. `misses` says why the event's step fails from a
+    /// few of the states the run could be in before it.
+    Diverges { at: usize, behavior: Vec<Matched>, misses: Vec<Miss> },
+    /// The check couldn't finish: at the event `at`, if it got to one, after `behavior`.
+    Error { message: String, span: Option<Span>, at: Option<usize>, behavior: Vec<Matched> },
+}
+
+/// A state of a behavior that matches a trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Matched {
+    /// The event the state matches, an index into the trace's events. None after a hidden
+    /// step.
+    pub event: Option<usize>,
+    /// The state, with the step to it. Its action is None for an initial state and for a
+    /// stutter.
+    pub state: State,
+}
+
+/// Why an event's step fails from one of the states the run could be in before it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Miss {
+    /// The state: None for the first event, which has none before it.
+    pub from: Option<State>,
+    pub why: Why,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Why {
+    /// The event's action isn't enabled in the state. For the first event: the model has no
+    /// initial state.
+    NotEnabled,
+    /// The action is enabled only with other arguments: a few of those the spec takes.
+    Arguments(Vec<Vec<Value>>),
+    /// No step the event allows reaches a state that matches it. `step` is the closest, the
+    /// one with the fewest differences, or the stutter when it is None. `differences` are
+    /// where it differs from what the event saw.
+    Differs { step: Option<State>, differences: Vec<Difference> },
+}
+
+/// A place where a state differs from what an event saw of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Difference {
+    /// Where, from a field of the state.
+    pub path: Vec<Select>,
+    /// What the event saw there: None when it saw only parts of it.
+    pub seen: Option<Value>,
+    /// What the spec's state has there: None when its map or sequence has nothing there.
+    pub spec: Option<Value>,
+}
+
+/// A step along a path into a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Select {
+    /// A field of a struct, the state's too, or a component of a tuple, by index.
+    Field(u32),
+    Key(Value),
+    /// A position in a sequence, from 0.
+    Item(u32),
+}
+
+/// How many of the states before an event a divergence says why the event fails from.
+const MISSES: usize = 3;
+/// How many lists of arguments [`Why::Arguments`] gives.
+const ARGUMENTS: usize = 8;
+/// How many steps a miss compares with the event, to find the closest.
+const CANDIDATES: usize = 10_000;
+/// The parent of an initial state.
+const ROOT: u32 = u32::MAX;
+/// Why an action can't be one of a trace's steps.
+const NAMES_NO_STEP: &str = "names no step of next: spock names a step by the innermost \
+                             action it calls on `self` in tail position";
+
+/// Checks `trace` against `program`'s model: whether some behavior of the model matches it.
+pub(crate) fn validate(program: &Program, trace: &Trace, options: &Options) -> Report {
+    let started = Instant::now();
+    // As the search does: deep recursion in a spec needs a big stack, and a panic is a bug
+    // in the engine, reported as an error.
+    let joined = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(s, || run(program, trace, options, started))
+            .expect("a thread")
+            .join()
+    });
+    joined.unwrap_or_else(|panic| {
+        let message = panic_message(&*panic);
+        failure(started, Outcome::Error { message, span: None, at: None, behavior: Vec::new() })
+    })
+}
+
+fn failure(started: Instant, outcome: Outcome) -> Report {
+    Report { matched: 0, most: 0, generated: 0, elapsed: started.elapsed(), outcome }
+}
+
+fn run(program: &Program, trace: &Trace, options: &Options, started: Instant) -> Report {
+    let error = |message: String, span: Option<Span>, at: Option<usize>| {
+        failure(started, Outcome::Error { message, span, at, behavior: Vec::new() })
+    };
+    if trace.events.is_empty() {
+        return error("the trace has no events".into(), None, None);
+    }
+    let store = Store::new(20, 1);
+    let mut heap = Heap::new(store.writer(0));
+    let compiled = match compile(program, &[], &[], &mut heap) {
+        Ok(compiled) => compiled,
+        Err(err) => return error(err.message, err.span, None),
+    };
+    // The actions that name a step: the innermost ones `next` reaches through calls on
+    // `self` in tail position. An event, or `hidden`, naming another would match no step.
+    let mut steps = vec![false; program.actions.len()];
+    for site in &compiled.code.sites {
+        steps[site.action as usize] = true;
+    }
+    let mut hidden = vec![false; program.actions.len()];
+    for action in &program.model.hidden {
+        if !steps[action.index()] {
+            let name = &program.actions[action.index()].name;
+            let message = format!("hidden lists {name}, which {NAMES_NO_STEP}");
+            return error(message, Some(program.model.span), None);
+        }
+        hidden[action.index()] = true;
+    }
+    let mut vm = Vm::new(&compiled.code, compiled.vars);
+    for assumption in &compiled.assumptions {
+        // An assumption reads no state, so it runs in none.
+        match vm.holds(&mut heap, &assumption.entry, &[], None) {
+            Ok(true) => {}
+            Ok(false) => {
+                let message = format!("the assumption {} doesn't hold", assumption.name);
+                return error(message, None, None);
+            }
+            Err(err) => return error(err.message, err.span, None),
+        }
+    }
+    let mut lines = Vec::with_capacity(trace.events.len());
+    for (i, event) in trace.events.iter().enumerate() {
+        // The values the events saw are interned, and may be many.
+        grow(&store);
+        let mut reader = Reader { program, compiled: &compiled, heap: &mut heap, steps: &steps };
+        match reader.line(event, i == 0) {
+            Ok(line) => lines.push(line),
+            Err(message) => {
+                let message = format!("line {}: {message}", event.line);
+                return error(message, None, Some(i));
+            }
+        }
+    }
+    let matcher = Matcher {
+        program,
+        compiled: &compiled,
+        store: &store,
+        trace,
+        lines,
+        any_hidden: hidden.contains(&true),
+        hidden,
+        max_states: options.max_states,
+    };
+    let nodes =
+        Nodes { vars: compiled.vars, slots: Vec::new(), args: Vec::new(), nodes: Vec::new() };
+    let mut check = Check { m: matcher, nodes, generated: 0, most: 0, matched: 0 };
+    let outcome = check.run(&mut heap, &mut vm);
+    Report {
+        matched: check.matched,
+        most: check.most,
+        generated: check.generated,
+        elapsed: started.elapsed(),
+        outcome,
+    }
+}
+
+/// What an event saw of a value, with the values it saw interned, to compare words with.
+#[derive(Clone, Debug)]
+enum Pat {
+    Any,
+    Is(Word),
+    /// The parts of a struct or a tuple.
+    Fields(Vec<Pat>),
+    /// Keys the map has, with what their values match.
+    Keys(Vec<(Word, Pat)>),
+    /// Positions the sequence has, with what their elements match.
+    Items(Vec<(u32, Pat)>),
+}
+
+/// What an event saw of a map field with a slot per key, by slot.
+#[derive(Clone, Debug)]
+enum SlotPat {
+    /// The whole map: every slot, `Word::ABSENT` where the map lacks the key.
+    Whole(Vec<Word>),
+    /// Some keys, by the key's slot among the field's.
+    Keys(Vec<(u32, Pat)>),
+    /// A key outside the key type, which no state within its types has.
+    Never,
+}
+
+/// What an event saw of a field of the state.
+struct FieldPat {
+    field: usize,
+    /// What the field's value matches as one word: in the field's slot, or held whole by a
+    /// state outside its types.
+    value: Pat,
+    /// For a map field with a slot per key: what its slots match.
+    slots: Option<SlotPat>,
+}
+
+/// What an event saw of a state: the fields it saw something of.
+#[derive(Default)]
+struct StatePat {
+    fields: Vec<FieldPat>,
+}
+
+/// What an event saw of an argument: what its value matches, and for an argument of the
+/// state's type, what the state's slots match, for the current or the next state.
+struct ArgPat {
+    value: Pat,
+    state: Option<StatePat>,
+}
+
+/// An event, ready to match.
+struct Line {
+    /// The action the event names, by index, and what it saw of the arguments after `self`.
+    action: Option<(u32, Vec<ArgPat>)>,
+    state: StatePat,
+}
+
+/// Reads events into lines, interning the values they saw.
+struct Reader<'a, 'h, 's> {
+    program: &'a Program,
+    compiled: &'a Compiled,
+    heap: &'h mut Heap<'s>,
+    /// Whether each action names a step, by index.
+    steps: &'a [bool],
+}
+
+impl Reader<'_, '_, '_> {
+    fn line(&mut self, event: &Event, first: bool) -> Result<Line, String> {
+        let state = self.state(&event.state)?;
+        // The first event's action is the model's `init`, if it names one: every initial
+        // state is a step of it.
+        let action = match &event.action {
+            Some((id, args)) if !first => {
+                let program = self.program;
+                let action = program.actions.get(id.index()).ok_or("an action the spec lacks")?;
+                if !self.steps[id.index()] {
+                    return Err(format!("{} {NAMES_NO_STEP}", action.name));
+                }
+                let params = params(action);
+                if params.len() != args.len() {
+                    let (want, got) = (params.len(), args.len());
+                    return Err(format!("{} takes {want} arguments, not {got}", action.name));
+                }
+                let args = args.iter().zip(params).map(|(seen, param)| self.arg(seen, param.ty));
+                Some((id.0, args.collect::<Result<_, _>>()?))
+            }
+            _ => None,
+        };
+        Ok(Line { action, state })
+    }
+
+    fn arg(&mut self, seen: &Seen, ty: Ty) -> Result<ArgPat, String> {
+        let value = self.pat(seen, ty)?;
+        let state = match self.program.ty(ty) {
+            Type::Def(id) if *id == self.program.state => Some(self.state(seen)?),
+            _ => None,
+        };
+        Ok(ArgPat { value, state })
+    }
+
+    fn state(&mut self, seen: &Seen) -> Result<StatePat, String> {
+        let (program, compiled) = (self.program, self.compiled);
+        let fields = program.state_fields();
+        let whole: Vec<Seen>;
+        let parts = match seen {
+            Seen::Unknown => return Ok(StatePat::default()),
+            Seen::Fields(parts) => parts,
+            Seen::Is(Value::Struct(_, values)) => {
+                whole = values.iter().cloned().map(Seen::Is).collect();
+                &whole
+            }
+            Seen::Is(_) | Seen::Keys(_) | Seen::Items(_) => {
+                return Err("a state is a struct".into());
+            }
+        };
+        if parts.len() != fields.len() {
+            let (want, got) = (fields.len(), parts.len());
+            return Err(format!("a state has {want} fields, not {got}"));
+        }
+        let mut state = StatePat::default();
+        for (i, (part, field)) in parts.iter().zip(fields).enumerate() {
+            let value = self.pat(part, field.ty)?;
+            if matches!(value, Pat::Any) {
+                continue;
+            }
+            let layout = &compiled.code.layout;
+            let store = self.heap.store;
+            let slots =
+                layout.fields[i].keys.map(|d| slot_pat(&layout.domains[d as usize], store, &value));
+            state.fields.push(FieldPat { field: i, value, slots });
+        }
+        Ok(state)
+    }
+
+    fn pat(&mut self, seen: &Seen, ty: Ty) -> Result<Pat, String> {
+        let program = self.program;
+        let pat = match seen {
+            Seen::Unknown => Pat::Any,
+            Seen::Is(value) => Pat::Is(encode(self.heap, value)?),
+            Seen::Fields(parts) => {
+                let tys = parts_of(program, ty)
+                    .ok_or_else(|| format!("a {} has no fields", program.show(ty)))?;
+                if tys.len() != parts.len() {
+                    let (want, got) = (tys.len(), parts.len());
+                    return Err(format!("a {} has {want} parts, not {got}", program.show(ty)));
+                }
+                let parts = parts.iter().zip(tys).map(|(part, ty)| self.pat(part, ty));
+                Pat::Fields(parts.collect::<Result<_, _>>()?)
+            }
+            Seen::Keys(keys) => {
+                let &Type::Map(_, v) = program.ty(ty) else {
+                    return Err(format!("a {} has no keys", program.show(ty)));
+                };
+                let mut out = Vec::with_capacity(keys.len());
+                for (key, seen) in keys {
+                    out.push((encode(self.heap, key)?, self.pat(seen, v)?));
+                }
+                Pat::Keys(out)
+            }
+            Seen::Items(items) => {
+                let &Type::Seq(t) = program.ty(ty) else {
+                    return Err(format!("a {} has no positions", program.show(ty)));
+                };
+                let mut out = Vec::with_capacity(items.len());
+                for (i, seen) in items {
+                    out.push((*i, self.pat(seen, t)?));
+                }
+                Pat::Items(out)
+            }
+        };
+        Ok(match pat {
+            Pat::Fields(parts) if parts.iter().all(|p| matches!(p, Pat::Any)) => Pat::Any,
+            Pat::Keys(keys) if keys.is_empty() => Pat::Any,
+            Pat::Items(items) if items.is_empty() => Pat::Any,
+            pat => pat,
+        })
+    }
+}
+
+/// What the slots of a map field match, for a field whose value matches `value`.
+fn slot_pat(domain: &Domain, store: &Store, value: &Pat) -> SlotPat {
+    match value {
+        Pat::Is(map) => {
+            let mut slots = vec![Word::ABSENT; domain.keys.len()];
+            if domain.spread(store, *map, &mut slots) {
+                SlotPat::Whole(slots)
+            } else {
+                SlotPat::Never
+            }
+        }
+        Pat::Keys(keys) => {
+            let slot =
+                |(key, pat): &(Word, Pat)| Some((domain.index(store, *key)? as u32, pat.clone()));
+            keys.iter().map(slot).collect::<Option<Vec<_>>>().map_or(SlotPat::Never, SlotPat::Keys)
+        }
+        Pat::Any | Pat::Fields(_) | Pat::Items(_) => {
+            unreachable!("a trace sees all of a map or some of its keys")
+        }
+    }
+}
+
+/// The word of `value`, interned in `heap`'s store as the engine makes it.
+fn encode(heap: &mut Heap, value: &Value) -> Result<Word, String> {
+    fn all(heap: &mut Heap, values: &[Value]) -> Result<Vec<Word>, String> {
+        values.iter().map(|v| encode(heap, v)).collect()
+    }
+    Ok(match value {
+        Value::Bool(b) => Word::bool(*b),
+        Value::Int(n) => heap.int(*n),
+        Value::Atom(ty, i) => Word::atom(ty.0, *i),
+        Value::Ctor(ty, i, fields) if fields.is_empty() => Word::ctor(ty.0, *i),
+        Value::Ctor(ty, i, fields) => {
+            let fields = all(heap, fields)?;
+            heap.data(Word::ctor(ty.0, *i), &fields)
+        }
+        Value::Struct(_, fields) | Value::Tuple(fields) => {
+            let fields = all(heap, fields)?;
+            heap.tuple(&fields)
+        }
+        Value::Set(items) => {
+            let mut items = all(heap, items)?;
+            heap.set(&mut items)
+        }
+        Value::Seq(items) => {
+            let items = all(heap, items)?;
+            heap.seq(&items)
+        }
+        Value::Map(pairs) => {
+            let mut words = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                words.push((encode(heap, k)?, encode(heap, v)?));
+            }
+            heap.map(&mut words).map_err(|err| err.message)?
+        }
+    })
+}
+
+/// The types of the parts of a struct or a tuple of type `ty`.
+fn parts_of(program: &Program, ty: Ty) -> Option<Vec<Ty>> {
+    match program.ty(ty) {
+        Type::Tuple(tys) => Some(tys.clone()),
+        Type::Def(id) => match &program.def(*id).kind {
+            TypeDefKind::Struct(fields) => Some(fields.iter().map(|f| f.ty).collect()),
+            TypeDefKind::Atoms(_) | TypeDefKind::Variant(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// An action's parameters after `self`.
+fn params(action: &Action) -> &[Local] {
+    let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
+    &action.locals[skip..action.params as usize]
+}
+
+/// The value at `key` in the map `map`.
+fn lookup(store: &Store, map: Word, key: Word) -> Option<Word> {
+    let pairs = store.words(map).as_chunks::<2>().0;
+    pairs.binary_search_by(|[k, _]| cmp(store, *k, key)).ok().map(|i| pairs[i][1])
+}
+
+/// The words of the arguments at `site`: a register's, or `Word::ABSENT` for the current or
+/// the next state.
+fn args_of(site: &Site, regs: &[Word], out: &mut Vec<Word>) {
+    out.clear();
+    out.extend(site.args.iter().map(|arg| match arg {
+        Arg::Reg(reg) => regs[*reg as usize],
+        Arg::Cur | Arg::Next => Word::ABSENT,
+    }));
+}
+
+/// Grows the store's table while it is more than half full, as the search does.
+fn grow(store: &Store) {
+    while store.len() * 2 > store.capacity() {
+        let log2 = store.capacity().trailing_zeros() + 1;
+        // SAFETY: the check runs on one thread, which isn't using the store.
+        unsafe { store.grow(log2, 1) };
+    }
+}
+
+/// The lines, and how to match states with them.
+struct Matcher<'a, 's> {
+    program: &'a Program,
+    compiled: &'a Compiled,
+    store: &'s Store,
+    trace: &'a Trace,
+    lines: Vec<Line>,
+    /// Whether the system logs each action, by index: a hidden one it doesn't.
+    hidden: Vec<bool>,
+    any_hidden: bool,
+    max_states: usize,
+}
+
+impl Matcher<'_, '_> {
+    fn site(&self, site: u32) -> &Site {
+        &self.compiled.code.sites[site as usize]
+    }
+
+    /// Whether the state in `slots` matches `pat`. `overflow` holds the whole maps of a state
+    /// outside its types.
+    fn state_matches(
+        &self,
+        slots: &[Word],
+        overflow: Option<&[Option<Word>]>,
+        pat: &StatePat,
+    ) -> bool {
+        let layout = &self.compiled.code.layout;
+        pat.fields.iter().all(|f| {
+            if let Some(map) = overflow.and_then(|o| o[f.field]) {
+                return word_matches(self.store, map, &f.value);
+            }
+            let at = layout.fields[f.field].slot as usize;
+            match &f.slots {
+                None => word_matches(self.store, slots[at], &f.value),
+                Some(SlotPat::Whole(want)) => slots[at..at + want.len()] == want[..],
+                Some(SlotPat::Keys(keys)) => keys.iter().all(|(i, pat)| {
+                    let w = slots[at + *i as usize];
+                    w != Word::ABSENT && word_matches(self.store, w, pat)
+                }),
+                Some(SlotPat::Never) => false,
+            }
+        })
+    }
+
+    /// Whether the arguments at `site`, `args` as [`args_of`] gives them, match `pats`, for
+    /// the step from `cur` to `next`.
+    fn args_match(
+        &self,
+        site: &Site,
+        args: &[Word],
+        cur: &[Word],
+        next: &[Word],
+        overflow: Option<&[Option<Word>]>,
+        pats: &[ArgPat],
+    ) -> bool {
+        let state = |pat: &ArgPat, slots: &[Word], overflow: Option<&[Option<Word>]>| {
+            pat.state.as_ref().is_none_or(|s| self.state_matches(slots, overflow, s))
+        };
+        site.args.iter().zip(args).zip(pats).all(|((arg, w), pat)| match arg {
+            Arg::Reg(_) => word_matches(self.store, *w, &pat.value),
+            Arg::Cur => state(pat, cur, None),
+            Arg::Next => state(pat, next, overflow),
+        })
+    }
+
+    fn fields(&self, slots: &[Word]) -> Vec<Value> {
+        decode_fields(self.program, &self.compiled.code.layout, self.store, slots)
+    }
+
+    /// The arguments at `site`, from their words, of the step from `cur` to `next`.
+    fn args(&self, site: u32, words: &[Word], cur: &[Word], next: &[Word]) -> Vec<Value> {
+        let site = self.site(site);
+        let params = params(&self.program.actions[site.action as usize]);
+        let args = site.args.iter().zip(words).zip(params);
+        args.map(|((arg, w), param)| match arg {
+            Arg::Reg(_) => decode(self.program, self.store, *w, param.ty),
+            Arg::Cur => Value::Struct(self.program.state, self.fields(cur)),
+            Arg::Next => Value::Struct(self.program.state, self.fields(next)),
+        })
+        .collect()
+    }
+
+    /// Where the state in `slots` differs from `pat`.
+    fn differences(&self, heap: &mut Heap, slots: &[Word], pat: &StatePat) -> Vec<Difference> {
+        let layout = &self.compiled.code.layout;
+        let fields = self.program.state_fields();
+        let (mut out, mut path) = (Vec::new(), Vec::new());
+        for f in &pat.fields {
+            let at = layout.fields[f.field];
+            let word = match at.keys {
+                Some(d) => layout.domains[d as usize].map(heap, layout.slots(f.field, slots)),
+                None => slots[at.slot as usize],
+            };
+            path.push(Select::Field(f.field as u32));
+            self.diff(word, &f.value, fields[f.field].ty, &mut path, &mut out);
+            path.pop();
+        }
+        out
+    }
+
+    /// Where the value `w`, of type `ty`, at `path`, differs from `pat`.
+    fn diff(&self, w: Word, pat: &Pat, ty: Ty, path: &mut Vec<Select>, out: &mut Vec<Difference>) {
+        let (program, store) = (self.program, self.store);
+        let value = |w: Word, ty: Ty| decode(program, store, w, ty);
+        // What the spec's value lacks: the event saw all of it there, or parts.
+        let missing = |path: &[Select], pat: &Pat, ty: Ty| {
+            let seen = match pat {
+                Pat::Is(w) => Some(value(*w, ty)),
+                _ => None,
+            };
+            Difference { path: path.to_vec(), seen, spec: None }
+        };
+        match pat {
+            Pat::Any => {}
+            Pat::Is(v) if w == *v => {}
+            Pat::Is(v) => {
+                let (seen, spec) = (Some(value(*v, ty)), Some(value(w, ty)));
+                out.push(Difference { path: path.clone(), seen, spec });
+            }
+            Pat::Fields(parts) => {
+                let tys = parts_of(program, ty).expect("parts of a struct or a tuple");
+                for (i, ((w, pat), ty)) in store.words(w).iter().zip(parts).zip(tys).enumerate() {
+                    path.push(Select::Field(i as u32));
+                    self.diff(*w, pat, ty, path, out);
+                    path.pop();
+                }
+            }
+            Pat::Keys(keys) => {
+                let &Type::Map(k, v) = program.ty(ty) else { unreachable!("keys of a map") };
+                for (key, pat) in keys {
+                    path.push(Select::Key(value(*key, k)));
+                    match lookup(store, w, *key) {
+                        Some(w) => self.diff(w, pat, v, path, out),
+                        None => out.push(missing(path, pat, v)),
+                    }
+                    path.pop();
+                }
+            }
+            Pat::Items(items) => {
+                let &Type::Seq(t) = program.ty(ty) else { unreachable!("items of a sequence") };
+                let elements = store.words(w);
+                for (i, pat) in items {
+                    path.push(Select::Item(*i));
+                    match elements.get(*i as usize) {
+                        Some(w) => self.diff(*w, pat, t, path, out),
+                        None => out.push(missing(path, pat, t)),
+                    }
+                    path.pop();
+                }
+            }
+        }
+    }
+}
+
+/// Whether the value `w` matches `pat`.
+fn word_matches(store: &Store, w: Word, pat: &Pat) -> bool {
+    match pat {
+        Pat::Any => true,
+        Pat::Is(v) => w == *v,
+        Pat::Fields(parts) => {
+            store.words(w).iter().zip(parts).all(|(w, pat)| word_matches(store, *w, pat))
+        }
+        Pat::Keys(keys) => keys
+            .iter()
+            .all(|(k, pat)| lookup(store, w, *k).is_some_and(|v| word_matches(store, v, pat))),
+        Pat::Items(items) => {
+            let elements = store.words(w);
+            items.iter().all(|(i, pat)| {
+                elements.get(*i as usize).is_some_and(|v| word_matches(store, *v, pat))
+            })
+        }
+    }
+}
+
+/// How a state the run could be in was reached.
+#[derive(Clone, Copy)]
+enum Step {
+    /// It is initial, and matches the first event.
+    Init,
+    /// By a step taken at `site`, matching the event.
+    Event { event: u32, site: u32 },
+    /// By a step of an action the system doesn't log.
+    Hidden { site: u32 },
+    /// By a stutter matching the event.
+    Stutter { event: u32 },
+}
+
+struct Node {
+    parent: u32,
+    step: Step,
+    /// Where its step's arguments start in [`Nodes::args`].
+    args: u32,
+}
+
+/// Every state a behavior that matches the trace was found to reach, with how.
+struct Nodes {
+    vars: usize,
+    /// Each node's slots, `vars` words each.
+    slots: Vec<Word>,
+    /// The words of each node's step's arguments, as [`args_of`] gives them.
+    args: Vec<Word>,
+    nodes: Vec<Node>,
+}
+
+impl Nodes {
+    fn push(&mut self, slots: &[Word], parent: u32, step: Step, args: &[Word]) -> u32 {
+        let id = self.nodes.len() as u32;
+        self.slots.extend_from_slice(slots);
+        self.nodes.push(Node { parent, step, args: self.args.len() as u32 });
+        self.args.extend_from_slice(args);
+        id
+    }
+
+    fn slots(&self, id: u32) -> &[Word] {
+        &self.slots[id as usize * self.vars..][..self.vars]
+    }
+}
+
+/// Why the check stopped before it had an answer.
+enum Stop {
+    /// A state the run could be in is outside its types: the type named.
+    Outside { name: String, from: Option<u32> },
+    /// The run could be in more states than the options allow.
+    TooMany { from: Option<u32> },
+    /// The spec failed, running from `from`.
+    Spec { error: Error, from: Option<u32> },
+}
+
+/// Where an event leaves the run.
+enum Stepped {
+    /// In these states.
+    Matched(Vec<u32>),
+    /// Nowhere: no state matches it. These are the states the run could be in before it.
+    Missed(Vec<u32>),
+}
+
+/// A successor, kept to say why an event's step fails.
+struct Succ {
+    site: u32,
+    args: Vec<Word>,
+    slots: Vec<Word>,
+}
+
+struct Check<'a, 's> {
+    m: Matcher<'a, 's>,
+    nodes: Nodes,
+    generated: u64,
+    most: usize,
+    matched: usize,
+}
+
+impl<'s> Check<'_, 's> {
+    fn run(&mut self, heap: &mut Heap<'s>, vm: &mut Vm<'_, 's>) -> Outcome {
+        let mut states = match self.initial(heap, vm) {
+            Ok(states) if states.is_empty() => return self.diverges_initially(heap, vm),
+            Ok(states) => states,
+            Err(stop) => return self.stopped(0, stop),
+        };
+        self.matched = 1;
+        for i in 1..self.m.lines.len() {
+            match self.step(heap, vm, i, &states) {
+                Ok(Stepped::Matched(after)) => states = after,
+                Ok(Stepped::Missed(before)) => return self.diverges(heap, vm, i, &before),
+                Err(stop) => return self.stopped(i, stop),
+            }
+            self.matched = i + 1;
+        }
+        Outcome::Matches { behavior: self.behavior(states[0]) }
+    }
+
+    /// The initial states that match the first event.
+    fn initial(&mut self, heap: &mut Heap<'s>, vm: &mut Vm<'_, 's>) -> Result<Vec<u32>, Stop> {
+        let m = &self.m;
+        let (line, nodes, generated) = (&m.lines[0], &mut self.nodes, &mut self.generated);
+        let (mut states, mut stop) = (Vec::new(), None);
+        let mut seen = FxHashSet::<Box<[Word]>>::default();
+        grow(m.store);
+        let run = vm.run(heap, &m.compiled.init, &[], &mut |heap, state, emitted| {
+            *generated += 1;
+            if !m.state_matches(state, emitted.overflow, &line.state) {
+                return Ok(true);
+            }
+            if let Some(name) = outside(m, heap.store, state, None, emitted.overflow) {
+                stop = Some(Stop::Outside { name, from: None });
+                return Ok(false);
+            }
+            if !seen.contains(state) {
+                seen.insert(Box::<[Word]>::from(state));
+                states.push(nodes.push(state, ROOT, Step::Init, &[]));
+            }
+            if states.len() > m.max_states {
+                stop = Some(Stop::TooMany { from: None });
+                return Ok(false);
+            }
+            Ok(true)
+        });
+        if let Err(error) = run {
+            return Err(Stop::Spec { error, from: None });
+        }
+        if let Some(stop) = stop {
+            return Err(stop);
+        }
+        self.most = self.most.max(states.len());
+        Ok(states)
+    }
+
+    /// The states the run could be in after event `i`, from the states `before` it could be
+    /// in after the event before it.
+    fn step(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        i: usize,
+        before: &[u32],
+    ) -> Result<Stepped, Stop> {
+        let m = &self.m;
+        let line = &m.lines[i];
+        let event = i as u32;
+        // Every state the run could be in before the event's step: those before it, and those
+        // hidden steps reach from them.
+        let mut closure = before.to_vec();
+        let mut in_closure = FxHashSet::<Box<[Word]>>::default();
+        if m.any_hidden {
+            in_closure.extend(before.iter().map(|&id| Box::from(self.nodes.slots(id))));
+        }
+        let (mut after, mut in_after) = (Vec::new(), FxHashSet::<Box<[Word]>>::default());
+        let (mut cur, mut args) = (vec![Word::FALSE; m.compiled.vars], Vec::new());
+        let mut next = 0;
+        while next < closure.len() {
+            let from = closure[next];
+            next += 1;
+            cur.copy_from_slice(self.nodes.slots(from));
+            if line.action.is_none()
+                && m.state_matches(&cur, None, &line.state)
+                && !in_after.contains(&cur[..])
+            {
+                in_after.insert(Box::from(&cur[..]));
+                after.push(self.nodes.push(&cur, from, Step::Stutter { event }, &[]));
+            }
+            let (nodes, generated) = (&mut self.nodes, &mut self.generated);
+            let mut stop = None;
+            grow(m.store);
+            let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
+                *generated += 1;
+                let site = m.site(emitted.site);
+                let hidden = m.hidden[site.action as usize];
+                let named = line.action.as_ref();
+                if !hidden && named.is_some_and(|(action, _)| *action != site.action) {
+                    return Ok(true);
+                }
+                args_of(site, emitted.regs, &mut args);
+                let overflow = emitted.overflow;
+                let matches = named.is_none_or(|(action, pats)| {
+                    *action == site.action && m.args_match(site, &args, &cur, succ, overflow, pats)
+                }) && m.state_matches(succ, overflow, &line.state);
+                if !hidden && !matches {
+                    return Ok(true);
+                }
+                if let Some(name) = outside(m, heap.store, succ, Some(&cur[..]), overflow) {
+                    stop = Some(Stop::Outside { name, from: Some(from) });
+                    return Ok(false);
+                }
+                if hidden && !in_closure.contains(succ) {
+                    in_closure.insert(Box::from(succ));
+                    closure.push(nodes.push(
+                        succ,
+                        from,
+                        Step::Hidden { site: emitted.site },
+                        &args,
+                    ));
+                }
+                if matches && !in_after.contains(succ) {
+                    in_after.insert(Box::from(succ));
+                    let step = Step::Event { event, site: emitted.site };
+                    after.push(nodes.push(succ, from, step, &args));
+                }
+                if closure.len() > m.max_states || after.len() > m.max_states {
+                    stop = Some(Stop::TooMany { from: Some(from) });
+                    return Ok(false);
+                }
+                Ok(true)
+            });
+            if let Err(error) = run {
+                return Err(Stop::Spec { error, from: Some(from) });
+            }
+            if let Some(stop) = stop {
+                return Err(stop);
+            }
+        }
+        self.most = self.most.max(closure.len()).max(after.len());
+        Ok(if after.is_empty() { Stepped::Missed(closure) } else { Stepped::Matched(after) })
+    }
+
+    /// The divergence at the first event: no initial state matches it.
+    fn diverges_initially(&mut self, heap: &mut Heap<'s>, vm: &mut Vm<'_, 's>) -> Outcome {
+        let m = &self.m;
+        let mut states = Vec::new();
+        grow(m.store);
+        let run = vm.run(heap, &m.compiled.init, &[], &mut |_, state, emitted| {
+            if emitted.overflow.is_none() {
+                states.push(state.to_vec());
+            }
+            Ok(states.len() < CANDIDATES)
+        });
+        if let Err(error) = run {
+            return self.stopped(0, Stop::Spec { error, from: None });
+        }
+        let line = &m.lines[0];
+        let closest = states
+            .iter()
+            .map(|state| (state, m.differences(heap, state, &line.state)))
+            .min_by_key(|(_, differences)| differences.len());
+        let why = match closest {
+            None => Why::NotEnabled,
+            Some((state, differences)) => {
+                let step = State { action: None, args: Vec::new(), fields: m.fields(state) };
+                Why::Differs { step: Some(step), differences }
+            }
+        };
+        Outcome::Diverges { at: 0, behavior: Vec::new(), misses: vec![Miss { from: None, why }] }
+    }
+
+    /// The divergence at event `i`, with the states `before` the run could be in before it.
+    fn diverges(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        i: usize,
+        before: &[u32],
+    ) -> Outcome {
+        let behavior = self.behavior(before[0]);
+        let mut misses = Vec::new();
+        for &from in before.iter().take(MISSES) {
+            match self.why(heap, vm, i, from) {
+                Ok(why) => misses.push(Miss { from: Some(self.matched_at(from).state), why }),
+                Err(stop) => return self.stopped(i, stop),
+            }
+        }
+        Outcome::Diverges { at: i, behavior, misses }
+    }
+
+    /// Why event `i`'s step fails from the state `from`.
+    fn why(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        i: usize,
+        from: u32,
+    ) -> Result<Why, Stop> {
+        let m = &self.m;
+        let cur = self.nodes.slots(from).to_vec();
+        let mut succs = Vec::new();
+        grow(m.store);
+        let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
+            if emitted.overflow.is_none() {
+                let mut args = Vec::new();
+                args_of(m.site(emitted.site), emitted.regs, &mut args);
+                succs.push(Succ { site: emitted.site, args, slots: succ.to_vec() });
+            }
+            Ok(succs.len() < CANDIDATES)
+        });
+        if let Err(error) = run {
+            return Err(Stop::Spec { error, from: Some(from) });
+        }
+        let line = &m.lines[i];
+        let step = |succ: &Succ| State {
+            action: Some(ActionId(m.site(succ.site).action)),
+            args: m.args(succ.site, &succ.args, &cur, &succ.slots),
+            fields: m.fields(&succ.slots),
+        };
+        let Some((action, pats)) = &line.action else {
+            // Any step, or the stutter, which comes last among the candidates.
+            let mut closest: Option<(Option<&Succ>, Vec<Difference>)> = None;
+            for candidate in succs.iter().map(Some).chain([None]) {
+                let slots = candidate.map_or(&cur[..], |s| &s.slots[..]);
+                let differences = m.differences(heap, slots, &line.state);
+                if closest.as_ref().is_none_or(|(_, best)| differences.len() < best.len()) {
+                    closest = Some((candidate, differences));
+                }
+            }
+            let (candidate, differences) = closest.expect("the stutter is a candidate");
+            return Ok(Why::Differs { step: candidate.map(step), differences });
+        };
+        let of_action: Vec<&Succ> =
+            succs.iter().filter(|s| m.site(s.site).action == *action).collect();
+        if of_action.is_empty() {
+            return Ok(Why::NotEnabled);
+        }
+        let with_args: Vec<&Succ> = of_action
+            .iter()
+            .copied()
+            .filter(|s| m.args_match(m.site(s.site), &s.args, &cur, &s.slots, None, pats))
+            .collect();
+        if with_args.is_empty() {
+            let mut args: Vec<Vec<Value>> = Vec::new();
+            for s in &of_action {
+                let these = m.args(s.site, &s.args, &cur, &s.slots);
+                if !args.contains(&these) {
+                    args.push(these);
+                }
+                if args.len() == ARGUMENTS {
+                    break;
+                }
+            }
+            return Ok(Why::Arguments(args));
+        }
+        let (succ, differences) = with_args
+            .into_iter()
+            .map(|s| (s, m.differences(heap, &s.slots, &line.state)))
+            .min_by_key(|(_, differences)| differences.len())
+            .expect("a step with the event's arguments");
+        Ok(Why::Differs { step: Some(step(succ)), differences })
+    }
+
+    fn stopped(&self, i: usize, stop: Stop) -> Outcome {
+        let line = self.m.trace.events[i].line;
+        let (message, span, from) = match stop {
+            Stop::Outside { name, from } => {
+                let message = format!(
+                    "a state the run could be in at line {line} is outside its type {name}"
+                );
+                (message, None, from)
+            }
+            Stop::TooMany { from } => {
+                let message = format!(
+                    "the run could be in more than {} states at line {line}: log more of the \
+                     state, or the step's action and its arguments",
+                    self.m.max_states
+                );
+                (message, None, from)
+            }
+            Stop::Spec { error, from } => (error.message, error.span, from),
+        };
+        let behavior = from.map(|id| self.behavior(id)).unwrap_or_default();
+        Outcome::Error { message, span, at: Some(i), behavior }
+    }
+
+    /// The behavior that reaches the state `id`, from an initial state.
+    fn behavior(&self, mut id: u32) -> Vec<Matched> {
+        let mut behavior = vec![self.matched_at(id)];
+        while self.nodes.nodes[id as usize].parent != ROOT {
+            id = self.nodes.nodes[id as usize].parent;
+            behavior.push(self.matched_at(id));
+        }
+        behavior.reverse();
+        behavior
+    }
+
+    /// The state `id`, with the step to it.
+    fn matched_at(&self, id: u32) -> Matched {
+        let (m, node) = (&self.m, &self.nodes.nodes[id as usize]);
+        let slots = self.nodes.slots(id);
+        let (event, site) = match node.step {
+            Step::Init => (Some(0), None),
+            Step::Stutter { event } => (Some(event as usize), None),
+            Step::Event { event, site } => (Some(event as usize), Some(site)),
+            Step::Hidden { site } => (None, Some(site)),
+        };
+        let (action, args) = match site {
+            None => (None, Vec::new()),
+            Some(site) => {
+                let n = m.site(site).args.len();
+                let words = &self.nodes.args[node.args as usize..][..n];
+                let parent = self.nodes.slots(node.parent);
+                (Some(ActionId(m.site(site).action)), m.args(site, words, parent, slots))
+            }
+        };
+        Matched { event, state: State { action, args, fields: m.fields(slots) } }
+    }
+}
+
+/// The type named, if the state in `slots` is outside its types. `parent` is the state it
+/// is a step from, within its types.
+fn outside(
+    m: &Matcher,
+    store: &Store,
+    slots: &[Word],
+    parent: Option<&[Word]>,
+    overflow: Option<&[Option<Word>]>,
+) -> Option<String> {
+    let types = &m.compiled.types;
+    match overflow {
+        // A map field holds a key outside its key type.
+        Some(overflow) => Some(types.overflowing(store, slots, overflow).unwrap_or("").to_owned()),
+        None => types.failing(store, slots, parent).map(str::to_owned),
+    }
+}

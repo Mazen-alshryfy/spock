@@ -389,12 +389,17 @@ pub(crate) fn check(program: &Program, options: &Options) -> Report {
 
 /// The report of a bug in the engine: a panic, caught so a check ends instead of hanging.
 fn failed(panic: &(dyn std::any::Any + Send)) -> Outcome {
+    Outcome::Error { message: panic_message(panic), span: None, trace: Vec::new() }
+}
+
+/// What to report of a panic in the engine.
+pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     let why = panic
         .downcast_ref::<&str>()
         .map(|s| s.to_string())
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "a panic".to_string());
-    Outcome::Error { message: format!("{ENGINE_FAILED}: {why}"), span: None, trace: Vec::new() }
+    format!("{ENGINE_FAILED}: {why}")
 }
 
 /// The report, and whether the liveness parts of the properties were checked.

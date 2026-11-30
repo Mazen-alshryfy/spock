@@ -19,6 +19,7 @@ pub(crate) mod rt;
 pub(crate) mod search;
 pub(crate) mod split;
 pub(crate) mod symmetry;
+pub mod trace;
 pub(crate) mod types;
 pub(crate) mod vm;
 
@@ -28,4 +29,16 @@ pub use report::{Ending, Options, Outcome, Report, State, Value};
 /// construct it doesn't compile yet to an error while checking, is an [`Outcome::Error`].
 pub fn check(program: &spock_ir::Program, options: &Options) -> Report {
     search::check(program, options)
+}
+
+/// Checks a trace of a system's run against `program`'s model (RFD0008): whether some
+/// behavior of the model matches every event of `trace`, and if none does, the first event no
+/// behavior explains and why. Everything that stops the check before it has an answer is a
+/// [`trace::Outcome::Error`].
+pub fn validate(
+    program: &spock_ir::Program,
+    trace: &spock_ir::Trace,
+    options: &trace::Options,
+) -> trace::Report {
+    crate::trace::validate(program, trace, options)
 }

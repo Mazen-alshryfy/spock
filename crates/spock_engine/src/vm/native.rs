@@ -1615,7 +1615,7 @@ extern "C" fn h_emit(ctx: *mut Ctx, site: i64, at: i64) -> i64 {
             }
         }
         let overflow = r.vm.next_overflow.fields();
-        let emitted = Emitted { site: site as u32, pos, overflow };
+        let emitted = Emitted { site: site as u32, pos, overflow, regs: &r.vm.regs };
         // SAFETY: the run's sink, which lives until it returns.
         let emit = unsafe { &mut *r.ctx.emit.cast::<Sink<'static, 'static>>() };
         match emit(r.heap, &r.vm.next, emitted) {

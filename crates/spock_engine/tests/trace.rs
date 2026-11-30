@@ -1,0 +1,947 @@
+//! Trace validation (RFD0008): a trace matches when some behavior of the model does, and
+//! otherwise diverges at the first event no behavior explains. The expected answers are
+//! worked out by hand, from the specs' text, or by a brute-force search over a model written
+//! in Rust, which shares no code with the engine.
+
+mod common;
+
+use common::*;
+use spock_engine::{
+    State, Value,
+    trace::{Difference, Matched, Miss, Options, Outcome, Report, Select, Why},
+    validate,
+};
+use spock_ir::{ActionId, Event, Program, Seen, Trace};
+
+/// The RFD's guide: two processes increment a counter, each once, atomically.
+const COUNTER: &str = r#"
+type Proc;
+
+struct State {
+    x: Int,
+    done: Set<Proc>,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0, done: {} }
+    }
+
+    action incr(self, p: Proc) -> State {
+        require !(p in self.done);
+        self with { x = self.x + 1, done = self.done | {p} }
+    }
+
+    action next(self) -> State {
+        any p: Proc { self.incr(p) }
+    }
+}
+
+model two {
+    type Proc = {a, b};
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+
+/// A channel that may lose a message: the system logs sends and receipts, not losses.
+const CHANNEL: &str = r#"
+struct State {
+    inbox: Set<Int>,
+    got: Set<Int>,
+    log: Seq<Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { inbox: {}, got: {}, log: [] }
+    }
+
+    action send(self, m: Int) -> State {
+        require !(m in self.inbox) && !(m in self.got);
+        self with { inbox = self.inbox | {m}, log = self.log.push(m) }
+    }
+
+    action recv(self, m: Int) -> State {
+        require m in self.inbox;
+        self with { inbox = self.inbox - {m}, got = self.got | {m} }
+    }
+
+    action lose(self, m: Int) -> State {
+        require m in self.inbox;
+        self with { inbox = self.inbox - {m} }
+    }
+
+    action next(self) -> State {
+        any m in 0..3 { any { self.send(m), self.recv(m), self.lose(m) } }
+    }
+}
+
+model lossy {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+
+model lossy_log {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    hidden = [State::lose];
+}
+"#;
+
+fn read(program: &Program, text: &str) -> Trace {
+    spock_types::trace(program, "run.jsonl", text).unwrap_or_else(|d| panic!("{d:?}"))
+}
+
+fn check(program: &Program, text: &str) -> Report {
+    validate(program, &read(program, text), &Options::default())
+}
+
+fn action(program: &Program, name: &str) -> ActionId {
+    let found = program.actions.iter().position(|a| a.name == name);
+    ActionId(found.unwrap_or_else(|| panic!("no action {name}")) as u32)
+}
+
+fn atom(program: &Program, ty: &str, index: u32) -> Value {
+    let found = program.types.iter().position(|t| t.name == ty).expect("the type");
+    Value::Atom(spock_ir::TypeId(found as u32), index)
+}
+
+fn set(items: Vec<Value>) -> Value {
+    Value::Set(items)
+}
+
+fn int(n: i64) -> Value {
+    Value::Int(n)
+}
+
+fn step(action: Option<ActionId>, args: Vec<Value>, fields: Vec<Value>) -> State {
+    State { action, args, fields }
+}
+
+/// The events of a behavior, with its actions and arguments.
+fn steps(behavior: &[Matched]) -> Vec<(Option<usize>, Option<ActionId>, Vec<Value>)> {
+    behavior.iter().map(|m| (m.event, m.state.action, m.state.args.clone())).collect()
+}
+
+#[test]
+fn a_run_the_spec_allows_matches() {
+    let program = load(COUNTER, "two");
+    let report = check(
+        &program,
+        r#"{"state": {"x": 0, "done": []}}
+{"action": "incr", "args": ["a"], "state": {"x": 1}}
+{"action": "incr", "args": ["b"], "state": {"x": 2}}
+"#,
+    );
+    let Outcome::Matches { behavior } = &report.outcome else { panic!("{report:?}") };
+    let (a, b) = (atom(&program, "Proc", 0), atom(&program, "Proc", 1));
+    let incr = Some(action(&program, "State::incr"));
+    assert_eq!(
+        steps(behavior),
+        [
+            (Some(0), None, vec![]),
+            (Some(1), incr, vec![a.clone()]),
+            (Some(2), incr, vec![b.clone()])
+        ]
+    );
+    assert_eq!(behavior[2].state.fields, [int(2), set(vec![a, b])]);
+    assert_eq!((report.matched, report.most), (3, 1));
+}
+
+#[test]
+fn a_lost_update_diverges_at_the_line_no_behavior_explains() {
+    // Both processes read 0 before either writes 1: the RFD's guide.
+    let program = load(COUNTER, "two");
+    let report = check(
+        &program,
+        r#"{"state": {"x": 0, "done": []}}
+{"action": "incr", "args": ["a"], "state": {"x": 1}}
+{"action": "incr", "args": ["b"], "state": {"x": 1}}
+"#,
+    );
+    let (a, b) = (atom(&program, "Proc", 0), atom(&program, "Proc", 1));
+    let incr = Some(action(&program, "State::incr"));
+    let Outcome::Diverges { at, behavior, misses } = &report.outcome else { panic!("{report:?}") };
+    assert_eq!(*at, 2);
+    assert_eq!(steps(behavior), [(Some(0), None, vec![]), (Some(1), incr, vec![a.clone()])]);
+    let after_a = step(incr, vec![a.clone()], vec![int(1), set(vec![a.clone()])]);
+    let x = Difference { path: vec![Select::Field(0)], seen: Some(int(1)), spec: Some(int(2)) };
+    let why = Why::Differs {
+        step: Some(step(incr, vec![b.clone()], vec![int(2), set(vec![a, b])])),
+        differences: vec![x],
+    };
+    assert_eq!(misses, &[Miss { from: Some(after_a), why }]);
+    assert_eq!(report.matched, 2);
+}
+
+#[test]
+fn a_step_with_other_arguments_or_none_says_so() {
+    let program = load(COUNTER, "two");
+    let b = atom(&program, "Proc", 1);
+    // a can't increment twice, while b could.
+    let report = check(
+        &program,
+        r#"{"state": {"x": 0}}
+{"action": "incr", "args": ["a"]}
+{"action": "incr", "args": ["a"]}
+"#,
+    );
+    let Outcome::Diverges { at: 2, misses, .. } = &report.outcome else { panic!("{report:?}") };
+    assert_eq!(misses.len(), 1);
+    assert_eq!(misses[0].why, Why::Arguments(vec![vec![b]]));
+    // Neither can once both have.
+    let report = check(
+        &program,
+        r#"{"state": {"x": 0}}
+{"action": "incr", "args": ["a"]}
+{"action": "incr", "args": ["b"]}
+{"action": "incr", "args": [null]}
+"#,
+    );
+    let Outcome::Diverges { at: 3, misses, .. } = &report.outcome else { panic!("{report:?}") };
+    assert_eq!(misses[0].why, Why::NotEnabled);
+}
+
+#[test]
+fn a_first_line_no_initial_state_matches_diverges_there() {
+    let program = load(COUNTER, "two");
+    let report = check(&program, "{\"state\": {\"x\": 1}}\n");
+    let x = Difference { path: vec![Select::Field(0)], seen: Some(int(1)), spec: Some(int(0)) };
+    let initial = step(None, vec![], vec![int(0), set(vec![])]);
+    let why = Why::Differs { step: Some(initial), differences: vec![x] };
+    assert_eq!(
+        report.outcome,
+        Outcome::Diverges { at: 0, behavior: vec![], misses: vec![Miss { from: None, why }] }
+    );
+    assert_eq!(report.matched, 0);
+}
+
+#[test]
+fn a_line_without_an_action_is_any_step_or_a_stutter() {
+    let program = load(COUNTER, "two");
+    let a = atom(&program, "Proc", 0);
+    let incr = Some(action(&program, "State::incr"));
+    // The second line is a stutter, the third a step of either process.
+    let report = check(
+        &program,
+        r#"{"state": {"x": 0}}
+{"state": {"x": 0}}
+{"state": {"x": 1}}
+"#,
+    );
+    let Outcome::Matches { behavior } = &report.outcome else { panic!("{report:?}") };
+    assert_eq!(
+        steps(behavior),
+        [(Some(0), None, vec![]), (Some(1), None, vec![]), (Some(2), incr, vec![a.clone()])]
+    );
+    assert_eq!(report.most, 2, "x = 1 with a done, or with b");
+    // No step reaches x = 5: the closest is the first step, ahead of the stutter.
+    let report = check(&program, "{\"state\": {\"x\": 0}}\n{\"state\": {\"x\": 5}}\n");
+    let Outcome::Diverges { at: 1, misses, .. } = &report.outcome else { panic!("{report:?}") };
+    let x = Difference { path: vec![Select::Field(0)], seen: Some(int(5)), spec: Some(int(1)) };
+    let first = step(incr, vec![a.clone()], vec![int(1), set(vec![a])]);
+    assert_eq!(misses[0].why, Why::Differs { step: Some(first), differences: vec![x] });
+    // A stutter that differs is the closest when no step comes closer.
+    let report = check(
+        &program,
+        "{\"state\": {\"x\": 0}}\n{\"state\": {\"x\": 0, \"done\": [\"b\", \"a\"]}}\n",
+    );
+    let Outcome::Diverges { at: 1, misses, .. } = &report.outcome else { panic!("{report:?}") };
+    let Why::Differs { step: None, differences } = &misses[0].why else { panic!("{misses:?}") };
+    assert_eq!(differences.len(), 1);
+}
+
+#[test]
+fn hidden_steps_may_come_between_lines() {
+    let program = load(CHANNEL, "lossy");
+    // 1 is lost, as the inbox is empty after 2 is received.
+    let text = r#"{"state": {"inbox": [], "got": [], "log": []}}
+{"action": "send", "args": [1]}
+{"action": "send", "args": [2]}
+{"action": "recv", "args": [2], "state": {"inbox": []}}
+"#;
+    let trace = read(&program, text);
+    let report = validate(&program, &trace, &Options::default());
+    let Outcome::Diverges { at: 3, misses, .. } = &report.outcome else { panic!("{report:?}") };
+    let inbox = Difference {
+        path: vec![Select::Field(0)],
+        seen: Some(set(vec![])),
+        spec: Some(set(vec![int(1)])),
+    };
+    assert!(matches!(&misses[0].why, Why::Differs { differences, .. } if *differences == [inbox]));
+    // With the model whose `hidden` lists the losses.
+    let program = load(CHANNEL, "lossy_log");
+    let lose = action(&program, "State::lose");
+    let report = validate(&program, &read(&program, text), &Options::default());
+    let Outcome::Matches { behavior } = &report.outcome else { panic!("{report:?}") };
+    let (send, recv) = (action(&program, "State::send"), action(&program, "State::recv"));
+    // The trace doesn't say when 1 was lost. The behavior found loses it before 2 is sent:
+    // that is how the check first reaches the state with only 2 in flight, and it keeps each
+    // state once.
+    assert_eq!(
+        steps(behavior),
+        [
+            (Some(0), None, vec![]),
+            (Some(1), Some(send), vec![int(1)]),
+            (None, Some(lose), vec![int(1)]),
+            (Some(2), Some(send), vec![int(2)]),
+            (Some(3), Some(recv), vec![int(2)]),
+        ]
+    );
+    // Before the receipt the run could be in four states: none lost, 1, 2, or both.
+    assert_eq!(report.most, 4);
+    // A hidden step is never the step of a line that names another action: losing 2 leaves
+    // it out of `got`, as the line says, but the line says 2 was received.
+    let text = r#"{"state": {}}
+{"action": "send", "args": [2]}
+{"action": "recv", "args": [2], "state": {"got": []}}
+"#;
+    let report = validate(&program, &read(&program, text), &Options::default());
+    assert!(matches!(report.outcome, Outcome::Diverges { at: 2, .. }), "{report:?}");
+}
+
+#[test]
+fn hidden_steps_that_go_round_end() {
+    let program = load(
+        r#"
+struct State { x: Int, on: Bool }
+impl State {
+    action init() -> State { State { x: 0, on: false } }
+    action incr(self) -> State { self with { x = self.x + 1 } }
+    action flip(self) -> State { self with { on = !self.on } }
+    action next(self) -> State { any { self.incr(), self.flip() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; hidden = [State::flip]; }
+"#,
+        "m",
+    );
+    let (incr, flip) = (action(&program, "State::incr"), action(&program, "State::flip"));
+    let text = "{\"state\": {\"x\": 0, \"on\": false}}\n{\"action\": \"incr\", \"state\": {\"on\": true}}\n";
+    let report = check(&program, text);
+    let Outcome::Matches { behavior } = &report.outcome else { panic!("{report:?}") };
+    assert_eq!(
+        steps(behavior),
+        [(Some(0), None, vec![]), (None, Some(flip), vec![]), (Some(1), Some(incr), vec![])]
+    );
+    // Flipping twice comes back: the states before the step are the two, once each.
+    assert_eq!(report.most, 2);
+}
+
+#[test]
+fn a_key_a_line_sees_is_one_the_map_has() {
+    let program = load(
+        r#"
+type Proc;
+struct State { votes: Map<Proc, Int> }
+impl State {
+    action init() -> State { State { votes: {} } }
+    action vote(self, p: Proc) -> State { self with { votes[p] = 1 } }
+    action next(self) -> State { any p: Proc { self.vote(p) } }
+}
+model m { type Proc = {a, b}; init = State::init; next = State::next; deadlock = false; }
+"#,
+        "m",
+    );
+    let (a, b) = (atom(&program, "Proc", 0), atom(&program, "Proc", 1));
+    let vote = action(&program, "State::vote");
+    // After a votes, the map has a key a, of any value, and no key b.
+    let event = |key: &Value, line| Event {
+        action: Some((vote, vec![Seen::Is(a.clone())])),
+        state: Seen::Fields(vec![Seen::Keys(vec![(key.clone(), Seen::Unknown)])]),
+        line,
+    };
+    let start = Event { action: None, state: Seen::Unknown, line: 1 };
+    let trace = Trace { events: vec![start.clone(), event(&a, 2)] };
+    let report = validate(&program, &trace, &Options::default());
+    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+    let trace = Trace { events: vec![start, event(&b, 2)] };
+    let report = validate(&program, &trace, &Options::default());
+    let Outcome::Diverges { at: 1, misses, .. } = &report.outcome else { panic!("{report:?}") };
+    let votes_b =
+        Difference { path: vec![Select::Field(0), Select::Key(b)], seen: None, spec: None };
+    assert!(
+        matches!(&misses[0].why, Why::Differs { differences, .. } if *differences == [votes_b])
+    );
+    // The same with integer keys, which don't get a slot each: the map is one word.
+    let program = load(
+        r#"
+struct State { votes: Map<Int, Int> }
+impl State {
+    action init() -> State { State { votes: {} } }
+    action vote(self, p: Int) -> State { self with { votes[p] = 1 } }
+    action next(self) -> State { any p in 0..2 { self.vote(p) } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+        "m",
+    );
+    let vote = action(&program, "State::vote");
+    let event = |key: i64| Event {
+        action: Some((vote, vec![Seen::Is(int(0))])),
+        state: Seen::Fields(vec![Seen::Keys(vec![(int(key), Seen::Unknown)])]),
+        line: 2,
+    };
+    let start = Event { action: None, state: Seen::Unknown, line: 1 };
+    let report =
+        validate(&program, &Trace { events: vec![start.clone(), event(0)] }, &Options::default());
+    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+    let report = validate(&program, &Trace { events: vec![start, event(1)] }, &Options::default());
+    assert!(matches!(report.outcome, Outcome::Diverges { at: 1, .. }), "{report:?}");
+}
+
+#[test]
+fn a_long_trace_grows_the_store() {
+    // Each step makes three values no step made before: more than the store first holds.
+    let program = load(
+        r#"
+struct State { x: Int, set: Set<Int>, seq: Seq<Int>, pair: (Int, Int) }
+impl State {
+    action init() -> State { State { x: 0, set: {}, seq: [], pair: (0, 0) } }
+    action tick(self) -> State {
+        self with { x = self.x + 1, set = {self.x}, seq = [self.x], pair = (self.x, 1) }
+    }
+    action next(self) -> State { self.tick() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+        "m",
+    );
+    let tick = action(&program, "State::tick");
+    let events = (0..400_000u32).map(|i| Event {
+        action: (i > 0).then(|| (tick, vec![])),
+        state: Seen::Unknown,
+        line: i + 1,
+    });
+    let trace = Trace { events: events.collect() };
+    let report = validate(&program, &trace, &Options::default());
+    let Outcome::Matches { behavior } = &report.outcome else { panic!("{:?}", report.outcome) };
+    assert_eq!(behavior.last().map(|m| &m.state.fields[0]), Some(&int(399_999)));
+}
+
+#[test]
+fn an_action_that_names_no_step_is_an_error() {
+    // next's steps are relay's: it calls lose, but not in tail position.
+    let source = r#"
+struct State { inbox: Set<Int>, got: Set<Int> }
+impl State {
+    action init() -> State { State { inbox: {0}, got: {} } }
+    action lose(self, m: Int) -> State {
+        require m in self.inbox;
+        self with { inbox = self.inbox - {m} }
+    }
+    action relay(self) -> State {
+        let s: State = self.lose(0);
+        s with { got = {0} }
+    }
+    action next(self) -> State { self.relay() }
+}
+model plain { init = State::init; next = State::next; deadlock = false; }
+model hiding { init = State::init; next = State::next; deadlock = false; hidden = [State::lose]; }
+"#;
+    let program = load(source, "hiding");
+    let report = check(&program, "{\"state\": {}}\n");
+    let Outcome::Error { message, at: None, .. } = &report.outcome else { panic!("{report:?}") };
+    assert!(
+        message.starts_with("hidden lists State::lose, which names no step of next"),
+        "{message}"
+    );
+    let program = load(source, "plain");
+    let report = check(&program, "{\"state\": {}}\n{\"action\": \"State::lose\", \"args\": [0]}\n");
+    let Outcome::Error { message, at: Some(1), .. } = &report.outcome else { panic!("{report:?}") };
+    assert!(message.starts_with("line 2: State::lose names no step of next"), "{message}");
+    let report = check(&program, "{\"state\": {}}\n{\"action\": \"State::relay\"}\n");
+    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+}
+
+#[test]
+fn a_line_may_see_parts_of_maps_sequences_and_structs() {
+    let program = load(CHANNEL, "lossy");
+    let report = check(
+        &program,
+        r#"{"state": {}}
+{"action": "send", "args": [2], "state": {"log[0]": 2}}
+{"action": "send", "args": [0], "state": {"log[1]": 0, "inbox": [0, 2]}}
+"#,
+    );
+    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+    // A position past the sequence's end is one it lacks.
+    let report = check(
+        &program,
+        r#"{"state": {}}
+{"action": "send", "args": [2], "state": {"log[1]": 2}}
+"#,
+    );
+    let Outcome::Diverges { at: 1, misses, .. } = &report.outcome else { panic!("{report:?}") };
+    let log = Difference {
+        path: vec![Select::Field(2), Select::Item(1)],
+        seen: Some(int(2)),
+        spec: None,
+    };
+    assert!(matches!(&misses[0].why, Why::Differs { differences, .. } if *differences == [log]));
+}
+
+#[test]
+fn a_map_with_a_slot_per_key_matches_by_key_or_whole() {
+    let program = lost_update();
+    let (a, b) = (Value::Atom(PROC, 0), Value::Atom(PROC, 1));
+    let pc = |p: u32| Value::Ctor(PC, p, vec![]);
+    let map = |x: Value, y: Value| Value::Map(vec![(b.clone(), y), (a.clone(), x)]);
+    let fields = |x: Seen, pcs: Seen, regs: Seen| Seen::Fields(vec![x, pcs, regs]);
+    let event = |i: u32, action: Option<(u32, Vec<Seen>)>, state: Seen| Event {
+        action: action.map(|(a, args)| (ActionId(a), args)),
+        state,
+        line: i + 1,
+    };
+    let is = Seen::Is;
+    let trace = Trace {
+        events: vec![
+            event(0, None, fields(is(int(0)), is(map(pc(READ), pc(READ))), Seen::Unknown)),
+            event(
+                1,
+                Some((1, vec![is(b.clone())])),
+                fields(Seen::Unknown, Seen::Keys(vec![(b.clone(), is(pc(WRITE)))]), Seen::Unknown),
+            ),
+            event(
+                2,
+                Some((1, vec![Seen::Unknown])),
+                fields(
+                    Seen::Unknown,
+                    is(map(pc(WRITE), pc(WRITE))),
+                    Seen::Keys(vec![(a.clone(), is(int(0)))]),
+                ),
+            ),
+        ],
+    };
+    let report = validate(&program, &trace, &Options::default());
+    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+    // pc[a] is Write after b reads, not Done.
+    let mut wrong = trace.clone();
+    wrong.events[1].state =
+        fields(Seen::Unknown, Seen::Keys(vec![(a.clone(), is(pc(DONE)))]), Seen::Unknown);
+    let report = validate(&program, &wrong, &Options::default());
+    let Outcome::Diverges { at: 1, misses, .. } = &report.outcome else { panic!("{report:?}") };
+    let pc_a = Difference {
+        path: vec![Select::Field(1), Select::Key(a)],
+        seen: Some(pc(DONE)),
+        spec: Some(pc(READ)),
+    };
+    assert!(matches!(&misses[0].why, Why::Differs { differences, .. } if *differences == [pc_a]));
+}
+
+#[test]
+fn a_trace_that_says_too_little_stops_with_an_error() {
+    let program = load(CHANNEL, "lossy");
+    let options = Options { max_states: 3 };
+    let trace = read(&program, "{\"state\": {}}\n{\"state\": {}}\n");
+    let report = validate(&program, &trace, &options);
+    let Outcome::Error { message, at: Some(1), .. } = &report.outcome else { panic!("{report:?}") };
+    assert!(message.contains("more than 3 states at line 2"), "{message}");
+}
+
+#[test]
+fn a_spec_that_fails_is_an_error_at_its_line() {
+    let program = load(
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 1 } }
+    action halve(self) -> State { self with { x = 10 / (self.x - 1) } }
+    action next(self) -> State { self.halve() }
+}
+model m { init = State::init; next = State::next; }
+"#,
+        "m",
+    );
+    let report = check(&program, "{\"state\": {\"x\": 1}}\n{\"state\": {}}\n");
+    let Outcome::Error { message, at: Some(1), behavior, .. } = &report.outcome else {
+        panic!("{report:?}")
+    };
+    assert!(message.contains("zero"), "{message}");
+    assert_eq!(behavior.len(), 1, "the initial state the step failed from");
+}
+
+#[test]
+fn a_state_outside_its_types_is_an_error() {
+    let program = load(
+        r#"
+struct State { x: 0..=1, m: Map<0..=1, Int> }
+impl State {
+    action init() -> State { State { x: 0, m: {} } }
+    action up(self) -> State { self with { x = self.x + 1 } }
+    action put(self, k: Int) -> State { self with { m[k] = 1 } }
+    action next(self) -> State { any { self.up(), any k in 0..3 { self.put(k) } } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+        "m",
+    );
+    // x = 2 is outside 0..=1.
+    let report =
+        check(&program, "{\"state\": {\"x\": 0}}\n{\"action\": \"up\"}\n{\"action\": \"up\"}\n");
+    let Outcome::Error { message, at: Some(2), behavior, .. } = &report.outcome else {
+        panic!("{report:?}")
+    };
+    assert!(message.contains("line 3 is outside its type State.x: 0..=1"), "{message}");
+    assert_eq!(behavior.len(), 2);
+    // A key outside the map's key type.
+    let report = check(&program, "{\"state\": {}}\n{\"action\": \"put\", \"args\": [2]}\n");
+    let Outcome::Error { message, at: Some(1), .. } = &report.outcome else { panic!("{report:?}") };
+    assert!(message.contains("outside its type State.m"), "{message}");
+    // A map with a key outside the key type is no state's.
+    let outside = Value::Map(vec![(int(5), int(1))]);
+    let start = Event {
+        action: None,
+        state: Seen::Fields(vec![Seen::Unknown, Seen::Is(outside)]),
+        line: 1,
+    };
+    let report = validate(&program, &Trace { events: vec![start] }, &Options::default());
+    assert!(matches!(report.outcome, Outcome::Diverges { at: 0, .. }), "{report:?}");
+    // A step outside its types that the line doesn't match is no behavior's.
+    let report = check(&program, "{\"state\": {}}\n{\"action\": \"put\", \"args\": [1]}\n");
+    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+}
+
+#[test]
+fn a_state_two_steps_reach_is_kept_once() {
+    // Two actions take the same step.
+    let program = load(
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action up(self) -> State { self with { x = self.x + 1 } }
+    action inc(self) -> State { self with { x = self.x + 1 } }
+    action next(self) -> State { any { self.up(), self.inc() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+        "m",
+    );
+    let report = check(&program, "{\"state\": {}}\n{\"state\": {\"x\": 1}}\n");
+    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+    assert_eq!(report.most, 1);
+    // A step that changes nothing reaches the state a stutter does.
+    let program = load(
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action stay(self) -> State { self with { x = self.x } }
+    action next(self) -> State { self.stay() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+        "m",
+    );
+    let report = check(&program, "{\"state\": {}}\n{\"state\": {}}\n");
+    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+    assert_eq!(report.most, 1);
+    // From init, a then b and b then a both reach x = 2 with both done.
+    let program = load(COUNTER, "two");
+    let report = check(&program, "{\"state\": {}}\n{\"state\": {}}\n{\"state\": {\"x\": 2}}\n");
+    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+    // The second event leaves 3 states: the initial one, a done, or b done. The third, only
+    // the state with both done.
+    assert_eq!(report.most, 3);
+    let program = load(CHANNEL, "lossy_log");
+    let options = Options { max_states: 6 };
+    // Losing 1 then 2, or 2 then 1, reaches the same state: the states before the last
+    // event hold it once.
+    let text = "{\"state\": {}}\n{\"action\": \"send\", \"args\": [1]}\n{\"action\": \"send\", \"args\": [2]}\n{\"state\": {\"inbox\": []}}\n";
+    let report = validate(&program, &read(&program, text), &options);
+    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+    assert_eq!(report.most, 4, "none lost, 1 lost, 2 lost, both lost");
+    // Hidden steps alone can pass the limit.
+    let options = Options { max_states: 3 };
+    let report = validate(&program, &read(&program, text), &options);
+    let Outcome::Error { message, at: Some(3), .. } = &report.outcome else { panic!("{report:?}") };
+    assert!(message.contains("more than 3 states"), "{message}");
+}
+
+/// A brute-force model of `common::lost_update`, in Rust: states, steps, and whether a trace
+/// matches, searched over every path without sets of states.
+mod brute {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct S {
+        pub x: i64,
+        pub pc: [u32; 2],
+        pub reg: [i64; 2],
+    }
+
+    pub const INIT: S = S { x: 0, pc: [READ, READ], reg: [0, 0] };
+
+    /// Each step from `s`: its action (1 read, 2 write), its process, and where it goes.
+    pub fn steps(s: S) -> Vec<(u32, u32, S)> {
+        let mut out = Vec::new();
+        for p in 0..2 {
+            let i = p as usize;
+            if s.pc[i] == READ {
+                let mut t = s;
+                t.pc[i] = WRITE;
+                t.reg[i] = s.x;
+                out.push((1, p, t));
+            }
+            if s.pc[i] == WRITE {
+                let mut t = s;
+                t.x = s.reg[i] + 1;
+                t.pc[i] = DONE;
+                out.push((2, p, t));
+            }
+        }
+        out
+    }
+
+    pub fn fields(s: S) -> Vec<Value> {
+        let map = |f: &dyn Fn(usize) -> Value| {
+            Value::Map(vec![(Value::Atom(PROC, 0), f(0)), (Value::Atom(PROC, 1), f(1))])
+        };
+        vec![
+            Value::Int(s.x),
+            map(&|i| Value::Ctor(PC, s.pc[i], vec![])),
+            map(&|i| Value::Int(s.reg[i])),
+        ]
+    }
+
+    /// Whether two values are equal, in any order of their sets and maps.
+    fn same(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Map(x), Value::Map(y)) => {
+                x.len() == y.len()
+                    && x.iter().all(|(k, v)| y.iter().any(|(l, w)| same(k, l) && same(v, w)))
+            }
+            (Value::Set(x), Value::Set(y)) => {
+                x.len() == y.len() && x.iter().all(|v| y.iter().any(|w| same(v, w)))
+            }
+            _ => a == b,
+        }
+    }
+
+    pub fn sees(seen: &Seen, v: &Value) -> bool {
+        match (seen, v) {
+            (Seen::Unknown, _) => true,
+            (Seen::Is(w), v) => same(w, v),
+            (Seen::Fields(parts), Value::Struct(_, vs) | Value::Tuple(vs)) => {
+                parts.len() == vs.len() && parts.iter().zip(vs).all(|(p, v)| sees(p, v))
+            }
+            (Seen::Keys(keys), Value::Map(pairs)) => keys.iter().all(|(k, s)| {
+                pairs.iter().find(|(l, _)| same(k, l)).is_some_and(|(_, v)| sees(s, v))
+            }),
+            _ => false,
+        }
+    }
+
+    fn state_sees(event: &Event, s: S) -> bool {
+        sees(&event.state, &Value::Struct(STATE, fields(s)))
+    }
+
+    /// Whether the step `(action, p)` from `s` to `t` matches `event`.
+    pub fn step_sees(event: &Event, step: Option<(u32, u32)>, t: S) -> bool {
+        let named = match (&event.action, step) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some((id, args)), Some((action, p))) => {
+                id.0 == action && sees(&args[0], &Value::Atom(PROC, p))
+            }
+        };
+        named && state_sees(event, t)
+    }
+
+    /// How many events, from `i`, some path from `s`, the state after event i - 1, matches.
+    /// Hidden steps are `hidden`'s, in any number before each event's step.
+    fn longest(events: &[Event], i: usize, s: S, hidden: Option<u32>) -> usize {
+        if i == events.len() {
+            return i;
+        }
+        let mut best = i;
+        if events[i].action.is_none() && state_sees(&events[i], s) {
+            best = best.max(longest(events, i + 1, s, hidden));
+        }
+        for (action, p, t) in steps(s) {
+            if step_sees(&events[i], Some((action, p)), t) {
+                best = best.max(longest(events, i + 1, t, hidden));
+            }
+            // The state graph has no cycles, so hidden steps end.
+            if Some(action) == hidden {
+                best = best.max(longest(events, i, t, hidden));
+            }
+        }
+        best
+    }
+
+    /// How many events, from the first, some behavior matches.
+    pub fn matched(events: &[Event], hidden: Option<u32>) -> usize {
+        if state_sees(&events[0], INIT) { longest(events, 1, INIT, hidden) } else { 0 }
+    }
+}
+
+/// A small, deterministic random number generator: the tests don't depend on a crate.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+}
+
+/// What an event sees of `v`: all of it, nothing, or for a map, some keys, in any order.
+fn seen_of(rng: &mut Rng, v: &Value) -> Seen {
+    match v {
+        _ if rng.chance(30) => Seen::Unknown,
+        Value::Map(pairs) if rng.chance(50) => {
+            let mut keys: Vec<_> = pairs
+                .iter()
+                .filter(|_| rng.chance(60))
+                .map(|(k, v)| (k.clone(), Seen::Is(v.clone())))
+                .collect();
+            if rng.chance(50) {
+                keys.reverse();
+            }
+            Seen::Keys(keys)
+        }
+        Value::Map(pairs) if rng.chance(50) => {
+            Seen::Is(Value::Map(pairs.iter().rev().cloned().collect()))
+        }
+        v => Seen::Is(v.clone()),
+    }
+}
+
+/// A random trace of `brute`'s model: a walk, seen in part, maybe with one event changed.
+fn random_trace(rng: &mut Rng) -> Vec<Event> {
+    let fields_seen = |rng: &mut Rng, s: brute::S| {
+        Seen::Fields(brute::fields(s).iter().map(|v| seen_of(rng, v)).collect())
+    };
+    let mut s = brute::INIT;
+    let mut events = vec![Event { action: None, state: fields_seen(rng, s), line: 1 }];
+    for line in 2..2 + rng.below(6) as u32 {
+        let steps = brute::steps(s);
+        let action = if steps.is_empty() || rng.chance(10) {
+            None
+        } else {
+            let (action, p, t) = steps[rng.below(steps.len() as u64) as usize];
+            s = t;
+            if rng.chance(70) {
+                let arg =
+                    if rng.chance(70) { Seen::Is(Value::Atom(PROC, p)) } else { Seen::Unknown };
+                Some((ActionId(action), vec![arg]))
+            } else {
+                None
+            }
+        };
+        events.push(Event { action, state: fields_seen(rng, s), line });
+    }
+    if rng.chance(50) {
+        let i = rng.below(events.len() as u64) as usize;
+        let event = &mut events[i];
+        match rng.below(3) {
+            0 if i > 0 => {
+                event.action = Some((
+                    ActionId(1 + rng.below(2) as u32),
+                    vec![Seen::Is(Value::Atom(PROC, rng.below(2) as u32))],
+                ));
+            }
+            _ => {
+                let Seen::Fields(parts) = &mut event.state else { unreachable!() };
+                parts[0] = Seen::Is(Value::Int(rng.below(3) as i64));
+            }
+        }
+    }
+    events
+}
+
+/// Checks that `behavior` is one of `brute`'s model that matches `events`: each state is a
+/// step or a stutter from the one before, hidden or matching its event.
+fn assert_witness(events: &[Event], behavior: &[Matched], hidden: Option<u32>) {
+    let state = |m: &Matched| {
+        let [Value::Int(x), Value::Map(pcs), Value::Map(regs)] = &m.state.fields[..] else {
+            panic!("{m:?}")
+        };
+        let pc = |i: usize| match &pcs[i].1 {
+            Value::Ctor(_, c, _) => *c,
+            v => panic!("{v:?}"),
+        };
+        let reg = |i: usize| match &regs[i].1 {
+            Value::Int(n) => *n,
+            v => panic!("{v:?}"),
+        };
+        brute::S { x: *x, pc: [pc(0), pc(1)], reg: [reg(0), reg(1)] }
+    };
+    assert_eq!(behavior[0].event, Some(0));
+    assert_eq!(state(&behavior[0]), brute::INIT);
+    let mut next = 1;
+    for pair in behavior.windows(2) {
+        let (s, t) = (state(&pair[0]), state(&pair[1]));
+        let step = pair[1].state.action.map(|a| {
+            let [Value::Atom(_, p)] = &pair[1].state.args[..] else { panic!("{pair:?}") };
+            (a.0, *p)
+        });
+        match step {
+            None => assert_eq!(s, t, "a stutter"),
+            Some((a, p)) => assert!(brute::steps(s).contains(&(a, p, t)), "a step: {pair:?}"),
+        }
+        match pair[1].event {
+            None => assert_eq!(step.map(|(a, _)| a), hidden, "a hidden step"),
+            Some(e) => {
+                assert_eq!(e, next);
+                assert!(brute::step_sees(&events[e], step, t), "it matches event {e}");
+                next += 1;
+            }
+        }
+    }
+    assert_eq!(next, events.len());
+}
+
+#[test]
+fn the_answer_is_the_brute_force_one_on_random_traces() {
+    let program = lost_update();
+    // The same model, with its reads hidden: any number of them may come between events.
+    let mut reads_hidden = lost_update();
+    reads_hidden.model.hidden = vec![ActionId(1)];
+    let mut rng = Rng(0x5eed_f00d);
+    let (mut matches, mut diverges) = (0, 0);
+    for case in 0..1000 {
+        let events = random_trace(&mut rng);
+        // Every third case hides the reads.
+        let hidden = (case % 3 == 2).then_some(1);
+        let program = if hidden.is_some() { &reads_hidden } else { &program };
+        let trace = Trace { events: events.clone() };
+        let report = validate(program, &trace, &Options::default());
+        let expected = brute::matched(&events, hidden);
+        assert_eq!(report.matched, expected, "case {case}: {events:?}\n{report:?}");
+        match &report.outcome {
+            Outcome::Matches { behavior } => {
+                assert_eq!(expected, events.len());
+                assert_witness(&events, behavior, hidden);
+                matches += 1;
+            }
+            Outcome::Diverges { at, behavior, misses } => {
+                assert_eq!(*at, expected, "case {case}");
+                assert!(!misses.is_empty());
+                if *at > 0 {
+                    assert_witness(&events[..*at], behavior, hidden);
+                }
+                diverges += 1;
+            }
+            Outcome::Error { message, .. } => panic!("case {case}: {message}"),
+        }
+    }
+    // Both answers come up often enough to mean something.
+    assert!(matches > 200 && diverges > 200, "{matches} matches, {diverges} divergences");
+}

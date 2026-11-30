@@ -1,0 +1,10 @@
+{
+  "what": "cargo gc run --release -p spock_engine --example trace_speed (200000 lines)",
+  "commit": "the commit that adds this file, on main after ce7eac6",
+  "machine": "Apple M4 Pro, 12 cores, 48 GiB, macOS; one core",
+  "load": "load average 12.4 at the start: not a quiet window",
+  "runs": [
+    {"named": true, "lines": 200001, "generated": 6000001, "most": 1, "seconds": 0.233, "lines_per_second": 858341},
+    {"named": false, "lines": 200001, "generated": 599945191, "most": 100, "seconds": 15.244, "lines_per_second": 13120}
+  ]
+}

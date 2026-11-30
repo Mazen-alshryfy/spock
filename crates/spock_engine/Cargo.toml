@@ -32,3 +32,8 @@ path = "bench/ceilings.rs"
 [[example]]
 name = "lamport_native"
 path = "bench/lamport_native.rs"
+
+# How fast a trace is checked (RFD0008).
+[[example]]
+name = "trace_speed"
+path = "bench/trace_speed.rs"

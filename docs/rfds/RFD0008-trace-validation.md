@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-30
-- Updated: 2026-11-30
+- Updated: 2026-11-30 (slice 1's engine side built; hidden actions are a model setting)
 
 ## Summary
 
@@ -14,8 +14,8 @@ saw after the step, and may name the spec's action and its arguments. A line may
 part of the state out. spock accepts the trace iff some behavior of the model matches every
 line. If none does, it names the first line that no behavior explains, shows a behavior that
 matches the lines before it, and says why the spec couldn't take that line's step. Steps the
-system doesn't log, such as a lost message, are allowed between lines when the model names
-them. The `spock_trace` crate records traces from Rust code and checks them in `cargo test`.
+system doesn't log, such as a lost message, are allowed between lines when the model lists
+them in `hidden`. The `spock_trace` crate records traces from Rust code and checks them in `cargo test`.
 
 ## Motivation
 
@@ -201,7 +201,11 @@ fails with it.
   - **Nothing:** a field it leaves out is unknown.
 - **Which action:**
   - **Named:** the line is exactly one step of that action, as spock's traces name steps,
-    with arguments as given. An argument of `_` (`null` in JSON) is unknown.
+    with arguments as given. An argument of `_` (`null` in JSON) is unknown. In JSON, `null`
+    in an `Option` is `None`, as serde writes it, and a bare payload is `Some`.
+  - spock names a step by the innermost action it calls on `self` in tail position, as
+    `spock check` prints it. A line that names another action, such as `next`, is an error,
+    since no step could match it.
   - **No action:** the line is any step of `next`, or a stutter. A stutter fits a step of
     the system that changes nothing the spec models, such as a resend [TV §4.3].
 
@@ -211,9 +215,9 @@ Naming actions and arguments keeps it to about one state a line [TV Fig. 5].
 ### Steps the system doesn't log
 
 A system may take steps of the spec that it can't or doesn't log. A network loses a
-message, or a node deactivates without saying so. The model names those actions, and
-any number of their steps may come between two lines (the syntax is the front end's to
-settle, see Unresolved questions):
+message, or a node deactivates without saying so. The model lists those actions in
+`hidden`, and any number of their steps may come between two lines. Checking the model
+ignores the setting.
 
 ```rust
 model traces {
@@ -228,7 +232,8 @@ This covers the cases TLA+ trace specs handle by composing actions. CCF composes
 action with every step for lost messages, and EWD998's trace spec hand-makes an action that
 deactivates a node as it passes the token [CCF §6.2.1, EWD998]. A system step that fuses two
 spec steps, such as CCF's term update piggybacked on AppendEntries, is the logged action with
-the other one hidden.
+the other one hidden. A hidden action, too, must name steps of `next`: listing one that
+`next` calls only outside tail position is an error.
 
 ## Reference-level explanation
 
@@ -275,15 +280,15 @@ Sets and maps in a trace come in any order, with duplicates removed, and a map k
 twice is an error. The parser takes JSON lines and spock-syntax lines, and reads back what
 `spock check` prints. Its formats and errors belong to the front end.
 
-The engine's entry point:
+The model's `hidden` is `Model.hidden: Vec<ActionId>` in `spock_ir`. The engine's entry
+point:
 
 ```rust
 pub fn validate(program: &Program, trace: &Trace, options: &trace::Options) -> trace::Report;
 
 pub struct Options {
-    /// Actions the system doesn't log: any number of their steps may come between two lines.
-    pub hidden: Vec<ActionId>,
-    /// Stop with an error once the states the run could be in, at one line, pass this.
+    /// Stop with an error once the states the run could be in, at one event, pass this.
+    /// One million by default.
     pub max_states: usize,
 }
 ```
@@ -304,7 +309,7 @@ pub struct Options {
     a step in a trace (the innermost action it reaches through tail calls on `self`), is
     `a`, and its arguments match `args`.
 - **A stutter `s → s` matches `e`** when `e` names no action and `s` matches `e.state`.
-- **A hidden step** is a step of `next` whose action is in `options.hidden`.
+- **A hidden step** is a step of `next` whose action is in the model's `hidden`.
 - **A behavior matches a trace `e0 … en`** when its initial state matches `e0.state`.
   Then, for each later `ei`, the behavior takes any number of hidden steps, then one step,
   or a stutter, that matches `ei`.
@@ -337,18 +342,32 @@ or a stutter, with the action's arguments. A behavior is one path back from a st
 last set. The answer is exact: the sets hold every state a matching behavior can be in at
 each line, so an empty one means no behavior matches.
 
-Matching decodes only the fields a line mentions. A state's fields in a trace are few, and
-the sets are small when lines name their actions. So this costs a decode per kept
-successor, not per generated one. Comparing machine words instead, by interning the
-line's values, is the fast path for later, if measurements ask for it.
+Matching compares machine words, and decodes nothing. Before the search, the engine interns
+every value the trace saw in the check's store, where two values are equal exactly when
+their words are. A field the line saw whole is then one comparison of its slot, a map field
+with a slot per key one comparison a key, and a key of another map one binary search. Only
+the report decodes: the behavior, and the misses, which run `next` again on a few states.
+
+A first measurement, on one core with the machine busy (load 12, not a quiet window), is in
+`crates/spock_engine/bench/trace-speed-2026-11-30.json`. The model is a store of three
+keys, where a step puts one of ten values at a key: 30 successors a state.
+
+| Lines (200,001) | States at once | Successors | Seconds | Lines a second |
+|---|---|---|---|---|
+| Named, with arguments | 1 | 6.0 million | 0.23 | 858,000 |
+| Unnamed | up to 100 | 600 million | 15.2 | 13,100 |
+
+Named lines beat the goal of 100,000 lines a second 8 times. Unnamed lines that don't say
+which key changed leave up to 100 states open, as [TV]'s 2PC does, and cost 65 times as
+much: the trace's information, not the engine, sets the price.
 
 ### The report
 
 ```rust
 pub struct Report {
-    /// Lines matched.
+    /// Events matched, from the first.
     pub matched: usize,
-    /// The most states the run could have been in at one line.
+    /// The most states the run could have been in at one event, hidden steps included.
     pub most: usize,
     /// Successors generated.
     pub generated: u64,
@@ -356,29 +375,33 @@ pub struct Report {
     pub outcome: Outcome,
 }
 
+/// Events are indexes into `trace.events`: `trace.events[at].line` is the file's line.
 pub enum Outcome {
-    /// A behavior that matches every line, hidden steps included.
+    /// A behavior that matches every event, hidden steps included.
     Matches { behavior: Vec<Matched> },
-    /// No behavior matches the line `at`. `behavior` matches the lines before it, and
+    /// No behavior matches the event `at`. `behavior` matches the events before it, and
     /// `misses` says why the step fails from a few of the states the run could be in.
     Diverges { at: usize, behavior: Vec<Matched>, misses: Vec<Miss> },
-    Error { message: String, span: Option<Span>, line: Option<u32>, behavior: Vec<Matched> },
+    /// The check stopped: at the event `at`, if it got to one, after `behavior`.
+    Error { message: String, span: Option<Span>, at: Option<usize>, behavior: Vec<Matched> },
 }
 
-/// A state of the behavior, after `line`, or after a hidden step when `line` is None.
+/// A state of the behavior, after the event `event`, or after a hidden step when it is
+/// None. The state's action is None for an initial state and a stutter.
 pub struct Matched {
-    pub line: Option<u32>,
+    pub event: Option<usize>,
     pub state: State,
 }
 
 pub struct Miss {
-    /// A state the run could be in before the line's step.
-    pub from: State,
+    /// A state the run could be in before the event's step: None for the first event.
+    pub from: Option<State>,
     pub why: Why,
 }
 
 pub enum Why {
-    /// The line's action isn't enabled in `from`.
+    /// The event's action isn't enabled in `from`. For the first event: the model has no
+    /// initial state.
     NotEnabled,
     /// It is, with other arguments: the ones the spec could take, a few.
     Arguments(Vec<Vec<Value>>),
@@ -464,16 +487,19 @@ pub fn check(spec: impl AsRef<Path>, model: Option<&str>, trace: &Trace) -> Resu
 
 ### Testing and validation
 
-- **Unit tests** on small specs, each against an independent answer: a behavior printed by
-  `spock check` read back as a trace is accepted, and hand-made divergences are rejected
-  at the line and for the reason expected.
-- **Property tests** on the ported specs:
-  - **Real behaviors are accepted:** random walks of the model become traces, with fields,
-    keys, arguments and action names dropped at random. Each must be accepted.
-  - **One changed line:** the answer for a trace with one line changed is compared with a
-    brute-force search over every path of the model up to the trace's length, which shares
-    no code with the sets, the deduplication or the hidden closure.
-- **Mutation checks** on the matcher and the search, as for the engine's other parts.
+- **Unit tests** on small specs, each against an answer worked out by hand: the guide's
+  counter, a lossy channel with hidden losses, partial maps, sequences and structs, stutters,
+  states outside their types, a spec that fails, and `max_states`
+  (`crates/spock_engine/tests/trace.rs`).
+- **A brute-force oracle:** `lost_update` written again in plain Rust, whose search tries
+  every path and shares no code with the engine's sets, deduplication or hidden closure.
+  1,000 random traces are random walks seen in part: fields, map keys, arguments and action
+  names left out at random, maps in any order, and half of them with one event changed.
+  A third hide the reads. The engine's `matched` must be the oracle's, and a behavior it
+  returns must be a real one: each state a step or stutter of the Rust model, matching its
+  event.
+- **Mutation checks** on the matcher and the search, as for the engine's other parts. Of 30
+  mutants, the tests catch every one.
 - **End to end:** a `spock_trace` example with the counter above. The non-atomic version is
   rejected at the line expected, and the locked one is accepted over many runs.
 - **Against TLC:** EWD998ChanTrace.ndjson is a Java implementation's log that TLC accepts
@@ -566,13 +592,9 @@ pub fn check(spec: impl AsRef<Path>, model: Option<&str>, trace: &Trace) -> Resu
 
 ### Before acceptance (for Leo)
 
-1. **Where hidden actions are declared:**
-   - (a) a model field, `hidden = [State::lose]`;
-   - (b) a flag, `spock trace --hidden State::lose`;
-   - (c) both.
-
-   Recommendation (a): the model documents how the system is instrumented, next to the
-   spec, and every run checks the same way.
+1. **Where hidden actions are declared:** settled, (a), by Leo, 2026-11-30: a model
+   setting, `hidden = [State::lose];`. The model documents how the system is instrumented,
+   next to the spec, and every run checks the same way. There is no CLI flag.
 2. **Invariants on the trace:**
    - (a) leave them out, as this slice does;
    - (b) check them on every state the run could be in, and report a violation.
