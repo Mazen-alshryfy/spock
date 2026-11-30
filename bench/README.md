@@ -12,7 +12,7 @@ start. Each run records the answer (verdict, distinct states, depth), its exit c
 load averages when it started.
 
 ```console
-$ cargo gc build --release -p spock
+$ cargo gc build --release -p spock-cli
 $ node bench/run.ts --examples ~/Developer/github.com/tlaplus/Examples/main \
     --tlc ~/.cache/spock/tlc-deps/tools/tla2tools.jar \
     --class-path ~/Developer/github.com/tlaplus/tlapm/main/library \

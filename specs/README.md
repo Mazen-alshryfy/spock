@@ -29,6 +29,6 @@ itself, run as tlaplus/Examples' CI runs it, and against everystate (`crates/eve
 RFD0003 says where it looks for TLC and the modules TLC needs, and how to fetch them:
 
 ```console
-$ cargo gc build --release -p spock -p spock_oracle -p everystate
+$ cargo gc build --release -p spock-cli -p spock_oracle -p everystate
 $ target/release/spock_oracle --examples <tlaplus/Examples>
 ```

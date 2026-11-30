@@ -1,10 +1,14 @@
 [package]
-name = "spock"
-description = "The spock command: checks specs"
+name = "spock-cli"
+description = "A model checker for specs that read like Rust: TLA's logic of actions, checked on every core in machine code"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+readme = "../../README.md"
+keywords = ["model-checking", "tla", "formal-methods", "verification", "specification"]
+categories = ["development-tools", "command-line-utilities"]
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "spock"

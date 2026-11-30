@@ -1,11 +1,11 @@
 [package]
 name = "spock_cache"
-description = "Remember what a run read and found, so a later run only redoes what changed (vendored oxc_cache)"
+description = "Remember what a run read and found, so a later run only redoes what changed"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
-license = "MIT"
+license.workspace = true
+repository.workspace = true
 
 [lints.clippy]
 # The vendored tests `#[expect]` this pedantic lint, as oxc's workspace enables it.

@@ -41,7 +41,7 @@ both.
 ## Guide-level explanation
 
 ```console
-$ cargo gc build --release -p spock -p spock_oracle -p everystate
+$ cargo gc build --release -p spock-cli -p spock_oracle -p everystate
 $ target/release/spock_oracle --examples ~/src/tlaplus/Examples
 PASS specs/die_hard.spock die_hard: the same problem, after 7 states
        spock:      invariant State::not_solved violated, after 7 states, 14 distinct, 73 generated, depth 7

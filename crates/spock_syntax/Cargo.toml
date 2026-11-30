@@ -1,10 +1,11 @@
 [package]
 name = "spock_syntax"
-description = "The .spock language's lexer, parser and syntax tree"
+description = "The lexer, parser and syntax tree of spock's .spock language"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 annotate-snippets = { workspace = true }

@@ -1,10 +1,11 @@
 [package]
 name = "spock_check"
-description = "Checks a model, answered from the cache when nothing the answer depends on changed (RFD0002)"
+description = "Checks a spock model, answering from a cache when nothing the answer depends on changed"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 humantime = { workspace = true }

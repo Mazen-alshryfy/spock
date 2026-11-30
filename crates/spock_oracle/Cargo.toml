@@ -4,7 +4,7 @@ description = "The oracle: runs spock, TLC and everystate on the same model and 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = false
 
 # The oracle links no spock crate: it runs `spock check --json` as a command, as it runs TLC and
 # everystate.

@@ -24,7 +24,7 @@ language that reads like a little Rust.
 You need Rust 1.90 or newer.
 
 ```console
-$ cargo install --locked --git https://github.com/leostera/spock spock
+$ cargo install --locked spock-cli
 ```
 
 spock is tested on macOS with Apple Silicon.

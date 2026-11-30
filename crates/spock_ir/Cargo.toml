@@ -1,10 +1,11 @@
 [package]
 name = "spock_ir"
-description = "Spock's IR: a checked model, the contract between the front end and the engine"
+description = "The checked form of a spock model, which spock's front end makes and its engine checks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 # The engine's reports and the cache's keys (RFD0002) serialize the program's ids and the program.
