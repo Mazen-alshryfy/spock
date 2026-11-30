@@ -998,6 +998,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "spock_trace"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "spock_engine",
+ "spock_ir",
+ "spock_syntax",
+ "spock_types",
+]
+
+[[package]]
 name = "spock_types"
 version = "0.1.0"
 dependencies = [

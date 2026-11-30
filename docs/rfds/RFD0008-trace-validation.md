@@ -15,7 +15,8 @@ part of the state out. spock accepts the trace iff some behavior of the model ma
 line. If none does, it names the first line that no behavior explains, shows a behavior that
 matches the lines before it, and says why the spec couldn't take that line's step. Steps the
 system doesn't log, such as a lost message, are allowed between lines when the model lists
-them in `hidden`. The `spock_trace` crate records traces from Rust code and checks them in `cargo test`.
+them in `hidden`. The `spock_trace` crate records traces from Rust code and checks them in
+`cargo test`.
 
 ## Motivation
 
@@ -189,8 +190,17 @@ fn increments_follow_the_spec() {
 }
 ```
 
-`check` returns the rejection as an error that prints like the command's, so the test
-fails with it.
+`check` returns the rejection as an error that prints the reason, so the test fails with
+it:
+
+```text
+no behavior of two matches line 3 of the trace:
+  {"action":"incr","args":["b"],"state":{"x":1}}
+from State { x: 1, done: {a} }, State::incr(b) gives x = 2, and the line says 1
+a behavior that matches lines 1 to 2:
+    line 1  State { x: 0, done: {} }
+    line 2  State::incr(a) -> State { x: 1, done: {a} }
+```
 
 ### What a line may say
 
@@ -439,20 +449,27 @@ pub struct Trace { /* Arc<Mutex<..>> */ }
 
 impl Trace {
     pub fn new() -> Trace;
-    /// Records into a file too, a line at a time.
+    /// Records into a file too, a line at a time, for `spock trace`.
     pub fn to_file(path: impl AsRef<Path>) -> io::Result<Trace>;
     /// The initial state, as far as the system sees it.
-    pub fn init(&self, seen: impl Serialize);
-    /// A step of `action`, with its arguments after `self` and what the system saw after it.
-    pub fn step(&self, action: &str, args: impl Serialize, seen: impl Serialize);
+    pub fn init(&self, state: impl Serialize);
+    /// A step of `action`, with its arguments after `self` (a list, one value, or `()`) and
+    /// what the system saw after it.
+    pub fn step(&self, action: &str, args: impl Serialize, state: impl Serialize);
     /// A step the line doesn't name.
-    pub fn saw(&self, seen: impl Serialize);
+    pub fn saw(&self, state: impl Serialize);
     pub fn lines(&self) -> Vec<String>;
+    pub fn text(&self) -> String;
 }
 
-/// Checks `trace` against `model` of the spec at `spec`. Behind the `check` feature, which
-/// brings in the front end and the engine.
-pub fn check(spec: impl AsRef<Path>, model: Option<&str>, trace: &Trace) -> Result<Matches, Rejected>;
+/// Checks `trace` against `model` of the spec at `spec`. Behind the `check` feature, on by
+/// default, which brings in the front end and the engine.
+pub fn check(spec: impl AsRef<Path>, model: Option<&str>, trace: &Trace)
+    -> Result<Matched, Rejected>;
+
+pub struct Matched { pub lines: usize, pub most: usize }
+/// Prints the reason, with Display and Debug, so `unwrap` fails a test with it.
+pub struct Rejected { pub line: Option<u32>, /* the reason */ }
 ```
 
 - **Format:** lines are JSON in the shape of `spock check --json`'s trace steps. Rust types
@@ -500,8 +517,9 @@ pub fn check(spec: impl AsRef<Path>, model: Option<&str>, trace: &Trace) -> Resu
   event.
 - **Mutation checks** on the matcher and the search, as for the engine's other parts. Of 30
   mutants, the tests catch every one.
-- **End to end:** a `spock_trace` example with the counter above. The non-atomic version is
-  rejected at the line expected, and the locked one is accepted over many runs.
+- **End to end:** `crates/spock_trace/tests/counter.rs` runs the counter above. The locked
+  version is accepted over 20 runs of two threads, and the lost update is rejected at line 3
+  with the message above.
 - **Against TLC:** EWD998ChanTrace.ndjson is a Java implementation's log that TLC accepts
   against EWD998Chan. Once logs written in the system's own terms are mapped (a later
   slice), spock must give TLC's answer on it and on mutated copies.

@@ -1,0 +1,24 @@
+[package]
+name = "spock_trace"
+description = "Record a run of your system as a trace, and check it against its spock spec in a test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["model-checking", "tla", "trace", "testing", "verification"]
+categories = ["development-tools::testing"]
+
+[features]
+default = ["check"]
+# Checking a trace needs spock's front end and engine. Recording alone needs neither: depend on
+# this crate without default features in the code that records, and with them in its tests.
+check = ["dep:spock_engine", "dep:spock_ir", "dep:spock_syntax", "dep:spock_types"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+spock_engine = { workspace = true, optional = true }
+spock_ir = { workspace = true, optional = true }
+spock_syntax = { workspace = true, optional = true }
+spock_types = { workspace = true, optional = true }

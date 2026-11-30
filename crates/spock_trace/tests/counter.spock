@@ -1,0 +1,29 @@
+// Two processes increment a counter, each once, atomically: RFD0008's guide.
+type Proc;
+
+struct State {
+    x: Int,
+    done: Set<Proc>,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0, done: {} }
+    }
+
+    action incr(self, p: Proc) -> State {
+        require !(p in self.done);
+        self with { x = self.x + 1, done = self.done | {p} }
+    }
+
+    action next(self) -> State {
+        any p: Proc { self.incr(p) }
+    }
+}
+
+model two {
+    type Proc = {a, b};
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
