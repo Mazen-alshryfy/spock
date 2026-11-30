@@ -1295,14 +1295,26 @@ impl<'s> Look<'_, '_, '_, 's> {
         let (compiled, seen) = (shared.compiled, shared.seen);
         let succ = &entry[..compiled.vars];
         let checks = &mut *self.checks;
-        let changed = changes(compiled, succ, Some(cur));
-        let in_model = failing(checks, heap, &compiled.constraints, succ, None, changed)?.is_none()
+        // Worked out only for the checks that need it: most successors are seen.
+        let changed = std::cell::OnceCell::new();
+        let changed = || *changed.get_or_init(|| changes(compiled, succ, Some(cur)));
+        // A state already seen held the constraints, without an error, when it was stored,
+        // and they read only the state: most successors are seen, so this saves running them.
+        // Under a symmetry the state stored is a renaming of this one, which may not hold
+        // them.
+        let known = || {
+            compiled.symmetry.is_none()
+                && !compiled.constraints.is_empty()
+                && seen.contains(as_u32(entry), hash)
+        };
+        let in_model = (known()
+            || failing(checks, heap, &compiled.constraints, succ, None, changed())?.is_none())
             && failing(checks, heap, &compiled.step_constraints, cur, Some(succ), Fields::ALL)?
                 .is_none();
         // RFD0001, as TLC: a successor the constraints exclude is checked, and so is the step
         // to it, below, but it isn't counted or explored.
         if !in_model
-            && let Some(violation) = violated(checks, heap, compiled, succ, Some(cur), changed)?
+            && let Some(violation) = violated(checks, heap, compiled, succ, Some(cur), changed())?
         {
             let fields = shared.fields(heap.store, succ);
             return Ok(Flow::Problem(Problem::Invariant(violation, fields)));
@@ -1316,7 +1328,7 @@ impl<'s> Look<'_, '_, '_, 's> {
                     if shared.record {
                         found.steps.push((level.frontier[p], id));
                     }
-                    let checked = violated(checks, heap, compiled, succ, Some(cur), changed);
+                    let checked = violated(checks, heap, compiled, succ, Some(cur), changed());
                     if !matches!(checked, Ok(None)) {
                         found.violations.push((id, checked.map(|v| v.expect("a violation"))));
                         // Under a symmetry, a state found later in the level may replace this

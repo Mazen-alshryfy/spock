@@ -253,6 +253,28 @@ impl SeenSet {
         self.arenas[worker].published.load(Ordering::Acquire)
     }
 
+    /// Whether the set has an entry with the key of `entry`, an entry of the set's width
+    /// whose key's hash is `hash`. An entry being stored meanwhile may or may not be found.
+    pub fn contains(&self, entry: &[u32], hash: u64) -> bool {
+        debug_assert_eq!(entry.len(), self.width);
+        let (slots, mask) = self.table();
+        let tag = (hash >> TAG_SHIFT) | 1;
+        let mut i = hash as usize & mask;
+        loop {
+            let slot = slots[i].load(Ordering::Acquire);
+            if slot == 0 {
+                return false;
+            }
+            if slot >> TAG_SHIFT == tag {
+                let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
+                if self.published(id)[self.key_at..] == entry[self.key_at..] {
+                    return true;
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
     /// Loads the slot `hash` starts probing at into the cache, ahead of an insert.
     #[inline(always)]
     pub fn prefetch(&self, hash: u64) {
@@ -406,6 +428,10 @@ mod tests {
             let i = i as u32;
             assert_eq!(w.insert(&[i, i + 1], 42, 0), Inserted::Seen(*id));
         }
+        // Found past the others with its hash, and not mistaken for one of them.
+        assert!((0..20).all(|i| set.contains(&[i, i + 1], 42)));
+        assert!(!set.contains(&[20, 21], 42) && !set.contains(&[0, 2], 42));
+        assert!(!set.contains(&[0, 1], 43) && !SeenSet::new(2, 6, 1).contains(&[0, 1], 42));
     }
 
     #[test]

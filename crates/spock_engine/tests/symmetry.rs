@@ -387,3 +387,29 @@ fn an_invariant_is_checked_on_the_state_kept() {
     assert_eq!(trace[1].fields[0], Value::Int(0), "the first of the thousand, n = 0");
     assert_eq!((report.distinct, report.depth), (1002, 3));
 }
+
+#[test]
+fn a_renaming_of_a_seen_state_that_the_constraints_exclude_is_checked() {
+    // The token goes to either process. Handing it to the second gives a renaming of the
+    // initial state, which the constraint excludes and the invariant fails: an excluded
+    // successor is checked, as TLC checks it, though a renaming of it was seen.
+    let token = "type Proc;
+        struct State { holder: Proc }
+        impl State {
+            fn first() -> Proc { choose p: Proc { true } }
+            action init() -> State { State { holder: State::first() } }
+            action next(self) -> State {
+                let p = one_of({ q for q: Proc });
+                State { holder: p }
+            }
+            fn held_by_first(self) -> Bool { self.holder == State::first() }
+        }";
+    let model = "type Proc = {a, b}; init = State::init; next = State::next; deadlock = false;
+        symmetry = [Proc]; constraints = [State::held_by_first];
+        invariants = [State::held_by_first];";
+    let report = check_both(&spec(token, model));
+    let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+        panic!("not a violation: {:?}", report.outcome)
+    };
+    assert_eq!((name.as_str(), trace.len()), ("State::held_by_first", 2));
+}

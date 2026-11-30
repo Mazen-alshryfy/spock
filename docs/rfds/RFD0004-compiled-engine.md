@@ -521,7 +521,10 @@ The search goes breadth first, one level at a time:
   if the step changed a field it reads. The compiler notes the fields each predicate of one
   state reads, from the code's loads of fields and of keys; a predicate that uses the state
   as a value, or passes it to a recursive function, reads every field. Step properties and
-  step constraints run on every step. Initial states are checked whole.
+  step constraints run on every step. Initial states are checked whole. Without a
+  symmetry, a successor already in the seen set isn't run through the constraints again:
+  it held them, without an error, when it was stored. Under a symmetry the state stored is
+  a renaming, which an asymmetric constraint may exclude.
 - **Initial states** are found on every worker. Each runs `init` whole, and its split
   points are units, each run by the one worker that claims it from a shared counter. A
   split point is an iteration of an outermost `one_of` of `init` (also in the actions it
