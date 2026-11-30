@@ -191,16 +191,24 @@ fn increments_follow_the_spec() {
 }
 ```
 
-`check` returns the rejection as an error that prints the reason, so the test fails with
-it:
+`check` returns the rejection as an error that prints what `spock trace` prints, both
+from `spock_report`, so the test fails with it:
 
 ```text
-no behavior of two matches line 3 of the trace:
-  {"action":"incr","args":["b"],"state":{"x":1}}
-from State { x: 1, done: {a} }, State::incr(b) gives x = 2, and the line says 1
-a behavior that matches lines 1 to 2:
-    line 1  State { x: 0, done: {} }
-    line 2  State::incr(a) -> State { x: 1, done: {a} }
+error: no behavior of two matches line 3 of the trace
+ --> the trace:3:1
+  |
+3 | {"action":"incr","args":["b"],"state":{"x":1}}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+the spec's State::incr(b) gives x = 2, and the line says x = 1
+a behavior that matches lines 1 to 2, 2 states:
+  1  State::init  // line 1
+       x = 0
+       done = {}
+  2  State::incr(a)  // line 2
+       x = 1
+       done = {a}
+two: a behavior matches 2 of 3 states of the trace (at most 1 candidate state, 4 generated in 0.00 s)
 ```
 
 ### What a line may say
@@ -471,7 +479,8 @@ pub fn check(spec: impl AsRef<Path>, model: Option<&str>, trace: &Trace)
     -> Result<Matched, Rejected>;
 
 pub struct Matched { pub lines: usize, pub most: usize }
-/// Prints the reason, with Display and Debug, so `unwrap` fails a test with it.
+/// Prints what `spock trace` prints, with Display and Debug, so `unwrap` fails a test
+/// with it.
 pub struct Rejected { pub line: Option<u32>, /* the reason */ }
 ```
 

@@ -49,16 +49,27 @@ fn a_lost_update_fails_at_its_line() {
     trace.step("incr", ["b"], json!({ "x": b + 1 }));
     let rejected = check(SPEC, Some("two"), &trace).unwrap_err();
     assert_eq!(rejected.line, Some(3));
+    // What `spock trace` prints for the same trace, but for how long it took.
+    let printed = rejected.to_string();
+    let (report, took) = printed.rsplit_once(" generated in ").expect("a summary");
     assert_eq!(
-        rejected.to_string(),
-        r#"no behavior of two matches line 3 of the trace:
-  {"action":"incr","args":["b"],"state":{"x":1}}
-from State { x: 1, done: {a} }, State::incr(b) gives x = 2, and the line says 1
-a behavior that matches lines 1 to 2:
-    line 1  State { x: 0, done: {} }
-    line 2  State::incr(a) -> State { x: 1, done: {a} }
-"#
+        report,
+        r#"error: no behavior of two matches line 3 of the trace
+ --> the trace:3:1
+  |
+3 | {"action":"incr","args":["b"],"state":{"x":1}}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+the spec's State::incr(b) gives x = 2, and the line says x = 1
+a behavior that matches lines 1 to 2, 2 states:
+  1  State::init  // line 1
+       x = 0
+       done = {}
+  2  State::incr(a)  // line 2
+       x = 1
+       done = {a}
+two: a behavior matches 2 of 3 states of the trace (at most 1 candidate state, 4"#
     );
+    assert!(took.ends_with(" s)\n"), "{took}");
 }
 
 #[test]
@@ -68,6 +79,7 @@ fn a_trace_names_its_errors() {
     trace.step("decr", ["a"], json!({}));
     let rejected = check(SPEC, Some("two"), &trace).unwrap_err();
     assert!(rejected.to_string().contains("decr"), "{rejected}");
+    assert_eq!(rejected.line, Some(2));
     let missing = check("no/such.spock", None, &trace).unwrap_err();
     assert!(missing.to_string().starts_with("can't read no/such.spock"), "{missing}");
 }

@@ -38,15 +38,23 @@ Then check it in a test:
 spock_trace::check("specs/counter.spock", Some("two"), &trace).unwrap();
 ```
 
-A trace that no behavior matches fails the test with the reason:
+A trace that no behavior matches fails the test with what `spock trace` prints for it:
 
 ```text
-no behavior of two matches line 3 of the trace:
-  {"action":"incr","args":["b"],"state":{"x":1}}
-from State { x: 1, done: {a} }, State::incr(b) gives x = 2, and the line says 1
-a behavior that matches lines 1 to 2:
-    line 1  State { x: 0, done: {} }
-    line 2  State::incr(a) -> State { x: 1, done: {a} }
+error: no behavior of two matches line 3 of the trace
+ --> the trace:3:1
+  |
+3 | {"action":"incr","args":["b"],"state":{"x":1}}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+the spec's State::incr(b) gives x = 2, and the line says x = 1
+a behavior that matches lines 1 to 2, 2 states:
+  1  State::init  // line 1
+       x = 0
+       done = {}
+  2  State::incr(a)  // line 2
+       x = 1
+       done = {a}
+two: a behavior matches 2 of 3 states of the trace (at most 1 candidate state, 4 generated in 0.00 s)
 ```
 
 `Trace::to_file` also writes the lines to a file, which `spock trace` checks from the command
