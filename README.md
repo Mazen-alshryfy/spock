@@ -62,4 +62,6 @@ one. See [RFD0001](docs/rfds/RFD0001-spock-language.md) for the language,
 MIT, in [`LICENSE`](LICENSE). The specs in [`specs/`](specs/) are ports of
 [tlaplus/Examples](https://github.com/tlaplus/Examples), MIT-licensed by the TLA+ project and
 its contributors. [`crates/everystate`](crates/everystate/) is Matt Carey's everystate, MIT,
-with its own [`LICENSE`](crates/everystate/LICENSE).
+with its own [`LICENSE`](crates/everystate/LICENSE). [`crates/spock_cache`](crates/spock_cache/)
+is vendored from [oxc](https://github.com/oxc-project/oxc)'s `oxc_cache`, MIT, with oxc's
+[`LICENSE`](crates/spock_cache/LICENSE).
