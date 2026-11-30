@@ -456,8 +456,8 @@ Cranelift translates the finished bytecode into one function (`vm/native.rs`, sl
     when the key's index follows from its word: a range, an atom or constructor type, or
     `Bool`
   - copying such a field
-  - a tuple's fields, a constructor's payload and its `Ctor` word, read from the store's
-    chunk tables, which never move
+  - a tuple's fields, a constructor's payload and its `Ctor` word, and the length of a
+    set, a sequence or a map, read from the store's chunk tables, which never move
   - membership in a constant set: a bit mask when its elements are atoms or
     constructors of one type, or small integers, within 64 of each other, and otherwise
     a compare with each of up to 8 elements

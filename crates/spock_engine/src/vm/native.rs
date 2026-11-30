@@ -859,6 +859,18 @@ impl Gen<'_, '_> {
                 let w = self.bool_word(c);
                 self.set(dst, w);
             }
+            Inst::Op1 { op: Op1::Len, dst, a } => {
+                // The length in the entry's header: a set's or a sequence's elements, or a
+                // map's words, two for each key.
+                let w = self.reg(a);
+                let (_, len) = self.entry(w);
+                let tag = self.b.ins().ushr_imm_u(w, 56);
+                let map = self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::Map as i64);
+                let keys = self.b.ins().ushr_imm_u(len, 1);
+                let n = self.b.ins().select(map, keys, len);
+                let n = self.small_word(n);
+                self.set(dst, n);
+            }
             Inst::Op1 { op: Op1::CtorOf, dst, a } => {
                 // A constructor's `Ctor` word: the word itself without a payload, the entry's
                 // first word with one.
