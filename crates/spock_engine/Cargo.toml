@@ -13,6 +13,8 @@ cranelift-frontend = { workspace = true }
 cranelift-jit = { workspace = true }
 cranelift-module = { workspace = true }
 cranelift-native = { workspace = true }
+# A fast hash for the symmetry's cache of renamed values, whose keys are words.
+rustc-hash = { workspace = true }
 # Reports serialize, so a cache can keep them (RFD0002).
 serde = { workspace = true }
 spock_ir = { workspace = true }

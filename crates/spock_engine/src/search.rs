@@ -1194,23 +1194,26 @@ fn evaluate_live<'s>(
 /// The most successors a worker finds before it looks them up in the seen set.
 const BATCH: usize = 16;
 
-/// Successors of one state found but not yet looked at, in the order they were found, each
-/// with its position among them and, without a symmetry, its hash. Looking up several
+/// Successors of one state found but not yet looked at, in the order they were found: each
+/// one's seen-set entry, its position among them, and its key's hash. Looking up several
 /// together lets their slots load from memory while the others are found: the seen set is
 /// large, and a state's slot is anywhere in it.
 struct Batch {
-    vars: usize,
-    states: Vec<Word>,
-    found: Vec<(u32, Option<u64>)>,
+    /// Words of an entry: the state, and under a symmetry then its key.
+    width: usize,
+    entries: Vec<Word>,
+    found: Vec<(u32, u64)>,
 }
 
 impl Batch {
-    fn new(vars: usize) -> Self {
-        Batch { vars, states: Vec::with_capacity(BATCH * vars), found: Vec::with_capacity(BATCH) }
+    fn new(width: usize) -> Self {
+        let entries = Vec::with_capacity(BATCH * width);
+        Batch { width, entries, found: Vec::with_capacity(BATCH) }
     }
 
-    fn push(&mut self, at: u32, state: &[Word], hash: Option<u64>) {
-        self.states.extend_from_slice(state);
+    fn push(&mut self, at: u32, entry: &[Word], hash: u64) {
+        debug_assert_eq!(entry.len(), self.width);
+        self.entries.extend_from_slice(entry);
         self.found.push((at, hash));
     }
 
@@ -1219,7 +1222,7 @@ impl Batch {
     }
 
     fn clear(&mut self) {
-        self.states.clear();
+        self.entries.clear();
         self.found.clear();
     }
 }
@@ -1260,8 +1263,8 @@ impl<'s> Look<'_, '_, '_, 's> {
     fn flush(&mut self, heap: &mut Heap<'s>, batch: &mut Batch) -> Option<Stop> {
         let mut stop = None;
         for (i, &(at, hash)) in batch.found.iter().enumerate() {
-            let succ = &batch.states[i * batch.vars..(i + 1) * batch.vars];
-            let event = match self.look(heap, at, succ, hash) {
+            let entry = &batch.entries[i * batch.width..(i + 1) * batch.width];
+            let event = match self.look(heap, at, entry, hash) {
                 Ok(Flow::Go) => continue,
                 Ok(Flow::Stop) => None,
                 Ok(Flow::Problem(problem)) => Some((at, problem)),
@@ -1275,17 +1278,18 @@ impl<'s> Look<'_, '_, '_, 's> {
         stop
     }
 
-    /// Checks the successor `succ`, the `at`th of the state, and adds it to the seen set if
-    /// the constraints let it in. `hash` is its key's hash, if worked out already.
+    /// Checks the successor of seen-set entry `entry`, the `at`th of the state, and adds it
+    /// to the seen set if the constraints let it in. `hash` is its key's hash.
     fn look(
         &mut self,
         heap: &mut Heap<'s>,
         at: u32,
-        succ: &[Word],
-        hash: Option<u64>,
+        entry: &[Word],
+        hash: u64,
     ) -> Result<Flow, Error> {
         let (shared, level, p, cur) = (self.shared, self.level, self.p, self.cur);
         let (compiled, seen) = (shared.compiled, shared.seen);
+        let succ = &entry[..compiled.vars];
         let checks = &mut *self.checks;
         let changed = changes(compiled, succ, Some(cur));
         let in_model = failing(checks, heap, &compiled.constraints, succ, None, changed)?.is_none()
@@ -1301,10 +1305,8 @@ impl<'s> Look<'_, '_, '_, 's> {
         }
         if in_model {
             let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
-            let words = as_u32(self.keys.entry(compiled, heap, succ));
-            let hash = hash.unwrap_or_else(|| hash::words(&words[shared.key_at..]));
             let found = &mut *self.found;
-            match self.writer.insert(words, hash, pos) {
+            match self.writer.insert(as_u32(entry), hash, pos) {
                 Inserted::New(id) => {
                     found.new.push(id);
                     if shared.record {
@@ -1362,7 +1364,8 @@ fn expand_level<'s>(
     let (compiled, seen) = (shared.compiled, shared.seen);
     let vars = compiled.vars;
     let n = level.frontier.len();
-    let batch = &mut Batch::new(vars);
+    // Under a symmetry, an entry is the state and then its key, of the same width.
+    let batch = &mut Batch::new(if compiled.symmetry.is_some() { 2 * vars } else { vars });
     loop {
         let start = level.claim.fetch_add(CLAIM, Ordering::Relaxed);
         if start >= n || start > level.cut.load(Ordering::Relaxed) {
@@ -1407,14 +1410,12 @@ fn expand_level<'s>(
                     stop = Some(Stop { event: Some((at, problem)) });
                     return Ok(false);
                 }
-                // Without a symmetry the key is the state: its slot starts loading now, and
-                // the batch looks it up after more successors are found.
-                let early = compiled.symmetry.is_none().then(|| {
-                    let hash = hash::words(&as_u32(succ)[shared.key_at..]);
-                    seen.prefetch(hash);
-                    hash
-                });
-                batch.push(at, succ, early);
+                // Its slot starts loading now, and the batch looks it up after more
+                // successors are found.
+                let entry = look.keys.entry(compiled, heap, succ);
+                let hash = hash::words(&as_u32(entry)[shared.key_at..]);
+                seen.prefetch(hash);
+                batch.push(at, entry, hash);
                 if batch.is_full() {
                     stop = look.flush(heap, batch);
                 }

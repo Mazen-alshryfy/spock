@@ -9,7 +9,9 @@
 //! spock's order on values ([`crate::order`]), never the store's ids, so the key doesn't
 //! depend on which worker interned what.
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::cmp::Ordering;
+
+use rustc_hash::FxHashMap;
 
 use spock_ir::{Program, Ty, Type, TypeDefKind};
 
@@ -232,7 +234,7 @@ fn generators(sizes: &[Option<usize>]) -> Vec<Perm> {
 #[derive(Default)]
 pub(crate) struct Renamer {
     /// Renamed compound values, by value and renaming.
-    cache: HashMap<(Word, u32), Word>,
+    cache: FxHashMap<(Word, u32), Word>,
     best: Vec<Word>,
     candidate: Vec<Word>,
 }

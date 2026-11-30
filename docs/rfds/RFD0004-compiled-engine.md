@@ -498,9 +498,9 @@ The search goes breadth first, one level at a time:
   `next` yields nothing, before constraints, is a deadlock when the model checks for
   deadlocks.
 - **Batches of successors.** A worker looks up a state's successors in the seen set up to
-  16 at a time, in the order it found them. Without a symmetry, a successor's key is the
-  state itself, so its slot starts loading from memory when the successor is found, and
-  the lookup comes after the next ones are found. The table is large and a slot is
+  16 at a time, in the order it found them. A successor's key, under a symmetry its least
+  renaming, is worked out when it is found, so its slot starts loading from memory then,
+  and the lookup comes after the next ones are found. The table is large and a slot is
   anywhere in it, so a lookup that waits for memory costs more than finding a successor.
   The first successor that stops the search, by its position, still decides what it
   reports. An error finding a successor comes after the ones found before it are looked
