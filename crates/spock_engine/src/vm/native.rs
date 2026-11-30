@@ -25,7 +25,7 @@ use cranelift_codegen::{
     Context,
     ir::{
         AbiParam, Block, BlockArg, FuncRef, InstBuilder, JumpTableData, MemFlagsData, SourceLoc,
-        Value, condcodes::IntCC, types::I64,
+        Value, condcodes::IntCC, types::{I8, I64},
     },
     settings::{self, Configurable},
 };
@@ -43,8 +43,11 @@ use crate::{
     word::{Tag, Word},
 };
 
-/// The most elements a set, or pairs a map, has for machine code to scan it for a word.
+/// The most pairs a map has for machine code to scan it for a key's word.
 const SCAN: usize = 32;
+/// The most elements a set has for machine code to scan it for a word: as many as the
+/// helper scans before it searches.
+const SCAN_SET: usize = 128;
 
 /// A constant set as a bit mask, when its elements allow one.
 enum Bits {
@@ -277,7 +280,9 @@ impl Native {
 /// Writes where each instruction's machine code is to `/tmp/perf-<pid>.map`, the format
 /// profilers read for code made at run time, so a profile names the instructions that take
 /// the time. Each instruction's code is tagged with its index plus one, as its source
-/// location, while translating.
+/// location, while translating. Code without one, which Cranelift adds (moves, spills, and
+/// values it moved out of their instruction) goes with the instruction before it, but for
+/// the dispatch's at the start.
 fn perf_map(code: &Code, ctx: &Context, start: *const u8) {
     use std::io::Write;
     let Some(compiled) = ctx.compiled_code() else { return };
@@ -295,7 +300,11 @@ fn perf_map(code: &Code, ctx: &Context, start: *const u8) {
     };
     for src in compiled.buffer.get_srclocs_sorted() {
         let loc = if src.loc.is_abs() { src.loc.as_abs() } else { src.loc.relocate(base) };
-        let loc = if loc.is_default() { 0 } else { loc.bits() };
+        let loc = match (loc.is_default(), last) {
+            (false, _) => loc.bits(),
+            (true, Some((_, _, before))) => before,
+            (true, None) => 0,
+        };
         last = match last {
             Some((from, to, l)) if l == loc && to == src.start => Some((from, src.end, l)),
             Some(range) => {
@@ -984,7 +993,7 @@ impl Gen<'_, '_> {
                     self.in_mask(int, index, mask)
                 }
                 None if elements.len() <= 8 => {
-                    let mut found = self.b.ins().iconst(cranelift_codegen::ir::types::I8, 0);
+                    let mut found = self.b.ins().iconst(I8, 0);
                     for e in elements {
                         let eq = self.b.ins().icmp_imm_s(IntCC::Equal, x, e.raw() as i64);
                         found = self.b.ins().bor(found, eq);
@@ -1005,11 +1014,10 @@ impl Gen<'_, '_> {
         let (scan, slow, done) =
             (self.b.create_block(), self.b.create_block(), self.b.create_block());
         let (entry, len) = self.entry(set);
-        let few = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, SCAN as i64);
+        let few = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, SCAN_SET as i64);
         self.b.ins().brif(few, scan, &[], slow, &[]);
         self.b.switch_to_block(scan);
-        let found = self.scan(entry, len, 1, x);
-        let found = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, found, 0);
+        let found = self.contains(entry, len, x);
         let w = self.bool_word(found);
         self.set(dst, w);
         self.b.ins().jump(done, &[]);
@@ -1108,6 +1116,53 @@ impl Gen<'_, '_> {
         let header = self.b.ins().load(I64, flags, entry, 0);
         let len = self.b.ins().band_imm_u(header, LEN_MASK as i64);
         (entry, len)
+    }
+
+    /// Whether `x` is one of the entry's `len` words: four at a time, with one branch for
+    /// the four, then one at a time.
+    fn contains(&mut self, entry: Value, len: Value, x: Value) -> Value {
+        let flags = MemFlagsData::trusted();
+        let [fours, four, ones, one, done] = std::array::from_fn(|_| self.b.create_block());
+        self.b.append_block_param(fours, I64);
+        self.b.append_block_param(ones, I64);
+        self.b.append_block_param(done, I8);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.ins().jump(fours, &[BlockArg::Value(zero)]);
+        self.b.switch_to_block(fours);
+        let i = self.b.block_params(fours)[0];
+        let after = self.b.ins().iadd_imm_s(i, 4);
+        let room = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, after, len);
+        self.b.ins().brif(room, four, &[], ones, &[BlockArg::Value(i)]);
+        self.b.switch_to_block(four);
+        let at = self.b.ins().ishl_imm_u(i, 3);
+        let at = self.b.ins().iadd(entry, at);
+        let mut hit = None;
+        for k in 0..4 {
+            let w = self.b.ins().load(I64, flags, at, 8 + 8 * k);
+            let eq = self.b.ins().icmp(IntCC::Equal, w, x);
+            hit = Some(match hit {
+                Some(h) => self.b.ins().bor(h, eq),
+                None => eq,
+            });
+        }
+        let hit = hit.expect("four words");
+        let yes = self.b.ins().iconst(I8, 1);
+        self.b.ins().brif(hit, done, &[BlockArg::Value(yes)], fours, &[BlockArg::Value(after)]);
+        self.b.switch_to_block(ones);
+        let i = self.b.block_params(ones)[0];
+        let end = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, i, len);
+        let no = self.b.ins().iconst(I8, 0);
+        self.b.ins().brif(end, done, &[BlockArg::Value(no)], one, &[]);
+        self.b.switch_to_block(one);
+        let at = self.b.ins().ishl_imm_u(i, 3);
+        let at = self.b.ins().iadd(entry, at);
+        let w = self.b.ins().load(I64, flags, at, 8);
+        let eq = self.b.ins().icmp(IntCC::Equal, w, x);
+        let next = self.b.ins().iadd_imm_s(i, 1);
+        let yes = self.b.ins().iconst(I8, 1);
+        self.b.ins().brif(eq, done, &[BlockArg::Value(yes)], ones, &[BlockArg::Value(next)]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
     }
 
     /// The index of the first of the entry's `len` words, every `stride`th from the first,
