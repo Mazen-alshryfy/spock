@@ -403,8 +403,8 @@ or the trace.
 - Whitespace and comments (`// ..` and `/* .. */`, which nest) separate tokens. Newlines
   mean nothing.
 - Identifiers are `[A-Za-z_][A-Za-z0-9_]*`. Keywords can't be identifiers: `action all
-  any choose const else false fn for if impl in let match model require self Self struct
-  true type with`.
+  any as choose const else false fn for if impl in let match model require self Self spec
+  struct true type use`.
 - Integers are decimal, with optional `_` separators.
 - Punctuation: `{ } ( ) [ ] < > , ; : :: . .. ..= -> => ==> == != <= >= = ! && || | & + ++
   - * / % _`.
@@ -462,7 +462,7 @@ Expressions, from loosest to tightest:
 | 8 | `+ - ++` | left |
 | 9 | `* / %` | left |
 | 10 | `! -` (prefix) | |
-| 11 | `.f` `.0` `.m(..)` `[i]` `(..)` `with { .. }` (postfix) | left |
+| 11 | `.f` `.0` `.m(..)` `[i]` `(..)` (postfix) | left |
 
 Primary expressions: literals, paths (`x`, `N`, `Read`, `Pc::Read`, `State::init`),
 `self`, `( e )`, tuples, set, map and sequence literals and comprehensions, struct

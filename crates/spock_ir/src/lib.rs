@@ -308,8 +308,9 @@ pub enum ExprKind {
     Seq(Vec<Expr>),
     /// A map from its keys to its values. A key given twice is an error.
     Map(Vec<(Expr, Expr)>),
-    /// `base with { path = value, .. }`: `base` with each path replaced, in order. A map key
-    /// that isn't there is added.
+    /// `base` with each path replaced, in order: `S { ..base, f: v }`, `m.update(k, v)` or
+    /// `s.update(i, v)`, with an update of a part of what they replace as a longer path,
+    /// `[k].f`. A map key that isn't there is added.
     Update {
         base: Box<Expr>,
         updates: Vec<(Vec<PathStep>, Expr)>,

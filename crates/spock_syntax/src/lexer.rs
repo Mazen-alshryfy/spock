@@ -54,7 +54,6 @@ keywords! {
     True = "true",
     Type = "type",
     Use = "use",
-    With = "with",
 }
 
 /// The punctuation, and what Logos matches: a word (a name or a keyword), a number, a

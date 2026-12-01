@@ -6,7 +6,7 @@
 //! comment: one that starts with `{` makes JSON lines.
 //!
 //! - **As spock writes it.** A behavior `spock check` prints reads back as is. A line is `N`, an
-//!   action, or both, which start a state, or updates of the state, as `with` writes them:
+//!   action, or both, which start a state, or changes of the state:
 //!
 //!   ```text
 //!     1  State::init
@@ -18,7 +18,7 @@
 //!
 //!   An action is its name, `State::read`, or the name's last part if no other action has
 //!   it, with its arguments after `self`. `_` is a value the trace doesn't know: an argument,
-//!   a field of a struct literal, which may leave fields out, or a whole update. `//` starts
+//!   a field of a struct literal, which may leave fields out, or a change's value. `//` starts
 //!   a comment, and `(no change)` says nothing.
 //! - **JSON lines.** One object per line, as `spock check --json` writes the steps of a trace:
 //!   `{"action": "State::write", "args": ["a"], "state": {"x": 1}}`. Each key may be left out.
@@ -33,9 +33,9 @@ use std::fmt::Write as _;
 use spock_ir::{ActionId, Event, Program, Seen, Trace, Ty, Type, TypeDefKind, TypeId, Value};
 use spock_syntax::{
     Diagnostic, Span,
-    ast::{Expr, ExprKind, UnaryOp, UpdateStep},
+    ast::{Expr, ExprKind, PathStep, UnaryOp},
     lexer::{Punct, Tok, lex},
-    parse_expr,
+    parse_changes, parse_expr, parse_path,
 };
 
 /// The trace `text`, of the file at `path`, read against `program`'s model.
@@ -166,7 +166,7 @@ impl Reader<'_> {
             if events.is_empty() {
                 events.push(self.event(None, line.number));
             }
-            return self.updates(rest, at, events);
+            return self.changes(rest, at, events);
         }
         // An action starts a state, unless the line's number did.
         if !numbered {
@@ -189,20 +189,15 @@ impl Reader<'_> {
         Seen::Fields(vec![Seen::Unknown; self.program.state_fields().len()])
     }
 
-    /// The updates of the line `rest`, at `at` in the trace, into the last event.
-    fn updates(&self, rest: &str, at: usize, events: &mut [Event]) -> R<()> {
-        const PREFIX: &str = "self with { ";
-        let source = format!("{PREFIX}{rest} }}");
-        let piece = At { delta: at as i64 - PREFIX.len() as i64 };
-        let expr = parse_expr(&source).map_err(|d| piece.moved(d))?;
-        let ExprKind::With { updates, .. } = &expr.kind else {
-            return Err(piece.error(expr.span, "expected updates, as `x = 1, pc[a] = Done`"));
-        };
+    /// The changes of the line `rest`, at `at` in the trace, into the last event.
+    fn changes(&self, rest: &str, at: usize, events: &mut [Event]) -> R<()> {
+        let piece = At { delta: at as i64 };
+        let changes = parse_changes(rest).map_err(|d| piece.moved(d))?;
         let event = events.last_mut().expect("a state was started");
-        for update in updates {
+        for change in &changes {
             let state = self.state_ty();
-            let given = Given::Expr(&update.value, piece);
-            self.put(&mut event.state, state, &update.target, &given, piece, update.span)?;
+            let given = Given::Expr(&change.value, piece);
+            self.put(&mut event.state, state, &change.path, &given, piece, change.span)?;
         }
         Ok(())
     }
@@ -224,7 +219,10 @@ impl Reader<'_> {
                 _ => return Err(at.error(callee.span, "expected an action's name")),
             },
             _ => {
-                return Err(at.error(e.span, "expected an action, as `State::read(a)`, or updates"));
+                return Err(at.error(
+                    e.span,
+                    "expected an action, as `State::read(a)`, or changes, as `x = 1`",
+                ));
             }
         };
         let name = path.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("::");
@@ -312,7 +310,7 @@ impl Reader<'_> {
         &self,
         node: &mut Seen,
         ty: Ty,
-        steps: &[UpdateStep],
+        steps: &[PathStep],
         given: &Given,
         at: At,
         span: Span,
@@ -334,7 +332,7 @@ impl Reader<'_> {
             return Err(at.error(span, message));
         }
         match (step, program.ty(ty)) {
-            (UpdateStep::Field(name), Type::Def(id)) => {
+            (PathStep::Field(name), Type::Def(id)) => {
                 let TypeDefKind::Struct(fields) = &program.def(*id).kind else {
                     return Err(at.error(name.span, format!("{} has no fields", program.show(ty))));
                 };
@@ -351,7 +349,7 @@ impl Reader<'_> {
                 let parts = fields_of(node, fields.len());
                 self.put(&mut parts[i], fields[i].ty, rest, given, at, span)
             }
-            (UpdateStep::Component(i, s), Type::Tuple(tys)) => {
+            (PathStep::Component(i, s), Type::Tuple(tys)) => {
                 let Some(&part) = tys.get(*i as usize) else {
                     let message = format!("{} has no component {i}", program.show(ty));
                     return Err(at.error(*s, message));
@@ -359,7 +357,7 @@ impl Reader<'_> {
                 let parts = fields_of(node, tys.len());
                 self.put(&mut parts[*i as usize], part, rest, given, at, span)
             }
-            (UpdateStep::Index(key), Type::Map(k, v)) => {
+            (PathStep::Index(key), Type::Map(k, v)) => {
                 let key = self.value(&Given::Expr(key, at), *k)?;
                 if let Seen::Unknown = node {
                     *node = Seen::Keys(Vec::new());
@@ -374,7 +372,7 @@ impl Reader<'_> {
                 };
                 self.put(&mut keys[i].1, *v, rest, given, at, span)
             }
-            (UpdateStep::Index(index), Type::Seq(item)) => {
+            (PathStep::Index(index), Type::Seq(item)) => {
                 let i = match &index.kind {
                     ExprKind::Int(i) if (0..=i64::from(u32::MAX)).contains(i) => *i as u32,
                     _ => return Err(at.error(index.span, "a sequence's position is a number")),
@@ -394,14 +392,14 @@ impl Reader<'_> {
                 };
                 self.put(&mut items[at_i].1, *item, rest, given, at, span)
             }
-            (UpdateStep::Field(name), _) => {
+            (PathStep::Field(name), _) => {
                 let message = format!("{} has no fields, so no `{}`", program.show(ty), name.text);
                 Err(at.error(name.span, message))
             }
-            (UpdateStep::Component(_, s), _) => {
+            (PathStep::Component(_, s), _) => {
                 Err(at.error(*s, format!("{} isn't a tuple", program.show(ty))))
             }
-            (UpdateStep::Index(index), _) => {
+            (PathStep::Index(index), _) => {
                 let message = format!("{} isn't a map or a sequence", program.show(ty));
                 Err(at.error(index.span, message))
             }
@@ -706,16 +704,9 @@ impl Reader<'_> {
     }
 
     /// The path a key of a JSON state names: a field, `x`, or a path, `pc[a]`.
-    fn json_path(&self, key: &str, span: Span) -> R<Vec<UpdateStep>> {
-        let source = format!("self with {{ {key} = 0 }}");
-        let path = parse_expr(&source).ok().and_then(|e| match e.kind {
-            ExprKind::With { mut updates, .. } if updates.len() == 1 => Some(updates.remove(0)),
-            _ => None,
-        });
-        match path {
-            Some(update) => Ok(update.target),
-            None => Err(Diagnostic::new(span, format!("`{key}` isn't a field or a path"))),
-        }
+    fn json_path(&self, key: &str, span: Span) -> R<Vec<PathStep>> {
+        parse_path(key)
+            .map_err(|_| Diagnostic::new(span, format!("`{key}` isn't a field or a path")))
     }
 
     /// What the JSON value `j`, at `path` of its line, says of a value of type `ty`.

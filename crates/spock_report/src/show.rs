@@ -11,8 +11,8 @@ pub fn value(program: &Program, value: &Value) -> String {
     value.show(program)
 }
 
-/// The updates that take `before` to `after`, as `with` writes them: `path = value`. A struct
-/// or a map with the same keys is updated part by part; anything else is replaced.
+/// The changes that take `before` to `after`, as `path = value`, which a trace reads back. A
+/// struct or a map with the same keys changes part by part; anything else is replaced.
 fn diff(program: &Program, path: String, before: &Value, after: &Value, out: &mut Vec<String>) {
     if before == after {
         return;
@@ -111,7 +111,7 @@ pub fn call(program: &Program, name: &str, args: &[Value]) -> String {
     format!("{name}({})", args.join(", "))
 }
 
-/// A path into a state, as a trace or `with` writes it: `pc[a]`, `log[2].term`, `last.1`.
+/// A path into a state, as a trace writes it: `pc[a]`, `log[2].term`, `last.1`.
 pub fn path(program: &Program, path: &[Select]) -> String {
     let mut out = String::new();
     let mut ty = None;

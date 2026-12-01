@@ -335,11 +335,6 @@ pub enum ExprKind {
         hi: Box<Expr>,
         inclusive: bool,
     },
-    /// `base with { path = value, .. }`.
-    With {
-        base: Box<Expr>,
-        updates: Vec<Update>,
-    },
     If {
         cond: Box<Expr>,
         then: Block,
@@ -393,16 +388,17 @@ pub enum Domain {
     Type(TypeExpr),
 }
 
+/// A change of a state in a trace, as `spock check` prints one: `pc[a] = Write` (RFD0008).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Update {
-    pub target: Vec<UpdateStep>,
+pub struct Change {
+    pub path: Vec<PathStep>,
     pub value: Expr,
     pub span: Span,
 }
 
-/// A step of an update's path: `procs[p].pc` is `[Field(procs), Index(p), Field(pc)]`.
+/// A step of a path into a value: `procs[p].pc` is `[Field(procs), Index(p), Field(pc)]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UpdateStep {
+pub enum PathStep {
     Field(Ident),
     Component(u32, Span),
     Index(Expr),

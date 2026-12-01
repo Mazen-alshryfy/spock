@@ -1565,17 +1565,6 @@ impl<'a> Lowerer<'a> {
                 let ty = self.intern(Type::Set(int));
                 Ok(self.mk(K::Builtin(ir::Builtin::RangeSet, vec![lo, hi]), ty, span))
             }
-            ExprKind::With { base, updates } => {
-                let base = self.expr(b, base, want)?;
-                let mut lowered = Vec::new();
-                for update in updates {
-                    let (path, ty) = self.update_path(b, base.ty, &update.target)?;
-                    let value = self.expr(b, &update.value, Some(ty))?;
-                    lowered.push((path, value));
-                }
-                let ty = base.ty;
-                Ok(self.mk(K::Update { base: Box::new(base), updates: lowered }, ty, span))
-            }
             ExprKind::If { cond, then, otherwise } => {
                 let bool_ty = self.bool_ty();
                 let cond = self.expr(b, cond, Some(bool_ty))?;
@@ -2407,56 +2396,6 @@ impl<'a> Lowerer<'a> {
         let l = self.expr(b, lhs, None)?;
         let r = self.expr(b, rhs, Some(l.ty))?;
         Ok((l, r))
-    }
-
-    fn update_path(
-        &mut self,
-        b: &mut Body,
-        base: Ty,
-        target: &[ast::UpdateStep],
-    ) -> R<(Vec<ir::PathStep>, Ty)> {
-        let mut ty = base;
-        let mut path = Vec::new();
-        for step in target {
-            match step {
-                ast::UpdateStep::Field(field) => {
-                    let Some((_, fields)) = self.struct_fields(ty) else {
-                        return err(field.span, format!("a {} has no fields", self.show(ty)));
-                    };
-                    let Some(i) = fields.iter().position(|f| f.name == field.text) else {
-                        return err(
-                            field.span,
-                            format!("{} has no field {}", self.show(ty), field.text),
-                        );
-                    };
-                    path.push(ir::PathStep::Field(i as u32));
-                    ty = fields[i].ty;
-                }
-                ast::UpdateStep::Component(i, span) => {
-                    let Type::Tuple(items) = self.program.ty(ty).clone() else {
-                        return err(*span, format!("a {} has no components", self.show(ty)));
-                    };
-                    let Some(t) = items.get(*i as usize) else {
-                        return err(*span, "no such component");
-                    };
-                    path.push(ir::PathStep::Component(*i));
-                    ty = *t;
-                }
-                ast::UpdateStep::Index(index) => match self.program.ty(ty).clone() {
-                    Type::Map(k, v) => {
-                        path.push(ir::PathStep::Index(self.expr(b, index, Some(k))?));
-                        ty = v;
-                    }
-                    Type::Seq(t) => {
-                        let int = self.int_ty();
-                        path.push(ir::PathStep::Index(self.expr(b, index, Some(int))?));
-                        ty = t;
-                    }
-                    _ => return err(index.span, format!("a {} can't be indexed", self.show(ty))),
-                },
-            }
-        }
-        Ok((path, ty))
     }
 
     /// A block as an expression: its `let`s, then its value.
@@ -4143,17 +4082,6 @@ fn names_in<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Range { lo: lhs, hi: rhs, .. } => {
             walk(lhs);
             names_in(rhs, out);
-        }
-        ExprKind::With { base, updates } => {
-            walk(base);
-            for u in updates {
-                names_in(&u.value, out);
-                for step in &u.target {
-                    if let ast::UpdateStep::Index(i) = step {
-                        names_in(i, out);
-                    }
-                }
-            }
         }
         ExprKind::If { cond, then, otherwise } => {
             walk(cond);

@@ -1,6 +1,6 @@
 //! The parser on every spec in `specs/`, on RFD0001's precedence table, and on its errors.
 
-use spock_syntax::{ast::*, parse, parse_expr};
+use spock_syntax::{ast::*, parse, parse_changes, parse_expr, parse_path};
 
 /// An expression as an s-expression, to test its shape.
 fn sexp(e: &Expr) -> String {
@@ -56,7 +56,6 @@ fn sexp(e: &Expr) -> String {
         ExprKind::Range { lo, hi, inclusive } => {
             format!("({} {} {})", if *inclusive { "..=" } else { ".." }, sexp(lo), sexp(hi))
         }
-        ExprKind::With { base, updates } => format!("(with {} {})", sexp(base), updates.len()),
         ExprKind::If { cond, then, otherwise } => format!(
             "(if {} {}{})",
             sexp(cond),
@@ -162,6 +161,31 @@ fn an_underscore_is_a_hole_for_traces() {
     assert_eq!(shape("{a -> _}"), "(map a _)");
 }
 
+/// A path as a trace writes it: `procs[p].pc`.
+fn path(steps: &[PathStep]) -> String {
+    steps
+        .iter()
+        .map(|step| match step {
+            PathStep::Field(f) => format!(".{}", f.text),
+            PathStep::Component(i, _) => format!(".{i}"),
+            PathStep::Index(e) => format!("[{}]", sexp(e)),
+        })
+        .collect()
+}
+
+#[test]
+fn a_traces_changes_are_paths_and_their_values() {
+    let changes = parse_changes("x = 1, procs[p].pc = Done, last.1 = _,").expect("changes");
+    let read: Vec<String> =
+        changes.iter().map(|c| format!("{} = {}", path(&c.path), sexp(&c.value))).collect();
+    assert_eq!(read, [".x = 1", ".procs[p].pc = Done", ".last.1 = _"]);
+    assert_eq!(path(&parse_path("pc[(a, 1)]").expect("a path")), ".pc[(tuple a 1)]");
+    let err = parse_changes("x = 1 y = 2").expect_err("no comma");
+    assert_eq!(err.message, "expected `,` and another change, found `y`");
+    let err = parse_changes("[k] = 1").expect_err("a path starts at a field");
+    assert_eq!(err.message, "expected a field of the state, found `[`");
+}
+
 #[test]
 fn braces_are_sets_maps_comprehensions_or_blocks() {
     assert_eq!(shape("{}"), "(set )");
@@ -191,8 +215,6 @@ fn steps_updates_closures_and_calls() {
         "(any-of (.a self ) {1 stmts; self})"
     );
     assert_eq!(shape("{ require let Some(x) = m; let y = x; y }"), "{2 stmts; y}");
-    assert_eq!(shape("self with { x = 1, procs[p].pc = Done }"), "(with self 2)");
-    assert_eq!(shape("m with { [k] = 1, [j].pc = Done }"), "(with m 2)");
     assert_eq!(shape("|s: State| s.x > 0"), "(closure 1 (> (. s x) 0))");
     assert_eq!(
         shape("weakly_fair(|s: State| s.next(), changes: v)"),

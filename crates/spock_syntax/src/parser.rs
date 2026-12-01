@@ -29,6 +29,30 @@ pub fn parse_expr(source: &str) -> Result<Expr> {
     Ok(expr)
 }
 
+/// Parses a trace's changes of a state, `x = 1, pc[a] = Write`, as `spock check` prints
+/// them, one or more with a `,` between them (RFD0008).
+pub fn parse_changes(source: &str) -> Result<Vec<Change>> {
+    let mut parser = Parser { tokens: lex(source)?, pos: 0 };
+    let mut changes = vec![parser.change()?];
+    while parser.eat(Punct::Comma) && !parser.at_eof() {
+        changes.push(parser.change()?);
+    }
+    if !parser.at_eof() {
+        return Err(parser.unexpected("`,` and another change"));
+    }
+    Ok(changes)
+}
+
+/// Parses a path into a state, `x` or `pc[a].pc`, as a trace's JSON names a part of one.
+pub fn parse_path(source: &str) -> Result<Vec<PathStep>> {
+    let mut parser = Parser { tokens: lex(source)?, pos: 0 };
+    let path = parser.path_steps()?;
+    if !parser.at_eof() {
+        return Err(parser.unexpected("the end of the path"));
+    }
+    Ok(path)
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -695,14 +719,6 @@ impl Parser {
                     kind: ExprKind::Call { callee: Box::new(expr), args },
                     span: start.to(self.prev_span()),
                 };
-            } else if self.at_kw(Keyword::With) {
-                self.bump();
-                self.expect(Punct::LBrace)?;
-                let updates = self.list(Punct::Comma, Punct::RBrace, |p| p.update())?;
-                expr = Expr {
-                    kind: ExprKind::With { base: Box::new(expr), updates },
-                    span: start.to(self.prev_span()),
-                };
             } else {
                 return Ok(expr);
             }
@@ -725,35 +741,34 @@ impl Parser {
         })
     }
 
-    /// A path and its new value: `f.g[k] = v`, or `[k] = v` in a map or a sequence.
-    fn update(&mut self) -> Result<Update> {
+    /// A path and its new value: `f.g[k] = v`.
+    fn change(&mut self) -> Result<Change> {
         let start = self.span();
-        let mut target = Vec::new();
-        if self.eat(Punct::LBracket) {
-            target.push(UpdateStep::Index(self.expr()?));
-            self.expect(Punct::RBracket)?;
-        } else {
-            target.push(UpdateStep::Field(self.ident("a field or `[key]` to update")?));
-        }
+        let path = self.path_steps()?;
+        self.expect(Punct::Eq).map_err(|_| self.unexpected("`=` and the new value"))?;
+        let value = self.expr()?;
+        Ok(Change { span: start.to(value.span), path, value })
+    }
+
+    /// A field, then fields, components and indexes: `procs[p].pc`, `last.1`.
+    fn path_steps(&mut self) -> Result<Vec<PathStep>> {
+        let mut path = vec![PathStep::Field(self.ident("a field of the state")?)];
         loop {
             if self.eat(Punct::Dot) {
                 match self.peek().clone() {
                     Tok::Int(i) => {
                         let span = self.bump().span;
-                        target.push(UpdateStep::Component(i as u32, span));
+                        path.push(PathStep::Component(i as u32, span));
                     }
-                    _ => target.push(UpdateStep::Field(self.ident("a field")?)),
+                    _ => path.push(PathStep::Field(self.ident("a field")?)),
                 }
             } else if self.eat(Punct::LBracket) {
-                target.push(UpdateStep::Index(self.expr()?));
+                path.push(PathStep::Index(self.expr()?));
                 self.expect(Punct::RBracket)?;
             } else {
-                break;
+                return Ok(path);
             }
         }
-        self.expect(Punct::Eq).map_err(|_| self.unexpected("`=` and the new value"))?;
-        let value = self.expr()?;
-        Ok(Update { span: start.to(value.span), target, value })
     }
 
     fn primary(&mut self, r: Restrict) -> Result<Expr> {

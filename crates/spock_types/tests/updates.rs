@@ -1,6 +1,6 @@
 //! Updates (Leo's decision, 2026-11-30): `S { ..base, f: v }`, `m.update(k, v)` and
-//! `s.update(i, v)` lower to one `Update` whose paths go as deep as they can, as `with`'s did,
-//! so the engine writes each path in place.
+//! `s.update(i, v)` lower to one `Update` whose paths go as deep as they can, so the engine
+//! writes each path in place.
 
 use spock_ir::{Program, Step};
 
@@ -38,24 +38,6 @@ fn load(body: &str) -> Program {
         .unwrap_or_else(|e| panic!("{body}: {}", e.message))
 }
 
-/// The body of `a`, as JSON without its spans.
-fn body(program: &Program) -> serde_json::Value {
-    fn strip(v: &mut serde_json::Value) {
-        match v {
-            serde_json::Value::Object(map) => {
-                map.remove("span");
-                map.values_mut().for_each(strip);
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
-    let action = program.actions.iter().find(|a| a.name == "State::a").expect("the action");
-    let mut v = serde_json::to_value(&action.body).expect("a step serializes");
-    strip(&mut v);
-    v
-}
-
 /// The paths of the update `a` yields, as field and index steps: `parts[p].alive`.
 fn paths(program: &Program) -> Vec<String> {
     let action = program.actions.iter().find(|a| a.name == "State::a").expect("the action");
@@ -79,30 +61,29 @@ fn paths(program: &Program) -> Vec<String> {
 }
 
 #[test]
-fn a_spread_and_update_lower_as_with_did() {
-    let pairs = [
-        ("self with { x = 1 }", "Self { ..self, x: 1 }"),
-        ("self with { pc[p] = 1, x = 2 }", "Self { ..self, pc: self.pc.update(p, 1), x: 2 }"),
+fn a_spread_and_updates_lower_to_one_update_of_paths() {
+    let cases: [(&str, &[&str]); 6] = [
+        ("Self { ..self, x: 1 }", &[".0"]),
+        ("State { ..self, x: self.x + 1 }", &[".0"]),
+        ("Self { ..self, pc: self.pc.update(p, 1), x: 2 }", &[".1[k]", ".0"]),
         (
-            "self with { parts[p].alive = false, parts[p].faulty = true }",
             "Self { ..self, parts: self.parts.update(p, Part { ..self.parts[p], alive: false, \
              faulty: true }) }",
+            &[".2[k].0", ".2[k].1"],
         ),
-        (
-            "self with { pc[p] = 1, pc[q] = 2 }",
-            "Self { ..self, pc: self.pc.update(p, 1).update(q, 2) }",
-        ),
-        ("self with { log[1] = 5 }", "Self { ..self, log: self.log.update(1, 5) }"),
-        ("self with { x = self.x + 1 }", "State { ..self, x: self.x + 1 }"),
+        ("Self { ..self, pc: self.pc.update(p, 1).update(q, 2) }", &[".1[k]", ".1[k]"]),
+        ("Self { ..self, log: self.log.update(1, 5) }", &[".3[k]"]),
     ];
-    for (with, spread) in pairs {
-        assert_eq!(body(&load(with)), body(&load(spread)), "{spread}");
+    for (update, expected) in cases {
+        assert_eq!(paths(&load(update)), expected, "{update}");
     }
-    let nested = load(
-        "Self { ..self, parts: self.parts.update(p, Part { ..self.parts[p], alive: false, \
-         faulty: true }) }",
-    );
-    assert_eq!(paths(&nested), [".2[k].0", ".2[k].1"]);
+}
+
+#[test]
+fn self_with_is_no_update() {
+    let err = spock_types::load("u.spock", &SPEC.replace("BODY", "self with { x = 1 }"), None)
+        .expect_err("`with` is gone");
+    assert_eq!(err.message, "expected `}`, found `with`");
 }
 
 #[test]
