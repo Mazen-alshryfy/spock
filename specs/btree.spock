@@ -139,7 +139,7 @@ impl State {
 
     action get_req(self, key: Key) -> State {
         require self.state == Ready;
-        self with { op = Some(Get), args = KeyOnly(key), ret = NoRet, state = GetValue }
+        Self { ..self, op: Some(Get), args: KeyOnly(key), ret: NoRet, state: GetValue }
     }
 
     action get_value(self) -> State {
@@ -154,27 +154,29 @@ impl State {
         } else {
             Missing
         };
-        self with { state = Ready, ret = ret }
+        Self { ..self, state: Ready, ret }
     }
 
     action insert_req(self, key: Key, val: Val) -> State {
         require self.state == Ready;
-        self with {
-            op = Some(Insert),
-            args = KeyVal(key, val),
-            ret = NoRet,
-            state = FindLeafToAdd,
+        Self {
+            ..self,
+            op: Some(Insert),
+            args: KeyVal(key, val),
+            ret: NoRet,
+            state: FindLeafToAdd,
         }
     }
 
     action update_req(self, key: Key, val: Val) -> State {
         require self.state == Ready;
-        self with {
-            op = Some(Update),
-            args = KeyVal(key, val),
-            ret = NoRet,
-            focus = Some(self.find_leaf_node(self.root, key)),
-            state = UpdateLeaf,
+        Self {
+            ..self,
+            op: Some(Update),
+            args: KeyVal(key, val),
+            ret: NoRet,
+            focus: Some(self.find_leaf_node(self.root, key)),
+            state: UpdateLeaf,
         }
     }
 
@@ -183,11 +185,11 @@ impl State {
         require let KeyVal(key, val) = self.args;
         require let Some(focus) = self.focus;
         let s = if key in self.keys_of[focus] {
-            self with { val_of[(focus, key)] = Some(val), ret = Ok }
+            Self { ..self, val_of: self.val_of.update((focus, key), Some(val)), ret: Ok }
         } else {
-            self with { ret = Error }
+            Self { ..self, ret: Error }
         };
-        s with { state = Ready, focus = None }
+        Self { ..s, state: Ready, focus: None }
     }
 
     action find_leaf_to_add(self) -> State {
@@ -195,9 +197,9 @@ impl State {
         require let KeyVal(key, _) = self.args;
         let leaf = self.find_leaf_node(self.root, key);
         if self.at_max_occupancy(leaf) {
-            self with { focus = Some(leaf), to_split = [leaf], state = WhichToSplit }
+            Self { ..self, focus: Some(leaf), to_split: [leaf], state: WhichToSplit }
         } else {
-            self with { focus = Some(leaf), to_split = [], state = AddToLeaf }
+            Self { ..self, focus: Some(leaf), to_split: [], state: AddToLeaf }
         }
     }
 
@@ -206,13 +208,13 @@ impl State {
         require self.state == WhichToSplit;
         let node = self.to_split.head();
         if node == self.root {
-            self with { state = if self.is_leaf[node] { SplitRootLeaf } else { SplitRootInner } }
+            Self { ..self, state: if self.is_leaf[node] { SplitRootLeaf } else { SplitRootInner } }
         } else {
             let parent = self.parent_of(node);
             if self.at_max_occupancy(parent) {
-                self with { to_split = [parent] ++ self.to_split }
+                Self { ..self, to_split: [parent] ++ self.to_split }
             } else {
-                self with { state = if self.is_leaf[node] { SplitLeaf } else { SplitInner } }
+                Self { ..self, state: if self.is_leaf[node] { SplitLeaf } else { SplitInner } }
             }
         }
     }
@@ -222,15 +224,16 @@ impl State {
         require let KeyVal(key, val) = self.args;
         require let Some(focus) = self.focus;
         let s = if !(key in self.keys_of[focus]) {
-            self with {
-                ret = Ok,
-                keys_of[focus] = self.keys_of[focus] | {key},
-                val_of[(focus, key)] = Some(val),
+            Self {
+                ..self,
+                ret: Ok,
+                keys_of: self.keys_of.update(focus, self.keys_of[focus] | {key}),
+                val_of: self.val_of.update((focus, key), Some(val)),
             }
         } else {
-            self with { ret = Error }
+            Self { ..self, ret: Error }
         };
-        s with { state = Ready }
+        Self { ..s, state: Ready }
     }
 
     // The middle key, or the upper of the two middle ones.
@@ -265,18 +268,19 @@ impl State {
         let keys = self.keys_of[n1];
         let pivot = State::pivot_of(keys);
         let n2_keys = { x for x in keys if x >= pivot };
-        self with {
-            root = new_root,
-            is_leaf[new_root] = false,
-            is_leaf[n2] = true,
-            keys_of[new_root] = {pivot},
-            keys_of[n1] = { x for x in keys if x < pivot },
-            keys_of[n2] = n2_keys,
-            child_of[(new_root, pivot)] = Some(n1),
-            last_of[new_root] = Some(n2),
-            val_of = self.split_values(n1, n2, n2_keys),
-            state = AddToLeaf,
-            focus = Some(if key_to_insert < pivot { n1 } else { n2 }),
+        Self {
+            ..self,
+            root: new_root,
+            is_leaf: self.is_leaf.update(new_root, false).update(n2, true),
+            keys_of: self.keys_of
+                .update(new_root, {pivot})
+                .update(n1, { x for x in keys if x < pivot })
+                .update(n2, n2_keys),
+            child_of: self.child_of.update((new_root, pivot), Some(n1)),
+            last_of: self.last_of.update(new_root, Some(n2)),
+            val_of: self.split_values(n1, n2, n2_keys),
+            state: AddToLeaf,
+            focus: Some(if key_to_insert < pivot { n1 } else { n2 }),
         }
     }
 
@@ -290,16 +294,14 @@ impl State {
         let pivot = State::pivot_of(keys);
         let n1_keys = { x for x in keys if x < pivot };
         let n2_keys = { x for x in keys if x > pivot };
-        self with {
-            root = new_root,
-            is_leaf[new_root] = false,
-            is_leaf[n2] = false,
-            keys_of[new_root] = {pivot},
-            keys_of[n1] = n1_keys,
-            keys_of[n2] = n2_keys,
+        Self {
+            ..self,
+            root: new_root,
+            is_leaf: self.is_leaf.update(new_root, false).update(n2, false),
+            keys_of: self.keys_of.update(new_root, {pivot}).update(n1, n1_keys).update(n2, n2_keys),
             // n1's children above the pivot move to n2, and the new root's child for the
             // pivot is n1.
-            child_of = {
+            child_of: {
                 (n, k) -> if n == new_root && k == pivot {
                     Some(n1)
                 } else if n == n1 && k in n2_keys {
@@ -311,11 +313,12 @@ impl State {
                 }
                 for n: Node, k: Key
             },
-            last_of[new_root] = Some(n2),
-            last_of[n1] = self.child_of[(n1, pivot)],
-            last_of[n2] = self.last_of[n1],
-            to_split = [],
-            state = AddToLeaf,
+            last_of: self.last_of
+                .update(new_root, Some(n2))
+                .update(n1, self.child_of[(n1, pivot)])
+                .update(n2, self.last_of[n1]),
+            to_split: [],
+            state: AddToLeaf,
         }
     }
 
@@ -330,20 +333,22 @@ impl State {
         let pivot = State::pivot_of(keys);
         let parent = self.parent_of(n1);
         let n2_keys = { x for x in keys if x >= pivot };
-        let s = self with {
-            is_leaf[n2] = true,
-            keys_of[parent] = self.keys_of[parent] | {pivot},
-            keys_of[n1] = { x for x in keys if x < pivot },
-            keys_of[n2] = n2_keys,
-            child_of[(parent, pivot)] = Some(n1),
-            val_of = self.split_values(n1, n2, n2_keys),
-            state = AddToLeaf,
-            focus = Some(if key_to_insert < pivot { n1 } else { n2 }),
+        let s = Self {
+            ..self,
+            is_leaf: self.is_leaf.update(n2, true),
+            keys_of: self.keys_of
+                .update(parent, self.keys_of[parent] | {pivot})
+                .update(n1, { x for x in keys if x < pivot })
+                .update(n2, n2_keys),
+            child_of: self.child_of.update((parent, pivot), Some(n1)),
+            val_of: self.split_values(n1, n2, n2_keys),
+            state: AddToLeaf,
+            focus: Some(if key_to_insert < pivot { n1 } else { n2 }),
         };
         if self.is_last_of_parent(n1) {
-            s with { last_of[parent] = Some(n2) }
+            Self { ..s, last_of: s.last_of.update(parent, Some(n2)) }
         } else {
-            s with { child_of[(parent, self.parent_key_of(n1))] = Some(n2) }
+            Self { ..s, child_of: s.child_of.update((parent, self.parent_key_of(n1)), Some(n2)) }
         }
     }
 

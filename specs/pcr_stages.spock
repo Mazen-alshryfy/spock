@@ -47,32 +47,34 @@ impl State {
     action heat(self) -> State {
         require self.tee == Hot;
         require self.stage == Init || self.stage == Extended;
-        self with {
-            tee = TooHot,
-            primer = self.primer + self.hybrid,
-            dna = 0,
-            template = self.template + self.hybrid + 2 * self.dna,
-            hybrid = 0,
-            stage = Denatured,
+        Self {
+            ..self,
+            tee: TooHot,
+            primer: self.primer + self.hybrid,
+            dna: 0,
+            template: self.template + self.hybrid + 2 * self.dna,
+            hybrid: 0,
+            stage: Denatured,
         }
     }
 
     action cool(self) -> State {
         require self.tee == TooHot;
         require self.stage == Denatured;
-        self with { tee = Hot, stage = Ready }
+        Self { ..self, tee: Hot, stage: Ready }
     }
 
     action anneal(self) -> State {
         require self.tee == Hot;
         require self.stage == Ready;
         any k in 1..=min(self.primer, self.template) {
-            self with {
-                tee = Warm,
-                primer = self.primer - k,
-                template = self.template - k,
-                hybrid = self.hybrid + k,
-                stage = Annealed,
+            Self {
+                ..self,
+                tee: Warm,
+                primer: self.primer - k,
+                template: self.template - k,
+                hybrid: self.hybrid + k,
+                stage: Annealed,
             }
         }
     }
@@ -80,12 +82,13 @@ impl State {
     action extend(self) -> State {
         require self.tee == Warm;
         require self.stage == Annealed;
-        self with {
-            tee = Hot,
-            dna = self.dna + self.hybrid,
-            hybrid = 0,
-            stage = Extended,
-            cycle = self.cycle + 1,
+        Self {
+            ..self,
+            tee: Hot,
+            dna: self.dna + self.hybrid,
+            hybrid: 0,
+            stage: Extended,
+            cycle: self.cycle + 1,
         }
     }
 

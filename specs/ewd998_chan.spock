@@ -70,8 +70,15 @@ impl State {
         any j in 0..inbox.len() {
             require let Tok { q, color } = inbox[j];
             require color == Black || self.color[0] == Black || self.counter[0] + q != 0;
-            let s = self with { inbox[N - 1] = self.inbox[N - 1].push(Tok { q: 0, color: White }) };
-            s with { inbox[0] = remove_at(s.inbox[0], j), color[0] = White }
+            let s = Self {
+                ..self,
+                inbox: self.inbox.update(N - 1, self.inbox[N - 1].push(Tok { q: 0, color: White })),
+            };
+            Self {
+                ..s,
+                inbox: s.inbox.update(0, remove_at(s.inbox[0], j)),
+                color: s.color.update(0, White),
+            }
         }
     }
 
@@ -86,8 +93,15 @@ impl State {
                 q: q + self.counter[i],
                 color: if self.color[i] == Black { Black } else { color },
             };
-            let s = self with { inbox[i - 1] = self.inbox[i - 1].push(passed) };
-            s with { inbox[i] = remove_at(s.inbox[i], j), color[i] = White }
+            let s = Self {
+                ..self,
+                inbox: self.inbox.update(i - 1, self.inbox[i - 1].push(passed)),
+            };
+            Self {
+                ..s,
+                inbox: s.inbox.update(i, remove_at(s.inbox[i], j)),
+                color: s.color.update(i, White),
+            }
         }
     }
 
@@ -105,7 +119,11 @@ impl State {
         require self.active[i];
         any j: Node {
             require j != i;
-            self with { counter[i] = self.counter[i] + 1, inbox[j] = self.inbox[j].push(Pl) }
+            Self {
+                ..self,
+                counter: self.counter.update(i, self.counter[i] + 1),
+                inbox: self.inbox.update(j, self.inbox[j].push(Pl)),
+            }
         }
     }
 
@@ -113,18 +131,19 @@ impl State {
         let inbox = self.inbox[i];
         any j in 0..inbox.len() {
             require inbox[j] == Pl;
-            self with {
-                counter[i] = self.counter[i] - 1,
-                color[i] = Black,
-                active[i] = true,
-                inbox[i] = remove_at(inbox, j),
+            Self {
+                ..self,
+                counter: self.counter.update(i, self.counter[i] - 1),
+                color: self.color.update(i, Black),
+                active: self.active.update(i, true),
+                inbox: self.inbox.update(i, remove_at(inbox, j)),
             }
         }
     }
 
     action deactivate(self, i: Node) -> State {
         require self.active[i];
-        self with { active[i] = false }
+        Self { ..self, active: self.active.update(i, false) }
     }
 
     action environment(self) -> State {

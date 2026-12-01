@@ -103,7 +103,13 @@ impl State {
         require let OnFloor(location) = ps.location;
         any f: Floor {
             require f != location;
-            self with { person_state[p].destination = f }
+            Self {
+                ..self,
+                person_state: self.person_state.update(p, PersonState {
+                    ..self.person_state[p],
+                    destination: f,
+                }),
+            }
         }
     }
 
@@ -121,7 +127,14 @@ impl State {
         } else {
             self.active_elevator_calls | {call}
         };
-        self with { active_elevator_calls = calls, person_state[p].waiting = true }
+        Self {
+            ..self,
+            active_elevator_calls: calls,
+            person_state: self.person_state.update(p, PersonState {
+                ..self.person_state[p],
+                waiting: true,
+            }),
+        }
     }
 
     action open_elevator_doors(self, e: Elevator) -> State {
@@ -130,10 +143,14 @@ impl State {
         require any call in self.active_elevator_calls { self.can_service_call(e, call) }
             || es.floor in es.buttons_pressed;
         let here = Call { floor: es.floor, direction: es.direction };
-        self with {
-            elevator_state[e].doors_open = true,
-            elevator_state[e].buttons_pressed = es.buttons_pressed - {es.floor},
-            active_elevator_calls = self.active_elevator_calls - {here},
+        Self {
+            ..self,
+            elevator_state: self.elevator_state.update(e, ElevatorState {
+                ..self.elevator_state[e],
+                doors_open: true,
+                buttons_pressed: es.buttons_pressed - {es.floor},
+            }),
+            active_elevator_calls: self.active_elevator_calls - {here},
         }
     }
 
@@ -146,15 +163,19 @@ impl State {
         let destinations = { self.person_state[p].destination for p in getting_on };
         let people = {
             p -> if p in getting_on {
-                self.person_state[p] with { location = In(e) }
+                PersonState { ..self.person_state[p], location: In(e) }
             } else {
                 self.person_state[p]
             }
             for p: Person
         };
-        self with {
-            person_state = people,
-            elevator_state[e].buttons_pressed = es.buttons_pressed | destinations,
+        Self {
+            ..self,
+            person_state: people,
+            elevator_state: self.elevator_state.update(e, ElevatorState {
+                ..self.elevator_state[e],
+                buttons_pressed: es.buttons_pressed | destinations,
+            }),
         }
     }
 
@@ -169,19 +190,25 @@ impl State {
         require es.doors_open && !getting_off.is_empty();
         let people = {
             p -> if p in getting_off {
-                self.person_state[p] with { location = OnFloor(es.floor), waiting = false }
+                PersonState { ..self.person_state[p], location: OnFloor(es.floor), waiting: false }
             } else {
                 self.person_state[p]
             }
             for p: Person
         };
-        self with { person_state = people }
+        Self { ..self, person_state: people }
     }
 
     action close_elevator_doors(self, e: Elevator) -> State {
         require !enabled(self.enter_elevator(e)) && !enabled(self.exit_elevator(e));
         require self.elevator_state[e].doors_open;
-        self with { elevator_state[e].doors_open = false }
+        Self {
+            ..self,
+            elevator_state: self.elevator_state.update(e, ElevatorState {
+                ..self.elevator_state[e],
+                doors_open: false,
+            }),
+        }
     }
 
     fn next_floor(self, e: Elevator) -> Int {
@@ -200,7 +227,13 @@ impl State {
         };
         let next = self.next_floor(e);
         require 1 <= next && next <= FLOOR_COUNT;
-        self with { elevator_state[e].floor = next }
+        Self {
+            ..self,
+            elevator_state: self.elevator_state.update(e, ElevatorState {
+                ..self.elevator_state[e],
+                floor: next,
+            }),
+        }
     }
 
     // An elevator stops once it can go no further.
@@ -208,7 +241,13 @@ impl State {
         require !enabled(self.open_elevator_doors(e)) && !self.elevator_state[e].doors_open;
         let next = self.next_floor(e);
         require next < 1 || next > FLOOR_COUNT;
-        self with { elevator_state[e].direction = Stationary }
+        Self {
+            ..self,
+            elevator_state: self.elevator_state.update(e, ElevatorState {
+                ..self.elevator_state[e],
+                direction: Stationary,
+            }),
+        }
     }
 
     // The closest stationary or approaching elevator goes to the call's floor, if stationary.
@@ -230,9 +269,13 @@ impl State {
             }
         };
         if closest in stationary {
-            self with {
-                elevator_state[closest].floor = c.floor,
-                elevator_state[closest].direction = c.direction,
+            Self {
+                ..self,
+                elevator_state: self.elevator_state.update(closest, ElevatorState {
+                    ..self.elevator_state[closest],
+                    floor: c.floor,
+                    direction: c.direction,
+                }),
             }
         } else {
             self

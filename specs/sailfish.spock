@@ -197,7 +197,12 @@ impl State {
     action correct_node(self, n: Node) -> State {
         if self.round[n] == 0 {
             let new_v = V(n, 1);
-            self with { round[n] = 1, vs = self.vs | {new_v}, es = self.es | {(new_v, Genesis)} }
+            Self {
+                ..self,
+                round: self.round.update(n, 1),
+                vs: self.vs | {new_v},
+                es: self.es | {(new_v, Genesis)},
+            }
         } else {
             let later = { r for r: Round if r > self.round[n] };
             any r in later {
@@ -215,15 +220,16 @@ impl State {
                     let es = self.es | { (new_v, pv) for pv in delivered };
                     let votes = { pv for pv in delivered if (pv, leader_vertex(r - 2)) in es };
                     let delivers = r > 2 && nodes(votes) in QUORUMS;
-                    self with {
-                        vs = self.vs | {new_v},
-                        es = es,
-                        round[n] = r,
-                        log[n] = if delivers {
+                    Self {
+                        ..self,
+                        vs: self.vs | {new_v},
+                        es,
+                        round: self.round.update(n, r),
+                        log: self.log.update(n, if delivers {
                             linearize(self.dag(), leader_vertex(r - 2))
                         } else {
                             self.log[n]
-                        },
+                        }),
                     }
                 }
             }
@@ -237,7 +243,7 @@ impl State {
             let new_v = V(n, r);
             require !(new_v in self.vs);
             if r == 1 {
-                self with { vs = self.vs | {new_v}, es = self.es | {(new_v, Genesis)} }
+                Self { ..self, vs: self.vs | {new_v}, es: self.es | {(new_v, Genesis)} }
             } else {
                 let previous = self.in_round(r - 1);
                 any delivered in previous.subsets() {
@@ -245,9 +251,10 @@ impl State {
                     require leader(r) == n
                         ==> leader_vertex(r - 1) in delivered
                             || self.no_leader_vote_quorum(r, self.in_round(r), {n});
-                    self with {
-                        vs = self.vs | {new_v},
-                        es = self.es | { (new_v, pv) for pv in delivered },
+                    Self {
+                        ..self,
+                        vs: self.vs | {new_v},
+                        es: self.es | { (new_v, pv) for pv in delivered },
                     }
                 }
             }

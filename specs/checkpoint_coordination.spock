@@ -106,14 +106,15 @@ impl State {
 
     // A node forgets everything but its log.
     action node_failure(self, n: Node) -> State {
-        self with {
-            is_node_up[n] = false,
-            leader = if self.leader == Some(n) { None } else { self.leader },
-            execution_counter[n] = 1,
-            last_vote_payload[n] = 1,
-            current_lease[n] = None,
-            can_take_checkpoint[n] = false,
-            is_taking_checkpoint[n] = false,
+        Self {
+            ..self,
+            is_node_up: self.is_node_up.update(n, false),
+            leader: if self.leader == Some(n) { None } else { self.leader },
+            execution_counter: self.execution_counter.update(n, 1),
+            last_vote_payload: self.last_vote_payload.update(n, 1),
+            current_lease: self.current_lease.update(n, None),
+            can_take_checkpoint: self.can_take_checkpoint.update(n, false),
+            is_taking_checkpoint: self.is_taking_checkpoint.update(n, false),
         }
     }
 
@@ -125,24 +126,25 @@ impl State {
             i -> if i < checkpoint.counter { checkpoint.log[i] } else { self.replicated_log[n][i] }
             for i in 1..=MAX_LOG
         };
-        self with {
-            is_node_up[n] = true,
-            replicated_log[n] = log,
-            execution_counter[n] = checkpoint.counter,
-            last_vote_payload[n] = 1,
-            current_lease[n] = None,
-            can_take_checkpoint[n] = false,
-            is_taking_checkpoint[n] = false,
+        Self {
+            ..self,
+            is_node_up: self.is_node_up.update(n, true),
+            replicated_log: self.replicated_log.update(n, log),
+            execution_counter: self.execution_counter.update(n, checkpoint.counter),
+            last_vote_payload: self.last_vote_payload.update(n, 1),
+            current_lease: self.current_lease.update(n, None),
+            can_take_checkpoint: self.can_take_checkpoint.update(n, false),
+            is_taking_checkpoint: self.is_taking_checkpoint.update(n, false),
         }
     }
 
     action network_failure(self, src: Node, dst: Node) -> State {
         require src != dst;
-        self with { network_path[(src, dst)] = false }
+        Self { ..self, network_path: self.network_path.update((src, dst), false) }
     }
 
     action network_recovery(self, src: Node, dst: Node) -> State {
-        self with { network_path[(src, dst)] = true }
+        Self { ..self, network_path: self.network_path.update((src, dst), true) }
     }
 
     action elect_leader(self, n: Node) -> State {
@@ -150,7 +152,11 @@ impl State {
         require self.is_node_up[n] && !self.is_taking_checkpoint[n];
         require self.have_quorum_from(n);
         require self.execution_counter[n] == self.first_open_index();
-        self with { leader = Some(n), can_take_checkpoint[n] = false }
+        Self {
+            ..self,
+            leader: Some(n),
+            can_take_checkpoint: self.can_take_checkpoint.update(n, false),
+        }
     }
 
     fn should_replace_lease(self, leader: Node, lease: Lease) -> Bool {
@@ -174,22 +180,26 @@ impl State {
             Some(lease) => self.should_replace_lease(leader, lease),
         };
         let index = self.first_open_index();
-        self with {
-            replicated_log = {
+        Self {
+            ..self,
+            replicated_log: {
                 n -> if self.connected_one_way(leader, n) {
-                    self.replicated_log[n] with { [index] = Some(prospect) }
+                    self.replicated_log[n].update(index, Some(prospect))
                 } else {
                     self.replicated_log[n]
                 }
                 for n: Node
             },
-            current_lease[leader] = Some(Lease { node: prospect, counter: index }),
+            current_lease: self.current_lease.update(
+                leader,
+                Some(Lease { node: prospect, counter: index }),
+            ),
         }
     }
 
     action propagate_replicated_request(self, src: Node, dst: Node) -> State {
         require self.connected_one_way(src, dst);
-        self with { replicated_log[dst] = self.merge_logs(src, dst) }
+        Self { ..self, replicated_log: self.replicated_log.update(dst, self.merge_logs(src, dst)) }
     }
 
     // A node executes the next entry of its log: a lease, which it may take if it's for it.
@@ -199,31 +209,36 @@ impl State {
         require let Some(request) = self.read_log(n, counter);
         let is_timed_out = counter < self.timeout_counter;
         let lease = if is_timed_out { None } else { Some(Lease { node: request, counter }) };
-        self with {
-            can_take_checkpoint[n] = self.leader != Some(n) && n == request && !is_timed_out,
-            current_lease = if self.leader == Some(n) {
+        Self {
+            ..self,
+            can_take_checkpoint: self.can_take_checkpoint.update(
+                n,
+                self.leader != Some(n) && n == request && !is_timed_out,
+            ),
+            current_lease: if self.leader == Some(n) {
                 self.current_lease
             } else {
-                self.current_lease with { [n] = lease }
+                self.current_lease.update(n, lease)
             },
-            execution_counter[n] = counter + 1,
+            execution_counter: self.execution_counter.update(n, counter + 1),
         }
     }
 
     action start_checkpoint(self, n: Node) -> State {
         require self.can_take_checkpoint[n];
-        self with { is_taking_checkpoint[n] = true }
+        Self { ..self, is_taking_checkpoint: self.is_taking_checkpoint.update(n, true) }
     }
 
     action finish_checkpoint(self, n: Node) -> State {
         require self.is_taking_checkpoint[n];
         let counter = self.execution_counter[n];
-        self with {
-            last_vote_payload[n] = counter,
-            current_lease[n] = None,
-            can_take_checkpoint[n] = false,
-            is_taking_checkpoint[n] = false,
-            latest_checkpoint = Checkpoint {
+        Self {
+            ..self,
+            last_vote_payload: self.last_vote_payload.update(n, counter),
+            current_lease: self.current_lease.update(n, None),
+            can_take_checkpoint: self.can_take_checkpoint.update(n, false),
+            is_taking_checkpoint: self.is_taking_checkpoint.update(n, false),
+            latest_checkpoint: Checkpoint {
                 log: { i -> self.replicated_log[n][i] for i in 1..counter },
                 counter,
             },
@@ -241,12 +256,13 @@ impl State {
 
     action trigger_timeout(self) -> State {
         require any n: Node { self.read_log(n, self.timeout_counter) != None };
-        self with {
-            timeout_counter = self.timeout_counter + 1,
-            can_take_checkpoint = {
+        Self {
+            ..self,
+            timeout_counter: self.timeout_counter + 1,
+            can_take_checkpoint: {
                 n -> self.can_take_checkpoint[n] && self.lease_ahead(n) for n: Node
             },
-            is_taking_checkpoint = {
+            is_taking_checkpoint: {
                 n -> self.is_taking_checkpoint[n] && self.lease_ahead(n) for n: Node
             },
         }

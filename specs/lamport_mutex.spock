@@ -61,10 +61,11 @@ impl State {
 
     action request(self, p: Proc) -> State {
         require self.req[p][p] == 0;
-        self with {
-            req[p][p] = self.clock[p],
-            network[p] = self.broadcast(p, Req(self.clock[p])),
-            ack[p] = {p},
+        Self {
+            ..self,
+            req: self.req.update(p, self.req[p].update(p, self.clock[p])),
+            network: self.network.update(p, self.broadcast(p, Req(self.clock[p]))),
+            ack: self.ack.update(p, {p}),
         }
     }
 
@@ -73,30 +74,44 @@ impl State {
         let channel = self.network[q][p];
         require !channel.is_empty();
         match channel.head() {
-            Req(c) => self with {
-                req[p][q] = c,
-                clock[p] = if c > self.clock[p] { c + 1 } else { self.clock[p] + 1 },
-                network[q][p] = channel.tail(),
-                network[p][q] = self.network[p][q].push(Ack),
+            Req(c) => Self {
+                ..self,
+                req: self.req.update(p, self.req[p].update(q, c)),
+                clock: self.clock.update(
+                    p,
+                    if c > self.clock[p] { c + 1 } else { self.clock[p] + 1 },
+                ),
+                network: self.network
+                    .update(q, self.network[q].update(p, channel.tail()))
+                    .update(p, self.network[p].update(q, self.network[p][q].push(Ack))),
             },
-            Ack => self with { ack[p] = self.ack[p] | {q}, network[q][p] = channel.tail() },
-            Rel => self with { req[p][q] = 0, network[q][p] = channel.tail() },
+            Ack => Self {
+                ..self,
+                ack: self.ack.update(p, self.ack[p] | {q}),
+                network: self.network.update(q, self.network[q].update(p, channel.tail())),
+            },
+            Rel => Self {
+                ..self,
+                req: self.req.update(p, self.req[p].update(q, 0)),
+                network: self.network.update(q, self.network[q].update(p, channel.tail())),
+            },
         }
     }
 
     action enter(self, p: Proc) -> State {
         require self.ack[p] == { q for q: Proc };
         require all q: Proc { q == p || self.beats(p, q) };
-        self with { crit = self.crit | {p} }
+        Self { ..self, crit: self.crit | {p} }
     }
 
     action exit(self, p: Proc) -> State {
         require p in self.crit;
-        self with {
-            crit = self.crit - {p},
-            network[p] = self.broadcast(p, Rel),
-            req[p][p] = 0,
-            ack[p] = {},
+        Self {
+            ..self,
+            crit: self.crit - {p},
+            network: self.network.update(p, self.broadcast(p, Rel)),
+            req: self.req.update(p, self.req[p].update(p, 0)),
+            ack: self.ack.update(p, {}),
         }
     }
 

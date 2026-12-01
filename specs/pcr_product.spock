@@ -71,36 +71,37 @@ impl State {
     action heat(self) -> State {
         require self.tee == Hot;
         require self.stage == Init || self.stage == Extended;
-        self with {
-            tee = TooHot,
-            primer = self.primer + self.hybrids(),
-            long_long_double = 0,
-            short_long_double = 0,
-            tiny_short_double = 0,
-            product = 0,
-            long_hybrid = 0,
-            short_hybrid = 0,
-            tiny_hybrid = 0,
-            long_template = self.long_template
+        Self {
+            ..self,
+            tee: TooHot,
+            primer: self.primer + self.hybrids(),
+            long_long_double: 0,
+            short_long_double: 0,
+            tiny_short_double: 0,
+            product: 0,
+            long_hybrid: 0,
+            short_hybrid: 0,
+            tiny_hybrid: 0,
+            long_template: self.long_template
                 + self.long_hybrid
                 + self.short_long_double
                 + 2 * self.long_long_double,
-            short_template = self.short_template
+            short_template: self.short_template
                 + self.short_hybrid
                 + self.short_long_double
                 + self.tiny_short_double,
-            tiny_template = self.tiny_template
+            tiny_template: self.tiny_template
                 + self.tiny_hybrid
                 + self.tiny_short_double
                 + 2 * self.product,
-            stage = Denatured,
+            stage: Denatured,
         }
     }
 
     action cool(self) -> State {
         require self.tee == TooHot;
         require self.stage == Denatured;
-        self with { tee = Hot, stage = Ready }
+        Self { ..self, tee: Hot, stage: Ready }
     }
 
     // k primers anneal, to l long, s short and t tiny templates.
@@ -113,16 +114,17 @@ impl State {
             t in 0..=self.tiny_template
         {
             require l + s + t == k;
-            self with {
-                tee = Warm,
-                primer = self.primer - k,
-                long_template = self.long_template - l,
-                long_hybrid = self.long_hybrid + l,
-                short_template = self.short_template - s,
-                short_hybrid = self.short_hybrid + s,
-                tiny_template = self.tiny_template - t,
-                tiny_hybrid = self.tiny_hybrid + t,
-                stage = Annealed,
+            Self {
+                ..self,
+                tee: Warm,
+                primer: self.primer - k,
+                long_template: self.long_template - l,
+                long_hybrid: self.long_hybrid + l,
+                short_template: self.short_template - s,
+                short_hybrid: self.short_hybrid + s,
+                tiny_template: self.tiny_template - t,
+                tiny_hybrid: self.tiny_hybrid + t,
+                stage: Annealed,
             }
         }
     }
@@ -130,16 +132,17 @@ impl State {
     action extend(self) -> State {
         require self.tee == Warm;
         require self.stage == Annealed;
-        self with {
-            tee = Hot,
-            short_long_double = self.short_long_double + self.long_hybrid,
-            tiny_short_double = self.tiny_short_double + self.short_hybrid,
-            product = self.product + self.tiny_hybrid,
-            long_hybrid = 0,
-            short_hybrid = 0,
-            tiny_hybrid = 0,
-            stage = Extended,
-            cycle = self.cycle + 1,
+        Self {
+            ..self,
+            tee: Hot,
+            short_long_double: self.short_long_double + self.long_hybrid,
+            tiny_short_double: self.tiny_short_double + self.short_hybrid,
+            product: self.product + self.tiny_hybrid,
+            long_hybrid: 0,
+            short_hybrid: 0,
+            tiny_hybrid: 0,
+            stage: Extended,
+            cycle: self.cycle + 1,
         }
     }
 

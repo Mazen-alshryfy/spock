@@ -32,11 +32,12 @@ impl State {
 
     action next(self) -> State {
         require self.n < 40;
-        self with {
-            n = self.n + 1,
-            s = self.s | {self.n},
-            t = self.t | {(self.n, self.n)},
-            m[self.n] = 2 * self.n,
+        Self {
+            ..self,
+            n: self.n + 1,
+            s: self.s | {self.n},
+            t: self.t | {(self.n, self.n)},
+            m: self.m.update(self.n, 2 * self.n),
         }
     }
 

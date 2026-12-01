@@ -86,7 +86,7 @@ impl State {
         } else {
             self.waiting_before_bridge
         };
-        self with { waiting_before_bridge = waiting, location[car] = next }
+        Self { ..self, waiting_before_bridge: waiting, location: self.location.update(car, next) }
     }
 
     fn have_same_direction(self, car: Car) -> Bool {
@@ -108,9 +108,10 @@ impl State {
     // The first car waiting drives onto the bridge.
     fn entered(self) -> State {
         let car = self.waiting_before_bridge.head();
-        self with {
-            location[car] = self.next_location(car),
-            waiting_before_bridge = self.waiting_before_bridge.tail(),
+        Self {
+            ..self,
+            location: self.location.update(car, self.next_location(car)),
+            waiting_before_bridge: self.waiting_before_bridge.tail(),
         }
     }
 

@@ -52,14 +52,14 @@ fn min(m: Int, n: Int) -> Int {
 
 fn pour(contents: Map<Jug, Int>, capacity: Map<Jug, Int>, j: Jug, k: Jug) -> Map<Jug, Int> {
     let poured = min(contents[j], capacity[k] - contents[k]);
-    contents with { [j] = contents[j] - poured, [k] = contents[k] + poured }
+    contents.update(j, contents[j] - poured).update(k, contents[k] + poured)
 }
 
 // DieHarder's Next: the contents one step can lead to.
 fn steps(contents: Map<Jug, Int>, capacity: Map<Jug, Int>) -> Set<Map<Jug, Int>> {
     let jugs = capacity.keys();
-    { contents with { [j] = capacity[j] } for j in jugs }
-        | { contents with { [j] = 0 } for j in jugs }
+    { contents.update(j, capacity[j]) for j in jugs }
+        | { contents.update(j, 0) for j in jugs }
         | { pour(contents, capacity, j, k) for j in jugs, k in jugs if j != k }
 }
 
@@ -79,8 +79,8 @@ impl State {
 
     action next(self) -> State {
         any {
-            any c in steps(self.c1, CAPACITY1) { self with { c1 = c, s1 = self.s1 + 1 } },
-            any c in steps(self.c2, CAPACITY2) { self with { c2 = c, s2 = self.s2 + 1 } },
+            any c in steps(self.c1, CAPACITY1) { Self { ..self, c1: c, s1: self.s1 + 1 } },
+            any c in steps(self.c2, CAPACITY2) { Self { ..self, c2: c, s2: self.s2 + 1 } },
         }
     }
 

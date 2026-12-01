@@ -50,9 +50,13 @@ impl State {
     action n0(self, n: Node) -> State {
         require self.pc[n] == N0;
         if self.initiator[n] {
-            self with { msgs[succ(n)] = self.msgs[succ(n)] | {id(n)}, pc[n] = N1 }
+            Self {
+                ..self,
+                msgs: self.msgs.update(succ(n), self.msgs[succ(n)] | {id(n)}),
+                pc: self.pc.update(n, N1),
+            }
         } else {
-            self with { pc[n] = N1 }
+            Self { ..self, pc: self.pc.update(n, N1) }
         }
     }
 
@@ -61,14 +65,18 @@ impl State {
     action n1(self, n: Node) -> State {
         require self.pc[n] == N1;
         any m in self.msgs[n] {
-            let rest = self with { msgs[n] = self.msgs[n] - {m} };
+            let rest = Self { ..self, msgs: self.msgs.update(n, self.msgs[n] - {m}) };
             let next = succ(n);
             if self.state[n] == Lost {
-                rest with { msgs[next] = rest.msgs[next] | {m} }
+                Self { ..rest, msgs: rest.msgs.update(next, rest.msgs[next] | {m}) }
             } else if m < id(n) {
-                rest with { state[n] = Lost, msgs[next] = rest.msgs[next] | {m} }
+                Self {
+                    ..rest,
+                    state: rest.state.update(n, Lost),
+                    msgs: rest.msgs.update(next, rest.msgs[next] | {m}),
+                }
             } else if m == id(n) {
-                rest with { state[n] = Won }
+                Self { ..rest, state: rest.state.update(n, Won) }
             } else {
                 rest
             }

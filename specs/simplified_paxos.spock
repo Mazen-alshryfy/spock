@@ -75,7 +75,7 @@ impl State {
     }
 
     action prepare(self) -> State {
-        any b in BALLOTS - {0} { self with { p1a = self.p1a | {b} } }
+        any b in BALLOTS - {0} { Self { ..self, p1a: self.p1a | {b} } }
     }
 
     action promise(self) -> State {
@@ -87,7 +87,7 @@ impl State {
                 max_v_ballot: self.max_v_ballot[a],
                 max_value: self.max_value[a],
             };
-            self with { max_ballot[a] = b, p1b = self.p1b | {m} }
+            Self { ..self, max_ballot: self.max_ballot.update(a, b), p1b: self.p1b | {m} }
         }
     }
 
@@ -97,18 +97,19 @@ impl State {
             let ms = { m for m in self.p1b if m.ballot == b && m.acceptor in q };
             require all a in q { any m in ms { m.acceptor == a } };
             require all m in ms { m.max_value == None } || Some(v) == forced_value(ms);
-            self with { p2a = self.p2a | {P2a { ballot: b, value: v }} }
+            Self { ..self, p2a: self.p2a | {P2a { ballot: b, value: v }} }
         }
     }
 
     action accepted(self) -> State {
         any a: Replica, m in self.p2a {
             require self.max_ballot[a] <= m.ballot;
-            self with {
-                max_ballot[a] = m.ballot,
-                max_v_ballot[a] = m.ballot,
-                max_value[a] = Some(m.value),
-                p2b = self.p2b | {P2b { ballot: m.ballot, acceptor: a, value: m.value }},
+            Self {
+                ..self,
+                max_ballot: self.max_ballot.update(a, m.ballot),
+                max_v_ballot: self.max_v_ballot.update(a, m.ballot),
+                max_value: self.max_value.update(a, Some(m.value)),
+                p2b: self.p2b | {P2b { ballot: m.ballot, acceptor: a, value: m.value }},
             }
         }
     }
@@ -117,7 +118,7 @@ impl State {
         any b in BALLOTS, q in QUORUMS {
             let ms = { m for m in self.p2b if m.ballot == b && m.acceptor in q };
             require all a in q { any m in ms { m.acceptor == a } };
-            any m in ms { self with { decision = Some(m.value) } }
+            any m in ms { Self { ..self, decision: Some(m.value) } }
         }
     }
 

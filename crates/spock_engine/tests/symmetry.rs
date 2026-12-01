@@ -28,15 +28,15 @@ const MUTEX: &str = "type Proc;
         action init() -> State { State { pc: { p -> Idle for p: Proc } } }
         action wait(self, p: Proc) -> State {
             require self.pc[p] == Idle;
-            self with { pc[p] = Waiting }
+            Self { ..self, pc: self.pc.update(p, Waiting) }
         }
         action enter(self, p: Proc) -> State {
             require self.pc[p] == Waiting && all q: Proc { self.pc[q] != Critical };
-            self with { pc[p] = Critical }
+            Self { ..self, pc: self.pc.update(p, Critical) }
         }
         action leave(self, p: Proc) -> State {
             require self.pc[p] == Critical;
-            self with { pc[p] = Idle }
+            Self { ..self, pc: self.pc.update(p, Idle) }
         }
         action next(self) -> State {
             any p: Proc { any { self.wait(p), self.enter(p), self.leave(p) } }
@@ -92,7 +92,7 @@ fn renamed_sets_and_constructors_are_sorted_again() {
             action init() -> State { State { waiting: {}, holder: None } }
             action request(self, p: Proc) -> State {
                 require !(p in self.waiting) && self.holder != Some(p);
-                self with { waiting = self.waiting | {p} }
+                Self { ..self, waiting: self.waiting | {p} }
             }
             action grant(self, p: Proc) -> State {
                 require self.holder == None && p in self.waiting;
@@ -100,7 +100,7 @@ fn renamed_sets_and_constructors_are_sorted_again() {
             }
             action release(self) -> State {
                 require self.holder != None;
-                self with { holder = None }
+                Self { ..self, holder: None }
             }
             action next(self) -> State {
                 any { any p: Proc { any { self.request(p), self.grant(p) } }, self.release() }
@@ -124,7 +124,7 @@ fn two_types_are_permuted_together() {
             action init() -> State { State { vote: { p -> None for p: Proc } } }
             action cast(self, p: Proc, v: Val) -> State {
                 require self.vote[p] == None;
-                self with { vote[p] = Some(v) }
+                Self { ..self, vote: self.vote.update(p, Some(v)) }
             }
             action next(self) -> State { any p: Proc { any v: Val { self.cast(p, v) } } }
         }";
@@ -148,7 +148,7 @@ fn keys_that_are_tuples_of_atoms_move_together() {
             action init() -> State { State { edge: { e -> false for e: (Node, Node) } } }
             action add(self, from: Node, to: Node) -> State {
                 require from != to && !self.edge[(from, to)];
-                self with { edge[(from, to)] = true }
+                Self { ..self, edge: self.edge.update((from, to), true) }
             }
             action next(self) -> State { any f: Node { any t: Node { self.add(f, t) } } }
         }";
@@ -169,7 +169,7 @@ fn sequences_keep_their_order_when_renamed() {
             action init() -> State { State { log: [] } }
             action append(self, p: Proc) -> State {
                 require self.log.len() < 2;
-                self with { log = self.log.push(p) }
+                Self { ..self, log: self.log.push(p) }
             }
             action next(self) -> State { any p: Proc { self.append(p) } }
         }";
@@ -289,7 +289,7 @@ const CHOICE: &str = "type Proc;
         }
         action finish(self) -> State {
             require self.phase == 2 && self.owner == Some(State::first());
-            self with { phase = 3 }
+            Self { ..self, phase: 3 }
         }
         action next(self) -> State { any { self.spread(), self.meet(), self.finish() } }
         // Each of these holds of one of the class's two states and not the other.

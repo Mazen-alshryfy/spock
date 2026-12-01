@@ -29,7 +29,7 @@ impl State {
 
     action incr(self, p: Proc) -> State {
         require !(p in self.done);
-        self with { x = self.x + 1, done = self.done | {p} }
+        Self { ..self, x: self.x + 1, done: self.done | {p} }
     }
 
     action next(self) -> State {
@@ -60,17 +60,17 @@ impl State {
 
     action send(self, m: Int) -> State {
         require !(m in self.inbox) && !(m in self.got);
-        self with { inbox = self.inbox | {m}, log = self.log.push(m) }
+        Self { ..self, inbox: self.inbox | {m}, log: self.log.push(m) }
     }
 
     action recv(self, m: Int) -> State {
         require m in self.inbox;
-        self with { inbox = self.inbox - {m}, got = self.got | {m} }
+        Self { ..self, inbox: self.inbox - {m}, got: self.got | {m} }
     }
 
     action lose(self, m: Int) -> State {
         require m in self.inbox;
-        self with { inbox = self.inbox - {m} }
+        Self { ..self, inbox: self.inbox - {m} }
     }
 
     action next(self) -> State {
@@ -311,8 +311,8 @@ fn hidden_steps_that_go_round_end() {
 struct State { x: Int, on: Bool }
 impl State {
     action init() -> State { State { x: 0, on: false } }
-    action incr(self) -> State { self with { x = self.x + 1 } }
-    action flip(self) -> State { self with { on = !self.on } }
+    action incr(self) -> State { Self { ..self, x: self.x + 1 } }
+    action flip(self) -> State { Self { ..self, on: !self.on } }
     action next(self) -> State { any { self.incr(), self.flip() } }
 }
 model m { init = State::init; next = State::next; deadlock = false; hidden = [State::flip]; }
@@ -339,7 +339,7 @@ type Proc;
 struct State { votes: Map<Proc, Int> }
 impl State {
     action init() -> State { State { votes: {} } }
-    action vote(self, p: Proc) -> State { self with { votes[p] = 1 } }
+    action vote(self, p: Proc) -> State { Self { ..self, votes: self.votes.update(p, 1) } }
     action next(self) -> State { any p: Proc { self.vote(p) } }
 }
 model m { type Proc = {a, b}; init = State::init; next = State::next; deadlock = false; }
@@ -372,7 +372,7 @@ model m { type Proc = {a, b}; init = State::init; next = State::next; deadlock =
 struct State { votes: Map<Int, Int> }
 impl State {
     action init() -> State { State { votes: {} } }
-    action vote(self, p: Int) -> State { self with { votes[p] = 1 } }
+    action vote(self, p: Int) -> State { Self { ..self, votes: self.votes.update(p, 1) } }
     action next(self) -> State { any p in 0..2 { self.vote(p) } }
 }
 model m { init = State::init; next = State::next; deadlock = false; }
@@ -402,7 +402,7 @@ struct State { x: Int, set: Set<Int>, seq: Seq<Int>, pair: (Int, Int) }
 impl State {
     action init() -> State { State { x: 0, set: {}, seq: [], pair: (0, 0) } }
     action tick(self) -> State {
-        self with { x = self.x + 1, set = {self.x}, seq = [self.x], pair = (self.x, 1) }
+        Self { ..self, x: self.x + 1, set: {self.x}, seq: [self.x], pair: (self.x, 1) }
     }
     action next(self) -> State { self.tick() }
 }
@@ -431,11 +431,11 @@ impl State {
     action init() -> State { State { inbox: {0}, got: {} } }
     action lose(self, m: Int) -> State {
         require m in self.inbox;
-        self with { inbox = self.inbox - {m} }
+        Self { ..self, inbox: self.inbox - {m} }
     }
     action relay(self) -> State {
         let s: State = self.lose(0);
-        s with { got = {0} }
+        Self { ..s, got: {0} }
     }
     action next(self) -> State { self.relay() }
 }
@@ -549,7 +549,7 @@ fn a_spec_that_fails_is_an_error_at_its_line() {
 struct State { x: Int }
 impl State {
     action init() -> State { State { x: 1 } }
-    action halve(self) -> State { self with { x = 10 / (self.x - 1) } }
+    action halve(self) -> State { Self { ..self, x: 10 / (self.x - 1) } }
     action next(self) -> State { self.halve() }
 }
 model m { init = State::init; next = State::next; }
@@ -571,8 +571,8 @@ fn a_state_outside_its_types_is_an_error() {
 struct State { x: 0..=1, m: Map<0..=1, Int> }
 impl State {
     action init() -> State { State { x: 0, m: {} } }
-    action up(self) -> State { self with { x = self.x + 1 } }
-    action put(self, k: Int) -> State { self with { m[k] = 1 } }
+    action up(self) -> State { Self { ..self, x: self.x + 1 } }
+    action put(self, k: Int) -> State { Self { ..self, m: self.m.update(k, 1) } }
     action next(self) -> State { any { self.up(), any k in 0..3 { self.put(k) } } }
 }
 model m { init = State::init; next = State::next; deadlock = false; }
@@ -613,8 +613,8 @@ fn a_state_two_steps_reach_is_kept_once() {
 struct State { x: Int }
 impl State {
     action init() -> State { State { x: 0 } }
-    action up(self) -> State { self with { x = self.x + 1 } }
-    action inc(self) -> State { self with { x = self.x + 1 } }
+    action up(self) -> State { Self { ..self, x: self.x + 1 } }
+    action inc(self) -> State { Self { ..self, x: self.x + 1 } }
     action next(self) -> State { any { self.up(), self.inc() } }
 }
 model m { init = State::init; next = State::next; deadlock = false; }
@@ -630,7 +630,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
 struct State { x: Int }
 impl State {
     action init() -> State { State { x: 0 } }
-    action stay(self) -> State { self with { x = self.x } }
+    action stay(self) -> State { Self { ..self, x: self.x } }
     action next(self) -> State { self.stay() }
 }
 model m { init = State::init; next = State::next; deadlock = false; }

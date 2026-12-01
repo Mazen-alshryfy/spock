@@ -34,16 +34,17 @@ impl State {
     action initiate_probe(self) -> State {
         require self.tpos == 0;
         require self.tcolor == Black || self.color[0] == Black;
-        self with { tpos = N - 1, tcolor = White, color[0] = White }
+        Self { ..self, tpos: N - 1, tcolor: White, color: self.color.update(0, White) }
     }
 
     action pass_token(self, i: Node) -> State {
         require self.tpos == i;
         require !self.active[i] || self.color[i] == Black || self.tcolor == Black;
-        self with {
-            tpos = i - 1,
-            tcolor = if self.color[i] == Black { Black } else { self.tcolor },
-            color[i] = White,
+        Self {
+            ..self,
+            tpos: i - 1,
+            tcolor: if self.color[i] == Black { Black } else { self.tcolor },
+            color: self.color.update(i, White),
         }
     }
 
@@ -57,16 +58,17 @@ impl State {
     action send_msg(self, i: Node) -> State {
         require self.active[i];
         any j in (0..N) - {i} {
-            self with {
-                active[j] = true,
-                color[i] = if j > i { Black } else { self.color[i] },
+            Self {
+                ..self,
+                active: self.active.update(j, true),
+                color: self.color.update(i, if j > i { Black } else { self.color[i] }),
             }
         }
     }
 
     action deactivate(self, i: Node) -> State {
         require self.active[i];
-        self with { active[i] = false }
+        Self { ..self, active: self.active.update(i, false) }
     }
 
     action environment(self) -> State {

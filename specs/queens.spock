@@ -51,9 +51,9 @@ impl State {
             let cols = { c for c: Col if !any i in 0..row { attacks(queens.push(c), i, row) } };
             let exts = { queens.push(c) for c in cols };
             if row == N - 1 {
-                self with { todo = self.todo - {queens}, sols = self.sols | exts }
+                Self { ..self, todo: self.todo - {queens}, sols: self.sols | exts }
             } else {
-                self with { todo = (self.todo - {queens}) | exts }
+                Self { ..self, todo: (self.todo - {queens}) | exts }
             }
         }
     }

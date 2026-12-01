@@ -65,9 +65,9 @@ impl State {
     // nSnt1F. With F = 1 the guard never holds.
     action faulty(self, i: Proc) -> State {
         require self.n_faulty < F && self.pc[i] != Byz;
-        let next = self with { pc[i] = Byz, n_faulty = self.n_faulty + 1 };
+        let next = Self { ..self, pc: self.pc.update(i, Byz), n_faulty: self.n_faulty + 1 };
         match self.pc[i] {
-            V0 => next with { n_snt0f = self.n_snt0f + 1 },
+            V0 => Self { ..next, n_snt0f: self.n_snt0f + 1 },
             V1 => {
                 require self.n_snt0f == self.n_snt1f + 1;
                 next
@@ -80,11 +80,11 @@ impl State {
         any {
             {
                 require self.pc[i] == V0;
-                self with { pc[i] = S0, n_snt0 = self.n_snt0 + 1 }
+                Self { ..self, pc: self.pc.update(i, S0), n_snt0: self.n_snt0 + 1 }
             },
             {
                 require self.pc[i] == V1;
-                self with { pc[i] = S1, n_snt1 = self.n_snt1 + 1 }
+                Self { ..self, pc: self.pc.update(i, S1), n_snt1: self.n_snt1 + 1 }
             },
         }
     }
@@ -93,11 +93,11 @@ impl State {
         any {
             {
                 require self.n_rcvd0[i] < self.n_snt0 + self.n_snt0f;
-                self with { n_rcvd0[i] = self.n_rcvd0[i] + 1 }
+                Self { ..self, n_rcvd0: self.n_rcvd0.update(i, self.n_rcvd0[i] + 1) }
             },
             {
                 require self.n_rcvd1[i] < self.n_snt1 + self.n_snt1f;
-                self with { n_rcvd1[i] = self.n_rcvd1[i] + 1 }
+                Self { ..self, n_rcvd1: self.n_rcvd1.update(i, self.n_rcvd1[i] + 1) }
             },
             {
                 require self.n_rcvd0[i] == self.n_snt0 && self.n_rcvd1[i] == self.n_snt1;
@@ -113,19 +113,19 @@ impl State {
         any {
             {
                 require r0 >= N - T;
-                self with { pc[i] = D0 }
+                Self { ..self, pc: self.pc.update(i, D0) }
             },
             {
                 require r1 >= N - T;
-                self with { pc[i] = D1 }
+                Self { ..self, pc: self.pc.update(i, D1) }
             },
             {
                 require r0 < N - T && r1 < N - T && self.pc[i] == S0;
-                self with { pc[i] = U0 }
+                Self { ..self, pc: self.pc.update(i, U0) }
             },
             {
                 require r0 < N - T && r1 < N - T && self.pc[i] == S1;
-                self with { pc[i] = U1 }
+                Self { ..self, pc: self.pc.update(i, U1) }
             },
         }
     }

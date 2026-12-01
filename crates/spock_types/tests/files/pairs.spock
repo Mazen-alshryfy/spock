@@ -21,7 +21,7 @@ impl State {
     action next(self) -> State {
         any n: Node {
             require self.pairs[n] < HALF;
-            self with { pairs[n] = self.pairs[n] + 1 }
+            Self { ..self, pairs: self.pairs.update(n, self.pairs[n] + 1) }
         }
     }
 

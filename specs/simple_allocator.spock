@@ -20,17 +20,21 @@ impl State {
 
     action request(self, c: Client, s: Set<Resource>) -> State {
         require self.unsat[c].is_empty() && self.alloc[c].is_empty() && !s.is_empty();
-        self with { unsat[c] = s }
+        Self { ..self, unsat: self.unsat.update(c, s) }
     }
 
     action allocate(self, c: Client, s: Set<Resource>) -> State {
         require !s.is_empty() && s <= self.available() & self.unsat[c];
-        self with { alloc[c] = self.alloc[c] | s, unsat[c] = self.unsat[c] - s }
+        Self {
+            ..self,
+            alloc: self.alloc.update(c, self.alloc[c] | s),
+            unsat: self.unsat.update(c, self.unsat[c] - s),
+        }
     }
 
     action release(self, c: Client, s: Set<Resource>) -> State {
         require !s.is_empty() && s <= self.alloc[c];
-        self with { alloc[c] = self.alloc[c] - s }
+        Self { ..self, alloc: self.alloc.update(c, self.alloc[c] - s) }
     }
 
     action next(self) -> State {

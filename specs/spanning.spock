@@ -31,19 +31,19 @@ impl State {
     }
 
     action update(self, i: Proc, j: Proc) -> State {
-        self with { prnt[i] = Some(j) }
+        Self { ..self, prnt: self.prnt.update(i, Some(j)) }
     }
 
     action send(self, i: Proc) -> State {
         any k: Proc {
             require self.can_send(i, k) && !((i, k) in self.msg);
-            self with { msg = self.msg | {(i, k)} }
+            Self { ..self, msg: self.msg | {(i, k)} }
         }
     }
 
     action parent(self, i: Proc) -> State {
         require self.prnt[i] != None && !self.rpt[i];
-        self with { rpt[i] = true }
+        Self { ..self, rpt: self.rpt.update(i, true) }
     }
 
     // A process without a parent that has a message takes its sender as its parent; the

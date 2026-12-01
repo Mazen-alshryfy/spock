@@ -243,7 +243,7 @@ struct State { log: Seq<Entry>, leader: Option<Proc>, last: (Int, Bool), votes: 
 impl State {
     action init() -> State { State { log: [], leader: None, last: (0, false), votes: {} } }
     action append(self, p: Proc) -> State {
-        self with { log = self.log ++ [Entry { term: 1, who: p }] }
+        Self { ..self, log: self.log ++ [Entry { term: 1, who: p }] }
     }
     action next(self) -> State { any p: Proc { self.append(p) } }
 }
@@ -321,14 +321,14 @@ const NETWORK: &str = "type Msg;
 struct State { sent: Set<Msg>, got: Set<Msg> }
 impl State {
     action init() -> State { State { sent: {}, got: {} } }
-    action send(self, m: Msg) -> State { self with { sent = self.sent | {m} } }
+    action send(self, m: Msg) -> State { Self { ..self, sent: self.sent | {m} } }
     action lose(self, m: Msg) -> State {
         require m in self.sent;
-        self with { sent = self.sent - {m} }
+        Self { ..self, sent: self.sent - {m} }
     }
     action deliver(self, m: Msg) -> State {
         require m in self.sent;
-        self with { sent = self.sent - {m}, got = self.got | {m} }
+        Self { ..self, sent: self.sent - {m}, got: self.got | {m} }
     }
     action fail(self) -> State { any m in self.sent { self.lose(m) } }
     action unused(self) -> State { self }

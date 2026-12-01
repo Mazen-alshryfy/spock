@@ -18,12 +18,12 @@ impl State {
 
     action producer_step(self) -> State {
         require self.p == self.c;
-        self with { p = (self.p + 1) % 2 }
+        Self { ..self, p: (self.p + 1) % 2 }
     }
 
     action consumer_step(self) -> State {
         require self.p != self.c;
-        self with { c = (self.c + 1) % 2 }
+        Self { ..self, c: (self.c + 1) % 2 }
     }
 
     action next(self) -> State {

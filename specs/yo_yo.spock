@@ -72,7 +72,7 @@ impl State {
     action down_source(self, n: Int) -> State {
         require self.kind(n) == Source;
         require self.phase[n] == Down;
-        self with { downs = self.send_down(n, n), phase[n] = Up }
+        Self { ..self, downs: self.send_down(n, n), phase: self.phase.update(n, Up) }
     }
 
     action down_other(self, n: Int) -> State {
@@ -81,7 +81,7 @@ impl State {
         let msgs = self.downs[n];
         require { msg.sndr for msg in msgs } == self.incoming[n];
         let min = { msg.val for msg in msgs }.min();
-        self with { downs = self.send_down(n, min), phase[n] = Up }
+        Self { ..self, downs: self.send_down(n, min), phase: self.phase.update(n, Up) }
     }
 
     action up_source(self, n: Int) -> State {
@@ -90,11 +90,12 @@ impl State {
         let msgs = self.ups[n];
         let no_sndrs = { msg.sndr for msg in msgs if msg.reply == No };
         require { msg.sndr for msg in msgs } == self.outgoing[n];
-        self with {
-            ups[n] = {},
-            incoming[n] = no_sndrs,
-            outgoing[n] = self.outgoing[n] - no_sndrs,
-            phase[n] = Down,
+        Self {
+            ..self,
+            ups: self.ups.update(n, {}),
+            incoming: self.incoming.update(n, no_sndrs),
+            outgoing: self.outgoing.update(n, self.outgoing[n] - no_sndrs),
+            phase: self.phase.update(n, Down),
         }
     }
 
@@ -121,20 +122,26 @@ impl State {
         let no_sndrs = { msg.sndr for msg in msgs if msg.reply == No };
         let down_msgs = { msg for msg in self.downs[n] if msg.sndr in self.incoming[n] };
         require { msg.sndr for msg in msgs } == self.outgoing[n];
-        let s = self with { downs[n] = self.downs[n] - down_msgs, phase[n] = Down };
+        let s = Self {
+            ..self,
+            downs: self.downs.update(n, self.downs[n] - down_msgs),
+            phase: self.phase.update(n, Down),
+        };
         if no_sndrs.is_empty() {
             let min = { msg.val for msg in down_msgs }.min();
             let min_sndrs = { msg.sndr for msg in down_msgs if msg.val == min };
-            s with {
-                ups = self.send_up(n, min_sndrs),
-                incoming[n] = min_sndrs,
-                outgoing[n] = self.outgoing[n] | (self.incoming[n] - min_sndrs),
+            Self {
+                ..s,
+                ups: self.send_up(n, min_sndrs),
+                incoming: s.incoming.update(n, min_sndrs),
+                outgoing: s.outgoing.update(n, self.outgoing[n] | (self.incoming[n] - min_sndrs)),
             }
         } else {
-            s with {
-                ups = self.send_up(n, {}),
-                incoming[n] = no_sndrs,
-                outgoing[n] = (self.outgoing[n] - no_sndrs) | self.incoming[n],
+            Self {
+                ..s,
+                ups: self.send_up(n, {}),
+                incoming: s.incoming.update(n, no_sndrs),
+                outgoing: s.outgoing.update(n, (self.outgoing[n] - no_sndrs) | self.incoming[n]),
             }
         }
     }

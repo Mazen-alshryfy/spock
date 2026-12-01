@@ -49,7 +49,11 @@ impl State {
         let r = choose x: Ingredient {
             self.smokers[x].smoking && all y: Ingredient { self.smokers[y].smoking ==> y == x }
         };
-        any dealer in OFFERS { self with { smokers[r].smoking = false, dealer = dealer } }
+        any dealer in OFFERS { Self {
+            ..self,
+            smokers: self.smokers.update(r, Smoker { ..self.smokers[r], smoking: false }),
+            dealer,
+        } }
     }
 
     action next(self) -> State {

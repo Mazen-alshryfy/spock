@@ -53,7 +53,12 @@ impl State {
     action req(self, p: Proc) -> State {
         require self.ctl[p] == Rdy;
         any req in requests() {
-            self with { mem_int = (p, Req(req)), buf[p] = Req(req), ctl[p] = Busy }
+            Self {
+                ..self,
+                mem_int: (p, Req(req)),
+                buf: self.buf.update(p, Req(req)),
+                ctl: self.ctl.update(p, Busy),
+            }
         }
     }
 
@@ -62,14 +67,23 @@ impl State {
         require self.ctl[p] == Busy;
         require let Req(req) = self.buf[p];
         match req {
-            Wr { adr, val } => self with { mem[adr] = val, buf[p] = NoVal, ctl[p] = Done },
-            Rd { adr } => self with { buf[p] = Value(self.mem[adr]), ctl[p] = Done },
+            Wr { adr, val } => Self {
+                ..self,
+                mem: self.mem.update(adr, val),
+                buf: self.buf.update(p, NoVal),
+                ctl: self.ctl.update(p, Done),
+            },
+            Rd { adr } => Self {
+                ..self,
+                buf: self.buf.update(p, Value(self.mem[adr])),
+                ctl: self.ctl.update(p, Done),
+            },
         }
     }
 
     action rsp(self, p: Proc) -> State {
         require self.ctl[p] == Done;
-        self with { mem_int = (p, self.buf[p]), ctl[p] = Rdy }
+        Self { ..self, mem_int: (p, self.buf[p]), ctl: self.ctl.update(p, Rdy) }
     }
 
     action next(self) -> State {

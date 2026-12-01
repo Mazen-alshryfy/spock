@@ -47,7 +47,7 @@ impl State {
             any m in self.nbrs(n) {
                 require self.dist[m] < 1 + self.dist[n];
                 any d in self.dist[m] + 1..=self.dist[n] - 1 {
-                    self with { dist[n] = d, mom[n] = m }
+                    Self { ..self, dist: self.dist.update(n, d), mom: self.mom.update(n, m) }
                 }
             }
         }

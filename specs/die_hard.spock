@@ -18,10 +18,10 @@ impl State {
 
     action next(self) -> State {
         any {
-            self with { small = 3 },
-            self with { big = 5 },
-            self with { small = 0 },
-            self with { big = 0 },
+            Self { ..self, small: 3 },
+            Self { ..self, big: 5 },
+            Self { ..self, small: 0 },
+            Self { ..self, big: 0 },
             {
                 let big = min(self.big + self.small, 5);
                 State { big, small: self.small - (big - self.big) }

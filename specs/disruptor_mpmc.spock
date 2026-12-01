@@ -117,22 +117,36 @@ impl State {
         let index = seq % SIZE;
         require self.min_read_sequence() >= seq - SIZE;
         require self.writer_pc[w] == Advance;
-        self with {
-            claimed_sequence[w] = seq,
-            next_sequence = seq + 1,
-            writer_pc[w] = Access,
-            ringbuffer.writers[index] = self.ringbuffer.writers[index] | {w},
-            ringbuffer.slots[index] = Some(seq),
+        Self {
+            ..self,
+            claimed_sequence: self.claimed_sequence.update(w, seq),
+            next_sequence: seq + 1,
+            writer_pc: self.writer_pc.update(w, Access),
+            ringbuffer: RingBuffer {
+                ..self.ringbuffer,
+                writers: self.ringbuffer.writers.update(
+                    index,
+                    self.ringbuffer.writers[index] | {w},
+                ),
+                slots: self.ringbuffer.slots.update(index, Some(seq)),
+            },
         }
     }
 
     action end_write(self, w: Writer) -> State {
         let index = self.claimed_sequence[w] % SIZE;
         require self.writer_pc[w] == Access;
-        self with {
-            writer_pc[w] = Advance,
-            ringbuffer.writers[index] = self.ringbuffer.writers[index] - {w},
-            published[index] = !self.published[index],
+        Self {
+            ..self,
+            writer_pc: self.writer_pc.update(w, Advance),
+            ringbuffer: RingBuffer {
+                ..self.ringbuffer,
+                writers: self.ringbuffer.writers.update(
+                    index,
+                    self.ringbuffer.writers[index] - {w},
+                ),
+            },
+            published: self.published.update(index, !self.published[index]),
         }
     }
 
@@ -141,10 +155,17 @@ impl State {
         let index = next % SIZE;
         require self.is_published(next);
         require self.reader_pc[r] == Advance;
-        self with {
-            reader_pc[r] = Access,
-            ringbuffer.readers[index] = self.ringbuffer.readers[index] | {r},
-            consumed[r] = self.consumed[r].push(self.ringbuffer.slots[index]),
+        Self {
+            ..self,
+            reader_pc: self.reader_pc.update(r, Access),
+            ringbuffer: RingBuffer {
+                ..self.ringbuffer,
+                readers: self.ringbuffer.readers.update(
+                    index,
+                    self.ringbuffer.readers[index] | {r},
+                ),
+            },
+            consumed: self.consumed.update(r, self.consumed[r].push(self.ringbuffer.slots[index])),
         }
     }
 
@@ -152,10 +173,17 @@ impl State {
         let next = self.read[r] + 1;
         let index = next % SIZE;
         require self.reader_pc[r] == Access;
-        self with {
-            reader_pc[r] = Advance,
-            ringbuffer.readers[index] = self.ringbuffer.readers[index] - {r},
-            read[r] = next,
+        Self {
+            ..self,
+            reader_pc: self.reader_pc.update(r, Advance),
+            ringbuffer: RingBuffer {
+                ..self.ringbuffer,
+                readers: self.ringbuffer.readers.update(
+                    index,
+                    self.ringbuffer.readers[index] - {r},
+                ),
+            },
+            read: self.read.update(r, next),
         }
     }
 

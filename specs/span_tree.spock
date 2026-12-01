@@ -43,7 +43,11 @@ impl State {
     action next(self) -> State {
         any n: Node, m in nbrs(n) {
             require self.dist[m] < 1 + self.dist[n];
-            any d in self.dist[m] + 1..self.dist[n] { self with { dist[n] = d, mom[n] = m } }
+            any d in self.dist[m] + 1..self.dist[n] { Self {
+                ..self,
+                dist: self.dist.update(n, d),
+                mom: self.mom.update(n, m),
+            } }
         }
     }
 

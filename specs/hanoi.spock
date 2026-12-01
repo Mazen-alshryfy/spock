@@ -26,7 +26,10 @@ impl State {
         require !pile.is_empty();
         let disk = pile.min();
         require self.towers[to].is_empty() || disk < self.towers[to].min();
-        self with { towers[from] = pile - {disk}, towers[to] = self.towers[to] | {disk} }
+        Self {
+            ..self,
+            towers: self.towers.update(from, pile - {disk}).update(to, self.towers[to] | {disk}),
+        }
     }
 
     action next(self) -> State {

@@ -64,28 +64,30 @@ impl State {
         require self.pc[p] == Loop;
         let (lf, rf) = (left_fork(p), right_fork(p));
         let forks = if self.forks[lf].holder == p && !self.forks[lf].clean {
-            self.forks with { [lf] = Fork { holder: left_philosopher(p), clean: true } }
+            self.forks.update(lf, Fork { holder: left_philosopher(p), clean: true })
         } else if self.forks[rf].holder == p && !self.forks[rf].clean {
-            self.forks with { [rf] = Fork { holder: right_philosopher(p), clean: true } }
+            self.forks.update(rf, Fork { holder: right_philosopher(p), clean: true })
         } else {
             self.forks
         };
         let pc = if !self.hungry[p] { Think } else if self.can_eat(p) { Eat } else { Loop };
-        self with { forks = forks, pc[p] = pc }
+        Self { ..self, forks, pc: self.pc.update(p, pc) }
     }
 
     action think(self, p: Phil) -> State {
         require self.pc[p] == Think;
-        self with { hungry[p] = true, pc[p] = Loop }
+        Self { ..self, hungry: self.hungry.update(p, true), pc: self.pc.update(p, Loop) }
     }
 
     action eat(self, p: Phil) -> State {
         require self.pc[p] == Eat;
-        self with {
-            hungry[p] = false,
-            forks[left_fork(p)].clean = false,
-            forks[right_fork(p)].clean = false,
-            pc[p] = Loop,
+        Self {
+            ..self,
+            hungry: self.hungry.update(p, false),
+            forks: self.forks
+                .update(left_fork(p), Fork { ..self.forks[left_fork(p)], clean: false })
+                .update(right_fork(p), Fork { ..self.forks[right_fork(p)], clean: false }),
+            pc: self.pc.update(p, Loop),
         }
     }
 

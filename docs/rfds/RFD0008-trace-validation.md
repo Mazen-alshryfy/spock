@@ -113,7 +113,7 @@ impl State {
 
     action incr(self, p: Proc) -> State {
         require !(p in self.done);
-        self with { x = self.x + 1, done = self.done | {p} }
+        Self { ..self, x: self.x + 1, done: self.done | {p} }
     }
 
     action next(self) -> State {

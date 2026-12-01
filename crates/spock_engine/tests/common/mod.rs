@@ -15,11 +15,11 @@
 //!     }
 //!     action read(self, p: Proc) -> State {
 //!         require self.pc[p] == Read;
-//!         self with { pc[p] = Write, reg[p] = self.x }
+//!         Self { ..self, pc: self.pc.update(p, Write), reg: self.reg.update(p, self.x) }
 //!     }
 //!     action write(self, p: Proc) -> State {
 //!         require self.pc[p] == Write;
-//!         self with { x = self.reg[p] + 1, pc[p] = Done }
+//!         Self { ..self, x: self.reg[p] + 1, pc: self.pc.update(p, Done) }
 //!     }
 //!     action next(self) -> State {
 //!         any p: Proc { any { self.read(p), self.write(p) } }

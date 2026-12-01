@@ -33,13 +33,18 @@ impl State {
     // Take the lock and read the counter.
     action get_counter(self, t: Thread) -> State {
         require self.pc[t] == Start && self.lock == None;
-        self with { pc[t] = Inc, tmp[t] = self.counter, lock = Some(t) }
+        Self {
+            ..self,
+            pc: self.pc.update(t, Inc),
+            tmp: self.tmp.update(t, self.counter),
+            lock: Some(t),
+        }
     }
 
     // Write back what was read, plus one, and release the lock.
     action inc_counter(self, t: Thread) -> State {
         require self.pc[t] == Inc && self.lock == Some(t);
-        self with { pc[t] = Done, counter = self.tmp[t] + 1, lock = None }
+        Self { ..self, pc: self.pc.update(t, Done), counter: self.tmp[t] + 1, lock: None }
     }
 
     action next(self) -> State {

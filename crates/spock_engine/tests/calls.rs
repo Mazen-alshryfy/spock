@@ -33,7 +33,7 @@ impl State {
 
     action next(self) -> State {
         require self.n < 6;
-        self with { n = self.n + 1 }
+        Self { ..self, n: self.n + 1 }
     }
 
     fn holds(self) -> Bool {

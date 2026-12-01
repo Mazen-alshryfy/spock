@@ -38,7 +38,7 @@ fn run(at: At) -> Report {
                 require self.x == -1;
                 any i in 0..40 {{
                     require i != {make} || 10 / self.z == 0;
-                    self with {{ x = i, m[if i == {over} {{ 5 }} else {{ 0 }}] = 0 }}
+                    Self {{ ..self, x: i, m: self.m.update(if i == {over} {{ 5 }} else {{ 0 }}, 0) }}
                 }}
             }}
             fn fine(self) -> Bool {{ self.x != {bad} }}

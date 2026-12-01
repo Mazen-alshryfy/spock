@@ -21,7 +21,11 @@ impl State {
 
     action issue(self, v: Voucher) -> State {
         require self.v_state[v] == Phantom && self.vlc_state[v] == Init;
-        self with { v_state[v] = Valid, vlc_state[v] = Working }
+        Self {
+            ..self,
+            v_state: self.v_state.update(v, Valid),
+            vlc_state: self.vlc_state.update(v, Working),
+        }
     }
 
     action transfer(self, v: Voucher) -> State {
@@ -31,12 +35,20 @@ impl State {
 
     action redeem(self, v: Voucher) -> State {
         require self.v_state[v] == Valid && self.vlc_state[v] == Working;
-        self with { v_state[v] = Redeemed, vlc_state[v] = Done }
+        Self {
+            ..self,
+            v_state: self.v_state.update(v, Redeemed),
+            vlc_state: self.vlc_state.update(v, Done),
+        }
     }
 
     action cancel(self, v: Voucher) -> State {
         require self.v_state[v] == Valid && self.vlc_state[v] == Working;
-        self with { v_state[v] = Cancelled, vlc_state[v] = Done }
+        Self {
+            ..self,
+            v_state: self.v_state.update(v, Cancelled),
+            vlc_state: self.vlc_state.update(v, Done),
+        }
     }
 
     action next(self) -> State {

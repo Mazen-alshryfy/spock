@@ -50,24 +50,29 @@ impl State {
         require self.pc[p] != CR;
         any msgs in self.sent.subsets() {
             require self.rcvd[p] <= msgs;
-            self with { rcvd[p] = msgs }
+            Self { ..self, rcvd: self.rcvd.update(p, msgs) }
         }
     }
 
     action upon_v1(self, p: Proc) -> State {
         require self.pc[p] == V1;
-        self with { pc[p] = AC, sent = self.sent | {p} }
+        Self { ..self, pc: self.pc.update(p, AC), sent: self.sent | {p} }
     }
 
     // After a receive: a process that has an echo accepts, and echoes.
     action upon_accept(self, p: Proc) -> State {
         require self.pc[p] in {V0, V1} && !self.rcvd[p].is_empty();
-        self with { pc[p] = AC, sent = self.sent | {p} }
+        Self { ..self, pc: self.pc.update(p, AC), sent: self.sent | {p} }
     }
 
     action upon_crash(self, p: Proc) -> State {
         require self.n_crashed < F && self.pc[p] != CR;
-        self with { n_crashed = self.n_crashed + 1, pc[p] = CR, corr = self.corr - {p} }
+        Self {
+            ..self,
+            n_crashed: self.n_crashed + 1,
+            pc: self.pc.update(p, CR),
+            corr: self.corr - {p},
+        }
     }
 
     // A receive, and then one of the upon steps, or nothing more.

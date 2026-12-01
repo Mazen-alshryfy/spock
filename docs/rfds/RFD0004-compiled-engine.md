@@ -216,7 +216,7 @@ The lost update's `read` action (RFD0001):
 ```spock
 action read(self, p: Proc) -> State {
     require self.pc[p] == Read;
-    self with { pc[p] = Write, reg[p] = self.x }
+    Self { ..self, pc: self.pc.update(p, Write), reg: self.reg.update(p, self.x) }
 }
 ```
 
@@ -228,7 +228,7 @@ let pc = cur[PC];                            // a word: a Map<Proc, Pc>
 if map_get(pc, p)? == READ {                 // READ is an immediate word
     next[PC] = map_set(pc, p, WRITE);        // interned once for each new map
     next[REG] = map_set(cur[REG], p, cur[X]);
-    next[X] = cur[X];                        // `with` doesn't name x: copied
+    next[X] = cur[X];                        // the update doesn't name x: copied
     emit(&next);                             // hash, then insert into the seen set
 }
 ```
@@ -357,7 +357,8 @@ gets its slots from its declared type (`layout`):
   constructors, or, for a tuple, its components' indexes, the first the most significant. A
   slot holds the map's value at its key, or `ABSENT`, a word no value has, where the map
   lacks the key. So `self.m[k]` is a load, `self.m.contains_key(k)` a test, and
-  `self with { m[k] = v }` a store, without searching the map or interning a new one.
+  `Self { ..self, m: self.m.update(k, v) }` a store, without searching the map or interning
+  a new one.
 - **One slot** for any other field, holding the field's value.
 
 Code that uses such a map whole, such as `self.m.len()`, a comparison or an argument, builds
@@ -367,7 +368,7 @@ flows, whether its type says `Map<Proc, Int>` or `Map<Proc, 0..=N>`, which RFD00
 as the same type.
 
 **A state outside its types.** A field's slots can only hold a map whose keys are values of
-the key type. After `self with { m[k] = v }` with `k` outside a range, the state can't be
+the key type. After `self.m.update(k, v)` with `k` outside a range, the state can't be
 laid out. It is outside its types (RFD0001), and that ends the check. The code keeps the
 field's map whole while it builds the state, and the checks read it whole. RFD0001's order
 still holds: the constraints decide whether the state counts, and then its types fail. A

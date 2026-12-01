@@ -22,12 +22,12 @@ impl State {
 
     action send(self, d: Data) -> State {
         require self.chan.rdy == self.chan.ack;
-        self with { chan.val = d, chan.rdy = 1 - self.chan.rdy }
+        Self { ..self, chan: Chan { ..self.chan, val: d, rdy: 1 - self.chan.rdy } }
     }
 
     action rcv(self) -> State {
         require self.chan.rdy != self.chan.ack;
-        self with { chan.ack = 1 - self.chan.ack }
+        Self { ..self, chan: Chan { ..self.chan, ack: 1 - self.chan.ack } }
     }
 
     action next(self) -> State {

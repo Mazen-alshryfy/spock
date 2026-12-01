@@ -17,7 +17,7 @@ impl State {
 
     action step(self, p: Proc) -> State {
         require self.count[p] < N;
-        self with { count[p] = self.count[p] + 1 }
+        Self { ..self, count: self.count.update(p, self.count[p] + 1) }
     }
 
     action next(self) -> State {

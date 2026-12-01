@@ -91,14 +91,15 @@ impl State {
         let len = raf::min(self.length - self.lo, BUFF_SZ);
         if len > 0 {
             let flushed = raf::slice(self.buff, 0, len);
-            self with {
-                file_content = raf::write_to_file(self.file_content, self.lo, flushed),
-                file_pointer = self.lo + len,
-                disk_pos = self.lo + len,
-                dirty = false,
+            Self {
+                ..self,
+                file_content: raf::write_to_file(self.file_content, self.lo, flushed),
+                file_pointer: self.lo + len,
+                disk_pos: self.lo + len,
+                dirty: false,
             }
         } else {
-            self with { dirty = false }
+            Self { ..self, dirty: false }
         }
     }
 
@@ -109,15 +110,16 @@ impl State {
             let lo = (pos / BUFF_SZ) * BUFF_SZ;
             let len = self.file_content.len();
             let filled = raf::slice(self.file_content, lo, raf::min(lo + BUFF_SZ, len));
-            self with {
-                curr = pos,
-                lo = lo,
-                buff = raf::pad(filled, BUFF_SZ),
-                file_pointer = raf::min(lo + BUFF_SZ, len),
-                disk_pos = raf::min(lo + BUFF_SZ, len),
+            Self {
+                ..self,
+                curr: pos,
+                lo,
+                buff: raf::pad(filled, BUFF_SZ),
+                file_pointer: raf::min(lo + BUFF_SZ, len),
+                disk_pos: raf::min(lo + BUFF_SZ, len),
             }
         } else {
-            self with { curr = pos }
+            Self { ..self, curr: pos }
         }
     }
 
@@ -126,13 +128,14 @@ impl State {
         let pointers = if truncated { {new_length} } else { { o for o: Offset } };
         let kept = raf::slice(self.buff, 0, raf::min(BUFF_SZ, new_length - self.lo));
         any fp in pointers {
-            self with {
-                file_content = raf::truncate_or_extend(self.file_content, new_length),
-                file_pointer = fp,
-                length = new_length,
-                disk_pos = fp,
-                curr = raf::min(self.curr, new_length),
-                buff = raf::pad(kept, BUFF_SZ),
+            Self {
+                ..self,
+                file_content: raf::truncate_or_extend(self.file_content, new_length),
+                file_pointer: fp,
+                length: new_length,
+                disk_pos: fp,
+                curr: raf::min(self.curr, new_length),
+                buff: raf::pad(kept, BUFF_SZ),
             }
         }
     }
@@ -140,16 +143,17 @@ impl State {
     action read1(self, byte: Cell) -> State {
         require self.inv2() && self.curr < self.length;
         require byte == self.buff[self.curr - self.lo];
-        self with { curr = self.curr + 1 }
+        Self { ..self, curr: self.curr + 1 }
     }
 
     action write1(self, byte: Cell) -> State {
         require self.curr + 1 <= MAX_OFFSET && self.inv2();
-        self with {
-            buff[self.curr - self.lo] = byte,
-            curr = self.curr + 1,
-            dirty = true,
-            length = raf::max(self.length, self.curr + 1),
+        Self {
+            ..self,
+            buff: self.buff.update(self.curr - self.lo, byte),
+            curr: self.curr + 1,
+            dirty: true,
+            length: raf::max(self.length, self.curr + 1),
         }
     }
 
@@ -159,7 +163,7 @@ impl State {
         let n = raf::min(data.len(), readable);
         let off = self.curr - self.lo;
         require data == raf::slice(self.buff, off, off + n);
-        self with { curr = self.curr + n }
+        Self { ..self, curr: self.curr + n }
     }
 
     action write_at_most(self, data: Seq<Cell>) -> State {
@@ -167,11 +171,12 @@ impl State {
         let off = self.curr - self.lo;
         require self.inv2() && self.curr + n <= MAX_OFFSET;
         let rest = raf::slice(self.buff, off + n, self.buff.len());
-        self with {
-            buff = raf::slice(self.buff, 0, off) ++ raf::slice(data, 0, n) ++ rest,
-            dirty = true,
-            curr = self.curr + n,
-            length = raf::max(self.length, self.curr + n),
+        Self {
+            ..self,
+            buff: raf::slice(self.buff, 0, off) ++ raf::slice(data, 0, n) ++ rest,
+            dirty: true,
+            curr: self.curr + n,
+            length: raf::max(self.length, self.curr + n),
         }
     }
 

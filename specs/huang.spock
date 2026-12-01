@@ -83,16 +83,21 @@ impl State {
         require self.active[p];
         let w = half(self.weight[p]);
         any q: Proc {
-            self with { weight[p] = w, msgs[q] = self.msgs[q].push(w) }
+            Self {
+                ..self,
+                weight: self.weight.update(p, w),
+                msgs: self.msgs.update(q, self.msgs[q].push(w)),
+            }
         }
     }
 
     action rcv_msg(self, p: Proc) -> State {
         any i in 0..self.msgs[p].len() {
-            self with {
-                active[p] = true,
-                weight[p] = add(self.weight[p], self.msgs[p][i]),
-                msgs[p] = remove_at(self.msgs[p], i),
+            Self {
+                ..self,
+                active: self.active.update(p, true),
+                weight: self.weight.update(p, add(self.weight[p], self.msgs[p][i])),
+                msgs: self.msgs.update(p, remove_at(self.msgs[p], i)),
             }
         }
     }
@@ -100,23 +105,25 @@ impl State {
     // A process goes idle and sends its weight back to the leader.
     action idle(self, p: Proc) -> State {
         require self.active[p];
-        self with {
-            active[p] = false,
-            msgs[LEADER] = self.msgs[LEADER].push(self.weight[p]),
-            weight[p] = ZERO,
+        Self {
+            ..self,
+            active: self.active.update(p, false),
+            msgs: self.msgs.update(LEADER, self.msgs[LEADER].push(self.weight[p])),
+            weight: self.weight.update(p, ZERO),
         }
     }
 
     action idle_ldr(self) -> State {
         require self.active[LEADER];
-        self with { active[LEADER] = false }
+        Self { ..self, active: self.active.update(LEADER, false) }
     }
 
     action rcv_ldr(self) -> State {
         any i in 0..self.msgs[LEADER].len() {
-            self with {
-                weight[LEADER] = add(self.weight[LEADER], self.msgs[LEADER][i]),
-                msgs[LEADER] = remove_at(self.msgs[LEADER], i),
+            Self {
+                ..self,
+                weight: self.weight.update(LEADER, add(self.weight[LEADER], self.msgs[LEADER][i])),
+                msgs: self.msgs.update(LEADER, remove_at(self.msgs[LEADER], i)),
             }
         }
     }

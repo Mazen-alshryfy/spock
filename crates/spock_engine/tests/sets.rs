@@ -20,7 +20,7 @@ fn check(value: &str) -> Report {
             }}
             action next(self) -> State {{
                 require !self.done;
-                self with {{ done = true, out = {value} }}
+                Self {{ ..self, done: true, out: {value} }}
             }}
             fn waiting(self) -> Bool {{ !self.done }}
         }}

@@ -100,7 +100,11 @@ impl State {
     // Node n announces that it will leave, and sets its timer.
     action announce(self, n: Node) -> State {
         require self.now < SPAN && n in self.holds && !(n in self.announced);
-        self with { intent[n] = self.now + D, announced = self.announced | {n} }
+        Self {
+            ..self,
+            intent: self.intent.update(n, self.now + D),
+            announced: self.announced | {n},
+        }
     }
 
     // Node n's timer fires, and it re-checks on a view of some age.
@@ -108,9 +112,10 @@ impl State {
         require n in self.holds && self.intent[n] == self.now && self.intent[n] != 0;
         any a in 1..=L {
             let d = State::decide(n, self.view(a));
-            self with {
-                holds = if d == Go { self.holds - {n} } else { self.holds },
-                intent[n] = if d == Wait { self.now + 1 } else { 0 },
+            Self {
+                ..self,
+                holds: if d == Go { self.holds - {n} } else { self.holds },
+                intent: self.intent.update(n, if d == Wait { self.now + 1 } else { 0 }),
             }
         }
     }
@@ -121,7 +126,7 @@ impl State {
         require self.now < HORIZON;
         require all n in self.holds { self.intent[n] != self.now || self.intent[n] == 0 };
         let s = self.snapshots.push((self.holds, self.announcers()));
-        self with { now = self.now + 1, snapshots = if s.len() > L { s.tail() } else { s } }
+        Self { ..self, now: self.now + 1, snapshots: if s.len() > L { s.tail() } else { s } }
     }
 
     action done(self) -> State {

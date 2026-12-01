@@ -38,11 +38,19 @@ impl State {
 
     action open_tx(self, t: TxId) -> State {
         require !(t in self.tx);
-        self with { tx = self.tx | {t}, snapshot_store[t] = self.store }
+        Self {
+            ..self,
+            tx: self.tx | {t},
+            snapshot_store: self.snapshot_store.update(t, self.store),
+        }
     }
 
     action write(self, t: TxId, k: Key, v: Option<Val>) -> State {
-        self with { snapshot_store[t][k] = v, written[t] = self.written[t] | {k} }
+        Self {
+            ..self,
+            snapshot_store: self.snapshot_store.update(t, self.snapshot_store[t].update(k, v)),
+            written: self.written.update(t, self.written[t] | {k}),
+        }
     }
 
     action add(self, t: TxId, k: Key, v: Val) -> State {
@@ -62,11 +70,12 @@ impl State {
 
     // Close a transaction without merging its writes.
     action rollback_tx(self, t: TxId) -> State {
-        self with {
-            tx = self.tx - {t},
-            snapshot_store[t] = empty_store(),
-            written[t] = {},
-            missed[t] = {},
+        Self {
+            ..self,
+            tx: self.tx - {t},
+            snapshot_store: self.snapshot_store.update(t, empty_store()),
+            written: self.written.update(t, {}),
+            missed: self.missed.update(t, {}),
         }
     }
 
@@ -74,17 +83,18 @@ impl State {
     action close_tx(self, t: TxId) -> State {
         require (self.missed[t] & self.written[t]).is_empty();
         let open = self.tx - {t};
-        self with {
-            store = {
+        Self {
+            ..self,
+            store: {
                 k -> if k in self.written[t] { self.snapshot_store[t][k] } else { self.store[k] }
                 for k: Key
             },
-            tx = open,
-            missed = {
+            tx: open,
+            missed: {
                 u -> if u in open { self.missed[u] | self.written[t] } else { {} } for u: TxId
             },
-            snapshot_store[t] = empty_store(),
-            written[t] = {},
+            snapshot_store: self.snapshot_store.update(t, empty_store()),
+            written: self.written.update(t, {}),
         }
     }
 

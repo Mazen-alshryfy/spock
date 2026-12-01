@@ -55,7 +55,7 @@ impl State {
     action become_byzantine(self, i: Proc) -> State {
         require self.n_byz < F;
         require self.pc[i] in {V1, V0};
-        self with { n_byz = self.n_byz + 1, pc[i] = BYZ }
+        Self { ..self, n_byz: self.n_byz + 1, pc: self.pc.update(i, BYZ) }
     }
 
     // Process i receives an echo or a ready, maybe from a Byzantine process, or nothing.
@@ -70,31 +70,31 @@ impl State {
 
     action receive_echo(self, i: Proc, byz: Int) -> State {
         require self.n_rcvd_e[i] < self.n_snt_e + byz;
-        self with { n_rcvd_e[i] = self.n_rcvd_e[i] + 1 }
+        Self { ..self, n_rcvd_e: self.n_rcvd_e.update(i, self.n_rcvd_e[i] + 1) }
     }
 
     action receive_ready(self, i: Proc, byz: Int) -> State {
         require self.n_rcvd_r[i] < self.n_snt_r + byz;
-        self with { n_rcvd_r[i] = self.n_rcvd_r[i] + 1 }
+        Self { ..self, n_rcvd_r: self.n_rcvd_r.update(i, self.n_rcvd_r[i] + 1) }
     }
 
     action send_echo(self, i: Proc) -> State {
         require self.pc[i] == V1
             || (self.pc[i] == V0
                 && (self.n_rcvd_e[i] >= GUARD_E || self.n_rcvd_r[i] >= GUARD_R1));
-        self with { pc[i] = EC, n_snt_e = self.n_snt_e + 1 }
+        Self { ..self, pc: self.pc.update(i, EC), n_snt_e: self.n_snt_e + 1 }
     }
 
     action send_ready(self, i: Proc) -> State {
         require self.pc[i] == EC;
         require self.n_rcvd_e[i] >= GUARD_E || self.n_rcvd_r[i] >= GUARD_R1;
-        self with { pc[i] = RD, n_snt_r = self.n_snt_r + 1 }
+        Self { ..self, pc: self.pc.update(i, RD), n_snt_r: self.n_snt_r + 1 }
     }
 
     action decide(self, i: Proc) -> State {
         require self.pc[i] == RD;
         require self.n_rcvd_r[i] >= GUARD_R2;
-        self with { pc[i] = AC }
+        Self { ..self, pc: self.pc.update(i, AC) }
     }
 
     action next(self) -> State {

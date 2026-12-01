@@ -52,7 +52,7 @@ impl State {
     action nxt_q(self) -> State {
         require self.pc == NxtQ;
         if self.todo.is_empty() {
-            self with { pc = Done }
+            Self { ..self, pc: Done }
         } else {
             any queens in self.todo {
                 let row = queens.len();
@@ -61,9 +61,9 @@ impl State {
                 };
                 let exts = { queens.push(c) for c in cols };
                 if row == N - 1 {
-                    self with { todo = self.todo - {queens}, sols = self.sols | exts }
+                    Self { ..self, todo: self.todo - {queens}, sols: self.sols | exts }
                 } else {
-                    self with { todo = (self.todo - {queens}) | exts }
+                    Self { ..self, todo: (self.todo - {queens}) | exts }
                 }
             }
         }

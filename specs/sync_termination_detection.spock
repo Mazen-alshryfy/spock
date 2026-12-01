@@ -28,28 +28,28 @@ impl State {
         any active in maps(NODES, {false, true}) {
             let s = State { active, termination_detected: false };
             any termination_detected in {false, s.terminated()} {
-                s with { termination_detected = termination_detected }
+                Self { ..s, termination_detected }
             }
         }
     }
 
     action terminate(self, i: Node) -> State {
         require self.active[i];
-        let s = self with { active[i] = false };
+        let s = Self { ..self, active: self.active.update(i, false) };
         any termination_detected in {self.termination_detected, s.terminated()} {
-            s with { termination_detected = termination_detected }
+            Self { ..s, termination_detected }
         }
     }
 
     // Node i wakes node j up.
     action wakeup(self, i: Node, j: Node) -> State {
         require self.active[i];
-        self with { active[j] = true }
+        Self { ..self, active: self.active.update(j, true) }
     }
 
     action detect_termination(self) -> State {
         require self.terminated();
-        self with { termination_detected = true }
+        Self { ..self, termination_detected: true }
     }
 
     action next(self) -> State {

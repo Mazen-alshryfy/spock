@@ -30,12 +30,16 @@ impl State {
 
     action write_tx(self, n: Node, tx: Transaction) -> State {
         require self.executed[n] == self.log.len();
-        self with { log = self.log.push(tx), executed[n] = self.executed[n] + 1 }
+        Self {
+            ..self,
+            log: self.log.push(tx),
+            executed: self.executed.update(n, self.executed[n] + 1),
+        }
     }
 
     action execute_tx(self, n: Node) -> State {
         require self.executed[n] < self.log.len();
-        self with { executed[n] = self.executed[n] + 1 }
+        Self { ..self, executed: self.executed.update(n, self.executed[n] + 1) }
     }
 
     action next(self) -> State {

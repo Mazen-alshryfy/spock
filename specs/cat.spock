@@ -36,10 +36,10 @@ impl State {
         let step = if self.direction == Right { 1 } else { -1 };
         let next_box = self.observed_box + step;
         if 2 <= next_box && next_box < BOXES {
-            self with { cat_box = cat_box, observed_box = next_box }
+            Self { ..self, cat_box, observed_box: next_box }
         } else {
             let direction = if self.direction == Right { Left } else { Right };
-            self with { cat_box = cat_box, direction = direction }
+            Self { ..self, cat_box, direction }
         }
     }
 

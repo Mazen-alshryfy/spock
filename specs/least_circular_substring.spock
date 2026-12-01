@@ -78,12 +78,12 @@ impl State {
 
     action l3(self) -> State {
         require self.pc == L3;
-        self with { pc = if self.j < 2 * self.n { L5 } else { Done } }
+        Self { ..self, pc: if self.j < 2 * self.n { L5 } else { Done } }
     }
 
     action l5(self) -> State {
         require self.pc == L5;
-        self with { i = self.f[self.j - self.k - 1], pc = L6 }
+        Self { ..self, i: self.f[self.j - self.k - 1], pc: L6 }
     }
 
     // The characters the loop compares.
@@ -97,52 +97,52 @@ impl State {
 
     action l6(self) -> State {
         require self.pc == L6;
-        self with { pc = if self.differ() && self.i != NIL { L7 } else { L10 } }
+        Self { ..self, pc: if self.differ() && self.i != NIL { L7 } else { L10 } }
     }
 
     action l7(self) -> State {
         require self.pc == L7;
-        self with { pc = if self.less() { L8 } else { L9 } }
+        Self { ..self, pc: if self.less() { L8 } else { L9 } }
     }
 
     action l8(self) -> State {
         require self.pc == L8;
-        self with { k = self.j - self.i - 1, pc = L9 }
+        Self { ..self, k: self.j - self.i - 1, pc: L9 }
     }
 
     action l9(self) -> State {
         require self.pc == L9;
-        self with { i = self.f[self.i], pc = L6 }
+        Self { ..self, i: self.f[self.i], pc: L6 }
     }
 
     action l10(self) -> State {
         require self.pc == L10;
-        self with { pc = if self.differ() && self.i == NIL { L11 } else { L14 } }
+        Self { ..self, pc: if self.differ() && self.i == NIL { L11 } else { L14 } }
     }
 
     action l11(self) -> State {
         require self.pc == L11;
-        self with { pc = if self.less() { L12 } else { L13 } }
+        Self { ..self, pc: if self.less() { L12 } else { L13 } }
     }
 
     action l12(self) -> State {
         require self.pc == L12;
-        self with { k = self.j, pc = L13 }
+        Self { ..self, k: self.j, pc: L13 }
     }
 
     action l13(self) -> State {
         require self.pc == L13;
-        self with { f[self.j - self.k] = NIL, pc = Lvr }
+        Self { ..self, f: self.f.update(self.j - self.k, NIL), pc: Lvr }
     }
 
     action l14(self) -> State {
         require self.pc == L14;
-        self with { f[self.j - self.k] = self.i + 1, pc = Lvr }
+        Self { ..self, f: self.f.update(self.j - self.k, self.i + 1), pc: Lvr }
     }
 
     action lvr(self) -> State {
         require self.pc == Lvr;
-        self with { j = self.j + 1, pc = L3 }
+        Self { ..self, j: self.j + 1, pc: L3 }
     }
 
     action terminating(self) -> State {

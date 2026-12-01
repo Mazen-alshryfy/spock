@@ -35,43 +35,48 @@ impl State {
 
     action li0(self, p: Proc) -> State {
         require self.pc[p] == Li0;
-        self with { b[p] = false, pc[p] = Li1 }
+        Self { ..self, b: self.b.update(p, false), pc: self.pc.update(p, Li1) }
     }
 
     action li1(self, p: Proc) -> State {
         require self.pc[p] == Li1;
-        self with { pc[p] = if self.k != p { Li2 } else { Li4a } }
+        Self { ..self, pc: self.pc.update(p, if self.k != p { Li2 } else { Li4a }) }
     }
 
     action li2(self, p: Proc) -> State {
         require self.pc[p] == Li2;
-        self with { c[p] = true, pc[p] = Li3a }
+        Self { ..self, c: self.c.update(p, true), pc: self.pc.update(p, Li3a) }
     }
 
     action li3a(self, p: Proc) -> State {
         require self.pc[p] == Li3a;
-        self with { temp[p] = One(self.k), pc[p] = Li3b }
+        Self { ..self, temp: self.temp.update(p, One(self.k)), pc: self.pc.update(p, Li3b) }
     }
 
     action li3b(self, p: Proc) -> State {
         require self.pc[p] == Li3b;
         require let One(holder) = self.temp[p];
-        self with { pc[p] = if self.b[holder] { Li3c } else { Li3d } }
+        Self { ..self, pc: self.pc.update(p, if self.b[holder] { Li3c } else { Li3d }) }
     }
 
     action li3c(self, p: Proc) -> State {
         require self.pc[p] == Li3c;
-        self with { k = p, pc[p] = Li3d }
+        Self { ..self, k: p, pc: self.pc.update(p, Li3d) }
     }
 
     action li3d(self, p: Proc) -> State {
         require self.pc[p] == Li3d;
-        self with { pc[p] = Li1 }
+        Self { ..self, pc: self.pc.update(p, Li1) }
     }
 
     action li4a(self, p: Proc) -> State {
         require self.pc[p] == Li4a;
-        self with { c[p] = false, temp[p] = Many({ q for q: Proc } - {p}), pc[p] = Li4b }
+        Self {
+            ..self,
+            c: self.c.update(p, false),
+            temp: self.temp.update(p, Many({ q for q: Proc } - {p})),
+            pc: self.pc.update(p, Li4b),
+        }
     }
 
     // Look at the other processes one at a time; start over if one has cleared its c.
@@ -79,33 +84,37 @@ impl State {
         require self.pc[p] == Li4b;
         require let Many(others) = self.temp[p];
         if others.is_empty() {
-            self with { pc[p] = Cs }
+            Self { ..self, pc: self.pc.update(p, Cs) }
         } else {
             any j in others {
                 let pc = if !self.c[j] { Li1 } else { Li4b };
-                self with { temp[p] = Many(others - {j}), pc[p] = pc }
+                Self {
+                    ..self,
+                    temp: self.temp.update(p, Many(others - {j})),
+                    pc: self.pc.update(p, pc),
+                }
             }
         }
     }
 
     action cs(self, p: Proc) -> State {
         require self.pc[p] == Cs;
-        self with { pc[p] = Li5 }
+        Self { ..self, pc: self.pc.update(p, Li5) }
     }
 
     action li5(self, p: Proc) -> State {
         require self.pc[p] == Li5;
-        self with { c[p] = true, pc[p] = Li6 }
+        Self { ..self, c: self.c.update(p, true), pc: self.pc.update(p, Li6) }
     }
 
     action li6(self, p: Proc) -> State {
         require self.pc[p] == Li6;
-        self with { b[p] = true, pc[p] = Ncs }
+        Self { ..self, b: self.b.update(p, true), pc: self.pc.update(p, Ncs) }
     }
 
     action ncs(self, p: Proc) -> State {
         require self.pc[p] == Ncs;
-        self with { pc[p] = Li0 }
+        Self { ..self, pc: self.pc.update(p, Li0) }
     }
 
     action process(self, p: Proc) -> State {

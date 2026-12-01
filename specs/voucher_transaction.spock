@@ -79,9 +79,10 @@ impl State {
     action vtp_rcv_prepared(self, h: Holder, c: Counterparty) -> State {
         require self.before() && self.vtp_state == Open;
         require Msg::HolderPrepared(h) in self.msgs && Msg::CounterpartyPrepared(c) in self.msgs;
-        self with {
-            vtp_prepared_h = self.vtp_prepared_h | {h},
-            vtp_prepared_c = self.vtp_prepared_c | {c},
+        Self {
+            ..self,
+            vtp_prepared_h: self.vtp_prepared_h | {h},
+            vtp_prepared_c: self.vtp_prepared_c | {c},
         }
     }
 
@@ -89,57 +90,66 @@ impl State {
         require self.unchanged(v) && self.vtp_state == Open;
         require self.vtp_prepared_h == { h for h: Holder };
         require self.vtp_prepared_c == { c for c: Counterparty };
-        self with {
-            vtp_state = Closed,
-            v_state[v] = AFTER,
-            vlc_state[v] = LC_AFTER,
-            msgs = self.msgs | {Commit},
+        Self {
+            ..self,
+            vtp_state: Closed,
+            v_state: self.v_state.update(v, AFTER),
+            vlc_state: self.vlc_state.update(v, LC_AFTER),
+            msgs: self.msgs | {Commit},
         }
     }
 
     action vtp_abort(self, v: Voucher) -> State {
         require self.unchanged(v) && self.vtp_state == Open;
-        self with { vtp_state = Closed, msgs = self.msgs | {Abort} }
+        Self { ..self, vtp_state: Closed, msgs: self.msgs | {Abort} }
     }
 
     action h_prepare(self, h: Holder) -> State {
         require self.before() && self.h_state[h] == Start;
-        self with { h_state[h] = Prepared, msgs = self.msgs | {Msg::HolderPrepared(h)} }
+        Self {
+            ..self,
+            h_state: self.h_state.update(h, Prepared),
+            msgs: self.msgs | {Msg::HolderPrepared(h)},
+        }
     }
 
     action h_choose_to_abort(self, h: Holder) -> State {
         require self.before() && self.h_state[h] == Start;
-        self with { h_state[h] = Aborted }
+        Self { ..self, h_state: self.h_state.update(h, Aborted) }
     }
 
     action h_rcv_commit(self, h: Holder) -> State {
         require self.type_ok() && self.h_state[h] == Start && Commit in self.msgs;
-        self with { h_state[h] = Finished }
+        Self { ..self, h_state: self.h_state.update(h, Finished) }
     }
 
     action h_rcv_abort(self, h: Holder) -> State {
         require self.before() && self.h_state[h] == Start && Abort in self.msgs;
-        self with { h_state[h] = Aborted }
+        Self { ..self, h_state: self.h_state.update(h, Aborted) }
     }
 
     action c_prepare(self, c: Counterparty) -> State {
         require self.before() && self.c_state[c] == Start;
-        self with { c_state[c] = Prepared, msgs = self.msgs | {Msg::CounterpartyPrepared(c)} }
+        Self {
+            ..self,
+            c_state: self.c_state.update(c, Prepared),
+            msgs: self.msgs | {Msg::CounterpartyPrepared(c)},
+        }
     }
 
     action c_choose_to_abort(self, c: Counterparty) -> State {
         require self.before() && self.c_state[c] == Start;
-        self with { c_state[c] = Aborted }
+        Self { ..self, c_state: self.c_state.update(c, Aborted) }
     }
 
     action c_rcv_commit(self, c: Counterparty) -> State {
         require self.type_ok() && self.c_state[c] == Start && Commit in self.msgs;
-        self with { c_state[c] = Finished }
+        Self { ..self, c_state: self.c_state.update(c, Finished) }
     }
 
     action c_rcv_abort(self, c: Counterparty) -> State {
         require self.before() && self.c_state[c] == Start && Abort in self.msgs;
-        self with { c_state[c] = Aborted }
+        Self { ..self, c_state: self.c_state.update(c, Aborted) }
     }
 
     action next(self) -> State {

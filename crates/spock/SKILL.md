@@ -68,12 +68,12 @@ impl State {
     action take(self, w: Worker) -> State {
         require self.status[w] == Idle;
         let j = one_of(self.todo);
-        self with { todo = self.todo - {j}, status[w] = Busy(j) }
+        Self { ..self, todo: self.todo - {j}, status: self.status.update(w, Busy(j)) }
     }
 
     action finish(self, w: Worker) -> State {
         require let Busy(j) = self.status[w];
-        self with { status[w] = Idle, done = self.done | {j} }
+        Self { ..self, status: self.status.update(w, Idle), done: self.done | {j} }
     }
 
     action next(self) -> State {
@@ -153,7 +153,7 @@ three_workers: 6 distinct states, depth 3 (14 generated in 0.00 s)
 ```
 
 Each state is under the action and the arguments of the step that reached it. The first
-state is printed whole. Each later one shows only what its step changed, in `with`'s syntax.
+state is printed whole. Each later one shows only what its step changed.
 
 Without its `fairness`, `finishes` fails: nothing forces a step, so a behavior may stop at
 the start and stay there forever. That is what "then stutters forever" means:
@@ -225,15 +225,19 @@ action receive(self, p: Proc) -> State {
     require let Some(m) = self.inbox[p];    // a guard that a pattern matches
     let v = one_of(self.values);            // a branch for each element
     let s = self.deliver(p, m);             // a branch for each step of `deliver`
-    s with { inbox[p] = None, got = s.got | {v} }
+    Self { ..s, inbox: s.inbox.update(p, None), got: s.got | {v} }
 }
 ```
 
 - An action's body is statements and then a step. A step is a state, such as
-  `self with { .. }` or `State { .. }`, or a call of an action, or `any`, `if` or `match`
-  around more steps.
-- `self with { x = 1, m[k] = v, n[k].f = 2 }` is `self` with those parts replaced.
-  Everything it doesn't name stays the same, so there is no `UNCHANGED`.
+  `Self { ..self, x: 1 }` or `State { .. }`, or a call of an action, or `any`, `if` or
+  `match` around more steps.
+- `Self { ..self, x: 1, m: self.m.update(k, v) }` is `self` with `x` and `m` replaced.
+  Everything it doesn't name stays the same, so there is no `UNCHANGED`. `..base` comes
+  first, `Self` is the type of the `impl`, and `Self { ..self, x }` is short for `x: x`.
+- `m.update(k, v)` adds `k` to the map `m` or replaces its value, and `s.update(i, v)`
+  replaces the element at index `i` of the sequence `s`, which must have one. A part of a
+  part is an update in an update: `self.n.update(k, N { ..self.n[k], f: 2 })`.
 - `any { self.a(), self.b() }` takes either step, and `any p: Proc { self.a(p) }` takes a
   step for each process. The successors are all of theirs.
 - A step is named by the innermost action it reaches through calls on `self` in tail
@@ -256,7 +260,7 @@ action receive(self, p: Proc) -> State {
 | `all x in s { p }`, `any x: T { p }` | for all, there exists |
 | `choose x in s { p }` | the least `x` with `p` |
 | `if c { a } else { b }`, `match e { P => a, .. }` | conditionals; `match` must cover every value |
-| `e with { f = 1, m[k].g = 2 }`, `t.0` | update, tuple field |
+| `S { ..e, f: 1 }`, `m.update(k, v)`, `m.remove(k)`, `t.0` | update, tuple field |
 | `enabled(self.a(x))` | `a(x)` can take a step |
 
 - A binder is `x in s` or `x: T`, or a tuple of names: `{ v for (b, v) in votes }`.
@@ -423,8 +427,7 @@ tests without spock's compiler and engine, depend on `spock_trace` with
 - **Braces around one value make a set.** `|s: State| { s.x > 0 }` is a set of one `Bool`.
   Write `|s: State| s.x > 0`, and group with parentheses. In a `match` arm, braces start a
   block, so a set there is `({ .. })`.
-- **No shorthands.** `with` has no `self with { x }`: write `x = ..`. Subset is `<=`. There
-  is no sequence comprehension, and sequences index from 0.
+- **Sequences index from 0,** and there is no sequence comprehension. Subset is `<=`.
 - **Atoms belong to models.** A spec can't name a model's atoms, such as `w1`, but a model's
   `const` can. `min` and `max` take only integers.
 - **`_` is a value only in traces,** where it means unknown.
@@ -440,7 +443,7 @@ tests without spock's compiler and engine, depend on `spock_trace` with
 | `\E p \in Proc : A(p)` | `any p: Proc { self.a(p) }` |
 | `\A p \in Proc : pc[p] = "done"` | `all p: Proc { self.pc[p] == Done }` |
 | an enabling condition | `require cond;` |
-| `x' = x + 1 /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED y` | `self with { x = self.x + 1, pc[p] = Done }` |
+| `x' = x + 1 /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED y` | `Self { ..self, x: self.x + 1, pc: self.pc.update(p, Done) }` |
 | `[x \in S \|-> e]`, `DOMAIN f`, `[S -> T]` | `{ x -> e for x in S }`, `f.keys()`, `maps(S, T)` |
 | `SUBSET S`, `Cardinality(S)`, `CHOOSE x \in S : P` | `S.subsets()`, `S.len()`, `choose x in S { P }` |
 | `<<a, b>>`, `Append(s, x)`, `s \o t`, `Head(s)`, `Tail(s)` | `[a, b]`, `s.push(x)`, `s ++ t`, `s.head()`, `s.tail()` |

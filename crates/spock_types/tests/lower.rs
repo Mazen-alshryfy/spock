@@ -125,7 +125,7 @@ fn well_typed_constructs_lower() {
             action start(self, p: Proc) -> State {
                 require self.pc[p] == Idle;
                 let job = one_of(0..3);
-                self with { pc[p] = Busy { job }, n = self.n + 1 }
+                Self { ..self, pc: self.pc.update(p, Busy { job }), n: self.n + 1 }
             }
             action step(self) -> State {
                 any p: Proc { any { self.start(p), { require self.n > 5; self } } }
@@ -145,14 +145,14 @@ fn well_typed_constructs_lower() {
             fn ordered(self) -> Bool { all (a, (b, c)) in {(1, (2, 3))} { a < b && b < c } }
             fn least(self) -> (Int, Int) { choose (a, b) in {(1, 2)} { a < b } }
             action assign(self) -> State {
-                any (p, j) in { (p, 1) for p: Proc } { self with { pc[p] = Busy { job: j } } }
+                any (p, j) in { (p, 1) for p: Proc } { Self { ..self, pc: self.pc.update(p, Busy { job: j }) } }
             }
         }",
         "",
     );
     ok(
-        "fn idle(pc: Map<Proc, Pc>, p: Proc) -> Map<Proc, Pc> { pc with { [p] = Idle } }
-         impl State { action stop(self, p: Proc) -> State { self with { pc = idle(self.pc, p) } } }",
+        "fn idle(pc: Map<Proc, Pc>, p: Proc) -> Map<Proc, Pc> { pc.update(p, Idle) }
+         impl State { action stop(self, p: Proc) -> State { Self { ..self, pc: idle(self.pc, p) } } }",
         "",
     );
     ok(
@@ -319,7 +319,7 @@ model m { init = State::init; next = State::next; }";
 #[test]
 fn require_let_is_a_match_that_stops_otherwise() {
     let source = format!(
-        "{BASE}\nimpl State {{\n action work(self, p: Proc) -> State {{\n require let Busy {{ job }} = self.pc[p];\n self with {{ n = job }}\n }}\n}}\nmodel m {{\n type Proc = {{a, b}};\n init = State::init;\n next = State::next;\n}}"
+        "{BASE}\nimpl State {{\n action work(self, p: Proc) -> State {{\n require let Busy {{ job }} = self.pc[p];\n Self {{ ..self, n: job }}\n }}\n}}\nmodel m {{\n type Proc = {{a, b}};\n init = State::init;\n next = State::next;\n}}"
     );
     let program = load("t.spock", &source, None)
         .unwrap_or_else(|e| panic!("{}", e.render("t.spock", &source)));
@@ -770,7 +770,7 @@ impl State {{
     action init() -> State {{ State {{ phase: Counting }} }}
     action next(self) -> State {{
         let phase = {phase};
-        self with {{ phase = phase }}
+        Self {{ ..self, phase }}
     }}
 }}
 model m {{ type Node = {{a}}; init = State::init; next = State::next; }}"

@@ -72,19 +72,19 @@ impl State {
         if !self.u.is_empty() {
             any i in self.u {
                 if i.len() == 1 {
-                    self with { u = self.u - {i} }
+                    Self { ..self, u: self.u - {i} }
                 } else {
                     any p in i.min()..i.max() {
                         let i1 = i.min()..=p;
                         let i2 = p + 1..=i.max();
                         any newseq in partitions(i, p, self.seq) {
-                            self with { seq = newseq, u = (self.u - {i}) | {i1, i2} }
+                            Self { ..self, seq: newseq, u: (self.u - {i}) | {i1, i2} }
                         }
                     }
                 }
             }
         } else {
-            self with { pc = Done }
+            Self { ..self, pc: Done }
         }
     }
 

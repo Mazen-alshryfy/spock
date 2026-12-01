@@ -62,16 +62,21 @@ impl State {
         require self.token.color == Black
             || self.color[0] == Black
             || self.counter[0] + self.token.q > 0;
-        self with { token = Token { pos: N - 1, q: 0, color: White }, color[0] = White }
+        Self {
+            ..self,
+            token: Token { pos: N - 1, q: 0, color: White },
+            color: self.color.update(0, White),
+        }
     }
 
     // A passive node passes the token on.
     action pass_token(self, i: Node) -> State {
         require !self.active[i] && self.token.pos == i;
         let shade = if self.color[i] == Black { Black } else { self.token.color };
-        self with {
-            token = Token { pos: i - 1, q: self.token.q + self.counter[i], color: shade },
-            color[i] = White,
+        Self {
+            ..self,
+            token: Token { pos: i - 1, q: self.token.q + self.counter[i], color: shade },
+            color: self.color.update(i, White),
         }
     }
 
@@ -89,23 +94,28 @@ impl State {
         require self.active[i];
         any j: Node {
             require j != i;
-            self with { counter[i] = self.counter[i] + 1, pending[j] = self.pending[j] + 1 }
+            Self {
+                ..self,
+                counter: self.counter.update(i, self.counter[i] + 1),
+                pending: self.pending.update(j, self.pending[j] + 1),
+            }
         }
     }
 
     action recv_msg(self, i: Node) -> State {
         require self.pending[i] > 0;
-        self with {
-            pending[i] = self.pending[i] - 1,
-            counter[i] = self.counter[i] - 1,
-            color[i] = Black,
-            active[i] = true,
+        Self {
+            ..self,
+            pending: self.pending.update(i, self.pending[i] - 1),
+            counter: self.counter.update(i, self.counter[i] - 1),
+            color: self.color.update(i, Black),
+            active: self.active.update(i, true),
         }
     }
 
     action deactivate(self, i: Node) -> State {
         require self.active[i];
-        self with { active[i] = false }
+        Self { ..self, active: self.active.update(i, false) }
     }
 
     action environment(self) -> State {

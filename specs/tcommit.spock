@@ -24,18 +24,18 @@ impl State {
 
     action prepare(self, rm: RM) -> State {
         require self.rm_state[rm] == Working;
-        self with { rm_state[rm] = Prepared }
+        Self { ..self, rm_state: self.rm_state.update(rm, Prepared) }
     }
 
     action decide(self, rm: RM) -> State {
         any {
             {
                 require self.rm_state[rm] == Prepared && self.can_commit();
-                self with { rm_state[rm] = Committed }
+                Self { ..self, rm_state: self.rm_state.update(rm, Committed) }
             },
             {
                 require self.rm_state[rm] in {Working, Prepared} && self.not_committed();
-                self with { rm_state[rm] = Aborted }
+                Self { ..self, rm_state: self.rm_state.update(rm, Aborted) }
             },
         }
     }

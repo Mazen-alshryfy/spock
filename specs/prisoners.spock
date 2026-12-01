@@ -42,17 +42,21 @@ impl State {
 
     action non_counter_step(self, i: Prisoner) -> State {
         if !self.switch_a_up && self.times_switched[i] < 2 {
-            self with { switch_a_up = true, times_switched[i] = self.times_switched[i] + 1 }
+            Self {
+                ..self,
+                switch_a_up: true,
+                times_switched: self.times_switched.update(i, self.times_switched[i] + 1),
+            }
         } else {
-            self with { switch_b_up = !self.switch_b_up }
+            Self { ..self, switch_b_up: !self.switch_b_up }
         }
     }
 
     action counter_step(self) -> State {
         if self.switch_a_up {
-            self with { switch_a_up = false, count = self.count + 1 }
+            Self { ..self, switch_a_up: false, count: self.count + 1 }
         } else {
-            self with { switch_b_up = !self.switch_b_up }
+            Self { ..self, switch_b_up: !self.switch_b_up }
         }
     }
 

@@ -25,15 +25,15 @@ impl State {
 
     action step(self, p: Proc) -> State {
         match self.pc[p] {
-            A0 => self with { pc[p] = A1 },
-            A1 => self with { c[p] = true, pc[p] = A2 },
-            A2 => self with { turn = other(p), pc[p] = A3 },
+            A0 => Self { ..self, pc: self.pc.update(p, A1) },
+            A1 => Self { ..self, c: self.c.update(p, true), pc: self.pc.update(p, A2) },
+            A2 => Self { ..self, turn: other(p), pc: self.pc.update(p, A3) },
             A3 => {
                 require !self.c[other(p)] || self.turn == p;
-                self with { pc[p] = Cs }
+                Self { ..self, pc: self.pc.update(p, Cs) }
             }
-            Cs => self with { pc[p] = A4 },
-            A4 => self with { c[p] = false, pc[p] = A0 },
+            Cs => Self { ..self, pc: self.pc.update(p, A4) },
+            A4 => Self { ..self, c: self.c.update(p, false), pc: self.pc.update(p, A0) },
         }
     }
 

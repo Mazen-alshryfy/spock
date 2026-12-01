@@ -37,13 +37,13 @@ impl State {
         if !self.vroot.is_empty() {
             any v in self.vroot {
                 if !(v in self.marked) {
-                    self with { marked = self.marked | {v}, vroot = self.vroot | SUCC[v] }
+                    Self { ..self, marked: self.marked | {v}, vroot: self.vroot | SUCC[v] }
                 } else {
-                    self with { vroot = self.vroot - {v} }
+                    Self { ..self, vroot: self.vroot - {v} }
                 }
             }
         } else {
-            self with { pc = Done }
+            Self { ..self, pc: Done }
         }
     }
 

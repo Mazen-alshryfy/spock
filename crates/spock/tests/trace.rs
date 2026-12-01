@@ -50,7 +50,7 @@ impl State {
 
     action incr(self, p: Proc) -> State {
         require !(p in self.done);
-        self with { x = self.x + 1, done = self.done | {p} }
+        Self { ..self, x: self.x + 1, done: self.done | {p} }
     }
 
     action next(self) -> State {
@@ -79,17 +79,17 @@ impl State {
 
     action send(self, m: Int) -> State {
         require !(m in self.inbox) && !(m in self.got);
-        self with { inbox = self.inbox | {m} }
+        Self { ..self, inbox: self.inbox | {m} }
     }
 
     action recv(self, m: Int) -> State {
         require m in self.inbox;
-        self with { inbox = self.inbox - {m}, got = self.got | {m} }
+        Self { ..self, inbox: self.inbox - {m}, got: self.got | {m} }
     }
 
     action lose(self, m: Int) -> State {
         require m in self.inbox;
-        self with { inbox = self.inbox - {m} }
+        Self { ..self, inbox: self.inbox - {m} }
     }
 
     action next(self) -> State {

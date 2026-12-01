@@ -93,40 +93,42 @@ impl State {
         require self.pc == Init;
         if self.i < self.unexplored.len() {
             let v = self.unexplored[self.i];
-            let s = self with {
-                state = Some(v),
-                explored = self.explored | {v},
-                level[v] = 0,
-                i = self.i + 1,
+            let s = Self {
+                ..self,
+                state: Some(v),
+                explored: self.explored | {v},
+                level: self.level.update(v, 0),
+                i: self.i + 1,
             };
-            if v in VIOLATIONS { s with { counterexample = [v], pc = Trc } } else { s }
+            if v in VIOLATIONS { Self { ..s, counterexample: [v], pc: Trc } } else { s }
         } else {
-            self with { pc = InitPost }
+            Self { ..self, pc: InitPost }
         }
     }
 
     action init_post(self) -> State {
         require self.pc == InitPost;
-        self with { pc = Scsr }
+        Self { ..self, pc: Scsr }
     }
 
     // Takes the next vertex to explore; one without successors is a deadlock.
     action scsr(self) -> State {
         require self.pc == Scsr;
         if self.unexplored.is_empty() {
-            self with { pc = Done }
+            Self { ..self, pc: Done }
         } else {
             any idx in 0..min(K, self.unexplored.len()) {
                 let v = self.unexplored[idx];
-                let s = self with {
-                    state = Some(v),
-                    unexplored = remove_at(self.unexplored, idx),
-                    successors = successors_of(v) - self.explored,
+                let s = Self {
+                    ..self,
+                    state: Some(v),
+                    unexplored: remove_at(self.unexplored, idx),
+                    successors: successors_of(v) - self.explored,
                 };
                 if successors_of(v).is_empty() {
-                    s with { counterexample = [v], pc = Trc }
+                    Self { ..s, counterexample: [v], pc: Trc }
                 } else {
-                    s with { pc = Each }
+                    Self { ..s, pc: Each }
                 }
             }
         }
@@ -137,18 +139,19 @@ impl State {
         require self.pc == Each;
         require let Some(state) = self.state;
         if self.successors.is_empty() {
-            self with { pc = Scsr }
+            Self { ..self, pc: Scsr }
         } else {
             any succ in self.successors {
-                let s = self with {
-                    successors = self.successors - {succ},
-                    explored = self.explored | {succ},
-                    unexplored = self.unexplored.push(succ),
-                    tree = self.tree.push((state, succ)),
-                    level[succ] = self.level[state] + 1,
+                let s = Self {
+                    ..self,
+                    successors: self.successors - {succ},
+                    explored: self.explored | {succ},
+                    unexplored: self.unexplored.push(succ),
+                    tree: self.tree.push((state, succ)),
+                    level: self.level.update(succ, self.level[state] + 1),
                 };
                 if succ in VIOLATIONS {
-                    s with { counterexample = [state, succ], pc = Trc }
+                    Self { ..s, counterexample: [state, succ], pc: Trc }
                 } else {
                     s
                 }
@@ -161,9 +164,9 @@ impl State {
         require self.pc == Trc;
         let first = self.counterexample.head();
         if !(first in INITIALS) {
-            self with { counterexample = [predecessor(self.tree, first)] ++ self.counterexample }
+            Self { ..self, counterexample: [predecessor(self.tree, first)] ++ self.counterexample }
         } else {
-            self with { pc = Done }
+            Self { ..self, pc: Done }
         }
     }
 

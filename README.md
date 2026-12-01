@@ -58,12 +58,12 @@ impl State {
 
     action read(self, p: Proc) -> State {
         require self.pc[p] == Read;
-        self with { reg[p] = self.x, pc[p] = Write }
+        Self { ..self, reg: self.reg.update(p, self.x), pc: self.pc.update(p, Write) }
     }
 
     action write(self, p: Proc) -> State {
         require self.pc[p] == Write;
-        self with { x = self.reg[p] + 1, pc[p] = Done }
+        Self { ..self, x: self.reg[p] + 1, pc: self.pc.update(p, Done) }
     }
 
     action next(self) -> State {
@@ -218,7 +218,7 @@ the model, `hidden = [State::lose];`, and any number of them may come between tw
 | `\E p \in Proc : A(p)` | `any p: Proc { self.a(p) }` |
 | `\A p \in Proc : pc[p] = "done"` | `all p: Proc { self.pc[p] == Done }` |
 | an enabling condition | `require cond;` |
-| `x' = x + 1 /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED y` | `self with { x = self.x + 1, pc[p] = Done }` |
+| `x' = x + 1 /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED y` | `Self { ..self, x: self.x + 1, pc: self.pc.update(p, Done) }` |
 | `[]P`, `<>P`, `P ~> Q` | `always(..)`, `eventually(..)`, `leads_to(..)` |
 | `WF_vars(Next)`, `SF_vars(A)` | `weakly_fair(State::next)`, `strongly_fair(State::a)` |
 | `INVARIANT`, `PROPERTY`, `SYMMETRY` in the `.cfg` | `invariants = [..]`, `properties = [..]`, `symmetry = [..]` in a model |

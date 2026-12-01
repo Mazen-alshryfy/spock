@@ -44,21 +44,22 @@ impl State {
 
     action crash(self, i: Proc) -> State {
         require self.pc[i] != Byz;
-        self with {
-            pc[i] = Byz,
-            n_snt_yes_f = self.n_snt_yes_f + if self.pc[i] == Yes { 1 } else { 0 },
-            n_snt_no_f = self.n_snt_no_f + if self.pc[i] == No { 1 } else { 0 },
+        Self {
+            ..self,
+            pc: self.pc.update(i, Byz),
+            n_snt_yes_f: self.n_snt_yes_f + if self.pc[i] == Yes { 1 } else { 0 },
+            n_snt_no_f: self.n_snt_no_f + if self.pc[i] == No { 1 } else { 0 },
         }
     }
 
     action receive_yes(self, i: Proc) -> State {
         require self.pc[i] == Sent && self.n_rcvd_yes[i] < self.n_snt_yes + self.n_snt_yes_f;
-        self with { n_rcvd_yes[i] = self.n_rcvd_yes[i] + 1 }
+        Self { ..self, n_rcvd_yes: self.n_rcvd_yes.update(i, self.n_rcvd_yes[i] + 1) }
     }
 
     action receive_no(self, i: Proc) -> State {
         require self.pc[i] == Sent && self.n_rcvd_no[i] < self.n_snt_no + self.n_snt_no_f;
-        self with { n_rcvd_no[i] = self.n_rcvd_no[i] + 1 }
+        Self { ..self, n_rcvd_no: self.n_rcvd_no.update(i, self.n_rcvd_no[i] + 1) }
     }
 
     // Once a process has received every message, it waits.
@@ -75,27 +76,27 @@ impl State {
 
     action send_yes(self, i: Proc) -> State {
         require self.pc[i] == Yes && !self.some_fail[i];
-        self with { pc[i] = Sent, n_snt_yes = self.n_snt_yes + 1 }
+        Self { ..self, pc: self.pc.update(i, Sent), n_snt_yes: self.n_snt_yes + 1 }
     }
 
     action send_no(self, i: Proc) -> State {
         require self.pc[i] == No && !self.some_fail[i];
-        self with { pc[i] = Sent, n_snt_no = self.n_snt_no + 1 }
+        Self { ..self, pc: self.pc.update(i, Sent), n_snt_no: self.n_snt_no + 1 }
     }
 
     action abort_no_yes(self, i: Proc) -> State {
         require self.some_fail[i] && self.pc[i] in {Yes, No};
-        self with { pc[i] = Abort }
+        Self { ..self, pc: self.pc.update(i, Abort) }
     }
 
     action abort_sent(self, i: Proc) -> State {
         require self.pc[i] == Sent && self.n_rcvd_no[i] > 0;
-        self with { pc[i] = Abort }
+        Self { ..self, pc: self.pc.update(i, Abort) }
     }
 
     action commit(self, i: Proc) -> State {
         require self.pc[i] == Sent && self.n_rcvd_no[i] == 0 && self.n_rcvd_yes[i] >= N;
-        self with { pc[i] = Commit }
+        Self { ..self, pc: self.pc.update(i, Commit) }
     }
 
     action progress(self, i: Proc) -> State {

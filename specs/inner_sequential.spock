@@ -55,9 +55,10 @@ impl State {
 
     action issue_request(self, p: Proc, req: RegValue, r: Reg) -> State {
         require self.reg_file[p][r].op == Free;
-        self with {
-            reg_file[p][r] = req,
-            op_q[p] = self.op_q[p].push(Entry { req, reg: Some(r) }),
+        Self {
+            ..self,
+            reg_file: self.reg_file.update(p, self.reg_file[p].update(r, req)),
+            op_q: self.op_q.update(p, self.op_q[p].push(Entry { req, reg: Some(r) })),
         }
     }
 
@@ -70,11 +71,18 @@ impl State {
         require self.reg_file[p][r].op == Rd;
         let idx = self.index_of(p, r);
         any val: Val {
-            self with {
-                reg_file[p][r].val = val,
-                reg_file[p][r].op = Free,
-                op_q[p][idx].req.val = val,
-                op_q[p][idx].reg = None,
+            Self {
+                ..self,
+                reg_file: self.reg_file.update(p, self.reg_file[p].update(r, RegValue {
+                    ..self.reg_file[p][r],
+                    val,
+                    op: Free,
+                })),
+                op_q: self.op_q.update(p, self.op_q[p].update(idx, Entry {
+                    ..self.op_q[p][idx],
+                    req: RegValue { ..self.op_q[p][idx].req, val },
+                    reg: None,
+                })),
             }
         }
     }
@@ -82,7 +90,17 @@ impl State {
     action respond_to_wr(self, p: Proc, r: Reg) -> State {
         require self.reg_file[p][r].op == Wr;
         let idx = self.index_of(p, r);
-        self with { reg_file[p][r].op = Free, op_q[p][idx].reg = None }
+        Self {
+            ..self,
+            reg_file: self.reg_file.update(p, self.reg_file[p].update(r, RegValue {
+                ..self.reg_file[p][r],
+                op: Free,
+            })),
+            op_q: self.op_q.update(p, self.op_q[p].update(idx, Entry {
+                ..self.op_q[p][idx],
+                reg: None,
+            })),
+        }
     }
 
     action respond(self, p: Proc, r: Reg) -> State {
@@ -96,9 +114,9 @@ impl State {
         let mem = if head.req.op == Rd {
             self.mem
         } else {
-            self.mem with { [head.req.adr] = head.req.val }
+            self.mem.update(head.req.adr, head.req.val)
         };
-        self with { mem = mem, op_q[p] = self.op_q[p].tail() }
+        Self { ..self, mem, op_q: self.op_q.update(p, self.op_q[p].tail()) }
     }
 
     // Removing an answered read: only once the memory holds the value it returned.

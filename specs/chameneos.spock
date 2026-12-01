@@ -45,19 +45,21 @@ impl State {
         let (hue, met) = self.chameneoses[id];
         match self.meeting_place {
             None => if self.num_meetings < N {
-                self with { meeting_place = Some(id) }
+                Self { ..self, meeting_place: Some(id) }
             } else {
-                self with { chameneoses[id] = (Faded, met) }
+                Self { ..self, chameneoses: self.chameneoses.update(id, (Faded, met)) }
             },
             Some(other) => {
                 require other != id;
                 let (other_hue, other_met) = self.chameneoses[other];
                 let new = complement(hue, other_hue);
-                self with {
-                    meeting_place = None,
-                    chameneoses[id] = (new, met + 1),
-                    chameneoses[other] = (new, other_met + 1),
-                    num_meetings = self.num_meetings + 1,
+                Self {
+                    ..self,
+                    meeting_place: None,
+                    chameneoses: self.chameneoses
+                        .update(id, (new, met + 1))
+                        .update(other, (new, other_met + 1)),
+                    num_meetings: self.num_meetings + 1,
                 }
             },
         }

@@ -67,34 +67,45 @@ impl State {
         require self.chan1[i] == None;
         any c in {ReqS, ReqE} {
             require self.cache[i] in (if c == ReqS { {I} } else { {I, S} });
-            self with { chan1[i] = Some(c) }
+            Self { ..self, chan1: self.chan1.update(i, Some(c)) }
         }
     }
 
     action recv_req(self, i: Node) -> State {
         require self.cur_cmd == None && self.chan1[i] != None;
-        self with {
-            cur_cmd = self.chan1[i],
-            cur_ptr = Some(At(i)),
-            chan1[i] = None,
-            inv_set = self.shr_set,
+        Self {
+            ..self,
+            cur_cmd: self.chan1[i],
+            cur_ptr: Some(At(i)),
+            chan1: self.chan1.update(i, None),
+            inv_set: self.shr_set,
         }
     }
 
     action send_inv(self, i: Node) -> State {
         require self.chan2[i] == None && i in self.inv_set;
         require self.cur_cmd == Some(ReqE) || (self.cur_cmd == Some(ReqS) && self.ex_gntd);
-        self with { chan2[i] = Some(Inv), inv_set = self.inv_set - {i} }
+        Self { ..self, chan2: self.chan2.update(i, Some(Inv)), inv_set: self.inv_set - {i} }
     }
 
     action send_inv_ack(self, i: Node) -> State {
         require self.chan2[i] == Some(Inv) && self.chan3[i] == None;
-        self with { chan2[i] = None, chan3[i] = Some(InvAck), cache[i] = I }
+        Self {
+            ..self,
+            chan2: self.chan2.update(i, None),
+            chan3: self.chan3.update(i, Some(InvAck)),
+            cache: self.cache.update(i, I),
+        }
     }
 
     action recv_inv_ack(self, i: Node) -> State {
         require self.chan3[i] == Some(InvAck) && self.cur_cmd != None;
-        self with { chan3[i] = None, shr_set = self.shr_set - {i}, ex_gntd = false }
+        Self {
+            ..self,
+            chan3: self.chan3.update(i, None),
+            shr_set: self.shr_set - {i},
+            ex_gntd: false,
+        }
     }
 
     action send_gnt(self, i: Node) -> State {
@@ -102,20 +113,22 @@ impl State {
         require self.chan2[i] == None && !self.ex_gntd;
         let exclusive = self.cur_cmd == Some(ReqE);
         require exclusive ==> self.shr_set.is_empty();
-        self with {
-            chan2[i] = Some(if exclusive { GntE } else { GntS }),
-            shr_set = self.shr_set | {i},
-            ex_gntd = exclusive,
-            cur_cmd = None,
-            cur_ptr = None,
+        Self {
+            ..self,
+            chan2: self.chan2.update(i, Some(if exclusive { GntE } else { GntS })),
+            shr_set: self.shr_set | {i},
+            ex_gntd: exclusive,
+            cur_cmd: None,
+            cur_ptr: None,
         }
     }
 
     action recv_gnt(self, i: Node) -> State {
         require self.chan2[i] == Some(GntS) || self.chan2[i] == Some(GntE);
-        self with {
-            cache[i] = if self.chan2[i] == Some(GntS) { S } else { E },
-            chan2[i] = None,
+        Self {
+            ..self,
+            cache: self.cache.update(i, if self.chan2[i] == Some(GntS) { S } else { E }),
+            chan2: self.chan2.update(i, None),
         }
     }
 
@@ -123,7 +136,7 @@ impl State {
     action abs_recv_req(self) -> State {
         require self.cur_cmd == None;
         any c in {ReqS, ReqE} {
-            self with { cur_cmd = Some(c), cur_ptr = Some(Other), inv_set = self.shr_set }
+            Self { ..self, cur_cmd: Some(c), cur_ptr: Some(Other), inv_set: self.shr_set }
         }
     }
 
@@ -132,7 +145,7 @@ impl State {
         require !self.ex_gntd;
         let exclusive = self.cur_cmd == Some(ReqE);
         require exclusive ==> self.shr_set.is_empty();
-        self with { ex_gntd = exclusive, cur_cmd = None, cur_ptr = None }
+        Self { ..self, ex_gntd: exclusive, cur_cmd: None, cur_ptr: None }
     }
 
     // Other gives up exclusive access, when no concrete node could have it.
@@ -141,7 +154,7 @@ impl State {
         require all j: Node {
             self.cache[j] != E && self.chan2[j] != Some(GntE) && self.chan3[j] != Some(InvAck)
         };
-        self with { ex_gntd = false }
+        Self { ..self, ex_gntd: false }
     }
 
     action next(self) -> State {

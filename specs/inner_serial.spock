@@ -134,7 +134,7 @@ impl State {
         let ids = self.op_ids();
         let pairs = { (oi, oj) for oi in ids, oj in ids };
         any more in (pairs - self.op_order).subsets() {
-            let s = self with { op_order = self.op_order | more };
+            let s = Self { ..self, op_order: self.op_order | more };
             require s.serializable();
             s
         }
@@ -142,9 +142,10 @@ impl State {
 
     action issue_request(self, p: Proc, req: RegValue, r: Reg) -> State {
         require self.reg_file[p][r].op == Free;
-        let s = self with {
-            reg_file[p][r] = req,
-            op_q[p] = self.op_q[p].push(Entry { req, reg: Some(r), source: None }),
+        let s = Self {
+            ..self,
+            reg_file: self.reg_file.update(p, self.reg_file[p].update(r, req)),
+            op_q: self.op_q.update(p, self.op_q[p].push(Entry { req, reg: Some(r), source: None })),
         };
         s.update_op_order()
     }
@@ -157,7 +158,17 @@ impl State {
     action respond_to_wr(self, p: Proc, r: Reg) -> State {
         require self.reg_file[p][r].op == Wr;
         let idx = self.index_of(p, r);
-        let s = self with { reg_file[p][r].op = Free, op_q[p][idx].reg = None };
+        let s = Self {
+            ..self,
+            reg_file: self.reg_file.update(p, self.reg_file[p].update(r, RegValue {
+                ..self.reg_file[p][r],
+                op: Free,
+            })),
+            op_q: self.op_q.update(p, self.op_q[p].update(idx, Entry {
+                ..self.op_q[p][idx],
+                reg: None,
+            })),
+        };
         s.update_op_order()
     }
 
@@ -167,10 +178,17 @@ impl State {
         let idx = self.index_of(p, r);
         any src in self.good_source((p, idx)) {
             let val = self.source_val(src);
-            let s = self with {
-                reg_file[p][r].val = val,
-                reg_file[p][r].op = Free,
-                op_q[p][idx] = Entry { req: req with { val = val }, reg: None, source: Some(src) },
+            let s = Self {
+                ..self,
+                reg_file: self.reg_file.update(p, self.reg_file[p].update(r, RegValue {
+                    ..self.reg_file[p][r],
+                    val,
+                    op: Free,
+                })),
+                op_q: self.op_q.update(p, self.op_q[p].update(
+                    idx,
+                    Entry { req: RegValue { ..req, val }, reg: None, source: Some(src) },
+                )),
             };
             s.update_op_order()
         }

@@ -27,11 +27,11 @@ fn ready(c: Chan) -> Bool {
 }
 
 fn sent(c: Chan, m: Message) -> Chan {
-    c with { val = m, rdy = 1 - c.rdy }
+    Chan { ..c, val: m, rdy: 1 - c.rdy }
 }
 
 fn received(c: Chan) -> Chan {
-    c with { ack = 1 - c.ack }
+    Chan { ..c, ack: 1 - c.ack }
 }
 
 impl State {
@@ -42,22 +42,22 @@ impl State {
 
     action s_send(self, m: Message) -> State {
         require ready(self.input);
-        self with { input = sent(self.input, m) }
+        Self { ..self, input: sent(self.input, m) }
     }
 
     action buf_rcv(self) -> State {
         require !ready(self.input);
-        self with { input = received(self.input), q = self.q.push(self.input.val) }
+        Self { ..self, input: received(self.input), q: self.q.push(self.input.val) }
     }
 
     action buf_send(self) -> State {
         require !self.q.is_empty() && ready(self.output);
-        self with { output = sent(self.output, self.q.head()), q = self.q.tail() }
+        Self { ..self, output: sent(self.output, self.q.head()), q: self.q.tail() }
     }
 
     action r_rcv(self) -> State {
         require !ready(self.output);
-        self with { output = received(self.output) }
+        Self { ..self, output: received(self.output) }
     }
 
     action next(self) -> State {

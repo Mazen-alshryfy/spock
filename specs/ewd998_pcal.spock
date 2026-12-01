@@ -31,11 +31,11 @@ struct State {
 }
 
 fn bag_add(b: Map<Msg, Int>, m: Msg) -> Map<Msg, Int> {
-    if b.contains_key(m) { b with { [m] = b[m] + 1 } } else { b with { [m] = 1 } }
+    if b.contains_key(m) { b.update(m, b[m] + 1) } else { b.update(m, 1) }
 }
 
 fn bag_remove(b: Map<Msg, Int>, m: Msg) -> Map<Msg, Int> {
-    if b[m] == 1 { b.remove(m) } else { b with { [m] = b[m] - 1 } }
+    if b[m] == 1 { b.remove(m) } else { b.update(m, b[m] - 1) }
 }
 
 // The node `from` takes msg out of its in-buffer and sends m to `to`, in one step.
@@ -46,8 +46,8 @@ fn pass_msg(
     to: Node,
     m: Msg,
 ) -> Map<Node, Map<Msg, Int>> {
-    let taken = net with { [from] = bag_remove(net[from], msg) };
-    taken with { [to] = bag_add(taken[to], m) }
+    let taken = net.update(from, bag_remove(net[from], msg));
+    taken.update(to, bag_add(taken[to], m))
 }
 
 impl State {
@@ -69,9 +69,10 @@ impl State {
         require self.active[p];
         any to: Node {
             require to != p;
-            self with {
-                network[to] = bag_add(self.network[to], Pl),
-                counter[p] = self.counter[p] + 1,
+            Self {
+                ..self,
+                network: self.network.update(to, bag_add(self.network[to], Pl)),
+                counter: self.counter.update(p, self.counter[p] + 1),
             }
         }
     }
@@ -79,16 +80,17 @@ impl State {
     // A node receives a payload message, which reactivates it.
     action recv_msg(self, p: Node) -> State {
         require Pl in self.network[p].keys();
-        self with {
-            counter[p] = self.counter[p] - 1,
-            active[p] = true,
-            color[p] = Black,
-            network[p] = bag_remove(self.network[p], Pl),
+        Self {
+            ..self,
+            counter: self.counter.update(p, self.counter[p] - 1),
+            active: self.active.update(p, true),
+            color: self.color.update(p, Black),
+            network: self.network.update(p, bag_remove(self.network[p], Pl)),
         }
     }
 
     action terminate(self, p: Node) -> State {
-        self with { active[p] = false }
+        Self { ..self, active: self.active.update(p, false) }
     }
 
     // An inactive node other than the initiator passes the token on, adding its counter.
@@ -98,9 +100,10 @@ impl State {
             require let Tok { q, color } = tok;
             let shade = if self.color[p] == Black { Black } else { color };
             let passed = Tok { q: q + self.counter[p], color: shade };
-            self with {
-                network = pass_msg(self.network, p, tok, p - 1, passed),
-                color[p] = White,
+            Self {
+                ..self,
+                network: pass_msg(self.network, p, tok, p - 1, passed),
+                color: self.color.update(p, White),
             }
         }
     }
@@ -112,7 +115,11 @@ impl State {
             require let Tok { q, color } = tok;
             require self.color[p] == Black || q + self.counter[p] != 0 || color == Black;
             let fresh = Tok { q: 0, color: White };
-            self with { network = pass_msg(self.network, p, tok, N - 1, fresh), color[p] = White }
+            Self {
+                ..self,
+                network: pass_msg(self.network, p, tok, N - 1, fresh),
+                color: self.color.update(p, White),
+            }
         }
     }
 

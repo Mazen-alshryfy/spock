@@ -58,7 +58,7 @@ fn neighbors(n: Node) -> Set<Node> {
 
 // The network once p sends a message of this kind to q.
 fn send(net: Map<Node, Set<Msg>>, p: Node, q: Node, kind: Kind) -> Map<Node, Set<Msg>> {
-    net with { [q] = net[q] | {Msg { kind, sndr: p }} }
+    net.update(q, net[q] | {Msg { kind, sndr: p }})
 }
 
 // The network once p sends a message of this kind to every node in dest.
@@ -101,27 +101,28 @@ impl State {
         } else {
             self.inbox
         };
-        self with { inbox = inbox, pc[n] = N1 }
+        Self { ..self, inbox, pc: self.pc.update(n, N1) }
     }
 
     action n1(self, n: Node) -> State {
         require self.pc[n] == N1;
         if self.rcvd[n] < self.nbrs[n].len() {
             let msg = one_of(self.inbox[n]);
-            let net = self.inbox with { [n] = self.inbox[n] - {msg} };
+            let net = self.inbox.update(n, self.inbox[n] - {msg});
             let rcvd = self.rcvd[n] + 1;
             let s = if n != INITIATOR && rcvd == 1 {
-                self with {
-                    parent[n] = Some(msg.sndr),
-                    inbox = multicast(net, n, self.nbrs[n] - {msg.sndr}, M),
+                Self {
+                    ..self,
+                    parent: self.parent.update(n, Some(msg.sndr)),
+                    inbox: multicast(net, n, self.nbrs[n] - {msg.sndr}, M),
                 }
             } else {
-                self with { inbox = net }
+                Self { ..self, inbox: net }
             };
             let children = if msg.kind == C { s.children[n] | {msg.sndr} } else { s.children[n] };
-            s with { rcvd[n] = rcvd, children[n] = children }
+            Self { ..s, rcvd: s.rcvd.update(n, rcvd), children: s.children.update(n, children) }
         } else {
-            self with { pc[n] = N2 }
+            Self { ..self, pc: self.pc.update(n, N2) }
         }
     }
 
@@ -131,7 +132,7 @@ impl State {
             Some(p) => if n != INITIATOR { send(self.inbox, n, p, C) } else { self.inbox },
             None => self.inbox,
         };
-        self with { inbox = inbox, pc[n] = Done }
+        Self { ..self, inbox, pc: self.pc.update(n, Done) }
     }
 
     action terminating(self) -> State {

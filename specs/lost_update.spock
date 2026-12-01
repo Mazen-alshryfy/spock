@@ -22,12 +22,12 @@ impl State {
 
     action read(self, p: Proc) -> State {
         require self.pc[p] == Read;
-        self with { reg[p] = self.x, pc[p] = Write }
+        Self { ..self, reg: self.reg.update(p, self.x), pc: self.pc.update(p, Write) }
     }
 
     action write(self, p: Proc) -> State {
         require self.pc[p] == Write;
-        self with { x = self.reg[p] + 1, pc[p] = Done }
+        Self { ..self, x: self.reg[p] + 1, pc: self.pc.update(p, Done) }
     }
 
     action next(self) -> State {

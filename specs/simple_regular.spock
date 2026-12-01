@@ -37,17 +37,21 @@ impl State {
 
     action a1(self, p: Proc) -> State {
         require self.pc[p] == A1;
-        self with { x[p] = {0, 1}, pc[p] = A2 }
+        Self { ..self, x: self.x.update(p, {0, 1}), pc: self.pc.update(p, A2) }
     }
 
     action a2(self, p: Proc) -> State {
         require self.pc[p] == A2;
-        self with { x[p] = {1}, pc[p] = B }
+        Self { ..self, x: self.x.update(p, {1}), pc: self.pc.update(p, B) }
     }
 
     action b(self, p: Proc) -> State {
         require self.pc[p] == B;
-        any v in self.x[left(p)] { self with { y[p] = v, pc[p] = Done } }
+        any v in self.x[left(p)] { Self {
+            ..self,
+            y: self.y.update(p, v),
+            pc: self.pc.update(p, Done),
+        } }
     }
 
     action terminating(self) -> State {

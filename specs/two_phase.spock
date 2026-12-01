@@ -28,37 +28,41 @@ impl State {
 
     action tm_rcv_prepared(self, rm: RM) -> State {
         require self.tm_state == Init && PreparedMsg { rm } in self.msgs;
-        self with { tm_prepared = self.tm_prepared | {rm} }
+        Self { ..self, tm_prepared: self.tm_prepared | {rm} }
     }
 
     action tm_commit(self) -> State {
         require self.tm_state == Init && all rm: RM { rm in self.tm_prepared };
-        self with { tm_state = Done { committed: true }, msgs = self.msgs | {Commit} }
+        Self { ..self, tm_state: Done { committed: true }, msgs: self.msgs | {Commit} }
     }
 
     action tm_abort(self) -> State {
         require self.tm_state == Init;
-        self with { tm_state = Done { committed: false }, msgs = self.msgs | {Abort} }
+        Self { ..self, tm_state: Done { committed: false }, msgs: self.msgs | {Abort} }
     }
 
     action rm_prepare(self, rm: RM) -> State {
         require self.rm_state[rm] == Working;
-        self with { rm_state[rm] = Prepared, msgs = self.msgs | {PreparedMsg { rm }} }
+        Self {
+            ..self,
+            rm_state: self.rm_state.update(rm, Prepared),
+            msgs: self.msgs | {PreparedMsg { rm }},
+        }
     }
 
     action rm_choose_to_abort(self, rm: RM) -> State {
         require self.rm_state[rm] == Working;
-        self with { rm_state[rm] = Aborted }
+        Self { ..self, rm_state: self.rm_state.update(rm, Aborted) }
     }
 
     action rm_rcv_commit(self, rm: RM) -> State {
         require Commit in self.msgs;
-        self with { rm_state[rm] = Committed }
+        Self { ..self, rm_state: self.rm_state.update(rm, Committed) }
     }
 
     action rm_rcv_abort(self, rm: RM) -> State {
         require Abort in self.msgs;
-        self with { rm_state[rm] = Aborted }
+        Self { ..self, rm_state: self.rm_state.update(rm, Aborted) }
     }
 
     action next(self) -> State {

@@ -12,7 +12,7 @@ impl State {
     action init() -> State { State { x: 0 } }
     action next(self) -> State {
         require self.x < N;
-        self with { x = self.x + 1 }
+        Self { ..self, x: self.x + 1 }
     }
     fn small(self) -> Bool { self.x < 3 }
 }
@@ -80,7 +80,7 @@ fn every_edit_that_can_change_the_answer_misses() {
     let edits = [
         ("a constant", "model a { const N = 5;", "model a { const N = 6;"),
         ("an invariant", "self.x < 3 }", "self.x < 4 }"),
-        ("next", "x = self.x + 1", "x = self.x + 2"),
+        ("next", "x: self.x + 1", "x: self.x + 2"),
         ("a span", "struct State", "\nstruct State"),
     ];
     for (what, old, new) in edits {

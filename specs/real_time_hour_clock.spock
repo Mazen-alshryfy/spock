@@ -35,7 +35,7 @@ impl State {
 
     action tick(self) -> State {
         require self.t >= SECONDS_PER_HOUR - RHO;
-        self with { hr = next_hour(self.hr), t = 0 }
+        Self { ..self, hr: next_hour(self.hr), t: 0 }
     }
 
     // Time passes, or nothing changes, as long as the clock isn't late.
@@ -43,7 +43,7 @@ impl State {
         require now >= self.now;
         let t = self.t + (now - self.now);
         require t <= SECONDS_PER_HOUR + RHO;
-        self with { now = now, t = t }
+        Self { ..self, now, t }
     }
 
     action next(self) -> State {

@@ -12,7 +12,7 @@ impl State {
     }
 
     action next(self) -> State {
-        self with { x = self.y }
+        Self { ..self, x: self.y }
     }
 
     fn small(self) -> Bool {

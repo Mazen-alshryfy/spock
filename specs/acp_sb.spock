@@ -73,14 +73,26 @@ impl State {
 
     action request(self, i: Participant) -> State {
         require self.coordinator.alive && !self.coordinator.request[i];
-        self with { coordinator.request[i] = true }
+        Self {
+            ..self,
+            coordinator: Coordinator {
+                ..self.coordinator,
+                request: self.coordinator.request.update(i, true),
+            },
+        }
     }
 
     action get_vote(self, i: Participant) -> State {
         let c = self.coordinator;
         require c.alive && c.decision == None && all j: Participant { c.request[j] };
         require c.vote[i] == None && self.participant[i].vote_sent;
-        self with { coordinator.vote[i] = Some(self.participant[i].vote) }
+        Self {
+            ..self,
+            coordinator: Coordinator {
+                ..self.coordinator,
+                vote: self.coordinator.vote.update(i, Some(self.participant[i].vote)),
+            },
+        }
     }
 
     action detect_fault(self, i: Participant) -> State {
@@ -88,7 +100,7 @@ impl State {
         require c.alive && c.decision == None && all j: Participant { c.request[j] };
         require c.vote[i] == None;
         require !self.participant[i].alive && !self.participant[i].vote_sent;
-        self with { coordinator.decision = Some(Abort) }
+        Self { ..self, coordinator: Coordinator { ..self.coordinator, decision: Some(Abort) } }
     }
 
     action make_decision(self) -> State {
@@ -97,11 +109,17 @@ impl State {
         any {
             {
                 require all j: Participant { c.vote[j] == Some(Yes) };
-                self with { coordinator.decision = Some(Commit) }
+                Self {
+                    ..self,
+                    coordinator: Coordinator { ..self.coordinator, decision: Some(Commit) },
+                }
             },
             {
                 require any j: Participant { c.vote[j] == Some(No) };
-                self with { coordinator.decision = Some(Abort) }
+                Self {
+                    ..self,
+                    coordinator: Coordinator { ..self.coordinator, decision: Some(Abort) },
+                }
             },
         }
     }
@@ -109,43 +127,80 @@ impl State {
     action coord_broadcast(self, i: Participant) -> State {
         let c = self.coordinator;
         require c.alive && c.decision != None && c.broadcast[i] == None;
-        self with { coordinator.broadcast[i] = c.decision }
+        Self {
+            ..self,
+            coordinator: Coordinator {
+                ..self.coordinator,
+                broadcast: self.coordinator.broadcast.update(i, c.decision),
+            },
+        }
     }
 
     action coord_die(self) -> State {
         require self.coordinator.alive;
-        self with { coordinator.alive = false, coordinator.faulty = true }
+        Self { ..self, coordinator: Coordinator { ..self.coordinator, alive: false, faulty: true } }
     }
 
     // The participants.
 
     action send_vote(self, i: Participant) -> State {
         require self.participant[i].alive && self.coordinator.request[i];
-        self with { participant[i].vote_sent = true }
+        Self {
+            ..self,
+            participant: self.participant.update(i, Part {
+                ..self.participant[i],
+                vote_sent: true,
+            }),
+        }
     }
 
     action abort_on_vote(self, i: Participant) -> State {
         let p = self.participant[i];
         require p.alive && p.decision == None && p.vote_sent && p.vote == No;
-        self with { participant[i].decision = Some(Abort) }
+        Self {
+            ..self,
+            participant: self.participant.update(i, Part {
+                ..self.participant[i],
+                decision: Some(Abort),
+            }),
+        }
     }
 
     action abort_on_timeout_request(self, i: Participant) -> State {
         let p = self.participant[i];
         require p.alive && p.decision == None;
         require !self.coordinator.alive && !self.coordinator.request[i];
-        self with { participant[i].decision = Some(Abort) }
+        Self {
+            ..self,
+            participant: self.participant.update(i, Part {
+                ..self.participant[i],
+                decision: Some(Abort),
+            }),
+        }
     }
 
     action decide(self, i: Participant) -> State {
         let p = self.participant[i];
         require p.alive && p.decision == None && self.coordinator.broadcast[i] != None;
-        self with { participant[i].decision = self.coordinator.broadcast[i] }
+        Self {
+            ..self,
+            participant: self.participant.update(i, Part {
+                ..self.participant[i],
+                decision: self.coordinator.broadcast[i],
+            }),
+        }
     }
 
     action par_die(self, i: Participant) -> State {
         require self.participant[i].alive;
-        self with { participant[i].alive = false, participant[i].faulty = true }
+        Self {
+            ..self,
+            participant: self.participant.update(i, Part {
+                ..self.participant[i],
+                alive: false,
+                faulty: true,
+            }),
+        }
     }
 
     // All of it.

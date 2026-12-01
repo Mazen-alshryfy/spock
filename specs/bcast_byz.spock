@@ -57,25 +57,25 @@ impl State {
 
     action upon_v1(self, p: Proc) -> State {
         require self.pc[p] == V1;
-        self with { pc[p] = SE, sent = self.sent | {p} }
+        Self { ..self, pc: self.pc.update(p, SE), sent: self.sent | {p} }
     }
 
     action upon_non_faulty(self, p: Proc) -> State {
         require self.pc[p] in {V0, V1};
         require self.rcvd[p].len() >= N - 2 * T && self.rcvd[p].len() < N - T;
-        self with { pc[p] = SE, sent = self.sent | {p} }
+        Self { ..self, pc: self.pc.update(p, SE), sent: self.sent | {p} }
     }
 
     action upon_accept_not_sent_before(self, p: Proc) -> State {
         require self.pc[p] in {V0, V1};
         require self.rcvd[p].len() >= N - T;
-        self with { pc[p] = AC, sent = self.sent | {p} }
+        Self { ..self, pc: self.pc.update(p, AC), sent: self.sent | {p} }
     }
 
     action upon_accept_sent_before(self, p: Proc) -> State {
         require self.pc[p] == SE;
         require self.rcvd[p].len() >= N - T;
-        self with { pc[p] = AC }
+        Self { ..self, pc: self.pc.update(p, AC) }
     }
 
     // Process p receives some echoes, from correct senders or also from faulty ones, and
@@ -83,7 +83,7 @@ impl State {
     action step_receiving(self, p: Proc, include_byz: Bool) -> State {
         let senders = if include_byz { self.sent | self.byz_msgs() } else { self.sent };
         any new in senders.subsets() {
-            let s = self with { rcvd[p] = self.rcvd[p] | new };
+            let s = Self { ..self, rcvd: self.rcvd.update(p, self.rcvd[p] | new) };
             any {
                 s.upon_v1(p),
                 s.upon_non_faulty(p),

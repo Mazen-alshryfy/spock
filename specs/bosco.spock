@@ -69,12 +69,12 @@ impl State {
 
     action upon_v0(self, p: Proc) -> State {
         require self.pc[p] == V0;
-        self with { sent = self.sent | {(p, Echo0)}, pc[p] = S0 }
+        Self { ..self, sent: self.sent | {(p, Echo0)}, pc: self.pc.update(p, S0) }
     }
 
     action upon_v1(self, p: Proc) -> State {
         require self.pc[p] == V1;
-        self with { pc[p] = S1, sent = self.sent | {(p, Echo1)} }
+        Self { ..self, pc: self.pc.update(p, S1), sent: self.sent | {(p, Echo1)} }
     }
 
     // Whether p has echoed and heard from N - T processes.
@@ -84,12 +84,12 @@ impl State {
 
     action upon_one_step0(self, p: Proc) -> State {
         require self.heard_enough(p) && self.rcvd0(p) >= MORE_N_PLUS_3T_DIV_2;
-        self with { pc[p] = D0 }
+        Self { ..self, pc: self.pc.update(p, D0) }
     }
 
     action upon_one_step1(self, p: Proc) -> State {
         require self.heard_enough(p) && self.rcvd1(p) >= MORE_N_PLUS_3T_DIV_2;
-        self with { pc[p] = D1 }
+        Self { ..self, pc: self.pc.update(p, D1) }
     }
 
     // Neither value has enough echoes to decide at once.
@@ -100,20 +100,20 @@ impl State {
     action upon_underlying0(self, p: Proc) -> State {
         require self.heard_enough(p) && self.undecided(p);
         require self.rcvd0(p) >= MORE_N_MINUS_T_DIV_2 && self.rcvd1(p) < MORE_N_MINUS_T_DIV_2;
-        self with { pc[p] = U0 }
+        Self { ..self, pc: self.pc.update(p, U0) }
     }
 
     action upon_underlying1(self, p: Proc) -> State {
         require self.heard_enough(p) && self.undecided(p);
         require self.rcvd1(p) >= MORE_N_MINUS_T_DIV_2 && self.rcvd0(p) < MORE_N_MINUS_T_DIV_2;
-        self with { pc[p] = U1 }
+        Self { ..self, pc: self.pc.update(p, U1) }
     }
 
     // Both values have many echoes: p keeps its own.
     action upon_underlying_undecided(self, p: Proc) -> State {
         require self.heard_enough(p) && self.undecided(p);
         require self.rcvd0(p) >= MORE_N_MINUS_T_DIV_2 && self.rcvd1(p) >= MORE_N_MINUS_T_DIV_2;
-        self with { pc[p] = if self.pc[p] == S0 { U0 } else { U1 } }
+        Self { ..self, pc: self.pc.update(p, if self.pc[p] == S0 { U0 } else { U1 }) }
     }
 
     // A correct process receives some echoes, from correct or faulty senders, and then acts on
@@ -121,7 +121,7 @@ impl State {
     action step(self, p: Proc) -> State {
         let unreceived = (self.sent | BYZ_MSGS) - self.rcvd[p];
         any new in unreceived.subsets() {
-            let s = self with { rcvd[p] = self.rcvd[p] | new };
+            let s = Self { ..self, rcvd: self.rcvd.update(p, self.rcvd[p] | new) };
             any {
                 s.upon_v0(p),
                 s.upon_v1(p),

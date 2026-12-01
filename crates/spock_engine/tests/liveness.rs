@@ -159,7 +159,7 @@ fn a_step_to_the_same_state_is_a_stutter() {
             action init() -> State { State { x: 0 } }
             action tick(self) -> State {
                 require self.x < 2;
-                self with { x = self.x + 1 }
+                Self { ..self, x: self.x + 1 }
             }
             action next(self) -> State { any { self.tick(), self } }
             fn keeps_changing() -> Temporal {
@@ -206,11 +206,11 @@ fn switch(fairness: &str) -> Report {
             action init() -> State {{ State {{ x: 0, done: false }} }}
             action flip(self) -> State {{
                 require !self.done;
-                self with {{ x = 1 - self.x }}
+                Self {{ ..self, x: 1 - self.x }}
             }}
             action finish(self) -> State {{
                 require self.x == 1 && !self.done;
-                self with {{ done = true }}
+                Self {{ ..self, done: true }}
             }}
             action next(self) -> State {{ any {{ self.flip(), self.finish() }} }}
             fn finishes() -> Temporal {{ eventually(|s: State| s.done) }}
@@ -271,10 +271,10 @@ fn procs(fairness: &str) -> Report {
         struct State {{ t: Int, done: Map<Proc, Bool> }}
         impl State {{
             action init() -> State {{ State {{ t: 0, done: {{ p -> false for p: Proc }} }} }}
-            action tick(self) -> State {{ self with {{ t = 1 - self.t }} }}
+            action tick(self) -> State {{ Self {{ ..self, t: 1 - self.t }} }}
             action finish(self, p: Proc) -> State {{
                 require !self.done[p];
-                self with {{ done[p] = true }}
+                Self {{ ..self, done: self.done.update(p, true) }}
             }}
             action next(self) -> State {{ any {{ self.tick(), any p: Proc {{ self.finish(p) }} }} }}
             fn all_finish() -> Temporal {{ all p: Proc {{ eventually(|s: State| s.done[p]) }} }}
@@ -319,15 +319,15 @@ fn token(detour: bool, fairness: &str) -> Report {
             action out(self) -> State {{
                 require !self.taken && self.at == 0;
                 let to = one_of(if {detour} {{ {{1, 2}} }} else {{ {{1}} }});
-                self with {{ at = to }}
+                Self {{ ..self, at: to }}
             }}
             action back(self) -> State {{
                 require !self.taken && self.at != 0;
-                self with {{ at = 0 }}
+                Self {{ ..self, at: 0 }}
             }}
             action take(self) -> State {{
                 require !self.taken && self.at == 1;
-                self with {{ taken = true }}
+                Self {{ ..self, taken: true }}
             }}
             action moves(self) -> State {{ any {{ self.out(), self.back() }} }}
             action next(self) -> State {{ any {{ self.moves(), self.take() }} }}

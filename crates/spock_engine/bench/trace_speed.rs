@@ -22,7 +22,7 @@ struct State { store: Map<Key, Int>, puts: Int }
 impl State {
     action init() -> State { State { store: {}, puts: 0 } }
     action put(self, k: Key, v: Int) -> State {
-        self with { store[k] = v, puts = self.puts + 1 }
+        Self { ..self, store: self.store.update(k, v), puts: self.puts + 1 }
     }
     action next(self) -> State { any k: Key { any v in 0..10 { self.put(k, v) } } }
 }

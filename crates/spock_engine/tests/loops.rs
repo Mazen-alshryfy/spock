@@ -32,7 +32,7 @@ fn check(next: &str) -> Report {
             }}
             action put(self, a: Int, b: Int) -> State {{
                 let p = same(a) + 0;
-                self with {{ done = true, log = {{(p, b, 0)}} }}
+                Self {{ ..self, done: true, log: {{(p, b, 0)}} }}
             }}
             action next(self) -> State {{
                 require !self.done;
@@ -70,7 +70,7 @@ fn a_require_on_outer_locals_rules_out_the_same_successors() {
     let report = check(
         "any a in 0..=2, b in 0..=2, c in 0..=1 {
             require a < b;
-            self with { done = true, log = {(a, b + 3, c)} }
+            Self { ..self, done: true, log: {(a, b + 3, c)} }
         }",
     );
     assert_eq!(counts(&report), (7, 2));
@@ -83,7 +83,7 @@ fn a_require_stays_behind_a_statement_that_can_fail() {
         "any c in 0..=1 {
             let q = 10 / (self.z + c);
             require self.z == 1;
-            self with { done = true, log = {(q, c, 0)} }
+            Self { ..self, done: true, log: {(q, c, 0)} }
         }",
     );
     assert_eq!(error(&report), "computing the successors of a state: division by zero");
@@ -94,7 +94,7 @@ fn a_require_stays_inside_a_loop_whose_domain_can_fail() {
     let report = check(
         "any c in 0..=(10 / self.z) {
             require self.z == 1;
-            self with { done = true, log = {(c, 0, 0)} }
+            Self { ..self, done: true, log: {(c, 0, 0)} }
         }",
     );
     assert_eq!(error(&report), "computing the successors of a state: division by zero");
@@ -107,9 +107,9 @@ fn a_statement_that_can_fail_stays_in_a_loop_that_doesnt_run() {
         "any {
             any c in 1..=0 {
                 let q = 10 / self.z;
-                self with { done = true, log = {(q, c, 0)} }
+                Self { ..self, done: true, log: {(q, c, 0)} }
             },
-            self with { done = true },
+            Self { ..self, done: true },
         }",
     );
     assert_eq!(counts(&report), (2, 2));
@@ -140,9 +140,9 @@ fn every_operation_that_can_fail_stays_in_a_loop_that_doesnt_run() {
             "any {{
                 any c in 1..=0 {{
                     let q = {e};
-                    self with {{ done = true, log = {{(q, c, 0)}} }}
+                    Self {{ ..self, done: true, log: {{(q, c, 0)}} }}
                 }},
-                self with {{ done = true }},
+                Self {{ ..self, done: true }},
             }}"
         ));
         assert_eq!(counts(&report), (2, 2), "{e}");
@@ -155,7 +155,7 @@ fn a_statement_reading_a_local_that_stays_stays_too() {
         "any c in 0..=2 {
             let q = same(c) + 0;
             require q < 2;
-            self with { done = true, log = {(q + 4, 0, 0)} }
+            Self { ..self, done: true, log: {(q + 4, 0, 0)} }
         }",
     );
     assert_eq!(counts(&report), (3, 2));
@@ -169,7 +169,7 @@ fn a_value_kept_in_a_loop_follows_the_loop_around_it() {
         "any a in {0, 1, 2} {
             any b in {0, 1} {
                 let p = same(a) + 0;
-                self with { done = true, log = {(p + 4, b, 0)} }
+                Self { ..self, done: true, log: {(p + 4, b, 0)} }
             }
         }",
     );
@@ -183,7 +183,7 @@ fn a_value_kept_in_the_innermost_loop_follows_the_middle_one() {
             any b in 0..=1 {
                 any c in 0..=1 {
                     let p = same(b) + 0;
-                    self with { done = true, log = {(a + 4, p, c)} }
+                    Self { ..self, done: true, log: {(a + 4, p, c)} }
                 }
             }
         }",
@@ -198,7 +198,7 @@ fn a_value_of_a_kept_value_follows_the_loop_the_first_follows() {
             any b in 0..=1 {
                 let p = same(a) + 0;
                 let r = same(p) + 0;
-                self with { done = true, log = {(r + 4, b, 0)} }
+                Self { ..self, done: true, log: {(r + 4, b, 0)} }
             }
         }",
     );
@@ -220,7 +220,7 @@ fn the_first_violation_in_order_is_still_reported() {
     let report = check(
         "any a in 0..=2, b in 0..=2 {
             require a != b;
-            self with { done = true, log = {(a, b, 0)} }
+            Self { ..self, done: true, log: {(a, b, 0)} }
         }",
     );
     let Outcome::InvariantViolated { name, trace } = &report.outcome else {
@@ -244,7 +244,7 @@ fn a_range_goes_over_large_integers_as_over_small_ones() {
         let report = check(&format!(
             "any a in {lo}..={hi} {{
                 let k = (a % 4 + 4) % 4;
-                self with {{ done = true, log = {{(k, 7, a - {lo})}} }}
+                Self {{ ..self, done: true, log: {{(k, 7, a - {lo})}} }}
             }}"
         ));
         assert_eq!(counts(&report), (5, 2), "{lo}..={hi}");
@@ -253,8 +253,8 @@ fn a_range_goes_over_large_integers_as_over_small_ones() {
     for (lo, hi) in [("36028797018963968", "2"), ("2", "-36028797018963968"), ("5", "4")] {
         let report = check(&format!(
             "any {{
-                any a in {lo}..={hi} {{ self with {{ done = true, log = {{(a, a, a)}} }} }},
-                self with {{ z = 1, done = true }},
+                any a in {lo}..={hi} {{ Self {{ ..self, done: true, log: {{(a, a, a)}} }} }},
+                Self {{ ..self, z: 1, done: true }},
             }}"
         ));
         assert_eq!(counts(&report), (2, 2), "{lo}..={hi}");

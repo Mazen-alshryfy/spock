@@ -34,7 +34,7 @@ fn violation(report: &Report) -> (&str, usize) {
 
 #[test]
 fn a_field_outside_its_range_is_a_violation() {
-    let report = spec("", "x: 0..3", "x: 0", "self with { x = self.x + 1 }");
+    let report = spec("", "x: 0..3", "x: 0", "Self { ..self, x: self.x + 1 }");
     // 0, 1, 2, then 3, which isn't in 0..3.
     assert_eq!(violation(&report), ("State.x: 0..=2", 4));
 }
@@ -52,7 +52,7 @@ fn values_within_their_ranges_are_not_violations() {
         "",
         "x: 0..3, m: Map<0..3, 1..=2>",
         "x: 0, m: {0 -> 1}",
-        "if self.x < 2 { self with { x = self.x + 1, m[self.x + 1] = 2 } } else { self }",
+        "if self.x < 2 { Self { ..self, x: self.x + 1, m: self.m.update(self.x + 1, 2) } } else { self }",
     );
     assert_eq!((report.distinct, report.depth, &report.outcome), (3, 3, &Outcome::Ok));
 }
@@ -63,19 +63,23 @@ fn ranges_are_checked_in_map_values_and_keys() {
         "type Q = | A | B",
         "m: Map<Q, 0..2>",
         "m: {A -> 0, B -> 0}",
-        "self with { m[A] = self.m[A] + 1 }",
+        "Self { ..self, m: self.m.update(A, self.m[A] + 1) }",
     );
     assert_eq!(violation(&values).1, 3, "{{A -> 2}} is the third state");
-    let keys =
-        spec("", "m: Map<0..2, Bool>", "m: {0 -> true}", "self with { m[self.m.len()] = true }");
+    let keys = spec(
+        "",
+        "m: Map<0..2, Bool>",
+        "m: {0 -> true}",
+        "Self { ..self, m: self.m.update(self.m.len(), true) }",
+    );
     assert_eq!(violation(&keys), ("State.m: Map<0..=1, Bool>", 3));
 }
 
 #[test]
 fn ranges_are_checked_in_sets_and_sequences() {
-    let set = spec("", "s: Set<0..2>", "s: {0}", "self with { s = self.s | {self.s.len()} }");
+    let set = spec("", "s: Set<0..2>", "s: {0}", "Self { ..self, s: self.s | {self.s.len()} }");
     assert_eq!(violation(&set), ("State.s: Set<0..=1>", 3));
-    let seq = spec("", "q: Seq<0..2>", "q: [0]", "self with { q = self.q.push(self.q.len()) }");
+    let seq = spec("", "q: Seq<0..2>", "q: [0]", "Self { ..self, q: self.q.push(self.q.len()) }");
     assert_eq!(violation(&seq), ("State.q: Seq<0..=1>", 3));
 }
 
@@ -85,7 +89,7 @@ fn ranges_are_checked_in_structs_tuples_and_payloads() {
         "struct Point { x: 0..2, y: Bool }",
         "p: Point",
         "p: Point { x: 0, y: false }",
-        "self with { p.x = self.p.x + 1 }",
+        "Self { ..self, p: Point { ..self.p, x: self.p.x + 1 } }",
     );
     assert_eq!(violation(&point), ("State.p: Point", 3));
     // Line holds a range only through Point, declared after it.
@@ -93,17 +97,17 @@ fn ranges_are_checked_in_structs_tuples_and_payloads() {
         "struct Line { from: Point, to: Point } struct Point { x: 0..2, y: Bool }",
         "l: Line",
         "l: Line { from: Point { x: 0, y: false }, to: Point { x: 0, y: false } }",
-        "self with { l.to.x = self.l.to.x + 1 }",
+        "Self { ..self, l: Line { ..self.l, to: Point { ..self.l.to, x: self.l.to.x + 1 } } }",
     );
     assert_eq!(violation(&line), ("State.l: Line", 3));
     let tuple =
-        spec("", "t: (0..2, Bool)", "t: (0, false)", "self with { t = (self.t.0 + 1, true) }");
+        spec("", "t: (0..2, Bool)", "t: (0, false)", "Self { ..self, t: (self.t.0 + 1, true) }");
     assert_eq!(violation(&tuple).1, 3);
     let option = spec(
         "",
         "o: Option<0..2>",
         "o: None",
-        "self with { o = match self.o { None => Some(0), Some(n) => Some(n + 1) } }",
+        "Self { ..self, o: match self.o { None => Some(0), Some(n) => Some(n + 1) } }",
     );
     // None, Some(0), Some(1), then Some(2).
     assert_eq!(violation(&option).1, 4);
@@ -115,7 +119,7 @@ fn ranges_are_checked_in_recursive_types() {
         "type List = | Nil | Cons { head: 0..2, tail: List }",
         "l: List, n: Int",
         "l: Nil, n: 0",
-        "self with { l = Cons { head: self.n, tail: self.l }, n = self.n + 1 }",
+        "Self { ..self, l: Cons { head: self.n, tail: self.l }, n: self.n + 1 }",
     );
     // Nil, then lists with heads 0, 1 and 2.
     assert_eq!(violation(&report), ("State.l: List", 4));

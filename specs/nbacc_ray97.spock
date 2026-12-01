@@ -38,28 +38,28 @@ impl State {
 
     action upon_crash(self, p: Proc) -> State {
         require self.pc[p] != Crash;
-        self with { pc[p] = Crash }
+        Self { ..self, pc: self.pc.update(p, Crash) }
     }
 
     action upon_yes(self, p: Proc) -> State {
         require self.pc[p] == Yes;
-        self with { pc[p] = Sent, sent = self.sent | {YesFrom(p)} }
+        Self { ..self, pc: self.pc.update(p, Sent), sent: self.sent | {YesFrom(p)} }
     }
 
     action upon_no(self, p: Proc) -> State {
         require self.pc[p] == No;
-        self with { pc[p] = Sent, sent = self.sent | {NoFrom(p)} }
+        Self { ..self, pc: self.pc.update(p, Sent), sent: self.sent | {NoFrom(p)} }
     }
 
     // Abort on a suspicion, or on a NO among the messages p had before this step.
     action sent_abort(self, p: Proc, before: Set<Msg>) -> State {
         require self.fd[p] || any q: Proc { NoFrom(q) in before };
-        self with { pc[p] = Abort }
+        Self { ..self, pc: self.pc.update(p, Abort) }
     }
 
     action sent_commit(self, p: Proc) -> State {
         require !self.fd[p] && all q: Proc { YesFrom(q) in self.rcvd[p] };
-        self with { pc[p] = Commit }
+        Self { ..self, pc: self.pc.update(p, Commit) }
     }
 
     action upon_sent(self, p: Proc, before: Set<Msg>) -> State {
@@ -71,7 +71,11 @@ impl State {
     // not, and p acts, or does nothing.
     action step(self, p: Proc) -> State {
         any more in (self.sent - self.rcvd[p]).subsets(), fd in {false, true} {
-            let s = self with { rcvd[p] = self.rcvd[p] | more, fd[p] = fd };
+            let s = Self {
+                ..self,
+                rcvd: self.rcvd.update(p, self.rcvd[p] | more),
+                fd: self.fd.update(p, fd),
+            };
             any {
                 s.upon_yes(p),
                 s.upon_no(p),

@@ -13,11 +13,11 @@ use common::{check_capped, load};
 const SPEC: &str = "struct State { x: Int, y: Int }
     impl State {
         action init() -> State { State { x: 0, y: 0 } }
-        action bump_x(self, by: Int) -> State { self with { x = self.x + by } }
-        action bump_y(self) -> State { self with { y = self.y + 1 } }
+        action bump_x(self, by: Int) -> State { Self { ..self, x: self.x + by } }
+        action bump_y(self) -> State { Self { ..self, y: self.y + 1 } }
         action group(self) -> State { any { self.bump_x(2), self.bump_y() } }
-        action twice(self) -> State { let s = self.bump_y(); s with { x = s.x + 10 } }
-        action reset(self, to: State) -> State { to with { y = 7 } }
+        action twice(self) -> State { let s = self.bump_y(); Self { ..s, x: s.x + 10 } }
+        action reset(self, to: State) -> State { Self { ..to, y: 7 } }
         action compose(self, by: Int) -> State { let s = self.bump_y(); s.bump_x(by) }
         action origin() -> State { State { x: 50, y: 0 } }
         action far() -> State { State { x: 80, y: 0 } }

@@ -66,14 +66,18 @@ impl State {
 
     action increase_max_bal(self, a: Acceptor, b: Ballot) -> State {
         require b > self.max_bal[a];
-        self with { max_bal[a] = b }
+        Self { ..self, max_bal: self.max_bal.update(a, b) }
     }
 
     action vote_for(self, a: Acceptor, b: Ballot, v: Value) -> State {
         require self.max_bal[a] <= b && self.did_not_vote_in(a, b);
         require all p: Acceptor, w: Value { p != a && self.voted_for(p, b, w) ==> w == v };
         require self.safe_at(b, v);
-        self with { votes[a] = self.votes[a] | {(b, v)}, max_bal[a] = b }
+        Self {
+            ..self,
+            votes: self.votes.update(a, self.votes[a] | {(b, v)}),
+            max_bal: self.max_bal.update(a, b),
+        }
     }
 
     action next(self) -> State {

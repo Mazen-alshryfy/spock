@@ -25,7 +25,7 @@ fn same(ty: &str, literal: &str, built: &str) -> Value {
             action init() -> State {{ State {{ done: false, z: 0, a: None, b: None }} }}
             action next(self) -> State {{
                 require !self.done;
-                self with {{ done = true, a = Some({literal}), b = Some({built}) }}
+                Self {{ ..self, done: true, a: Some({literal}), b: Some({built}) }}
             }}
             fn differ(self) -> Bool {{ !self.done || self.a != self.b }}
         }}
@@ -132,7 +132,7 @@ fn arithmetic_that_fails_fails_only_when_evaluated() {
         ("N % 0", "division by zero"),
         ("(-9223372036854775807 - 1) / -1", "integer overflow"),
     ] {
-        assert_eq!(fails(&format!("n = {e}")), message, "{e}");
+        assert_eq!(fails(&format!("n: {e}")), message, "{e}");
     }
 }
 
@@ -153,7 +153,7 @@ fn fails(update: &str) -> String {
             action init() -> State {{ State {{ done: false, n: 0 }} }}
             action next(self) -> State {{
                 require !self.done;
-                self with {{ done = true, {update} }}
+                Self {{ ..self, done: true, {update} }}
             }}
         }}
         model m {{ const N = 3; init = State::init; next = State::next; }}"
@@ -173,5 +173,5 @@ fn a_range_too_large_to_build_fails_only_when_evaluated() {
     let not_taken = "if self.z == 1 { (0..=99999999).len() } else { 7 }";
     assert_eq!(same("Int", not_taken, "7 + self.z"), Value::Int(7));
     let many = "the set 0..=99999999 has more elements than spock builds";
-    assert_eq!(fails("n = (0..=99999999).len()"), many);
+    assert_eq!(fails("n: (0..=99999999).len()"), many);
 }

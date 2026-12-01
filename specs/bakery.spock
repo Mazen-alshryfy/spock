@@ -57,51 +57,70 @@ impl State {
     action step(self, p: Proc) -> State {
         let others = (1..=N) - {p};
         match self.pc[p] {
-            Ncs => self with { pc[p] = E1 },
+            Ncs => Self { ..self, pc: self.pc.update(p, E1) },
             E1 => any {
-                self with { flag[p] = !self.flag[p] },
-                self with { flag[p] = true, unchecked[p] = others, max[p] = 0, pc[p] = E2 },
+                Self { ..self, flag: self.flag.update(p, !self.flag[p]) },
+                Self {
+                    ..self,
+                    flag: self.flag.update(p, true),
+                    unchecked: self.unchecked.update(p, others),
+                    max: self.max.update(p, 0),
+                    pc: self.pc.update(p, E2),
+                },
             },
             E2 => if self.unchecked[p].is_empty() {
-                self with { pc[p] = E3 }
+                Self { ..self, pc: self.pc.update(p, E3) }
             } else {
                 any i in self.unchecked[p] {
-                    self with {
-                        unchecked[p] = self.unchecked[p] - {i},
-                        max[p] = if self.num[i] > self.max[p] { self.num[i] } else { self.max[p] },
+                    Self {
+                        ..self,
+                        unchecked: self.unchecked.update(p, self.unchecked[p] - {i}),
+                        max: self.max.update(
+                            p,
+                            if self.num[i] > self.max[p] { self.num[i] } else { self.max[p] },
+                        ),
                     }
                 }
             },
             E3 => any k in 0..=MAX_NAT {
                 any {
-                    self with { num[p] = k },
+                    Self { ..self, num: self.num.update(p, k) },
                     {
                         require k > self.max[p];
-                        self with { num[p] = k, pc[p] = E4 }
+                        Self { ..self, num: self.num.update(p, k), pc: self.pc.update(p, E4) }
                     },
                 }
             },
             E4 => any {
-                self with { flag[p] = !self.flag[p] },
-                self with { flag[p] = false, unchecked[p] = others, pc[p] = W1 },
+                Self { ..self, flag: self.flag.update(p, !self.flag[p]) },
+                Self {
+                    ..self,
+                    flag: self.flag.update(p, false),
+                    unchecked: self.unchecked.update(p, others),
+                    pc: self.pc.update(p, W1),
+                },
             },
             W1 => if self.unchecked[p].is_empty() {
-                self with { pc[p] = Cs }
+                Self { ..self, pc: self.pc.update(p, Cs) }
             } else {
                 any i in self.unchecked[p] {
                     require !self.flag[i];
-                    self with { nxt[p] = i, pc[p] = W2 }
+                    Self { ..self, nxt: self.nxt.update(p, i), pc: self.pc.update(p, W2) }
                 }
             },
             W2 => {
                 let q = self.nxt[p];
                 require self.num[q] == 0 || ahead(self.num[p], p, self.num[q], q);
-                self with { unchecked[p] = self.unchecked[p] - {q}, pc[p] = W1 }
+                Self {
+                    ..self,
+                    unchecked: self.unchecked.update(p, self.unchecked[p] - {q}),
+                    pc: self.pc.update(p, W1),
+                }
             },
-            Cs => self with { pc[p] = Exit },
+            Cs => Self { ..self, pc: self.pc.update(p, Exit) },
             Exit => any {
-                any k in 0..=MAX_NAT { self with { num[p] = k } },
-                self with { num[p] = 0, pc[p] = Ncs },
+                any k in 0..=MAX_NAT { Self { ..self, num: self.num.update(p, k) } },
+                Self { ..self, num: self.num.update(p, 0), pc: self.pc.update(p, Ncs) },
             },
         }
     }

@@ -128,9 +128,9 @@ impl State {
     action query_reply_loop(self, q: Query) -> State {
         require self.query_pc[q] == QueryReplyLoop;
         if !self.terminate() {
-            self with { query_pc[q] = WaitForQueryMessageOrTermination }
+            Self { ..self, query_pc: self.query_pc.update(q, WaitForQueryMessageOrTermination) }
         } else {
-            self with { query_pc[q] = QueryPc::Done }
+            Self { ..self, query_pc: self.query_pc.update(q, QueryPc::Done) }
         }
     }
 
@@ -138,9 +138,9 @@ impl State {
         require self.query_pc[q] == WaitForQueryMessageOrTermination;
         require !self.pending_queries(q).is_empty() || self.terminate();
         if self.terminate() {
-            self with { query_pc[q] = QueryReplyLoop }
+            Self { ..self, query_pc: self.query_pc.update(q, QueryReplyLoop) }
         } else {
-            self with { query_pc[q] = RespondToQueryMessage }
+            Self { ..self, query_pc: self.query_pc.update(q, RespondToQueryMessage) }
         }
     }
 
@@ -151,26 +151,27 @@ impl State {
         any msg in self.pending_queries(q) {
             let own = self.pick[query_host(q)];
             let color = if own == None { msg.color } else { own };
-            self with {
-                pick[query_host(q)] = color,
-                queries = self.queries - {msg},
-                replies = self.replies | {ReplyMsg { src: q, dst: msg.src, color }},
-                query_pc[q] = QueryReplyLoop,
+            Self {
+                ..self,
+                pick: self.pick.update(query_host(q), color),
+                queries: self.queries - {msg},
+                replies: self.replies | {ReplyMsg { src: q, dst: msg.src, color }},
+                query_pc: self.query_pc.update(q, QueryReplyLoop),
             }
         }
     }
 
     action require_color_assignment(self, l: Loop) -> State {
         require self.loop_pc[l] == RequireColorAssignment && self.pick[loop_host(l)] != None;
-        self with { loop_pc[l] = ExecuteSlushLoop }
+        Self { ..self, loop_pc: self.loop_pc.update(l, ExecuteSlushLoop) }
     }
 
     action execute_slush_loop(self, l: Loop) -> State {
         require self.loop_pc[l] == ExecuteSlushLoop;
         if self.loop_variant[l] < ITERATIONS {
-            self with { loop_pc[l] = QuerySampleSet }
+            Self { ..self, loop_pc: self.loop_pc.update(l, QuerySampleSet) }
         } else {
-            self with { loop_pc[l] = SlushLoopTermination }
+            Self { ..self, loop_pc: self.loop_pc.update(l, SlushLoopTermination) }
         }
     }
 
@@ -181,10 +182,11 @@ impl State {
         let samples = { s for s in others.subsets() if s.len() == SAMPLE_SIZE };
         any sample in samples {
             let color = self.pick[loop_host(l)];
-            self with {
-                sample_set[l] = sample,
-                queries = self.queries | { QueryMsg { src: l, dst: q, color } for q in sample },
-                loop_pc[l] = TallyQueryReplies,
+            Self {
+                ..self,
+                sample_set: self.sample_set.update(l, sample),
+                queries: self.queries | { QueryMsg { src: l, dst: q, color } for q in sample },
+                loop_pc: self.loop_pc.update(l, TallyQueryReplies),
             }
         }
     }
@@ -206,26 +208,31 @@ impl State {
         } else {
             self.pick[host]
         };
-        self with {
-            pick[host] = pick,
-            replies = self.replies - { m for m in self.replies if m.src in sample && m.dst == l },
-            sample_set[l] = {},
-            loop_variant[l] = self.loop_variant[l] + 1,
-            loop_pc[l] = ExecuteSlushLoop,
+        Self {
+            ..self,
+            pick: self.pick.update(host, pick),
+            replies: self.replies - { m for m in self.replies if m.src in sample && m.dst == l },
+            sample_set: self.sample_set.update(l, {}),
+            loop_variant: self.loop_variant.update(l, self.loop_variant[l] + 1),
+            loop_pc: self.loop_pc.update(l, ExecuteSlushLoop),
         }
     }
 
     action slush_loop_termination(self, l: Loop) -> State {
         require self.loop_pc[l] == SlushLoopTermination;
-        self with { terminations = self.terminations | {l}, loop_pc[l] = LoopPc::Done }
+        Self {
+            ..self,
+            terminations: self.terminations | {l},
+            loop_pc: self.loop_pc.update(l, LoopPc::Done),
+        }
     }
 
     action client_request_loop(self) -> State {
         require self.client_pc == ClientRequestLoop;
         if any n: Node { self.pick[n] == None } {
-            self with { client_pc = AssignColorToNode }
+            Self { ..self, client_pc: AssignColorToNode }
         } else {
-            self with { client_pc = ClientPc::Done }
+            Self { ..self, client_pc: ClientPc::Done }
         }
     }
 
@@ -234,7 +241,7 @@ impl State {
         require self.client_pc == AssignColorToNode;
         any node: Node, color: Color {
             let pick = if self.pick[node] == None { Some(color) } else { self.pick[node] };
-            self with { pick[node] = pick, client_pc = ClientRequestLoop }
+            Self { ..self, pick: self.pick.update(node, pick), client_pc: ClientRequestLoop }
         }
     }
 

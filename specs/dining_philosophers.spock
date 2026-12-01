@@ -43,26 +43,29 @@ impl State {
     action take_left(self, p: P) -> State {
         require p % 2 == 0 ==> self.philosophers[p] == {right_fork(p)};
         require left_fork(p) in self.forks;
-        self with {
-            forks = self.forks - {left_fork(p)},
-            philosophers[p] = self.philosophers[p] | {left_fork(p)},
+        Self {
+            ..self,
+            forks: self.forks - {left_fork(p)},
+            philosophers: self.philosophers.update(p, self.philosophers[p] | {left_fork(p)}),
         }
     }
 
     action take_right(self, p: P) -> State {
         require p % 2 == 1 ==> self.philosophers[p] == {left_fork(p)};
         require right_fork(p) in self.forks;
-        self with {
-            forks = self.forks - {right_fork(p)},
-            philosophers[p] = self.philosophers[p] | {right_fork(p)},
+        Self {
+            ..self,
+            forks: self.forks - {right_fork(p)},
+            philosophers: self.philosophers.update(p, self.philosophers[p] | {right_fork(p)}),
         }
     }
 
     action release(self, p: P) -> State {
         require self.philosophers[p] == {left_fork(p), right_fork(p)};
-        self with {
-            forks = self.forks | {left_fork(p), right_fork(p)},
-            philosophers[p] = {},
+        Self {
+            ..self,
+            forks: self.forks | {left_fork(p), right_fork(p)},
+            philosophers: self.philosophers.update(p, {}),
         }
     }
 

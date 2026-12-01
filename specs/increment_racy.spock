@@ -25,13 +25,13 @@ impl State {
     // Read the counter.
     action get_counter(self, t: Thread) -> State {
         require self.pc[t] == Start;
-        self with { pc[t] = Inc, tmp[t] = self.counter }
+        Self { ..self, pc: self.pc.update(t, Inc), tmp: self.tmp.update(t, self.counter) }
     }
 
     // Write back what was read, plus one.
     action inc_counter(self, t: Thread) -> State {
         require self.pc[t] == Inc;
-        self with { pc[t] = Done, counter = self.tmp[t] + 1 }
+        Self { ..self, pc: self.pc.update(t, Done), counter: self.tmp[t] + 1 }
     }
 
     action next(self) -> State {

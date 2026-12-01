@@ -44,24 +44,25 @@ impl State {
 
     action cool(self) -> State {
         require self.tee == TooHot;
-        self with { tee = Hot }
+        Self { ..self, tee: Hot }
     }
 
     action anneal(self) -> State {
         require self.tee == Hot;
         any k in 1..=min(self.primer, self.template) {
-            self with {
-                tee = Warm,
-                primer = self.primer - k,
-                template = self.template - k,
-                hybrid = self.hybrid + k,
+            Self {
+                ..self,
+                tee: Warm,
+                primer: self.primer - k,
+                template: self.template - k,
+                hybrid: self.hybrid + k,
             }
         }
     }
 
     action extend(self) -> State {
         require self.tee == Warm;
-        self with { tee = Hot, dna = self.dna + self.hybrid, hybrid = 0 }
+        Self { ..self, tee: Hot, dna: self.dna + self.hybrid, hybrid: 0 }
     }
 
     action next(self) -> State {

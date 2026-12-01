@@ -19,7 +19,7 @@ impl State {
     action next(self) -> State {
         any t: Thread {
             require self.pc[t] == Start;
-            self with { pc[t] = Done, counter = self.counter + 1 }
+            Self { ..self, pc: self.pc.update(t, Done), counter: self.counter + 1 }
         }
     }
 }

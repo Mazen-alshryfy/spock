@@ -25,12 +25,15 @@ impl State {
     }
 
     action increment(self, n: Node) -> State {
-        self with { counter[n][n] = self.counter[n][n] + 1 }
+        Self {
+            ..self,
+            counter: self.counter.update(n, self.counter[n].update(n, self.counter[n][n] + 1)),
+        }
     }
 
     action gossip(self, n: Node, o: Node) -> State {
         let merged = { v -> max(self.counter[n][v], self.counter[o][v]) for v: Node };
-        self with { counter[o] = merged }
+        Self { ..self, counter: self.counter.update(o, merged) }
     }
 
     action next(self) -> State {
@@ -42,7 +45,7 @@ impl State {
 
     action reduction(self) -> State {
         let m = { self.counter[n][o] for n: Node, o: Node }.min();
-        self with { counter = { n -> { o -> self.counter[n][o] - m for o: Node } for n: Node } }
+        Self { ..self, counter: { n -> { o -> self.counter[n][o] - m for o: Node } for n: Node } }
     }
 
     // Increment(n) \cdot Reduction.

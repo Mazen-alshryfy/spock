@@ -30,17 +30,17 @@ impl State {
 
     action pick_same_color_black(self) -> State {
         require self.bean_count() > 1 && self.black >= 2;
-        self with { black = self.black - 1 }
+        Self { ..self, black: self.black - 1 }
     }
 
     action pick_same_color_white(self) -> State {
         require self.bean_count() > 1 && self.white >= 2;
-        self with { black = self.black + 1, white = self.white - 2 }
+        Self { ..self, black: self.black + 1, white: self.white - 2 }
     }
 
     action pick_different_color(self) -> State {
         require self.bean_count() > 1 && self.black >= 1 && self.white >= 1;
-        self with { black = self.black - 1 }
+        Self { ..self, black: self.black - 1 }
     }
 
     action termination(self) -> State {

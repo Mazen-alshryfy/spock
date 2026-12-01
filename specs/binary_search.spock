@@ -48,14 +48,14 @@ impl State {
             let mid = (self.low + self.high) / 2;
             let mval = self.seq[mid - 1];
             if mval == self.val {
-                self with { result = mid }
+                Self { ..self, result: mid }
             } else if self.val < mval {
-                self with { high = mid - 1 }
+                Self { ..self, high: mid - 1 }
             } else {
-                self with { low = mid + 1 }
+                Self { ..self, low: mid + 1 }
             }
         } else {
-            self with { pc = Done }
+            Self { ..self, pc: Done }
         }
     }
 

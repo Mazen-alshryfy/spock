@@ -31,33 +31,37 @@ impl State {
         any active in maps(NODES, {false, true}) {
             let s = State { active, pending: { n -> 0 for n: Node }, termination_detected: false };
             any termination_detected in {false, s.terminated()} {
-                s with { termination_detected = termination_detected }
+                Self { ..s, termination_detected }
             }
         }
     }
 
     action terminate(self, i: Node) -> State {
         require self.active[i];
-        let s = self with { active[i] = false };
+        let s = Self { ..self, active: self.active.update(i, false) };
         any termination_detected in {self.termination_detected, s.terminated()} {
-            s with { termination_detected = termination_detected }
+            Self { ..s, termination_detected }
         }
     }
 
     // Node i sends node j a message.
     action send_msg(self, i: Node, j: Node) -> State {
         require self.active[i];
-        self with { pending[j] = self.pending[j] + 1 }
+        Self { ..self, pending: self.pending.update(j, self.pending[j] + 1) }
     }
 
     action rcv_msg(self, i: Node) -> State {
         require self.pending[i] > 0;
-        self with { active[i] = true, pending[i] = self.pending[i] - 1 }
+        Self {
+            ..self,
+            active: self.active.update(i, true),
+            pending: self.pending.update(i, self.pending[i] - 1),
+        }
     }
 
     action detect_termination(self) -> State {
         require self.terminated();
-        self with { termination_detected = true }
+        Self { ..self, termination_detected: true }
     }
 
     action next(self) -> State {

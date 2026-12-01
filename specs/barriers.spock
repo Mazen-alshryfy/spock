@@ -33,30 +33,30 @@ impl State {
 
     action step(self, p: Proc) -> State {
         match self.pc[p] {
-            A0 => self with { pc[p] = A1 },
+            A0 => Self { ..self, pc: self.pc.update(p, A1) },
             A1 => {
                 require self.lock == 1;
-                self with { lock = 0, pc[p] = A2 }
+                Self { ..self, lock: 0, pc: self.pc.update(p, A2) }
             }
-            A2 => self with { rdv = self.rdv + 1, pc[p] = A3 },
-            A3 => self with { pc[p] = if self.rdv == N { A4 } else { A5 } },
-            A4 => self with { gate_1 = self.gate_1 + N, pc[p] = A5 },
-            A5 => self with { lock = 1, pc[p] = A6 },
+            A2 => Self { ..self, rdv: self.rdv + 1, pc: self.pc.update(p, A3) },
+            A3 => Self { ..self, pc: self.pc.update(p, if self.rdv == N { A4 } else { A5 }) },
+            A4 => Self { ..self, gate_1: self.gate_1 + N, pc: self.pc.update(p, A5) },
+            A5 => Self { ..self, lock: 1, pc: self.pc.update(p, A6) },
             A6 => {
                 require self.gate_1 > 0;
-                self with { gate_1 = self.gate_1 - 1, pc[p] = A7 }
+                Self { ..self, gate_1: self.gate_1 - 1, pc: self.pc.update(p, A7) }
             }
             A7 => {
                 require self.lock == 1;
-                self with { lock = 0, pc[p] = A8 }
+                Self { ..self, lock: 0, pc: self.pc.update(p, A8) }
             }
-            A8 => self with { rdv = self.rdv - 1, pc[p] = A9 },
-            A9 => self with { pc[p] = if self.rdv == 0 { A10 } else { A11 } },
-            A10 => self with { gate_2 = self.gate_2 + N, pc[p] = A11 },
-            A11 => self with { lock = 1, pc[p] = A12 },
+            A8 => Self { ..self, rdv: self.rdv - 1, pc: self.pc.update(p, A9) },
+            A9 => Self { ..self, pc: self.pc.update(p, if self.rdv == 0 { A10 } else { A11 }) },
+            A10 => Self { ..self, gate_2: self.gate_2 + N, pc: self.pc.update(p, A11) },
+            A11 => Self { ..self, lock: 1, pc: self.pc.update(p, A12) },
             A12 => {
                 require self.gate_2 > 0;
-                self with { gate_2 = self.gate_2 - 1, pc[p] = A0 }
+                Self { ..self, gate_2: self.gate_2 - 1, pc: self.pc.update(p, A0) }
             }
         }
     }

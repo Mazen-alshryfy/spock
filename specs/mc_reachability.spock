@@ -56,11 +56,12 @@ impl State {
     action init_check(self) -> State {
         require !self.done && self.successors.is_empty();
         any v in self.frontier - self.explored {
-            self with {
-                explored = self.explored | {v},
-                level[v] = 0,
-                done = v in VIOLATIONS,
-                counterexample = if v in VIOLATIONS { [v] } else { self.counterexample },
+            Self {
+                ..self,
+                explored: self.explored | {v},
+                level: self.level.update(v, 0),
+                done: v in VIOLATIONS,
+                counterexample: if v in VIOLATIONS { [v] } else { self.counterexample },
             }
         }
     }
@@ -72,12 +73,13 @@ impl State {
         any v in self.frontier {
             let succs = successors_of(v) - self.explored;
             let deadlock = successors_of(v).is_empty();
-            self with {
-                frontier = self.frontier - {v},
-                successors = { (self.level[v] + 1, t, v) for t in succs },
-                tree = self.tree | { (v, t) for t in succs },
-                done = deadlock,
-                counterexample = if deadlock { [v] } else { self.counterexample },
+            Self {
+                ..self,
+                frontier: self.frontier - {v},
+                successors: { (self.level[v] + 1, t, v) for t in succs },
+                tree: self.tree | { (v, t) for t in succs },
+                done: deadlock,
+                counterexample: if deadlock { [v] } else { self.counterexample },
             }
         }
     }
@@ -87,13 +89,14 @@ impl State {
         require !self.done;
         any succ in self.successors {
             let (lvl, t, from) = succ;
-            self with {
-                successors = self.successors - {succ},
-                explored = self.explored | {t},
-                frontier = self.frontier | {t},
-                level[t] = lvl,
-                done = t in VIOLATIONS,
-                counterexample = if t in VIOLATIONS { [from, t] } else { self.counterexample },
+            Self {
+                ..self,
+                successors: self.successors - {succ},
+                explored: self.explored | {t},
+                frontier: self.frontier | {t},
+                level: self.level.update(t, lvl),
+                done: t in VIOLATIONS,
+                counterexample: if t in VIOLATIONS { [from, t] } else { self.counterexample },
             }
         }
     }
@@ -103,7 +106,7 @@ impl State {
         require self.done && !self.counterexample.is_empty();
         let first = self.counterexample.head();
         require !(first in INITIALS);
-        self with { counterexample = [predecessor(self.tree, first)] ++ self.counterexample }
+        Self { ..self, counterexample: [predecessor(self.tree, first)] ++ self.counterexample }
     }
 
     action terminating(self) -> State {

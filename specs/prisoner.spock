@@ -46,17 +46,17 @@ impl State {
     action counter_action(self, p: Prisoner) -> State {
         require p == DESIGNATED_COUNTER;
         let s = if self.light == On {
-            self with { light = Off, count = self.count + 1 }
+            Self { ..self, light: Off, count: self.count + 1 }
         } else {
             self
         };
-        s with { announced = s.count >= VICTORY_THRESHOLD }
+        Self { ..s, announced: s.count >= VICTORY_THRESHOLD }
     }
 
     action standard_action(self, p: Prisoner) -> State {
         require p in NORMAL_PRISONERS;
         if self.light == Off && self.signalled[p] < SIGNAL_LIMIT {
-            self with { light = On, signalled[p] = self.signalled[p] + 1 }
+            Self { ..self, light: On, signalled: self.signalled.update(p, self.signalled[p] + 1) }
         } else {
             self
         }
@@ -68,7 +68,7 @@ impl State {
 
     action warden_action(self, p: Prisoner) -> State {
         let s = self.turn(p);
-        s with { has_visited = s.has_visited | {p} }
+        Self { ..s, has_visited: s.has_visited | {p} }
     }
 
     action next(self) -> State {

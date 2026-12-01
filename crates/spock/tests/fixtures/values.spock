@@ -29,12 +29,13 @@ impl State {
     action next(self) -> State {
         require self.inner.a < 1;
         let p = one_of({p for p: Proc});
-        self with {
-            o = Some(3),
-            s = self.s.push(7),
-            m = self.m | {Data { from: p, n: 2 }, Pair(1, false)},
-            inner.a = 1,
-            k[p] = 5,
+        Self {
+            ..self,
+            o: Some(3),
+            s: self.s.push(7),
+            m: self.m | {Data { from: p, n: 2 }, Pair(1, false)},
+            inner: Inner { ..self.inner, a: 1 },
+            k: self.k.update(p, 5),
         }
     }
 

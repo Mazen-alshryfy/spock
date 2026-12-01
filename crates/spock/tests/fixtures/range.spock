@@ -10,7 +10,7 @@ impl State {
     }
 
     action next(self) -> State {
-        self with { x = self.x + 1 }
+        Self { ..self, x: self.x + 1 }
     }
 }
 

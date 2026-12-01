@@ -24,17 +24,17 @@ impl State {
 
     action c_snd_new_value(self, d: Data) -> State {
         require self.s_ack == self.s_bit;
-        self with { sent = d, s_bit = 1 - self.s_bit }
+        Self { ..self, sent: d, s_bit: 1 - self.s_bit }
     }
 
     action c_rcv_msg(self) -> State {
         require self.r_bit != self.s_bit;
-        self with { r_bit = self.s_bit, rcvd = self.sent }
+        Self { ..self, r_bit: self.s_bit, rcvd: self.sent }
     }
 
     action c_rcv_ack(self) -> State {
         require self.r_bit != self.s_ack;
-        self with { s_ack = self.r_bit }
+        Self { ..self, s_ack: self.r_bit }
     }
 
     action next(self) -> State {

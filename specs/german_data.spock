@@ -81,63 +81,78 @@ impl State {
 
     action store(self, i: Node, d: Data) -> State {
         require self.cache[i].state == E;
-        self with { cache[i].data = Some(d), aux_data = d }
+        Self {
+            ..self,
+            cache: self.cache.update(i, Line { ..self.cache[i], data: Some(d) }),
+            aux_data: d,
+        }
     }
 
     action send_req(self, i: Node) -> State {
         require self.chan1[i].cmd == None;
         any c: Request {
             require self.cache[i].state in (if c == ReqS { {I} } else { {I, S} });
-            self with { chan1[i].cmd = Some(c) }
+            Self { ..self, chan1: self.chan1.update(i, Chan1 { ..self.chan1[i], cmd: Some(c) }) }
         }
     }
 
     action recv_gnt(self, i: Node) -> State {
         require self.chan2[i].cmd == Some(GntS) || self.chan2[i].cmd == Some(GntE);
-        self with {
-            cache[i].state = if self.chan2[i].cmd == Some(GntS) { S } else { E },
-            cache[i].data = self.chan2[i].data,
-            chan2[i] = Chan2 { cmd: None, data: None },
+        Self {
+            ..self,
+            cache: self.cache.update(i, Line {
+                ..self.cache[i],
+                state: if self.chan2[i].cmd == Some(GntS) { S } else { E },
+                data: self.chan2[i].data,
+            }),
+            chan2: self.chan2.update(i, Chan2 { cmd: None, data: None }),
         }
     }
 
     action send_inv_ack(self, i: Node) -> State {
         require self.chan2[i].cmd == Some(Inv) && self.chan3[i].cmd == None;
         let data = if self.cache[i].state == E { self.cache[i].data } else { None };
-        self with {
-            chan2[i] = Chan2 { cmd: None, data: None },
-            chan3[i] = Chan3 { cmd: Some(InvAck), data },
-            cache[i] = Line { state: I, data: None },
+        Self {
+            ..self,
+            chan2: self.chan2.update(i, Chan2 { cmd: None, data: None }),
+            chan3: self.chan3.update(i, Chan3 { cmd: Some(InvAck), data }),
+            cache: self.cache.update(i, Line { state: I, data: None }),
         }
     }
 
     action recv_req(self, i: Node) -> State {
         require self.cur_cmd == None && self.chan1[i].cmd != None;
-        self with {
-            cur_cmd = self.chan1[i].cmd,
-            cur_ptr = Some(i),
-            chan1[i].cmd = None,
-            inv_set = self.shr_set,
+        Self {
+            ..self,
+            cur_cmd: self.chan1[i].cmd,
+            cur_ptr: Some(i),
+            chan1: self.chan1.update(i, Chan1 { ..self.chan1[i], cmd: None }),
+            inv_set: self.shr_set,
         }
     }
 
     action send_inv(self, i: Node) -> State {
         require self.chan2[i].cmd == None && i in self.inv_set;
         require self.cur_cmd == Some(ReqE) || (self.cur_cmd == Some(ReqS) && self.ex_gntd);
-        self with { chan2[i].cmd = Some(Inv), inv_set = self.inv_set - {i} }
+        Self {
+            ..self,
+            chan2: self.chan2.update(i, Chan2 { ..self.chan2[i], cmd: Some(Inv) }),
+            inv_set: self.inv_set - {i},
+        }
     }
 
     action recv_inv_ack(self, i: Node) -> State {
         require self.chan3[i].cmd == Some(InvAck) && self.cur_cmd != None;
-        let s = self with { shr_set = self.shr_set - {i} };
+        let s = Self { ..self, shr_set: self.shr_set - {i} };
         if self.ex_gntd {
-            s with {
-                ex_gntd = false,
-                mem_data = self.chan3[i].data,
-                chan3[i] = Chan3 { cmd: None, data: None },
+            Self {
+                ..s,
+                ex_gntd: false,
+                mem_data: self.chan3[i].data,
+                chan3: s.chan3.update(i, Chan3 { cmd: None, data: None }),
             }
         } else {
-            s with { chan3[i].cmd = None }
+            Self { ..s, chan3: s.chan3.update(i, Chan3 { ..s.chan3[i], cmd: None }) }
         }
     }
 
@@ -146,15 +161,16 @@ impl State {
         require self.chan2[i].cmd == None && !self.ex_gntd;
         let exclusive = self.cur_cmd == Some(ReqE);
         require exclusive ==> self.shr_set.is_empty();
-        self with {
-            chan2[i] = Chan2 {
+        Self {
+            ..self,
+            chan2: self.chan2.update(i, Chan2 {
                 cmd: Some(if exclusive { GntE } else { GntS }),
                 data: self.mem_data,
-            },
-            shr_set = self.shr_set | {i},
-            ex_gntd = exclusive,
-            cur_cmd = None,
-            cur_ptr = None,
+            }),
+            shr_set: self.shr_set | {i},
+            ex_gntd: exclusive,
+            cur_cmd: None,
+            cur_ptr: None,
         }
     }
 

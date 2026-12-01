@@ -33,18 +33,20 @@ impl State {
     }
 
     action fill_jug(self, j: Jug) -> State {
-        self with { contents[j] = CAPACITY[j] }
+        Self { ..self, contents: self.contents.update(j, CAPACITY[j]) }
     }
 
     action empty_jug(self, j: Jug) -> State {
-        self with { contents[j] = 0 }
+        Self { ..self, contents: self.contents.update(j, 0) }
     }
 
     action jug_to_jug(self, j: Jug, k: Jug) -> State {
         let poured = min(self.contents[j], CAPACITY[k] - self.contents[k]);
-        self with {
-            contents[j] = self.contents[j] - poured,
-            contents[k] = self.contents[k] + poured,
+        Self {
+            ..self,
+            contents: self.contents
+                .update(j, self.contents[j] - poured)
+                .update(k, self.contents[k] + poured),
         }
     }
 

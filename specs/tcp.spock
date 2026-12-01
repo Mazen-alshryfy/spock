@@ -58,27 +58,33 @@ impl State {
 
     // What local sends remote.
     fn send_to(self, remote: Peer, m: Msg) -> State {
-        self with { network[remote] = self.network[remote].push(m) }
+        Self { ..self, network: self.network.update(remote, self.network[remote].push(m)) }
     }
 
     // What local receives: the first message on its way to it, gone.
     fn receive(self, local: Peer) -> State {
-        self with { network[local] = self.network[local].tail() }
+        Self { ..self, network: self.network.update(local, self.network[local].tail()) }
     }
 
     // The user's commands, TLA+'s User. The successors of the three that MCtcp's
     // SingleActiveOpen excludes are functions, so it can name their steps.
 
     fn passive_opened(self, local: Peer) -> State {
-        self with { connstate[local] = Listen, tcb[local] = true }
+        Self {
+            ..self,
+            connstate: self.connstate.update(local, Listen),
+            tcb: self.tcb.update(local, true),
+        }
     }
 
     fn active_opened(self, local: Peer, remote: Peer) -> State {
-        self.send_to(remote, Syn) with { connstate[local] = SynSent, tcb[local] = true }
+        let s = self.send_to(remote, Syn);
+        Self { ..s, connstate: s.connstate.update(local, SynSent), tcb: s.tcb.update(local, true) }
     }
 
     fn sent(self, local: Peer, remote: Peer) -> State {
-        self.send_to(remote, Syn) with { connstate[local] = SynSent }
+        let s = self.send_to(remote, Syn);
+        Self { ..s, connstate: s.connstate.update(local, SynSent) }
     }
 
     action passive_open(self, local: Peer, remote: Peer) -> State {
@@ -93,12 +99,17 @@ impl State {
 
     action close_syn_sent(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == SynSent;
-        self with { connstate[local] = Closed, tcb[local] = false }
+        Self {
+            ..self,
+            connstate: self.connstate.update(local, Closed),
+            tcb: self.tcb.update(local, false),
+        }
     }
 
     action close_syn_received(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == SynReceived;
-        self.send_to(remote, Fin) with { connstate[local] = FinWait1 }
+        let s = self.send_to(remote, Fin);
+        Self { ..s, connstate: s.connstate.update(local, FinWait1) }
     }
 
     action send(self, local: Peer, remote: Peer) -> State {
@@ -108,17 +119,23 @@ impl State {
 
     action close_listen(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == Listen;
-        self with { connstate[local] = Closed, tcb[local] = false }
+        Self {
+            ..self,
+            connstate: self.connstate.update(local, Closed),
+            tcb: self.tcb.update(local, false),
+        }
     }
 
     action close_established(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == Established;
-        self.send_to(remote, Fin) with { connstate[local] = FinWait1 }
+        let s = self.send_to(remote, Fin);
+        Self { ..s, connstate: s.connstate.update(local, FinWait1) }
     }
 
     action close_close_wait(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == CloseWait;
-        self.send_to(remote, Fin) with { connstate[local] = LastAck }
+        let s = self.send_to(remote, Fin);
+        Self { ..s, connstate: s.connstate.update(local, LastAck) }
     }
 
     action user(self) -> State {
@@ -144,11 +161,13 @@ impl State {
         any {
             {
                 require starts_with(inbox, [Syn]);
-                self.receive(local).send_to(remote, SynAck) with { connstate[local] = SynReceived }
+                let s = self.receive(local).send_to(remote, SynAck);
+                Self { ..s, connstate: s.connstate.update(local, SynReceived) }
             },
             {
                 require starts_with(inbox, [SynAck]);
-                self.receive(local).send_to(remote, Ack) with { connstate[local] = Established }
+                let s = self.receive(local).send_to(remote, Ack);
+                Self { ..s, connstate: s.connstate.update(local, Established) }
             },
         }
     }
@@ -159,11 +178,13 @@ impl State {
         any {
             {
                 require starts_with(inbox, [Rst]);
-                self.receive(local) with { connstate[local] = Listen }
+                let s = self.receive(local);
+                Self { ..s, connstate: s.connstate.update(local, Listen) }
             },
             {
                 require starts_with(inbox, [Ack]);
-                self.receive(local) with { connstate[local] = Established }
+                let s = self.receive(local);
+                Self { ..s, connstate: s.connstate.update(local, Established) }
             },
         }
     }
@@ -171,13 +192,15 @@ impl State {
     action listen(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == Listen;
         require starts_with(self.network[local], [Syn]);
-        self.receive(local).send_to(remote, SynAck) with { connstate[local] = SynReceived }
+        let s = self.receive(local).send_to(remote, SynAck);
+        Self { ..s, connstate: s.connstate.update(local, SynReceived) }
     }
 
     action established(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == Established;
         require starts_with(self.network[local], [Fin]);
-        self.receive(local).send_to(remote, AckOfFin) with { connstate[local] = CloseWait }
+        let s = self.receive(local).send_to(remote, AckOfFin);
+        Self { ..s, connstate: s.connstate.update(local, CloseWait) }
     }
 
     action fin_wait1(self, local: Peer, remote: Peer) -> State {
@@ -186,11 +209,13 @@ impl State {
         any {
             {
                 require starts_with(inbox, [Fin]);
-                self.receive(local).send_to(remote, AckOfFin) with { connstate[local] = Closing }
+                let s = self.receive(local).send_to(remote, AckOfFin);
+                Self { ..s, connstate: s.connstate.update(local, Closing) }
             },
             {
                 require starts_with(inbox, [AckOfFin]);
-                self.receive(local) with { connstate[local] = FinWait2 }
+                let s = self.receive(local);
+                Self { ..s, connstate: s.connstate.update(local, FinWait2) }
             },
         }
     }
@@ -198,24 +223,31 @@ impl State {
     action fin_wait2(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == FinWait2;
         require starts_with(self.network[local], [Fin]);
-        self.receive(local).send_to(remote, AckOfFin) with { connstate[local] = TimeWait }
+        let s = self.receive(local).send_to(remote, AckOfFin);
+        Self { ..s, connstate: s.connstate.update(local, TimeWait) }
     }
 
     action closing(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == Closing;
         require starts_with(self.network[local], [AckOfFin]);
-        self.receive(local) with { connstate[local] = TimeWait }
+        let s = self.receive(local);
+        Self { ..s, connstate: s.connstate.update(local, TimeWait) }
     }
 
     action last_ack(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == LastAck;
         require starts_with(self.network[local], [AckOfFin]);
-        self.receive(local) with { connstate[local] = Closed }
+        let s = self.receive(local);
+        Self { ..s, connstate: s.connstate.update(local, Closed) }
     }
 
     action time_wait(self, local: Peer, remote: Peer) -> State {
         require local != remote && self.connstate[local] == TimeWait && self.tcb[local];
-        self with { connstate[local] = Closed, tcb[local] = false }
+        Self {
+            ..self,
+            connstate: self.connstate.update(local, Closed),
+            tcb: self.tcb.update(local, false),
+        }
     }
 
     // Note 2: from FIN-WAIT-1 to TIME-WAIT when a FIN arrives with the ACK of local's FIN.
@@ -223,9 +255,11 @@ impl State {
         require local != remote && self.connstate[local] == FinWait1;
         let inbox = self.network[local];
         require starts_with(inbox, [Fin, AckOfFin]);
-        self.send_to(remote, AckOfFin) with {
-            network[local] = inbox.slice(2, inbox.len()),
-            connstate[local] = TimeWait,
+        let s = self.send_to(remote, AckOfFin);
+        Self {
+            ..s,
+            network: s.network.update(local, inbox.slice(2, inbox.len())),
+            connstate: s.connstate.update(local, TimeWait),
         }
     }
 
@@ -253,11 +287,13 @@ impl State {
         any {
             {
                 require self.tcb[local];
-                self.send_to(remote, Rst) with { connstate[local] = TimeWait }
+                let s = self.send_to(remote, Rst);
+                Self { ..s, connstate: s.connstate.update(local, TimeWait) }
             },
             {
                 require starts_with(self.network[local], [Rst]);
-                any c in {Listen, Closed} { self.receive(local) with { connstate[local] = c } }
+                let s = self.receive(local);
+                any c in {Listen, Closed} { Self { ..s, connstate: s.connstate.update(local, c) } }
             },
         }
     }

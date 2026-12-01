@@ -36,20 +36,25 @@ impl State {
     action step(self, p: Proc) -> State {
         match self.s {
             Top => match self.pc[p] {
-                L0 => self with { pc[p] = L1 },
+                L0 => Self { ..self, pc: self.pc.update(p, L1) },
                 L1 => {
                     require self.lock == 1;
-                    self with { lock = 0, pc[p] = Cs, s = Stuttering { ctxt: p, val: 2 } }
+                    Self {
+                        ..self,
+                        lock: 0,
+                        pc: self.pc.update(p, Cs),
+                        s: Stuttering { ctxt: p, val: 2 },
+                    }
                 }
-                Cs => self with { pc[p] = L2 },
-                L2 => self with { lock = 1, pc[p] = L0 },
+                Cs => Self { ..self, pc: self.pc.update(p, L2) },
+                L2 => Self { ..self, lock: 1, pc: self.pc.update(p, L0) },
             },
             Stuttering { ctxt, val } => {
                 require ctxt == p;
                 if val == 1 {
-                    self with { s = Top }
+                    Self { ..self, s: Top }
                 } else {
-                    self with { s = Stuttering { ctxt: p, val: val - 1 }, h_turn = other(p) }
+                    Self { ..self, s: Stuttering { ctxt: p, val: val - 1 }, h_turn: other(p) }
                 }
             }
         }

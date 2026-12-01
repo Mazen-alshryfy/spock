@@ -50,9 +50,9 @@ impl State {
     action lb(self) -> State {
         require self.pc == Lb;
         if self.i <= self.f.len() {
-            self with { h = max(self.h, self.f[self.i - 1]), i = self.i + 1 }
+            Self { ..self, h: max(self.h, self.f[self.i - 1]), i: self.i + 1 }
         } else {
-            self with { pc = Done }
+            Self { ..self, pc: Done }
         }
     }
 

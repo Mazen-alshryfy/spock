@@ -17,7 +17,7 @@ fn growing(extra: &str, model: &str) -> Report {
         "struct State {{ m: Map<0..2, Int> }}
         impl State {{
             action init() -> State {{ State {{ m: {{0 -> 0}} }} }}
-            action next(self) -> State {{ self with {{ m[self.m.len()] = 1 }} }}
+            action next(self) -> State {{ Self {{ ..self, m: self.m.update(self.m.len(), 1) }} }}
             {extra}
         }}
         {model}"
@@ -92,7 +92,7 @@ fn a_field_held_whole_is_read_whole_not_from_its_slots() {
                 action init() -> State {{ State {{ m: {{0 -> 0}} }} }}
                 action next(self) -> State {{
                     require self.m.len() == 1;
-                    self with {{ m[2] = 5, m[0] = 7 }}
+                    Self {{ ..self, m: self.m.update(2, 5).update(0, 7) }}
                 }}
                 {check}
             }}
@@ -142,16 +142,26 @@ fn updates_through_slots() {
             }
             action next(self) -> State {
                 if self.n == 0 {
-                    self with { cells[1].x = 5, n = 1 }
+                    Self { ..self, cells: self.cells.update(1, Cell { ..self.cells[1], x: 5 }), n: 1 }
                 } else if self.n == 1 {
-                    self with { grid[2][0] = 7, n = 2 }
+                    Self { ..self, grid: self.grid.update(2, self.grid[2].update(0, 7)), n: 2 }
                 } else if self.n == 2 {
-                    self with { cells[0] = Cell { x: 1, y: 1 }, cells[2].y = self.cells[1].x, n = 3 }
+                    Self {
+                        ..self,
+                        cells: self.cells
+                            .update(0, Cell { x: 1, y: 1 })
+                            .update(2, Cell { ..self.cells[2], y: self.cells[1].x }),
+                        n: 3,
+                    }
                 } else if self.n == 3 {
-                    self with { cells = self.cells.remove(0), n = 4 }
+                    Self { ..self, cells: self.cells.remove(0), n: 4 }
                 } else {
                     require !self.cells.contains_key(0) && self.cells.contains_key(1);
-                    self with { cells = { k -> Cell { x: 2, y: 2 } for k: K }, cells[0] = Cell { x: 9, y: 9 }, n = 5 }
+                    Self {
+                        ..self,
+                        cells: { k -> Cell { x: 2, y: 2 } for k: K }.update(0, Cell { x: 9, y: 9 }),
+                        n: 5,
+                    }
                 }
             }
             fn short(self) -> Bool { self.n < 5 }
@@ -174,7 +184,7 @@ fn updates_through_slots() {
     let removed = vec![(1, cell(5, 0)), (2, cell(0, 5))];
     // After the remove, key 0 is missing: its slot is absent, and the map lacks it.
     assert_eq!(trace[4].fields, [cells(removed), grid([0, 0, 7]), Value::Int(4)]);
-    // A field assigned whole and then updated at a key: the update applies to the new value.
+    // A map made whole and then updated at a key: the update applies to the new map.
     let last = vec![(0, cell(9, 9)), (1, cell(2, 2)), (2, cell(2, 2))];
     assert_eq!(trace[5].fields, [cells(last), grid([0, 0, 7]), Value::Int(5)]);
     assert_eq!((trace.len(), report.distinct, report.depth), (6, 6, 6));
@@ -187,7 +197,7 @@ fn an_update_through_a_missing_key_is_an_error() {
         struct State { cells: Map<0..2, Cell> }
         impl State {
             action init() -> State { State { cells: {0 -> Cell { x: 0 }} } }
-            action next(self) -> State { self with { cells[1].x = 1 } }
+            action next(self) -> State { Self { ..self, cells: self.cells.update(1, Cell { ..self.cells[1], x: 1 }) } }
         }
         model m { init = State::init; next = State::next; }",
         "m",
@@ -211,7 +221,7 @@ fn maps_keyed_by_tuples_variants_atoms_and_bools_have_slots() {
             impl State {{
                 action init() -> State {{ State {{ m: {{ k -> 0 for k: {key} }} }} }}
                 action next(self) -> State {{
-                    any k: {key} {{ require self.m[k] == 0; self with {{ m[k] = 1 }} }}
+                    any k: {key} {{ require self.m[k] == 0; Self {{ ..self, m: self.m.update(k, 1) }} }}
                 }}
             }}
             model m {{ type P = {{a, b}}; init = State::init; next = State::next; }}"
@@ -232,7 +242,7 @@ fn a_step_property_reads_both_states_slots() {
         impl State {
             action init() -> State { State { m: {0 -> 0, 1 -> 0} } }
             action next(self) -> State {
-                if self.m[0] < 2 { self with { m[0] = self.m[0] + 1 } } else { self with { m[0] = 0, m[1] = 1 } }
+                if self.m[0] < 2 { Self { ..self, m: self.m.update(0, self.m[0] + 1) } } else { Self { ..self, m: self.m.update(0, 0).update(1, 1) } }
             }
             fn rises(self, next: State) -> Bool { next.m[0] >= self.m[0] }
         }
@@ -259,9 +269,9 @@ fn each_key_has_its_own_slot() {
             }
             action next(self) -> State {
                 if self.n == 0 {
-                    self with { t[(1, false)] = 5, r[-1] = 7, n = 1 }
+                    Self { ..self, t: self.t.update((1, false), 5), r: self.r.update(-1, 7), n: 1 }
                 } else {
-                    self with { t[(0, true)] = self.t[(1, false)] + 1, r[1] = self.r[-1] + 1, n = 2 }
+                    Self { ..self, t: self.t.update((0, true), self.t[(1, false)] + 1), r: self.r.update(1, self.r[-1] + 1), n: 2 }
                 }
             }
             fn short(self) -> Bool { self.n < 2 }

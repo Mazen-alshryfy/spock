@@ -19,13 +19,13 @@ fn check(predicates: &str, model: &str) -> Report {
         impl State {{
             action init() -> State {{ State {{ a: 0, m: {{1 -> 0}} }} }}
             action bump(self) -> State {{
-                if self.m.contains_key(0) {{ self with {{ m[0] = self.m[0] + 1 }} }}
-                else {{ self with {{ m[0] = 1 }} }}
+                if self.m.contains_key(0) {{ Self {{ ..self, m: self.m.update(0, self.m[0] + 1) }} }}
+                else {{ Self {{ ..self, m: self.m.update(0, 1) }} }}
             }}
-            action bump1(self) -> State {{ self with {{ m[1] = self.m[1] + 1 }} }}
+            action bump1(self) -> State {{ Self {{ ..self, m: self.m.update(1, self.m[1] + 1) }} }}
             action guarded(self) -> State {{ require self.m.contains_key(0); self }}
             action next(self) -> State {{
-                any {{ self with {{ a = self.a + 1 }}, self.bump(), self.bump1() }}
+                any {{ Self {{ ..self, a: self.a + 1 }}, self.bump(), self.bump1() }}
             }}
             {predicates}
         }}

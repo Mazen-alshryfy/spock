@@ -46,9 +46,13 @@ impl State {
     action a(self, p: Proc) -> State {
         require self.pc[p] == A;
         if !self.vroot.is_empty() {
-            any v in self.vroot { self with { u[p] = v, pc[p] = B } }
+            any v in self.vroot { Self {
+                ..self,
+                u: self.u.update(p, v),
+                pc: self.pc.update(p, B),
+            } }
         } else {
-            self with { pc[p] = Done }
+            Self { ..self, pc: self.pc.update(p, Done) }
         }
     }
 
@@ -56,9 +60,14 @@ impl State {
         require self.pc[p] == B;
         let v = self.u[p];
         if !(v in self.marked) {
-            self with { marked = self.marked | {v}, to_vroot[p] = SUCC[v], pc[p] = C }
+            Self {
+                ..self,
+                marked: self.marked | {v},
+                to_vroot: self.to_vroot.update(p, SUCC[v]),
+                pc: self.pc.update(p, C),
+            }
         } else {
-            self with { vroot = self.vroot - {v}, pc[p] = A }
+            Self { ..self, vroot: self.vroot - {v}, pc: self.pc.update(p, A) }
         }
     }
 
@@ -66,10 +75,14 @@ impl State {
         require self.pc[p] == C;
         if !self.to_vroot[p].is_empty() {
             any w in self.to_vroot[p] {
-                self with { vroot = self.vroot | {w}, to_vroot[p] = self.to_vroot[p] - {w} }
+                Self {
+                    ..self,
+                    vroot: self.vroot | {w},
+                    to_vroot: self.to_vroot.update(p, self.to_vroot[p] - {w}),
+                }
             }
         } else {
-            self with { pc[p] = A }
+            Self { ..self, pc: self.pc.update(p, A) }
         }
     }
 

@@ -41,22 +41,22 @@ impl State {
 
     action request(self, op: Op, args: Args) -> State {
         require self.state == Ready;
-        self with { op = Some(op), args = Some(args), ret = None, state = Working }
+        Self { ..self, op: Some(op), args: Some(args), ret: None, state: Working }
     }
 
     action get_resp(self) -> State {
         require self.op == Some(Get);
         require let Some(One(key)) = self.args;
-        self with { ret = Some(lookup(self.dict[key])), state = Ready }
+        Self { ..self, ret: Some(lookup(self.dict[key])), state: Ready }
     }
 
     action insert_resp(self) -> State {
         require self.op == Some(Insert) && self.state == Working;
         require let Some(Two(key, val)) = self.args;
         if self.dict[key] == None {
-            self with { dict[key] = Some(val), ret = Some(Ok), state = Ready }
+            Self { ..self, dict: self.dict.update(key, Some(val)), ret: Some(Ok), state: Ready }
         } else {
-            self with { ret = Some(Error), state = Ready }
+            Self { ..self, ret: Some(Error), state: Ready }
         }
     }
 
@@ -64,16 +64,16 @@ impl State {
         require self.op == Some(Update);
         require let Some(Two(key, val)) = self.args;
         if self.dict[key] != None {
-            self with { dict[key] = Some(val), ret = Some(Ok), state = Ready }
+            Self { ..self, dict: self.dict.update(key, Some(val)), ret: Some(Ok), state: Ready }
         } else {
-            self with { ret = Some(Error), state = Ready }
+            Self { ..self, ret: Some(Error), state: Ready }
         }
     }
 
     action delete_resp(self) -> State {
         require self.op == Some(Delete);
         require let Some(One(key)) = self.args;
-        self with { ret = Some(Ok), state = Ready, dict[key] = None }
+        Self { ..self, ret: Some(Ok), state: Ready, dict: self.dict.update(key, None) }
     }
 
     action next(self) -> State {

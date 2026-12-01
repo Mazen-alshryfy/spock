@@ -1746,7 +1746,7 @@ mod tests {
             struct State {{ z: Int, s: Set<Int>, t: (Int, Seq<Int>), b: Bool }}
             impl State {{
                 action init() -> State {{ State {{ z: 0, s: {{}}, t: (0, []), b: false }} }}
-                action next(self) -> State {{ self with {{ {value} }} }}
+                action next(self) -> State {{ Self {{ ..self, {value} }} }}
             }}
             model m {{ const N = 3; init = State::init; next = State::next; }}"
         );
@@ -1763,22 +1763,22 @@ mod tests {
 
     #[test]
     fn literal_values_are_built_when_compiling() {
-        assert!(!builds("z = 1"));
-        assert!(!builds("s = {3, 1, N}"));
-        assert!(!builds("s = 1..=N"));
-        assert!(!builds("s = (0..N) - {1}"));
-        assert!(!builds("t = (N, [2, 1])"));
-        assert!(!builds("b = Blue in {Red, Blue}"));
-        assert!(!builds("z = (0..=4095).len()"));
+        assert!(!builds("z: 1"));
+        assert!(!builds("s: {3, 1, N}"));
+        assert!(!builds("s: 1..=N"));
+        assert!(!builds("s: (0..N) - {1}"));
+        assert!(!builds("t: (N, [2, 1])"));
+        assert!(!builds("b: Blue in {Red, Blue}"));
+        assert!(!builds("z: (0..=4095).len()"));
     }
 
     #[test]
     fn values_that_read_the_state_are_built_when_checking() {
-        assert!(builds("s = {3, self.z}"));
-        assert!(builds("s = 1..=self.z"));
-        assert!(builds("t = (N, [2, self.z])"));
-        assert!(builds("b = Blue in {Red, if self.b { Blue } else { Green }}"));
+        assert!(builds("s: {3, self.z}"));
+        assert!(builds("s: 1..=self.z"));
+        assert!(builds("t: (N, [2, self.z])"));
+        assert!(builds("b: Blue in {Red, if self.b { Blue } else { Green }}"));
         // Longer ranges, which may never be evaluated, aren't built when compiling.
-        assert!(builds("z = (0..=4096).len()"));
+        assert!(builds("z: (0..=4096).len()"));
     }
 }

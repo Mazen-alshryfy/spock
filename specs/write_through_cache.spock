@@ -56,7 +56,7 @@ fn written(mem: Map<Adr, Val>, q: Seq<(Proc, Request)>) -> Map<Adr, Val> {
     } else {
         match q.head().1 {
             Rd { .. } => written(mem, q.tail()),
-            Wr { adr, val } => written(mem with { [adr] = val }, q.tail()),
+            Wr { adr, val } => written(mem.update(adr, val), q.tail()),
         }
     }
 }
@@ -84,13 +84,18 @@ impl State {
     action req(self, p: Proc) -> State {
         require self.ctl[p] == Rdy;
         any req in requests() {
-            self with { mem_int = (p, Req(req)), buf[p] = Req(req), ctl[p] = Busy }
+            Self {
+                ..self,
+                mem_int: (p, Req(req)),
+                buf: self.buf.update(p, Req(req)),
+                ctl: self.ctl.update(p, Busy),
+            }
         }
     }
 
     action rsp(self, p: Proc) -> State {
         require self.ctl[p] == Done;
-        self with { mem_int = (p, self.buf[p]), ctl[p] = Rdy }
+        Self { ..self, mem_int: (p, self.buf[p]), ctl: self.ctl.update(p, Rdy) }
     }
 
     // A busy or waiting processor's buffer holds its request.
@@ -98,14 +103,14 @@ impl State {
         require self.ctl[p] == Busy;
         require let Req(Rd { adr }) = self.buf[p];
         require self.cache[p][adr] == None && self.mem_q.len() < Q_LEN;
-        self with { mem_q = self.mem_q.push((p, Rd { adr })), ctl[p] = Waiting }
+        Self { ..self, mem_q: self.mem_q.push((p, Rd { adr })), ctl: self.ctl.update(p, Waiting) }
     }
 
     action do_rd(self, p: Proc) -> State {
         require self.ctl[p] == Busy || self.ctl[p] == Waiting;
         require let Req(Rd { adr }) = self.buf[p];
         require let Some(v) = self.cache[p][adr];
-        self with { buf[p] = Value(v), ctl[p] = Done }
+        Self { ..self, buf: self.buf.update(p, Value(v)), ctl: self.ctl.update(p, Done) }
     }
 
     action do_wr(self, p: Proc) -> State {
@@ -114,36 +119,41 @@ impl State {
         require self.mem_q.len() < Q_LEN;
         let cache = {
             q -> if p == q || self.cache[q][adr] != None {
-                self.cache[q] with { [adr] = Some(val) }
+                self.cache[q].update(adr, Some(val))
             } else {
                 self.cache[q]
             }
             for q: Proc
         };
-        self with {
-            cache = cache,
-            mem_q = self.mem_q.push((p, Wr { adr, val })),
-            buf[p] = NoVal,
-            ctl[p] = Done,
+        Self {
+            ..self,
+            cache,
+            mem_q: self.mem_q.push((p, Wr { adr, val })),
+            buf: self.buf.update(p, NoVal),
+            ctl: self.ctl.update(p, Done),
         }
     }
 
     action mem_q_wr(self) -> State {
         require !self.mem_q.is_empty();
         require let Wr { adr, val } = self.mem_q.head().1;
-        self with { wmem[adr] = val, mem_q = self.mem_q.tail() }
+        Self { ..self, wmem: self.wmem.update(adr, val), mem_q: self.mem_q.tail() }
     }
 
     action mem_q_rd(self) -> State {
         require !self.mem_q.is_empty();
         require let (p, Rd { adr }) = self.mem_q.head();
-        self with { mem_q = self.mem_q.tail(), cache[p][adr] = Some(self.vmem()[adr]) }
+        Self {
+            ..self,
+            mem_q: self.mem_q.tail(),
+            cache: self.cache.update(p, self.cache[p].update(adr, Some(self.vmem()[adr]))),
+        }
     }
 
     // A waiting processor's buffer holds the read it waits for.
     action evict(self, p: Proc, a: Adr) -> State {
         require self.ctl[p] == Waiting ==> self.buf[p] != Req(Rd { adr: a });
-        self with { cache[p][a] = None }
+        Self { ..self, cache: self.cache.update(p, self.cache[p].update(a, None)) }
     }
 
     action next(self) -> State {

@@ -19,7 +19,7 @@ fn spec(init: &str, step: &str, model: &str) -> Report {
             action init() -> State {{ let x = one_of({init}); State {{ x }} }}
             action inc(self) -> State {{
                 require self.x < 4;
-                self with {{ x = self.x + 1 }}
+                Self {{ ..self, x: self.x + 1 }}
             }}
             action next(self) -> State {{ any {{ self.inc(), {step} }} }}
             fn zero(self) -> Bool {{ self.x == 0 }}
@@ -105,7 +105,7 @@ fn always_of_a_state_formula_is_an_invariant() {
 
 #[test]
 fn always_of_a_step_formula_is_a_step_property_of_the_steps_that_change_the_state() {
-    let jump = "{ require self.x == 2; self with { x = 4 } }";
+    let jump = "{ require self.x == 2; Self { ..self, x: 4 } }";
     let property = spec("{0}", jump, "properties = [State::always_up];");
     assert!(matches!(property.outcome, Outcome::PropertyViolated { .. }), "{property:?}");
     assert_eq!(name(&property), "State::always_up");
@@ -198,7 +198,7 @@ fn first_failure(formula: &str) -> Vec<i64> {
             action init() -> State {{ State {{ x: 0 }} }}
             action next(self) -> State {{
                 require self.x < 4;
-                self with {{ x = self.x + 1 }}
+                Self {{ ..self, x: self.x + 1 }}
             }}
             fn is_one(self) -> Bool {{ self.x == 1 }}
             fn is_two(self) -> Bool {{ self.x == 2 }}

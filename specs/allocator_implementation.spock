@@ -75,9 +75,10 @@ impl State {
 
     action request(self, c: Client, s: Set<Resource>) -> State {
         require self.requests[c].is_empty() && self.holding[c].is_empty() && !s.is_empty();
-        self with {
-            requests[c] = s,
-            request_msgs = self.request_msgs | {Msg { clt: c, rsrc: s }},
+        Self {
+            ..self,
+            requests: self.requests.update(c, s),
+            request_msgs: self.request_msgs | {Msg { clt: c, rsrc: s }},
         }
     }
 
@@ -86,7 +87,11 @@ impl State {
         require m in self.request_msgs;
         // Don't handle a request before the client has returned everything.
         require self.alloc[m.clt].is_empty();
-        self with { unsat[m.clt] = m.rsrc, request_msgs = self.request_msgs - {m} }
+        Self {
+            ..self,
+            unsat: self.unsat.update(m.clt, m.rsrc),
+            request_msgs: self.request_msgs - {m},
+        }
     }
 
     // SchedulingAllocator's Allocate, which also tells the client.
@@ -100,11 +105,12 @@ impl State {
             } else {
                 self.sched
             };
-            self with {
-                sched = sched,
-                alloc[c] = self.alloc[c] | s,
-                unsat[c] = self.unsat[c] - s,
-                allocate_msgs = self.allocate_msgs | {Msg { clt: c, rsrc: s }},
+            Self {
+                ..self,
+                sched,
+                alloc: self.alloc.update(c, self.alloc[c] | s),
+                unsat: self.unsat.update(c, self.unsat[c] - s),
+                allocate_msgs: self.allocate_msgs | {Msg { clt: c, rsrc: s }},
             }
         }
     }
@@ -112,34 +118,37 @@ impl State {
     // The client receives an allocation.
     action r_alloc(self, m: Msg) -> State {
         require m in self.allocate_msgs;
-        self with {
-            holding[m.clt] = self.holding[m.clt] | m.rsrc,
-            requests[m.clt] = self.requests[m.clt] - m.rsrc,
-            allocate_msgs = self.allocate_msgs - {m},
+        Self {
+            ..self,
+            holding: self.holding.update(m.clt, self.holding[m.clt] | m.rsrc),
+            requests: self.requests.update(m.clt, self.requests[m.clt] - m.rsrc),
+            allocate_msgs: self.allocate_msgs - {m},
         }
     }
 
     action release(self, c: Client, s: Set<Resource>) -> State {
         require !s.is_empty() && s <= self.holding[c];
-        self with {
-            holding[c] = self.holding[c] - s,
-            return_msgs = self.return_msgs | {Msg { clt: c, rsrc: s }},
+        Self {
+            ..self,
+            holding: self.holding.update(c, self.holding[c] - s),
+            return_msgs: self.return_msgs | {Msg { clt: c, rsrc: s }},
         }
     }
 
     // The allocator receives returned resources.
     action r_ret(self, m: Msg) -> State {
         require m in self.return_msgs;
-        self with {
-            alloc[m.clt] = self.alloc[m.clt] - m.rsrc,
-            return_msgs = self.return_msgs - {m},
+        Self {
+            ..self,
+            alloc: self.alloc.update(m.clt, self.alloc[m.clt] - m.rsrc),
+            return_msgs: self.return_msgs - {m},
         }
     }
 
     action schedule(self) -> State {
         let to_schedule = self.to_schedule();
         require !to_schedule.is_empty();
-        any sq in perm_seqs(to_schedule) { self with { sched = self.sched ++ sq } }
+        any sq in perm_seqs(to_schedule) { Self { ..self, sched: self.sched ++ sq } }
     }
 
     action next(self) -> State {

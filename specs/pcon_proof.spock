@@ -90,35 +90,36 @@ impl State {
     }
 
     action phase_1a(self, b: Ballot) -> State {
-        self with { one_a = self.one_a | {b} }
+        Self { ..self, one_a: self.one_a | {b} }
     }
 
     action phase_1b(self, a: Acceptor, b: Ballot) -> State {
         require b > self.max_bal[a] && b in self.one_a;
         let m = OneB { acc: a, bal: b, mbal: self.max_v_bal[a], mval: self.max_v_val[a] };
-        self with { max_bal[a] = b, one_b = self.one_b | {m} }
+        Self { ..self, max_bal: self.max_bal.update(a, b), one_b: self.one_b | {m} }
     }
 
     action phase_1c(self, b: Ballot, s: Set<Value>) -> State {
         require all v in s { any q in QUORUMS { self.shows_safe_at(q, b, v) } };
-        self with { one_c = self.one_c | { (b, v) for v in s } }
+        Self { ..self, one_c: self.one_c | { (b, v) for v in s } }
     }
 
     action phase_2a(self, b: Ballot, v: Value) -> State {
         require !any (c, w) in self.two_a { c == b };
         require (b, v) in self.one_c;
-        self with { two_a = self.two_a | {(b, v)} }
+        Self { ..self, two_a: self.two_a | {(b, v)} }
     }
 
     action phase_2b(self, a: Acceptor, b: Ballot) -> State {
         require b >= self.max_bal[a];
         any v: Value {
             require (b, v) in self.two_a;
-            self with {
-                max_bal[a] = b,
-                max_v_bal[a] = b,
-                max_v_val[a] = Some(v),
-                two_b = self.two_b | {(a, b, v)},
+            Self {
+                ..self,
+                max_bal: self.max_bal.update(a, b),
+                max_v_bal: self.max_v_bal.update(a, b),
+                max_v_val: self.max_v_val.update(a, Some(v)),
+                two_b: self.two_b | {(a, b, v)},
             }
         }
     }

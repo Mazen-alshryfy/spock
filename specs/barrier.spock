@@ -19,7 +19,7 @@ impl State {
 
     action b0(self, p: Proc) -> State {
         require self.pc[p] == B0;
-        self with { pc[p] = B1 }
+        Self { ..self, pc: self.pc.update(p, B1) }
     }
 
     action b1(self) -> State {

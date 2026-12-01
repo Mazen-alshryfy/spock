@@ -46,7 +46,7 @@ impl State {
 
     action request(self, c: Client, s: Set<Resource>) -> State {
         require self.unsat[c].is_empty() && self.alloc[c].is_empty() && !s.is_empty();
-        self with { unsat[c] = s }
+        Self { ..self, unsat: self.unsat.update(c, s) }
     }
 
     action allocate(self, c: Client, s: Set<Resource>) -> State {
@@ -59,23 +59,24 @@ impl State {
             } else {
                 self.sched
             };
-            self with {
-                sched = sched,
-                alloc[c] = self.alloc[c] | s,
-                unsat[c] = self.unsat[c] - s,
+            Self {
+                ..self,
+                sched,
+                alloc: self.alloc.update(c, self.alloc[c] | s),
+                unsat: self.unsat.update(c, self.unsat[c] - s),
             }
         }
     }
 
     action release(self, c: Client, s: Set<Resource>) -> State {
         require !s.is_empty() && s <= self.alloc[c];
-        self with { alloc[c] = self.alloc[c] - s }
+        Self { ..self, alloc: self.alloc.update(c, self.alloc[c] - s) }
     }
 
     action schedule(self) -> State {
         let to_schedule = self.to_schedule();
         require !to_schedule.is_empty();
-        any sq in perm_seqs(to_schedule) { self with { sched = self.sched ++ sq } }
+        any sq in perm_seqs(to_schedule) { Self { ..self, sched: self.sched ++ sq } }
     }
 
     action next(self) -> State {

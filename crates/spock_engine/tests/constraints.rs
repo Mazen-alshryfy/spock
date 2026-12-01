@@ -18,8 +18,8 @@ const SPEC: &str = "struct State { x: Int }
     impl State {
         action init() -> State { State { x: 0 } }
         action init_two() -> State { let x = one_of({0, 5}); State { x } }
-        action next(self) -> State { self with { x = self.x + 1 } }
-        action wrap(self) -> State { self with { x = (self.x + 1) % 3 } }
+        action next(self) -> State { Self { ..self, x: self.x + 1 } }
+        action wrap(self) -> State { Self { ..self, x: (self.x + 1) % 3 } }
         fn inv(self) -> Bool { self.x < 3 }
         fn step_below(self, next: State) -> Bool { next.x < 3 }
         fn step_not_zero(self, next: State) -> Bool { next.x != 0 }
@@ -121,7 +121,7 @@ fn a_state_outside_the_constraints_has_its_ranges_checked() {
     let source = "struct State { x: 0..3 }
         impl State {
             action init() -> State { State { x: 0 } }
-            action next(self) -> State { self with { x = self.x + 1 } }
+            action next(self) -> State { Self { ..self, x: self.x + 1 } }
             fn small(self) -> Bool { self.x < 3 }
         }
         model m { init = State::init; next = State::next; constraints = [State::small]; }";
@@ -135,7 +135,7 @@ fn a_state_whose_successors_the_constraints_exclude_is_not_a_deadlock() {
     let source = "struct State { x: Int }
         impl State {
             action init() -> State { State { x: 0 } }
-            action next(self) -> State { self with { x = self.x + 1 } }
+            action next(self) -> State { Self { ..self, x: self.x + 1 } }
             fn small(self) -> Bool { self.x < 3 }
         }
         model m { init = State::init; next = State::next; constraints = [State::small]; }";

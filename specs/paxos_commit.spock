@@ -77,33 +77,35 @@ impl State {
 
     action rm_prepare(self, rm: RM) -> State {
         require self.rm_state[rm] == Working;
-        self with {
-            rm_state[rm] = RMState::Prepared,
-            phase2a = self.phase2a | {Phase2a { ins: rm, bal: 0, val: Value::Prepared }},
+        Self {
+            ..self,
+            rm_state: self.rm_state.update(rm, RMState::Prepared),
+            phase2a: self.phase2a | {Phase2a { ins: rm, bal: 0, val: Value::Prepared }},
         }
     }
 
     action rm_choose_to_abort(self, rm: RM) -> State {
         require self.rm_state[rm] == Working;
-        self with {
-            rm_state[rm] = RMState::Aborted,
-            phase2a = self.phase2a | {Phase2a { ins: rm, bal: 0, val: Value::Aborted }},
+        Self {
+            ..self,
+            rm_state: self.rm_state.update(rm, RMState::Aborted),
+            phase2a: self.phase2a | {Phase2a { ins: rm, bal: 0, val: Value::Aborted }},
         }
     }
 
     action rm_rcv_commit(self, rm: RM) -> State {
         require Commit in self.decisions;
-        self with { rm_state[rm] = Committed }
+        Self { ..self, rm_state: self.rm_state.update(rm, Committed) }
     }
 
     action rm_rcv_abort(self, rm: RM) -> State {
         require Abort in self.decisions;
-        self with { rm_state[rm] = RMState::Aborted }
+        Self { ..self, rm_state: self.rm_state.update(rm, RMState::Aborted) }
     }
 
     // The leader of ballot bal starts it in rm's instance.
     action phase1a(self, bal: Ballot, rm: RM) -> State {
-        self with { phase1a = self.phase1a | {Phase1a { ins: rm, bal }} }
+        Self { ..self, phase1a: self.phase1a | {Phase1a { ins: rm, bal }} }
     }
 
     // With phase 1b messages from a majority, the leader proposes the value of the highest
@@ -119,7 +121,7 @@ impl State {
                 Some(v) => v,
                 None => Value::Aborted,
             };
-            self with { phase2a = self.phase2a | {Phase2a { ins: rm, bal, val }} }
+            Self { ..self, phase2a: self.phase2a | {Phase2a { ins: rm, bal, val }} }
         }
     }
 
@@ -127,11 +129,11 @@ impl State {
         any {
             {
                 require all rm: RM { self.decided(rm, Value::Prepared) };
-                self with { decisions = self.decisions | {Commit} }
+                Self { ..self, decisions: self.decisions | {Commit} }
             },
             {
                 require any rm: RM { self.decided(rm, Value::Aborted) };
-                self with { decisions = self.decisions | {Abort} }
+                Self { ..self, decisions: self.decisions | {Abort} }
             },
         }
     }
@@ -147,9 +149,13 @@ impl State {
                 val: instance.val,
                 acc,
             };
-            self with {
-                a_state[m.ins][acc].mbal = m.bal,
-                phase1b = self.phase1b | {reply},
+            Self {
+                ..self,
+                a_state: self.a_state.update(m.ins, self.a_state[m.ins].update(acc, Instance {
+                    ..self.a_state[m.ins][acc],
+                    mbal: m.bal,
+                })),
+                phase1b: self.phase1b | {reply},
             }
         }
     }
@@ -157,9 +163,13 @@ impl State {
     action phase2b(self, acc: Acceptor) -> State {
         any m in self.phase2a {
             require self.a_state[m.ins][acc].mbal <= m.bal;
-            self with {
-                a_state[m.ins][acc] = Instance { mbal: m.bal, bal: m.bal, val: Some(m.val) },
-                phase2b = self.phase2b | {Phase2b { acc, ins: m.ins, bal: m.bal, val: m.val }},
+            Self {
+                ..self,
+                a_state: self.a_state.update(m.ins, self.a_state[m.ins].update(
+                    acc,
+                    Instance { mbal: m.bal, bal: m.bal, val: Some(m.val) },
+                )),
+                phase2b: self.phase2b | {Phase2b { acc, ins: m.ins, bal: m.bal, val: m.val }},
             }
         }
     }

@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-29
-- Updated: 2026-11-29
+- Updated: 2026-11-30
 
 ## Summary
 
@@ -99,12 +99,12 @@ impl State {
 
     action read(self, p: Proc) -> State {
         require self.pc[p] == Read;
-        self with { reg[p] = self.x, pc[p] = Write }
+        Self { ..self, reg: self.reg.update(p, self.x), pc: self.pc.update(p, Write) }
     }
 
     action write(self, p: Proc) -> State {
         require self.pc[p] == Write;
-        self with { x = self.reg[p] + 1, pc[p] = Done }
+        Self { ..self, x: self.reg[p] + 1, pc: self.pc.update(p, Done) }
     }
 
     action next(self) -> State {
@@ -150,8 +150,9 @@ a shortest behavior to a state that violates it, 5 states:
 two_procs: 12 distinct states, depth 5 (13 generated in 0.04 s)
 ```
 
-Each state is under the action that reached it, with its arguments. The first is printed whole, and each later
-one as the updates that reached it, in `with`'s syntax. Values print as spock writes them.
+Each state is under the action that reached it, with its arguments. The first is printed
+whole, and each later one as the parts its step changed, as `pc[a] = Write`. Values print as
+spock writes them.
 
 What to notice:
 
@@ -163,8 +164,9 @@ What to notice:
 - **The state is a struct**, and `init` returns one. The model's state type is whatever
   its `init` returns.
 - **An action** returns the next state. `require c;` is a guard: where it is false, the
-  action has no successor. `self with { path = e, .. }` is `self` with those paths
-  replaced; everything else stays.
+  action has no successor. `Self { ..self, f: e }` is `self` with the field `f`
+  replaced; everything else stays. `self.pc.update(p, Write)` is the map `pc` with `p`'s
+  value replaced.
 - **`any`** is nondeterminism. `any p: Proc { .. }` takes a step for each process, and
   `any { a, b }` takes either step. The successors are all of theirs.
 - **An invariant** is a function from the state to `Bool`.
@@ -233,12 +235,14 @@ Expressions are Rust's, plus sets, maps and quantifiers:
 | `{ k -> v for k in s }`, `{a -> 1}` | maps | `[k \in s \|-> v]`, `a :> 1` |
 | `{ (a, b) -> v for a: A, b: B }` | a map keyed by tuples | `[a \in A, b \in B \|-> v]` |
 | `m[k]`, `m.keys()` | lookup, keys | `m[k]`, `DOMAIN m` |
+| `m.update(k, v)`, `m.remove(k)` | `m` with `k`'s value `v`, `m` without `k` | `(k :> v) @@ m`, `[x \in DOMAIN m \ {k} \|-> m[x]]` |
 | `[a, b]`, `s ++ t`, `s.push(x)` | sequences | `<<a, b>>`, `\o`, `Append` |
 | `all x in s { p }`, `any x: T { p }` | quantifiers | `\A`, `\E` |
 | `choose x in s { p }` | the least `x` with `p` | `CHOOSE` |
 | `s.len()`, `s.subsets()`, `maps(s, t)` | size, powerset, all maps | `Cardinality`, `SUBSET`, `[s -> t]` |
 | `if c { a } else { b }`, `match e { .. }` | conditionals | `IF`, `CASE` |
-| `e with { f = 1, m[k].g = 2 }`, `m with { [k] = v }` | update | `[e EXCEPT !.f = 1, ![k].g = 2]`, `[m EXCEPT ![k] = v]` |
+| `S { ..e, f: 1 }`, `Self { ..self, f }` | a struct with fields replaced | `[e EXCEPT !.f = 1]` |
+| `s.update(i, v)` | a sequence with element `i` replaced | `[s EXCEPT ![i + 1] = v]` |
 | `enabled(self.a(x))` | `a` has a successor | `ENABLED` |
 | `steps_to(self.a(x), t)` | `t` is a successor of `a` | the action `A(x)`, of a step |
 
@@ -258,13 +262,13 @@ An action's body is a few statements and then a step:
 action send(self, m: Msg) -> State {
     require self.msgs.len() < CAPACITY;      // a guard
     let msgs = self.msgs | {m};              // a value
-    self with { msgs = msgs }                // the successor
+    Self { ..self, msgs }                    // the successor, with `msgs: msgs`
 }
 
 action receive(self) -> State {
     let m = one_of(self.msgs);               // a branch for each message
     let s = self.deliver(m);                 // a branch for each successor of deliver
-    s with { msgs = s.msgs - {m} }
+    Self { ..s, msgs: s.msgs - {m} }
 }
 ```
 
@@ -462,7 +466,7 @@ Expressions, from loosest to tightest:
 
 Primary expressions: literals, paths (`x`, `N`, `Read`, `Pc::Read`, `State::init`),
 `self`, `( e )`, tuples, set, map and sequence literals and comprehensions, struct
-literals `S { f: e, .. }` and `S { f: e, ..base }`, constructor calls `Some(e)` and
+literals `S { f: e, .. }` and `S { ..base, f: e, .. }`, constructor calls `Some(e)` and
 `Prepared { rm }`, blocks, `if`, `match`, `all`/`any`/`choose` with binders and a block,
 and closures `|s: State| e`. As in Rust, a struct literal can't be an `if` or `match`
 scrutinee, or a binder's domain, without parentheses.
@@ -474,7 +478,7 @@ scrutinee, or a binder's domain, without parentheses.
   the module or the type expected where it stands says which, and qualified (`Pc::Read`)
   otherwise.
 - `impl S { .. }` puts functions and actions in `S`'s namespace: `State::init`. A method's
-  first parameter is `self: S`, written `self`.
+  first parameter is `self: S`, written `self`, and `Self` in a struct literal is `S`.
 - Locals shadow everything; a `let` may shadow an earlier one.
 
 ### Types and checking
@@ -560,10 +564,10 @@ keys; `maps(s, t)` are those with exactly the keys `s`, TLA+'s `[S -> T]`.
 
 Updates, slices and ranges at their edges:
 
-- `e with { m[k] = v }` adds `k` to `m` or replaces its value, and so does
-  `m with { [k] = v }`. Only a path's last step may
-  add a key: `m[k].f = v` and `m[k][j] = v` need `k` in `m`. A sequence's index must be in
-  it at every step; sequences grow only by `push` and `++`.
+- `m.update(k, v)` adds `k` to `m` or replaces its value. `s.update(i, v)` replaces the
+  element at index `i`, which must be in `s`; sequences grow only by `push` and `++`. A
+  part of a part is an update in an update, `m.update(k, S { ..m[k], f: v })`, whose
+  `m[k]` needs `k` in `m`.
 - `s.slice(i, j)` is the elements from `i` to before `j`, as Rust's `s[i..j]`, and needs
   `0 <= i <= j <= s.len()`.
 - `m.remove(k)` is `m` without `k`, or `m` when `k` isn't a key.
@@ -627,7 +631,8 @@ decision, 2026-11-29).
 - **Types everywhere.** Small specs get longer than their TLA+ versions, and some
   idioms need a declared type (a set of strings becomes a variant).
 - **State as one value.** An action that changes one field still names the state it
-  returns. `self with { .. }` keeps that short, but it is never as short as `x' = x + 1`.
+  returns. `Self { ..self, .. }` keeps that short, but it is never as short as
+  `x' = x + 1`.
 
 ## Rationale and alternatives
 
@@ -639,6 +644,14 @@ decision, 2026-11-29).
   over disjunctions are hard to compile and to read.
 - **Inference.** It makes small specs shorter, but a spec is read more than written, and
   inference is where a typo becomes a type that nobody wrote.
+- **`with` for updates.** Until 2026-11-30, `self with { x = 1, pc[p] = Done }` replaced
+  parts of a value by their paths, as TLA+'s `EXCEPT` does. Leo replaced it with functional
+  updates (2026-11-30): `Self { ..self, x: 1, pc: self.pc.update(p, Done) }`, Rust's
+  struct update with the base first, as in JavaScript, and `update` on maps and sequences.
+  Nothing of `with` stays. The IR is the same: both lower to `Update` with paths, and an
+  update whose base reads the place it replaces, as `S { ..m[k], f: v }` in
+  `m.update(k, ..)`, joins the outer one as the path `[k].f`, so the engine compiles what
+  it did before.
 - **Strings instead of variants.** TLA+ specs use strings because TLA+ has nothing else.
   Variants are checked, matchable and compact.
 

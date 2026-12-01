@@ -70,14 +70,14 @@ impl State {
     }
 
     action phase1a(self, b: Ballot) -> State {
-        self with { phase1a = self.phase1a | {b} }
+        Self { ..self, phase1a: self.phase1a | {b} }
     }
 
     action phase1b(self, a: Acceptor) -> State {
         any b in self.phase1a {
             require b > self.max_bal[a];
             let promise = Phase1b { acc: a, bal: b, mbal: self.max_vbal[a], mval: self.max_val[a] };
-            self with { max_bal[a] = b, phase1b = self.phase1b | {promise} }
+            Self { ..self, max_bal: self.max_bal.update(a, b), phase1b: self.phase1b | {promise} }
         }
     }
 
@@ -91,18 +91,19 @@ impl State {
             require all a in q { any m in q1b { m.acc == a } };
             require q1bv.is_empty()
                 || any m in q1bv { m.mval == Some(v) && all mm in q1bv { m.mbal >= mm.mbal } };
-            self with { phase2a = self.phase2a | {Phase2a { bal: b, val: v }} }
+            Self { ..self, phase2a: self.phase2a | {Phase2a { bal: b, val: v }} }
         }
     }
 
     action phase2b(self, a: Acceptor) -> State {
         any m in self.phase2a {
             require m.bal >= self.max_bal[a];
-            self with {
-                max_bal[a] = m.bal,
-                max_vbal[a] = m.bal,
-                max_val[a] = Some(m.val),
-                phase2b = self.phase2b | {Phase2b { acc: a, bal: m.bal, val: m.val }},
+            Self {
+                ..self,
+                max_bal: self.max_bal.update(a, m.bal),
+                max_vbal: self.max_vbal.update(a, m.bal),
+                max_val: self.max_val.update(a, Some(m.val)),
+                phase2b: self.phase2b | {Phase2b { acc: a, bal: m.bal, val: m.val }},
             }
         }
     }

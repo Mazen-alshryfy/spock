@@ -164,7 +164,7 @@ fn votes(n: Node) -> Map<Slot, Vote> {
 fn preparing(insts: Map<Slot, Inst>) -> Map<Slot, Inst> {
     {
         s -> if insts[s].status == Accepting {
-            insts[s] with { status = Preparing }
+            Inst { ..insts[s], status: Preparing }
         } else {
             insts[s]
         }
@@ -191,7 +191,7 @@ fn peak_voted_cmd(prs: Set<PrepareReply>, s: Slot) -> Option<Command> {
 // report a vote in it, with the command of the highest such vote.
 fn prepared(inst: Inst, peak: Option<Command>) -> Inst {
     let accepting = inst.status == Preparing || (inst.status == Empty && peak != None);
-    inst with { status = if accepting { Accepting } else { inst.status }, cmd = peak }
+    Inst { ..inst, status: if accepting { Accepting } else { inst.status }, cmd: peak }
 }
 
 fn is_ack(e: Event) -> Bool {
@@ -282,16 +282,18 @@ impl State {
         require n.leader != Some(r);
         any b: Ballot {
             require b > n.bal_max_known && !any m in self.prepares { m.bal == b };
-            let node = n with {
-                leader = Some(r),
-                bal_prepared = 0,
-                bal_max_known = b,
-                insts = preparing(n.insts),
+            let node = Node {
+                ..n,
+                leader: Some(r),
+                bal_prepared: 0,
+                bal_max_known: b,
+                insts: preparing(n.insts),
             };
-            self with {
-                node[r] = node,
-                prepares = self.prepares | {Prepare { src: r, bal: b }},
-                prepare_replies = self.prepare_replies
+            Self {
+                ..self,
+                node: self.node.update(r, node),
+                prepares: self.prepares | {Prepare { src: r, bal: b }},
+                prepare_replies: self.prepare_replies
                     | {PrepareReply { src: r, bal: b, votes: votes(node) }},
             }
         }
@@ -301,14 +303,16 @@ impl State {
         let n = self.node[r];
         any m in self.prepares {
             require m.bal > n.bal_max_known;
-            let node = n with {
-                leader = Some(m.src),
-                bal_max_known = m.bal,
-                insts = preparing(n.insts),
+            let node = Node {
+                ..n,
+                leader: Some(m.src),
+                bal_max_known: m.bal,
+                insts: preparing(n.insts),
             };
-            self with {
-                node[r] = node,
-                prepare_replies = self.prepare_replies
+            Self {
+                ..self,
+                node: self.node.update(r, node),
+                prepare_replies: self.prepare_replies
                     | {PrepareReply { src: r, bal: m.bal, votes: votes(node) }},
             }
         }
@@ -324,9 +328,10 @@ impl State {
             Accept { src: r, bal: n.bal_max_known, slot: s, cmd: insts[s].cmd }
             for s: Slot if insts[s].status == Accepting
         };
-        self with {
-            node[r] = n with { bal_prepared = n.bal_max_known, insts = insts },
-            accepts = self.accepts | accepts,
+        Self {
+            ..self,
+            node: self.node.update(r, Node { ..n, bal_prepared: n.bal_max_known, insts }),
+            accepts: self.accepts | accepts,
         }
     }
 
@@ -339,13 +344,20 @@ impl State {
         let s = choose s in 1..=NUM_COMMANDS { n.insts[s].status == Empty };
         let c = requests.head();
         let vote = Vote { bal: n.bal_prepared, cmd: Some(c) };
-        self with {
-            node[r].insts[s] = Inst { status: Accepting, cmd: Some(c), voted: vote },
-            accepts = self.accepts
+        Self {
+            ..self,
+            node: self.node.update(r, Node {
+                ..self.node[r],
+                insts: self.node[r].insts.update(
+                    s,
+                    Inst { status: Accepting, cmd: Some(c), voted: vote },
+                ),
+            }),
+            accepts: self.accepts
                 | {Accept { src: r, bal: n.bal_prepared, slot: s, cmd: Some(c) }},
-            accept_replies = self.accept_replies
+            accept_replies: self.accept_replies
                 | {AcceptReply { src: r, bal: n.bal_prepared, slot: s }},
-            observed = observe(self.observed, Req { cmd: c }),
+            observed: observe(self.observed, Req { cmd: c }),
         }
     }
 
@@ -354,13 +366,18 @@ impl State {
         any m in self.accepts {
             require m.bal >= n.bal_max_known && m.bal > n.insts[m.slot].voted.bal;
             let vote = Vote { bal: m.bal, cmd: m.cmd };
-            self with {
-                node[r] = n with {
-                    leader = Some(m.src),
-                    bal_max_known = m.bal,
-                    insts[m.slot] = Inst { status: Accepting, cmd: m.cmd, voted: vote },
-                },
-                accept_replies = self.accept_replies
+            Self {
+                ..self,
+                node: self.node.update(r, Node {
+                    ..n,
+                    leader: Some(m.src),
+                    bal_max_known: m.bal,
+                    insts: n.insts.update(
+                        m.slot,
+                        Inst { status: Accepting, cmd: m.cmd, voted: vote },
+                    ),
+                }),
+                accept_replies: self.accept_replies
                     | {AcceptReply { src: r, bal: m.bal, slot: m.slot }},
             }
         }
@@ -376,15 +393,17 @@ impl State {
         let c = n.insts[s].cmd;
         let ars = { m for m in self.accept_replies if m.slot == s && m.bal == n.bal_prepared };
         require ars.len() >= MAJORITY;
-        self with {
-            node[r] = n with {
-                insts[s].status = Committed,
-                commit_up_to = s,
-                kvalue = written(c, n.kvalue),
-            },
-            observed = observe(self.observed, Ack { cmd: c, val: n.kvalue }),
-            pending = unseen(self.pending, {c}),
-            commit_notices = self.commit_notices | {s},
+        Self {
+            ..self,
+            node: self.node.update(r, Node {
+                ..n,
+                insts: n.insts.update(s, Inst { ..n.insts[s], status: Committed }),
+                commit_up_to: s,
+                kvalue: written(c, n.kvalue),
+            }),
+            observed: observe(self.observed, Ack { cmd: c, val: n.kvalue }),
+            pending: unseen(self.pending, {c}),
+            commit_notices: self.commit_notices | {s},
         }
     }
 
@@ -395,19 +414,21 @@ impl State {
             && n.insts[n.commit_up_to + 1].status == Accepting;
         let s = n.commit_up_to + 1;
         require s in self.commit_notices;
-        self with {
-            node[r] = n with {
-                insts[s].status = Committed,
-                commit_up_to = s,
-                kvalue = written(n.insts[s].cmd, n.kvalue),
-            },
+        Self {
+            ..self,
+            node: self.node.update(r, Node {
+                ..n,
+                insts: n.insts.update(s, Inst { ..n.insts[s], status: Committed }),
+                commit_up_to: s,
+                kvalue: written(n.insts[s].cmd, n.kvalue),
+            }),
         }
     }
 
     action replica(self, r: Replica) -> State {
         require self.pc[r] == Loop;
         if self.terminated() {
-            self with { pc[r] = Done }
+            Self { ..self, pc: self.pc.update(r, Done) }
         } else {
             any {
                 self.become_leader(r),

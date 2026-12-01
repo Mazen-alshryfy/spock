@@ -41,13 +41,13 @@ impl State {
     action next(self) -> State {
         require self.i <= self.seq.len();
         let x = self.seq[self.i - 1];
-        let s = self with { i = self.i + 1 };
+        let s = Self { ..self, i: self.i + 1 };
         if self.cnt == 0 {
-            s with { cand = x, cnt = 1 }
+            Self { ..s, cand: x, cnt: 1 }
         } else if self.cand == x {
-            s with { cnt = self.cnt + 1 }
+            Self { ..s, cnt: self.cnt + 1 }
         } else {
-            s with { cnt = self.cnt - 1 }
+            Self { ..s, cnt: self.cnt - 1 }
         }
     }
 

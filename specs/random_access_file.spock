@@ -61,7 +61,7 @@ impl State {
     }
 
     action seek(self, new_offset: Offset) -> State {
-        self with { file_pointer = new_offset }
+        Self { ..self, file_pointer: new_offset }
     }
 
     // The contract says only that a truncation moves a pointer past the new end to it.
@@ -77,7 +77,7 @@ impl State {
     action read(self, output: Seq<Cell>) -> State {
         let end = min(self.file_pointer + output.len(), self.file_content.len());
         require output == slice(self.file_content, self.file_pointer, end);
-        self with { file_pointer = self.file_pointer + output.len() }
+        Self { ..self, file_pointer: self.file_pointer + output.len() }
     }
 
     action write(self, data: Seq<Cell>) -> State {
