@@ -150,6 +150,13 @@ fn precedence_follows_rfd0001() {
 }
 
 #[test]
+fn a_struct_literal_takes_its_base_first() {
+    assert_eq!(shape("Self { ..self, x: 1, pc }"), "(Self {x: 1, pc} ..self)");
+    assert_eq!(shape("S { ..s.t[k] }"), "(S {} ..([] (. s t) k))");
+    assert_eq!(shape("m.update(k, v).update(j, w)"), "(.update (.update m k v) j w)");
+}
+
+#[test]
 fn an_underscore_is_a_hole_for_traces() {
     assert_eq!(shape("read(_)"), "(call read _)");
     assert_eq!(shape("{a -> _}"), "(map a _)");
@@ -168,7 +175,7 @@ fn braces_are_sets_maps_comprehensions_or_blocks() {
 
 #[test]
 fn struct_literals_and_their_restriction() {
-    assert_eq!(shape("State { x: 0, pc, ..self }"), "(State {x: 0, pc} ..self)");
+    assert_eq!(shape("State { ..self, x: 0, pc }"), "(State {x: 0, pc} ..self)");
     assert_eq!(shape("Prepared { rm }"), "(Prepared {rm})");
     // After `if`, `{` starts the block, as in Rust.
     assert_eq!(shape("if x == y { a } else { b }"), "(if (== x y) {a} {b})");

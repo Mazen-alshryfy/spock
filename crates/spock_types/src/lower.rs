@@ -322,6 +322,8 @@ struct Body {
     locals: Vec<ir::Local>,
     scopes: Vec<Vec<(String, LocalId)>>,
     has_self: bool,
+    /// The type of the `impl` the body is in, which `Self` names.
+    owner: Option<Ty>,
     ctx: Ctx,
     /// The file the body is in, for its locals' spans.
     file: u32,
@@ -425,6 +427,7 @@ impl<'a> Lowerer<'a> {
             locals: Vec::new(),
             scopes: vec![Vec::new()],
             has_self: false,
+            owner: None,
             ctx,
             file: self.unit().index,
         }
@@ -1307,6 +1310,10 @@ impl<'a> Lowerer<'a> {
             Callable::Formula { .. } => return Ok(()),
         };
         let mut body = self.body(kind);
+        body.owner = match owner {
+            Some(owner) => Some(self.named_type(owner)?),
+            None => None,
+        };
         let mut types = params.iter();
         if let Some(span) = f.self_param {
             body.has_self = true;
@@ -1861,14 +1868,40 @@ impl<'a> Lowerer<'a> {
                 Ok(e)
             }
         };
+        // `Self`: the struct of the `impl` the body is in.
+        let this = match path.segments.as_slice() {
+            [name] if name.text == "Self" => match b.owner.map(|ty| self.program.ty(ty).clone()) {
+                Some(Type::Def(id)) => Some((id, name)),
+                _ => {
+                    return err(
+                        path.span,
+                        "`Self` is the type of an `impl`, and this isn't in one",
+                    );
+                }
+            },
+            _ => None,
+        };
         // A struct.
-        if let (unit, [name]) = self.scoped(path)
-            && let key = format!("{}{}", self.units[unit].prefix, name.text)
-            && let Some(TypeName::Def(id)) = self.types.get(&key).copied()
+        let named = match this {
+            Some(found) => Some(found),
+            None => match self.scoped(path) {
+                (unit, [name]) => {
+                    let key = format!("{}{}", self.units[unit].prefix, name.text);
+                    match self.types.get(&key).copied() {
+                        Some(TypeName::Def(id)) => Some((id, name)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+        };
+        if let Some((id, name)) = named
             && let TypeDefKind::Struct(decls) = self.program.def(id).kind.clone()
         {
             let ty = self.intern(Type::Def(id));
             let mut given: Vec<Option<ir::Expr>> = vec![None; decls.len()];
+            // The fields in the order written, which an update applies them in.
+            let mut order = Vec::new();
             for (field, value) in fields {
                 let Some(i) = decls.iter().position(|d| d.name == field.text) else {
                     return err(field.span, format!("{} has no field {}", name.text, field.text));
@@ -1877,22 +1910,25 @@ impl<'a> Lowerer<'a> {
                     return err(field.span, format!("field {} is given twice", field.text));
                 }
                 given[i] = Some(value_of(self, b, field, value, decls[i].ty)?);
+                order.push(i);
             }
             if let Some(base) = base {
                 let base = self.expr(b, base, Some(ty))?;
-                let updates = given
+                let updates = order
                     .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| v.map(|v| (vec![ir::PathStep::Field(i as u32)], v)))
+                    .map(|i| {
+                        let value = given[i].take().expect("given");
+                        (vec![ir::PathStep::Field(i as u32)], value)
+                    })
                     .collect();
-                return Ok(self.mk(K::Update { base: Box::new(base), updates }, ty, span));
+                return Ok(self.update(base, updates, ty, span));
             }
             if let Some(i) = given.iter().position(Option::is_none) {
                 return err(
                     span,
                     format!(
-                        "{} needs field {}, or `..base` for the rest",
-                        name.text, decls[i].name
+                        "{} needs field {}, or `..base` for the rest: `{} {{ ..base, f: e }}`",
+                        name.text, decls[i].name, name.text
                     ),
                 );
             }
@@ -2145,6 +2181,8 @@ impl<'a> Lowerer<'a> {
             }
             (Type::Map(k, _), "contains_key") => builtin(self, b, B::HasKey, &[k], bool_ty, recv),
             (Type::Map(k, _), "remove") => builtin(self, b, B::Remove, &[k], recv_ty, recv),
+            (Type::Map(k, v), "update") => self.update_method(b, recv, args, &[k, v], span),
+            (Type::Seq(t), "update") => self.update_method(b, recv, args, &[int, t], span),
             (Type::Seq(t), "push") => builtin(self, b, B::Push, &[t], recv_ty, recv),
             (Type::Seq(t), "head") => builtin(self, b, B::Head, &[], t, recv),
             (Type::Seq(_), "tail") => builtin(self, b, B::Tail, &[], recv_ty, recv),
@@ -2155,6 +2193,61 @@ impl<'a> Lowerer<'a> {
             }
             _ => err(method.span, format!("{} has no method {name}", self.show(recv_ty))),
         }
+    }
+
+    /// `m.update(k, v)`: `m` with `k` added or its value replaced, and `s.update(i, v)`:
+    /// `s` with its element at `i` replaced.
+    fn update_method(
+        &mut self,
+        b: &mut Body,
+        recv: ir::Expr,
+        args: &[ast::Arg],
+        params: &[Ty; 2],
+        span: Span,
+    ) -> R<ir::Expr> {
+        let mut lowered = self.call_args(b, args, params, "update", span)?.into_iter();
+        let (Some(key), Some(value)) = (lowered.next(), lowered.next()) else {
+            unreachable!("call_args checks the arguments' count")
+        };
+        let ty = recv.ty;
+        Ok(self.update(recv, vec![(vec![ir::PathStep::Index(key)], value)], ty, span))
+    }
+
+    /// `base` with each path set to its value, in order, as one [`ir::ExprKind::Update`]
+    /// whose paths go as deep as they can: the engine writes a path in place.
+    ///
+    /// An update of an update is one update, with the inner steps first. A step whose value
+    /// updates the place the step writes, as `participant: self.participant.update(i, ..)`
+    /// in `Self { ..self, .. }` does, is that update's steps under the step's path, unless an
+    /// earlier step may have written to the place, so that it reads what it did before them.
+    fn update(
+        &self,
+        base: ir::Expr,
+        steps: Vec<(Vec<ir::PathStep>, ir::Expr)>,
+        ty: Ty,
+        span: Span,
+    ) -> ir::Expr {
+        let (base, mut all) = match base.kind {
+            ir::ExprKind::Update { base, updates } => (*base, updates),
+            _ => (base, Vec::new()),
+        };
+        for (path, value) in steps {
+            let place = place(&base, &path);
+            let flat = match value.kind {
+                ir::ExprKind::Update { base: inner, updates }
+                    if same(&inner, &place)
+                        && !all.iter().any(|(earlier, _)| overlap(earlier, &path)) =>
+                {
+                    updates
+                        .into_iter()
+                        .map(|(rest, v)| ([path.clone(), rest].concat(), v))
+                        .collect()
+                }
+                kind => vec![(path, ir::Expr { kind, ..value })],
+            };
+            all.extend(flat);
+        }
+        self.mk(ir::ExprKind::Update { base: Box::new(base), updates: all }, ty, span)
     }
 
     fn binary(
@@ -4132,4 +4225,72 @@ impl IntoSyntax for ir::Span {
     fn into_syntax(self) -> Span {
         Span { lo: self.lo, hi: self.hi }
     }
+}
+
+/// The expression that reads `path` of `base`: `base.f[k]`, for an update's step to compare.
+fn place(base: &ir::Expr, path: &[ir::PathStep]) -> ir::Expr {
+    let mut out = base.clone();
+    for step in path {
+        let kind = match step {
+            ir::PathStep::Field(i) => ir::ExprKind::Field(Box::new(out.clone()), *i),
+            ir::PathStep::Component(i) => ir::ExprKind::Component(Box::new(out.clone()), *i),
+            ir::PathStep::Index(key) => {
+                ir::ExprKind::Index(Box::new(out.clone()), Box::new(key.clone()))
+            }
+        };
+        // The types don't matter here: `same` compares the reads, which the types follow.
+        out = ir::Expr { kind, ty: out.ty, span: out.span };
+    }
+    out
+}
+
+/// Whether two expressions are the same but for where they are written and, for a place
+/// [`place`] built, its types.
+fn same(a: &ir::Expr, b: &ir::Expr) -> bool {
+    fn shape(e: &ir::Expr) -> serde_json::Value {
+        fn strip(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    map.remove("span");
+                    map.remove("ty");
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut v = serde_json::to_value(e).expect("an expression serializes");
+        strip(&mut v);
+        v
+    }
+    shape(a) == shape(b)
+}
+
+/// Whether two paths of one update may write the same place, or one a part of the other's:
+/// two keys that aren't the same expression may be equal, but for two different literals.
+fn overlap(a: &[ir::PathStep], b: &[ir::PathStep]) -> bool {
+    for (x, y) in a.iter().zip(b) {
+        match (x, y) {
+            (ir::PathStep::Field(i), ir::PathStep::Field(j))
+            | (ir::PathStep::Component(i), ir::PathStep::Component(j)) => {
+                if i != j {
+                    return false;
+                }
+            }
+            (ir::PathStep::Index(k), ir::PathStep::Index(l)) => {
+                if same(k, l) {
+                    continue;
+                }
+                let literal = |e: &ir::Expr| {
+                    matches!(
+                        e.kind,
+                        ir::ExprKind::Int(_) | ir::ExprKind::Bool(_) | ir::ExprKind::Atom(..)
+                    )
+                };
+                return !(literal(k) && literal(l));
+            }
+            _ => return true,
+        }
+    }
+    true
 }

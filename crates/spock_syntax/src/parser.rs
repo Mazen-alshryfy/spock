@@ -897,15 +897,26 @@ impl Parser {
         Ok(expr(ExprKind::Set(items), self.prev_span()))
     }
 
-    /// After `Path {`: `S { f: e, g, ..base }`.
+    /// After `Path {`: `S { f: e, g }`, or `S { ..base, f: e }`, which is `base` with those
+    /// fields.
     fn struct_literal(&mut self, path: Path) -> Result<Expr> {
         let mut fields = Vec::new();
         let mut base = None;
+        if self.eat(Punct::DotDot) {
+            base = Some(Box::new(self.expr()?));
+            if !self.eat(Punct::Comma) {
+                self.expect(Punct::RBrace)
+                    .map_err(|_| self.unexpected("`,` or `}` after `..base`"))?;
+                let span = path.span.to(self.prev_span());
+                return Ok(Expr { kind: ExprKind::Struct { path, fields, base }, span });
+            }
+        }
         while !self.eat(Punct::RBrace) {
-            if self.eat(Punct::DotDot) {
-                base = Some(Box::new(self.expr()?));
-                self.expect(Punct::RBrace).map_err(|_| self.unexpected("`}` after `..base`"))?;
-                break;
+            if self.at(Punct::DotDot) {
+                return Err(Diagnostic::new(
+                    self.span(),
+                    "`..base` comes first: `S { ..base, f: e }`",
+                ));
             }
             let name = self.ident("a field")?;
             let value = if self.eat(Punct::Colon) { Some(self.expr()?) } else { None };
