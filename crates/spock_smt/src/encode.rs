@@ -2888,6 +2888,13 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             ExprKind::SetOf { binders, filter, value } => {
                 let Type::Set(et) = self.enc.p.tys[e.ty.index()] else { unreachable!() };
+                // Identity comprehension `{ x for x in s }` is just `s` (η-reduction).
+                if let [(lid, Domain::Set(s))] = binders.as_slice()
+                    && filter.is_none()
+                    && matches!(&value.kind, ExprKind::Local(v) if v == lid)
+                {
+                    return self.expr(s);
+                }
                 // Fast constant-array shortcut for `{ x for x: T }` when `T` covers its whole SMT
                 // sort (e.g. `Abstract`, `Atoms`, `Bool`, `Int`): avoids both `lambda` and `exists`.
                 if let [(lid, Domain::Type(dty))] = binders.as_slice()
@@ -3115,6 +3122,21 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         Ok(format!("(exists ({}) {})", decls.join(" "), smt_and(&conds)))
     }
 
+    fn eval_const_int(&self, e: &Expr) -> Option<i64> {
+        match &e.kind {
+            ExprKind::Int(n) => Some(*n),
+            ExprKind::Const(id) => self.enc.const_ints.get(id).copied(),
+            ExprKind::Unary(UnOp::Neg, x) => self.eval_const_int(x)?.checked_neg(),
+            ExprKind::Binary(BinOp::Add, a, b) => {
+                self.eval_const_int(a)?.checked_add(self.eval_const_int(b)?)
+            }
+            ExprKind::Binary(BinOp::Sub, a, b) => {
+                self.eval_const_int(a)?.checked_sub(self.eval_const_int(b)?)
+            }
+            _ => None,
+        }
+    }
+
     fn builtin(
         &mut self,
         b: Builtin,
@@ -3163,6 +3185,20 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(format!("(store {m} {k} OptNone_{cv})"))
             }
             Builtin::RangeSet => {
+                if let (Some(lo_i), Some(hi_i)) =
+                    (self.eval_const_int(&args[0]), self.eval_const_int(&args[1]))
+                {
+                    if lo_i > hi_i {
+                        return Ok("((as const (Array Int Bool)) false)".to_owned());
+                    }
+                    if hi_i.checked_sub(lo_i).is_some_and(|d| d < 16) {
+                        let mut acc = "((as const (Array Int Bool)) false)".to_owned();
+                        for n in lo_i..=hi_i {
+                            acc = format!("(store {acc} {} true)", smt_int(n));
+                        }
+                        return Ok(acc);
+                    }
+                }
                 let lo = self.expr(&args[0])?;
                 let hi = self.expr(&args[1])?;
                 let v = self.enc.fresh("r");

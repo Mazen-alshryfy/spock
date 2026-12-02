@@ -1036,3 +1036,22 @@ model m { init = State::init; next = State::bad_m; deadlock = false; invariants 
         assert!(matches!(pr.outcome, ProveOutcome::Failed { .. }), "nested {model}: {pr:#?}");
     }
 }
+
+#[test]
+fn audit6_p1_h_eta_and_const_range_avoid_z3_wrong_sat() {
+    let spec = r#"
+struct State { a: Int, b: Int, c: Int, s: Set<Int>, t: Set<Int>, q: Seq<Int>, r: Seq<Int>, m: Map<Int, Int> }
+impl State {
+    action init() -> State { State { a: 10, b: 100, c: 2, s: (0..0), t: (0..0), q: [(-1), 6], r: [4, 1], m: {4 -> 0} } }
+    action next(self) -> State { self }
+    fn e(self) -> Bool { ((any v27 in ({ 100 for v26 in {(-1), 5, 6} }) { ({ v29 for v29 in self.s } != (if (v27 == self.c) { self.s } else { { self.b for v30 in self.t } })) })) == false }
+}
+model t { init = State::init; next = State::next; deadlock = false; invariants = [State::e]; }
+"#;
+    let prog = load_inline(spec, Some("t"));
+    assert_eq!(prove(&prog, &ProveOptions::default()).outcome, ProveOutcome::Proved);
+    assert_eq!(
+        check_symbolic(&prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() }).outcome,
+        SymbolicOutcome::Ok
+    );
+}
