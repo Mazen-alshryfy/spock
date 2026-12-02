@@ -1,6 +1,6 @@
 # spock-cli
 
-Prebuilt native binaries for [`spock`](https://github.com/leostera/spock), a statically typed TLA+ model checker in Rust.
+Prebuilt native binaries for [`spock`](https://github.com/leostera/spock) — a modern, statically typed, natively compiled model checking and proof language.
 
 ## Install
 
@@ -10,7 +10,7 @@ bun add -D spock-cli
 npm install -D spock-cli
 ```
 
-No `postinstall` scripts, no `trustedDependencies`, and no Rust toolchain required — platform binaries ship via `optionalDependencies`.
+No `postinstall` scripts, no `trustedDependencies`, no platform subpackages, and no Rust toolchain required — all platform binaries are bundled directly in `spock-cli`.
 
 ## Usage
 
@@ -43,8 +43,8 @@ bun run spock skill                     # print coding-agent SKILL.md
 
 ## Platforms
 
-- macOS arm64 (`@leostera/spock-darwin-arm64`)
-- macOS x64 (`@leostera/spock-darwin-x64`)
-- Linux x64 (`@leostera/spock-linux-x64`)
-- Linux arm64 (`@leostera/spock-linux-arm64`)
-- Windows x64 (`@leostera/spock-win32-x64`)
+- macOS arm64 (`darwin-arm64`)
+- macOS x64 (`darwin-x64`)
+- Linux x64 (`linux-x64`, static musl)
+- Linux arm64 (`linux-arm64`, static musl)
+- Windows x64 (`win32-x64`)

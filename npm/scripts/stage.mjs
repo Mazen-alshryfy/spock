@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Stages publishable npm packages from built `spock` binaries.
+// Stages the single bundled `spock-cli` npm package from built `spock` binaries.
 //
 // Usage:
 //   node npm/scripts/stage.mjs --target aarch64-apple-darwin --binary target/release/spock --out dist/npm
 //   node npm/scripts/stage.mjs --main --out dist/npm
-//   node npm/scripts/stage.mjs --version 0.7.0 --main --out dist/npm
+//   node npm/scripts/stage.mjs --version 0.8.0 --main --out dist/npm
 
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -14,38 +14,28 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 export const TARGETS = {
   "aarch64-apple-darwin": {
-    pkg: "@leostera/spock-darwin-arm64",
-    dir: "spock-darwin-arm64",
-    os: ["darwin"],
-    cpu: ["arm64"],
+    vendorDir: "darwin-arm64",
+    os: "darwin",
     bin: "spock",
   },
   "x86_64-apple-darwin": {
-    pkg: "@leostera/spock-darwin-x64",
-    dir: "spock-darwin-x64",
-    os: ["darwin"],
-    cpu: ["x64"],
+    vendorDir: "darwin-x64",
+    os: "darwin",
     bin: "spock",
   },
   "x86_64-unknown-linux-musl": {
-    pkg: "@leostera/spock-linux-x64",
-    dir: "spock-linux-x64",
-    os: ["linux"],
-    cpu: ["x64"],
+    vendorDir: "linux-x64",
+    os: "linux",
     bin: "spock",
   },
   "aarch64-unknown-linux-musl": {
-    pkg: "@leostera/spock-linux-arm64",
-    dir: "spock-linux-arm64",
-    os: ["linux"],
-    cpu: ["arm64"],
+    vendorDir: "linux-arm64",
+    os: "linux",
     bin: "spock",
   },
   "x86_64-pc-windows-msvc": {
-    pkg: "@leostera/spock-win32-x64",
-    dir: "spock-win32-x64",
-    os: ["win32"],
-    cpu: ["x64"],
+    vendorDir: "win32-x64",
+    os: "win32",
     bin: "spock.exe",
   },
 };
@@ -78,43 +68,21 @@ function parseArgs(argv) {
   return opts;
 }
 
-function stagePlatform({ target, binary, out, version }) {
+function stageTarget({ target, binary, out }) {
   const spec = TARGETS[target];
   if (!spec) {
     throw new Error(`Unknown target '${target}'. Expected one of: ${Object.keys(TARGETS).join(", ")}`);
   }
 
-  const pkgDir = join(out, spec.dir);
-  const binDir = join(pkgDir, "bin");
-  mkdirSync(binDir, { recursive: true });
+  const destDir = join(out, "spock-cli", "vendor", spec.vendorDir);
+  mkdirSync(destDir, { recursive: true });
 
-  const destBin = join(binDir, spec.bin);
+  const destBin = join(destDir, spec.bin);
   copyFileSync(binary, destBin);
-  if (spec.os[0] !== "win32") {
+  if (spec.os !== "win32") {
     chmodSync(destBin, 0o755);
   }
-
-  copyFileSync(join(REPO_ROOT, "LICENSE"), join(pkgDir, "LICENSE"));
-
-  const pkgJson = {
-    name: spec.pkg,
-    version,
-    description: `Prebuilt spock binary for ${spec.os[0]}-${spec.cpu[0]}`,
-    license: "MIT",
-    repository: {
-      type: "git",
-      url: "git+https://github.com/leostera/spock.git",
-    },
-    homepage: "https://github.com/leostera/spock",
-    os: spec.os,
-    cpu: spec.cpu,
-    files: ["bin", "LICENSE"],
-    publishConfig: {
-      access: "public",
-    },
-  };
-  writeFileSync(join(pkgDir, "package.json"), JSON.stringify(pkgJson, null, 2) + "\n");
-  console.log(`staged ${spec.pkg}@${version} -> ${pkgDir}`);
+  console.log(`staged ${target} -> ${destBin}`);
 }
 
 function stageMain({ out, version }) {
@@ -123,25 +91,32 @@ function stageMain({ out, version }) {
   const binDir = join(pkgDir, "bin");
   mkdirSync(binDir, { recursive: true });
 
+  for (const [target, spec] of Object.entries(TARGETS)) {
+    const destBin = join(pkgDir, "vendor", spec.vendorDir, spec.bin);
+    if (!existsSync(destBin)) {
+      throw new Error(`Missing staged binary for ${target} at ${destBin}`);
+    }
+    if (spec.os !== "win32") {
+      chmodSync(destBin, 0o755);
+    }
+  }
+
   const pkgJson = JSON.parse(readFileSync(join(srcDir, "package.json"), "utf8"));
   pkgJson.version = version;
-  pkgJson.optionalDependencies = Object.fromEntries(
-    Object.values(TARGETS).map((t) => [t.pkg, version])
-  );
-  pkgJson.publishConfig = { access: "public" };
+  delete pkgJson.optionalDependencies;
 
   writeFileSync(join(pkgDir, "package.json"), JSON.stringify(pkgJson, null, 2) + "\n");
-  const destBin = join(binDir, "spock");
-  copyFileSync(join(srcDir, "bin/spock"), destBin);
-  chmodSync(destBin, 0o755);
+  copyFileSync(join(srcDir, "bin/spock"), join(binDir, "spock"));
+  chmodSync(join(binDir, "spock"), 0o755);
   copyFileSync(join(srcDir, "README.md"), join(pkgDir, "README.md"));
   copyFileSync(join(REPO_ROOT, "LICENSE"), join(pkgDir, "LICENSE"));
-  console.log(`staged spock-cli@${version} -> ${pkgDir}`);
+
+  console.log(`staged bundled spock-cli@${version} -> ${pkgDir}`);
 }
 
 const opts = parseArgs(process.argv.slice(2));
 if (opts.main) {
   stageMain(opts);
 } else {
-  stagePlatform(opts);
+  stageTarget(opts);
 }

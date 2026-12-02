@@ -64,6 +64,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build spock-cli
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
         run: cargo build --release --locked -p spock-cli --target ${{ matrix.target }}
 
       - name: Smoke test native binary
@@ -140,12 +143,8 @@ jobs:
           path: dist/release
           merge-multiple: true
 
-      - name: Stage main spock-cli npm package
+      - name: Stage bundled spock-cli npm package
         run: |
-          chmod 0755 dist/npm/spock-darwin-arm64/bin/spock \
-                     dist/npm/spock-darwin-x64/bin/spock \
-                     dist/npm/spock-linux-x64/bin/spock \
-                     dist/npm/spock-linux-arm64/bin/spock
           VERSION="${{ inputs.version }}"
           if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
@@ -162,7 +161,7 @@ jobs:
           if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
           fi
-          SPOCK_BIN_ABS="$PWD/dist/npm/spock-linux-x64/bin/spock"
+          SPOCK_BIN_ABS="$PWD/dist/npm/spock-cli/vendor/linux-x64/spock"
           (
             cd npm/vitest-spock
             npm install --no-audit --no-fund --legacy-peer-deps
@@ -201,10 +200,5 @@ jobs:
             echo "NPM_TOKEN secret not set; skipping npm publish (download npm-all artifact to publish locally)."
             exit 0
           fi
-          for dir in dist/npm/spock-*; do
-            if [ "$(basename "$dir")" != "spock-cli" ]; then
-              (cd "$dir" && npm publish --access public --provenance)
-            fi
-          done
           (cd dist/npm/spock-cli && npm publish --access public --provenance)
           (cd dist/npm/vitest-spock && npm publish --access public --provenance)

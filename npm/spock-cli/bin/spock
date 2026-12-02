@@ -2,13 +2,15 @@
 "use strict";
 
 const { spawnSync } = require("node:child_process");
+const { existsSync } = require("node:fs");
+const { join } = require("node:path");
 
 const PLATFORMS = {
-  "darwin:arm64": "@leostera/spock-darwin-arm64/bin/spock",
-  "darwin:x64": "@leostera/spock-darwin-x64/bin/spock",
-  "linux:x64": "@leostera/spock-linux-x64/bin/spock",
-  "linux:arm64": "@leostera/spock-linux-arm64/bin/spock",
-  "win32:x64": "@leostera/spock-win32-x64/bin/spock.exe",
+  "darwin:arm64": "darwin-arm64/spock",
+  "darwin:x64": "darwin-x64/spock",
+  "linux:x64": "linux-x64/spock",
+  "linux:arm64": "linux-arm64/spock",
+  "win32:x64": "win32-x64/spock.exe",
 };
 
 function resolveBinary() {
@@ -17,8 +19,8 @@ function resolveBinary() {
   }
 
   const key = `${process.platform}:${process.arch}`;
-  const target = PLATFORMS[key];
-  if (!target) {
+  const rel = PLATFORMS[key];
+  if (!rel) {
     console.error(
       `spock-cli: no prebuilt binary for ${process.platform}/${process.arch}.\n` +
         "Install from source with: cargo install spock-cli"
@@ -26,17 +28,15 @@ function resolveBinary() {
     process.exit(1);
   }
 
-  try {
-    return require.resolve(target);
-  } catch {
-    const pkg = target.slice(0, target.indexOf("/bin/"));
+  const bin = join(__dirname, "..", "vendor", rel);
+  if (!existsSync(bin)) {
     console.error(
-      `spock-cli: platform package ${pkg} is not installed.\n` +
-        "Make sure optionalDependencies are enabled (do not pass --no-optional),\n" +
-        "or install directly with: cargo install spock-cli"
+      `spock-cli: bundled binary missing at ${bin}.\n` +
+        "Reinstall spock-cli or install from source with: cargo install spock-cli"
     );
     process.exit(1);
   }
+  return bin;
 }
 
 const bin = resolveBinary();

@@ -11,7 +11,15 @@ export type FindBinaryOptions = Readonly<{
   rootDir?: string | undefined;
 }>;
 
-const PLATFORM_PACKAGES: Readonly<Record<string, string>> = {
+const BUNDLED_TARGETS: Readonly<Record<string, string>> = {
+  "darwin:arm64": "darwin-arm64/spock",
+  "darwin:x64": "darwin-x64/spock",
+  "linux:x64": "linux-x64/spock",
+  "linux:arm64": "linux-arm64/spock",
+  "win32:x64": "win32-x64/spock.exe",
+};
+
+const LEGACY_PLATFORM_PACKAGES: Readonly<Record<string, string>> = {
   "darwin:arm64": "@leostera/spock-darwin-arm64/bin/spock",
   "darwin:x64": "@leostera/spock-darwin-x64/bin/spock",
   "linux:x64": "@leostera/spock-linux-x64/bin/spock",
@@ -44,12 +52,27 @@ function walkNodeModulesBins(startDir: string): string[] {
   return found;
 }
 
-function resolvePlatformPackage(startDir: string): string | null {
-  const target = PLATFORM_PACKAGES[`${process.platform}:${process.arch}`];
-  if (target === undefined) return null;
+function resolveSpockCliBinary(startDir: string): string | null {
+  const key = `${process.platform}:${process.arch}`;
+  const req = createRequire(join(resolve(startDir), "package.json"));
+
+  const bundledRel = BUNDLED_TARGETS[key];
+  if (bundledRel !== undefined) {
+    try {
+      const cliPkg = req.resolve("spock-cli/package.json");
+      const candidate = join(dirname(cliPkg), "vendor", bundledRel);
+      if (existsSync(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // Fall through to legacy platform package / PATH lookup.
+    }
+  }
+
+  const legacyTarget = LEGACY_PLATFORM_PACKAGES[key];
+  if (legacyTarget === undefined) return null;
   try {
-    const req = createRequire(join(resolve(startDir), "package.json"));
-    return req.resolve(target);
+    return req.resolve(legacyTarget);
   } catch {
     return null;
   }
@@ -63,7 +86,7 @@ const binaryCache = new Map<string, string | null>();
  * Resolution order:
  * 1. `options.spockBin`
  * 2. `process.env.SPOCK_BIN`
- * 3. Installed `@leostera/spock-<platform>-<arch>` platform package (via `spock-cli`)
+ * 3. Bundled binary inside `spock-cli` (or legacy `@leostera/spock-<platform>-<arch>`)
  * 4. Nearest `node_modules/.bin/spock` walking up from `options.rootDir` / `process.cwd()`
  * 5. `~/.cargo/bin/spock`
  * 6. `spock` on `PATH`
@@ -78,8 +101,8 @@ export function findSpockBinary(options?: FindBinaryOptions | undefined): string
   const candidates: string[] = [];
   if (options?.spockBin) candidates.push(options.spockBin);
   if (process.env["SPOCK_BIN"]) candidates.push(process.env["SPOCK_BIN"]);
-  const platformPkg = resolvePlatformPackage(startDir);
-  if (platformPkg) candidates.push(platformPkg);
+  const cliBin = resolveSpockCliBinary(startDir);
+  if (cliBin) candidates.push(cliBin);
   candidates.push(...walkNodeModulesBins(startDir));
   candidates.push(resolve(homedir(), ".cargo", "bin", process.platform === "win32" ? "spock.exe" : "spock"));
   candidates.push("spock");
