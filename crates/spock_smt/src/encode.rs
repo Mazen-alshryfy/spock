@@ -49,6 +49,19 @@ impl Skolem {
     }
 }
 
+/// A well-definedness obligation emitted for a partial operation (`div`, `rem`, `slice`, etc.).
+#[derive(Debug, Clone)]
+pub struct EvalCheck {
+    pub reason: String,
+    pub smt: String,
+    /// Source span of the partial operation expression, when available.
+    pub span: Option<Span>,
+    /// True when this check sits inside an `any`/`all`/`choose` whose binder type has no SMT
+    /// iteration order matching `spock_engine` (e.g. `Set<Set<T>>` or abstract sort). A counter-
+    /// example degrades to `Unknown` ("evaluation order") instead of a definite evaluation error.
+    pub uncertain_order: bool,
+}
+
 /// One symbolic transition branch of an action (a leaf of `Step::Any` / `Step::If` / `Step::Match`).
 #[derive(Debug, Clone)]
 pub struct Branch {
@@ -66,9 +79,9 @@ pub struct Branch {
     /// Witness-existence obligations for every `choose` evaluated along this branch. Each formula
     /// must hold whenever `guard` holds; otherwise the branch hits `choose found no element`.
     pub choose_defined: Vec<String>,
-    /// Evaluation well-definedness obligations `(reason, smt_bool)` collected along this branch,
-    /// each already guarded by the prior step guards active when that expression was evaluated.
-    pub eval_checks: Vec<(String, String)>,
+    /// Evaluation well-definedness obligations collected along this branch, each already guarded
+    /// by the prior step guards active when that expression was evaluated.
+    pub eval_checks: Vec<EvalCheck>,
     /// Conjunction of all path guards (`require`, domain membership, pattern matches).
     pub guard: String,
     /// SMT expression for the resulting state.
@@ -91,9 +104,9 @@ pub struct NamedPred {
     pub axioms: Vec<String>,
     /// Witness-existence obligations for `choose` expressions evaluated in this predicate.
     pub choose_defined: Vec<String>,
-    /// Evaluation well-definedness obligations `(reason, smt_bool)` for partial operations in this
-    /// predicate, already guarded by short-circuiting `if`/`match`/`&&`/`||`/`==>`/`any`/`all`.
-    pub eval_checks: Vec<(String, String)>,
+    /// Evaluation well-definedness obligations for partial operations in this predicate, already
+    /// guarded by short-circuiting `if`/`match`/`&&`/`||`/`==>`/`any`/`all`/`choose`.
+    pub eval_checks: Vec<EvalCheck>,
 }
 
 /// A well-definedness or type-range obligation on a bound constant that must be verified before
@@ -107,6 +120,8 @@ pub struct ConstCheck {
     /// Byte length of `Encoded::preamble` immediately after this constant's definition, before any
     /// subsequent constants are asserted (so a later constant cannot mask an earlier violation).
     pub preamble_end: usize,
+    /// True when the check sits inside an unordered short-circuiting quantifier/choose.
+    pub uncertain_order: bool,
 }
 
 /// A compiled SMT-LIB2 representation of a `Program`, ready for `prove` or `check_symbolic`.
@@ -813,13 +828,14 @@ impl<'p> Encoder<'p> {
                 }
                 writeln!(self.preamble, "(assert (= c_{i} {val}))").unwrap();
                 let preamble_end = self.preamble.len();
-                for (reason, smt) in eval_checks {
+                for ev in eval_checks {
                     self.const_checks.push(ConstCheck {
                         name: c.name.clone(),
-                        message: format!("evaluating the constant {}: {reason}", c.name),
-                        smt,
+                        message: format!("evaluating the constant {}: {}", c.name, ev.reason),
+                        smt: ev.smt,
                         span: c.span,
                         preamble_end,
+                        uncertain_order: ev.uncertain_order,
                     });
                 }
                 for smt in choose_defined {
@@ -832,6 +848,7 @@ impl<'p> Encoder<'p> {
                         smt,
                         span: c.span,
                         preamble_end,
+                        uncertain_order: false,
                     });
                 }
                 if self.ty_needs_typeok(c.ty) {
@@ -841,6 +858,7 @@ impl<'p> Encoder<'p> {
                         smt: format!("(typeok_{} c_{i})", c.ty.0),
                         span: c.span,
                         preamble_end,
+                        uncertain_order: false,
                     });
                 }
             } else if self.ty_needs_typeok(c.ty) {
@@ -2148,20 +2166,21 @@ struct StepState {
     axioms: Vec<String>,
     has_unbounded_choose: bool,
     choose_defined: Vec<String>,
-    eval_checks: Vec<(String, String)>,
+    eval_checks: Vec<EvalCheck>,
     guards: Vec<String>,
     typeok_locals: FxHashSet<LocalId>,
 }
 
-fn guard_eval_checks(
-    prior_guards: &[String],
-    checks: Vec<(String, String)>,
-    out: &mut Vec<(String, String)>,
-) {
+fn guard_eval_checks(prior_guards: &[String], checks: Vec<EvalCheck>, out: &mut Vec<EvalCheck>) {
     let g = smt_and(prior_guards);
-    for (reason, smt) in checks {
-        let guarded = if g == "true" { smt } else { format!("(=> {g} {smt})") };
-        out.push((reason, guarded));
+    for ev in checks {
+        let smt = if g == "true" { ev.smt } else { format!("(=> {g} {})", ev.smt) };
+        out.push(EvalCheck {
+            reason: ev.reason,
+            smt,
+            span: ev.span,
+            uncertain_order: ev.uncertain_order,
+        });
     }
 }
 
@@ -2196,7 +2215,9 @@ struct ExprCtx<'a, 'p> {
     has_unbounded_choose: bool,
     choose_defined: Vec<String>,
     eval_mode: EvalCheckMode,
-    eval_checks: Vec<(String, String)>,
+    eval_checks: Vec<EvalCheck>,
+    cur_span: Option<Span>,
+    in_unordered_short_circuit: bool,
     typeok_locals: FxHashSet<LocalId>,
 }
 
@@ -2217,6 +2238,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             choose_defined: Vec::new(),
             eval_mode: EvalCheckMode::PartialOps,
             eval_checks: Vec::new(),
+            cur_span: None,
+            in_unordered_short_circuit: false,
             typeok_locals: FxHashSet::default(),
         }
     }
@@ -2238,6 +2261,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             choose_defined: Vec::new(),
             eval_mode: EvalCheckMode::PartialOps,
             eval_checks: Vec::new(),
+            cur_span: None,
+            in_unordered_short_circuit: false,
             typeok_locals: typeok_locals.clone(),
         }
     }
@@ -2312,7 +2337,12 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     fn emit_eval_check(&mut self, reason: &str, cond: String) {
         if self.eval_mode != EvalCheckMode::None {
             let closed = self.close_in_scope(cond);
-            self.eval_checks.push((reason.to_owned(), closed));
+            self.eval_checks.push(EvalCheck {
+                reason: reason.to_owned(),
+                smt: closed,
+                span: self.cur_span,
+                uncertain_order: self.in_unordered_short_circuit,
+            });
         }
     }
 
@@ -2321,35 +2351,18 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     fn emit_int_overflow_check(&mut self, cond: String) {
         if self.eval_mode == EvalCheckMode::ConstConcrete {
             let closed = self.close_in_scope(cond);
-            self.eval_checks.push(("integer overflow".to_owned(), closed));
+            self.eval_checks.push(EvalCheck {
+                reason: "integer overflow".to_owned(),
+                smt: closed,
+                span: self.cur_span,
+                uncertain_order: self.in_unordered_short_circuit,
+            });
         }
     }
 
-    /// Encodes a deterministic `<` comparison matching `spock_engine`'s `Value::cmp` order for
-    /// ordered scalar/atom types, used to guard short-circuited `any`/`all` evaluation checks.
-    fn smt_lt(&self, ty: Ty, a: &str, b: &str) -> Option<String> {
-        match &self.enc.p.tys[ty.index()] {
-            Type::Int | Type::Range { .. } => Some(format!("(< {a} {b})")),
-            Type::Bool => Some(format!("(and (not {a}) {b})")),
-            Type::Def(tid) => match &self.enc.p.types[tid.index()].kind {
-                TypeDefKind::Atoms(atoms) if !atoms.is_empty() => {
-                    let rank = |var: &str| {
-                        let mut acc = (atoms.len() - 1).to_string();
-                        for i in (0..atoms.len() - 1).rev() {
-                            acc = format!("(ite (= {var} T_{}_a{i}) {i} {acc})", tid.0);
-                        }
-                        acc
-                    };
-                    Some(format!("(< {} {})", rank(a), rank(b)))
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// Builds the short-circuit guard for `any`/`all` binders: "no earlier binder tuple in domain
-    /// already decided this quantifier". Returns `None` if any binder type is not ordered.
+    /// Builds the short-circuit guard for `any`/`all`/`choose` binders: "no earlier binder tuple
+    /// in domain already decided this quantifier" in exact RFD0001 value order (`smt_value_lt`).
+    /// Returns `None` if any binder type cannot be ordered in SMT (e.g. `Set<T>` or abstract sort).
     fn quant_short_circuit_guard(
         &mut self,
         exists: bool,
@@ -2370,7 +2383,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             binders.iter().zip(btys.iter().zip(bnames.iter())).enumerate()
         {
             let y = self.enc.fresh("qs");
-            let Some(lt) = self.smt_lt(bty, &y, bname) else {
+            let Some(lt) = self.enc.smt_value_lt(bty, &y, bname) else {
                 return Ok(None);
             };
             let ysort = self.enc.sort(bty);
@@ -2433,6 +2446,76 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             y_decls.join(" "),
             smt_and(&premise),
         )))
+    }
+
+    /// Emits evaluation well-definedness checks for `choose local in domain { body }` under
+    /// `spock_engine`'s deterministic least-element short-circuiting (`wd(body(x))` only when no
+    /// `y < x` in `domain` already satisfies `body(y)`).
+    fn emit_choose_body_eval_checks(
+        &mut self,
+        local: LocalId,
+        lty: Ty,
+        domain: &Domain,
+        body: &Expr,
+    ) -> Result<(), EncodeError> {
+        if self.eval_mode == EvalCheckMode::None
+            || !expr_may_eval_error(self.enc.p, body, self.eval_mode)
+        {
+            return Ok(());
+        }
+        let q = self.enc.fresh("chq");
+        let qsort = self.enc.sort(lty);
+        let dom_tok = self.domain_binds_typeok(local, domain);
+        let saved_mode = self.eval_mode;
+        self.eval_mode = EvalCheckMode::None;
+        let in_d = self.in_domain(&q, lty, domain)?;
+        self.eval_mode = saved_mode;
+        let scope_len = self.scope.len();
+        self.scope.push(ScopeFrame::Bound(q.clone(), qsort));
+        if in_d != "true" {
+            self.scope.push(ScopeFrame::Guard(in_d));
+        }
+        let prev_env = self.env.insert(local, q.clone());
+        let had_tok = if dom_tok {
+            !self.typeok_locals.insert(local)
+        } else {
+            self.typeok_locals.remove(&local)
+        };
+        let saved_unordered = self.in_unordered_short_circuit;
+        let binders = [(local, domain.clone())];
+        let bnames = [q];
+        let btys = [lty];
+        if let Some(sc_guard) =
+            self.quant_short_circuit_guard(true, &binders, &bnames, &btys, body)?
+        {
+            self.scope.push(ScopeFrame::Guard(sc_guard));
+        } else {
+            self.in_unordered_short_circuit = true;
+        }
+        let saved_skolem_len = self.skolems.len();
+        let saved_axiom_len = self.axioms.len();
+        let saved_choose_len = self.choose_defined.len();
+        let res = self.expr(body);
+        self.skolems.truncate(saved_skolem_len);
+        self.axioms.truncate(saved_axiom_len);
+        self.choose_defined.truncate(saved_choose_len);
+        self.in_unordered_short_circuit = saved_unordered;
+        self.scope.truncate(scope_len);
+        if had_tok {
+            self.typeok_locals.insert(local);
+        } else {
+            self.typeok_locals.remove(&local);
+        }
+        match prev_env {
+            Some(old) => {
+                self.env.insert(local, old);
+            }
+            None => {
+                self.env.remove(&local);
+            }
+        }
+        res?;
+        Ok(())
     }
 
     /// Emits an array term representing `var: key_sort -> body: val_sort`.
@@ -2550,6 +2633,14 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     }
 
     fn expr(&mut self, e: &Expr) -> Result<String, EncodeError> {
+        let prev_span = self.cur_span;
+        self.cur_span = Some(e.span);
+        let res = self.expr_inner(e);
+        self.cur_span = prev_span;
+        res
+    }
+
+    fn expr_inner(&mut self, e: &Expr) -> Result<String, EncodeError> {
         match &e.kind {
             ExprKind::Bool(b) => Ok(b.to_string()),
             ExprKind::Int(n) => Ok(smt_int(*n)),
@@ -2998,14 +3089,20 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     saved_tok.push((*lid, had_tok));
                     saved.push((*lid, self.env.insert(*lid, bname)));
                 }
+                let saved_unordered = self.in_unordered_short_circuit;
                 if self.eval_mode != EvalCheckMode::None
                     && expr_may_eval_error(self.enc.p, body, self.eval_mode)
-                    && let Some(short_circuit_guard) =
-                        self.quant_short_circuit_guard(*exists, binders, &bnames, &btys, body)?
                 {
-                    self.scope.push(ScopeFrame::Guard(short_circuit_guard));
+                    if let Some(short_circuit_guard) =
+                        self.quant_short_circuit_guard(*exists, binders, &bnames, &btys, body)?
+                    {
+                        self.scope.push(ScopeFrame::Guard(short_circuit_guard));
+                    } else {
+                        self.in_unordered_short_circuit = true;
+                    }
                 }
                 let b = self.expr(body);
+                self.in_unordered_short_circuit = saved_unordered;
                 self.scope.truncate(scope_len);
                 for (lid, had_tok) in saved_tok.into_iter().rev() {
                     if had_tok {
@@ -3065,7 +3162,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         } else {
                             self.typeok_locals.remove(local)
                         };
+                        let saved_mode = self.eval_mode;
+                        self.eval_mode = EvalCheckMode::None;
                         let pred = self.expr(body);
+                        self.eval_mode = saved_mode;
                         if had_tok {
                             self.typeok_locals.insert(*local);
                         } else {
@@ -3109,6 +3209,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         wins.push(smt_and(&parts));
                     }
                     if can_compare {
+                        self.emit_choose_body_eval_checks(*local, lty, domain, body)?;
                         let bindings: Vec<String> =
                             vals.iter().map(|(v, rhs)| format!("({v} {rhs})")).collect();
                         self.emit_choose_defined(format!(
@@ -3149,6 +3250,13 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     let mut conds = Vec::with_capacity(elems.len());
                     for el in &elems {
                         let in_d = self.in_domain(el, lty, domain)?;
+                        let scope_len = self.scope.len();
+                        if in_d != "true" {
+                            self.scope.push(ScopeFrame::Guard(in_d.clone()));
+                        }
+                        for prev_c in &conds {
+                            self.scope.push(ScopeFrame::Guard(format!("(not {prev_c})")));
+                        }
                         let prev = self.env.insert(*local, el.clone());
                         let had_tok = if dom_tok {
                             !self.typeok_locals.insert(*local)
@@ -3156,6 +3264,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                             self.typeok_locals.remove(local)
                         };
                         let pred = self.expr(body);
+                        self.scope.truncate(scope_len);
                         if had_tok {
                             self.typeok_locals.insert(*local);
                         } else {
@@ -3197,8 +3306,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let csort = self.enc.sort(lty);
                 let cterm = self.emit_skolem("choose", csort.clone());
                 let in_dom = self.in_domain(&cterm, lty, domain)?;
+                let saved_mode = self.eval_mode;
+                self.eval_mode = EvalCheckMode::None;
                 let prev = self.env.insert(*local, cterm.clone());
-                let pred = self.expr(body)?;
+                let pred = self.expr(body);
                 match prev {
                     Some(old) => {
                         self.env.insert(*local, old);
@@ -3207,8 +3318,21 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         self.env.remove(local);
                     }
                 }
+                let pred = match pred {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.eval_mode = saved_mode;
+                        return Err(e);
+                    }
+                };
                 let witness = self.enc.fresh("w");
-                let in_w = self.in_domain(&witness, lty, domain)?;
+                let in_w = match self.in_domain(&witness, lty, domain) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.eval_mode = saved_mode;
+                        return Err(e);
+                    }
+                };
                 self.scope.push(ScopeFrame::Bound(witness.clone(), csort.clone()));
                 let prev = self.env.insert(*local, witness.clone());
                 let pred_w = self.expr(body);
@@ -3221,12 +3345,24 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     }
                 }
                 self.scope.pop();
-                let pred_w = pred_w?;
+                let pred_w = match pred_w {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.eval_mode = saved_mode;
+                        return Err(e);
+                    }
+                };
                 let exists_cond =
                     if in_w == "true" { pred_w } else { format!("(and {in_w} {pred_w})") };
                 let holds = if in_dom == "true" { pred } else { format!("(and {in_dom} {pred})") };
                 let other = self.enc.fresh("o");
-                let in_o = self.in_domain(&other, lty, domain)?;
+                let in_o = match self.in_domain(&other, lty, domain) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.eval_mode = saved_mode;
+                        return Err(e);
+                    }
+                };
                 self.scope.push(ScopeFrame::Bound(other.clone(), csort.clone()));
                 let prev = self.env.insert(*local, other.clone());
                 let pred_o = self.expr(body);
@@ -3239,7 +3375,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     }
                 }
                 self.scope.pop();
+                self.eval_mode = saved_mode;
                 let pred_o = pred_o?;
+                self.emit_choose_body_eval_checks(*local, lty, domain, body)?;
                 let cond = if in_o == "true" { pred_o } else { format!("(and {in_o} {pred_o})") };
                 let exists_witness = format!("(exists (({witness} {csort})) {exists_cond})");
                 self.emit_choose_defined(exists_witness.clone());
@@ -4313,6 +4451,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             choose_defined: Vec::new(),
             eval_mode: self.eval_mode,
             eval_checks: Vec::new(),
+            cur_span: self.cur_span,
+            in_unordered_short_circuit: self.in_unordered_short_circuit,
             typeok_locals: inner_tok,
         };
         let body = encode_body(&mut inner, &f.body)?;
@@ -4376,6 +4516,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             choose_defined: Vec::new(),
             eval_mode: self.eval_mode,
             eval_checks: Vec::new(),
+            cur_span: self.cur_span,
+            in_unordered_short_circuit: self.in_unordered_short_circuit,
             typeok_locals: inner_tok,
         };
         let body = inner.expr(&f.body)?;

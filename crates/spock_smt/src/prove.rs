@@ -160,6 +160,9 @@ struct VcTask {
     has_pre: bool,
     has_post: bool,
     step_args: Vec<(String, spock_ir::Ty, String)>,
+    /// True when this obligation is an evaluation check inside an unordered short-circuiting
+    /// quantifier/choose. A `Sat` counterexample degrades to `Unknown` ("evaluation order").
+    uncertain_order: bool,
 }
 
 /// Proves the safety invariants, step properties, and initial properties of `program`'s model
@@ -672,6 +675,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 has_pre: false,
                 has_post: true,
                 step_args: b.args.clone(),
+                uncertain_order: false,
             });
         }
 
@@ -683,18 +687,19 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             for ax in &b.axioms {
                 writeln!(eval_prefix, "(assert {ax})").unwrap();
             }
-            for (reason, check_smt) in &b.eval_checks {
+            for ev in &b.eval_checks {
                 let mut body = eval_prefix.clone();
-                writeln!(body, "(assert (not {check_smt}))").unwrap();
+                writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
                     kind: ObligationKind::InitType,
-                    label: format!("{branch_name} evaluation well-defined: {reason}"),
+                    label: format!("{branch_name} evaluation well-defined: {}", ev.reason),
                     action: Some(b.action),
-                    target: reason.clone(),
+                    target: ev.reason.clone(),
                     body,
                     has_pre: false,
                     has_post: false,
                     step_args: b.args.clone(),
+                    uncertain_order: ev.uncertain_order,
                 });
             }
         }
@@ -711,6 +716,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 has_pre: false,
                 has_post: true,
                 step_args: b.args.clone(),
+                uncertain_order: false,
             });
         }
         for ind in &enc.inductive {
@@ -732,6 +738,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 has_pre: false,
                 has_post: true,
                 step_args: b.args.clone(),
+                uncertain_order: false,
             });
         }
         for prop in &enc.initial_props {
@@ -753,6 +760,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 has_pre: false,
                 has_post: true,
                 step_args: b.args.clone(),
+                uncertain_order: false,
             });
         }
     }
@@ -778,6 +786,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 has_pre: true,
                 has_post: true,
                 step_args: b.args.clone(),
+                uncertain_order: false,
             });
         }
 
@@ -789,18 +798,19 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             for ax in &b.axioms {
                 writeln!(eval_prefix, "(assert {ax})").unwrap();
             }
-            for (reason, check_smt) in &b.eval_checks {
+            for ev in &b.eval_checks {
                 let mut body = eval_prefix.clone();
-                writeln!(body, "(assert (not {check_smt}))").unwrap();
+                writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
                     kind: ObligationKind::StepType,
-                    label: format!("{act_name} evaluation well-defined: {reason}"),
+                    label: format!("{act_name} evaluation well-defined: {}", ev.reason),
                     action: Some(b.action),
-                    target: reason.clone(),
+                    target: ev.reason.clone(),
                     body,
                     has_pre: true,
                     has_post: false,
                     step_args: b.args.clone(),
+                    uncertain_order: ev.uncertain_order,
                 });
             }
         }
@@ -824,6 +834,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                         has_pre: true,
                         has_post: true,
                         step_args: b.args.clone(),
+                        uncertain_order: false,
                     });
                 }
             } else if is_stutter {
@@ -840,6 +851,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     has_pre: true,
                     has_post: true,
                     step_args: b.args.clone(),
+                    uncertain_order: false,
                 });
             }
         }
@@ -866,6 +878,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 has_pre: true,
                 has_post: true,
                 step_args: b.args.clone(),
+                uncertain_order: false,
             });
         }
         for sp in &enc.step_properties {
@@ -892,6 +905,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 has_pre: true,
                 has_post: true,
                 step_args: b.args.clone(),
+                uncertain_order: false,
             });
         }
     }
@@ -932,25 +946,27 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             has_pre: true,
             has_post: false,
             step_args: Vec::new(),
+            uncertain_order: false,
         });
     }
 
     // 4. Predicate evaluation well-definedness (under `Ind(s_cur)` for state predicates and
     //    under each `next` branch for step properties).
     for pred in &enc.inductive {
-        for (reason, check_smt) in &pred.eval_checks {
+        for ev in &pred.eval_checks {
             // `pre_block` already declares `pred.skolems` and asserts `pred.axioms`.
             let mut body = pre_block.clone();
-            writeln!(body, "(assert (not {check_smt}))").unwrap();
+            writeln!(body, "(assert (not {}))", ev.smt).unwrap();
             tasks.push(VcTask {
                 kind: ObligationKind::StepInductive,
-                label: format!("{} evaluation well-defined: {reason}", pred.name),
+                label: format!("{} evaluation well-defined: {}", pred.name, ev.reason),
                 action: None,
                 target: pred.name.clone(),
                 body,
                 has_pre: true,
                 has_post: false,
                 step_args: Vec::new(),
+                uncertain_order: ev.uncertain_order,
             });
         }
     }
@@ -973,18 +989,19 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         for a in &inv.axioms {
             writeln!(prefix, "(assert {a})").unwrap();
         }
-        for (reason, check_smt) in &inv.eval_checks {
+        for ev in &inv.eval_checks {
             let mut body = prefix.clone();
-            writeln!(body, "(assert (not {check_smt}))").unwrap();
+            writeln!(body, "(assert (not {}))", ev.smt).unwrap();
             tasks.push(VcTask {
                 kind: ObligationKind::SafetyInvariant,
-                label: format!("{} evaluation well-defined: {reason}", inv.name),
+                label: format!("{} evaluation well-defined: {}", inv.name, ev.reason),
                 action: None,
                 target: inv.name.clone(),
                 body,
                 has_pre: true,
                 has_post: false,
                 step_args: Vec::new(),
+                uncertain_order: ev.uncertain_order,
             });
         }
     }
@@ -1002,18 +1019,22 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 writeln!(prefix, "(assert {a})").unwrap();
             }
             writeln!(prefix, "(assert (not (= s_cur s_next)))").unwrap();
-            for (reason, check_smt) in &sp.eval_checks {
+            for ev in &sp.eval_checks {
                 let mut body = prefix.clone();
-                writeln!(body, "(assert (not {check_smt}))").unwrap();
+                writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
                     kind: ObligationKind::StepProperty,
-                    label: format!("{act_name} / {} evaluation well-defined: {reason}", sp.name),
+                    label: format!(
+                        "{act_name} / {} evaluation well-defined: {}",
+                        sp.name, ev.reason
+                    ),
                     action: Some(b.action),
                     target: sp.name.clone(),
                     body,
                     has_pre: true,
                     has_post: true,
                     step_args: b.args.clone(),
+                    uncertain_order: ev.uncertain_order,
                 });
             }
         }
@@ -1348,6 +1369,12 @@ pub(crate) fn check_const_checks(
                     match run(session, &with_assumptions, &body)? {
                         CheckSat::Unsat => continue,
                         CheckSat::Sat => {
+                            if ct.uncertain_order {
+                                return Ok(ConstCheckResult::Unknown {
+                                    name: ct.name.clone(),
+                                    reason: format!("evaluation order: {}", ct.message),
+                                });
+                            }
                             return Ok(ConstCheckResult::Failed {
                                 message: ct.message.clone(),
                                 span: ct.span,
@@ -1357,6 +1384,12 @@ pub(crate) fn check_const_checks(
                             return Ok(ConstCheckResult::Unknown { name: ct.name.clone(), reason });
                         }
                     }
+                }
+                if ct.uncertain_order {
+                    return Ok(ConstCheckResult::Unknown {
+                        name: ct.name.clone(),
+                        reason: format!("evaluation order: {}", ct.message),
+                    });
                 }
                 return Ok(ConstCheckResult::Failed { message: ct.message.clone(), span: ct.span });
             }
@@ -1377,6 +1410,14 @@ fn finish_task(
     match sat {
         Ok((CheckSat::Unsat, _)) => VcResult::Proved,
         Ok((CheckSat::Sat, abstract_card)) => {
+            if task.uncertain_order {
+                return VcResult::Unknown(UnknownObligation {
+                    kind: task.kind,
+                    label: task.label.clone(),
+                    reason: format!("evaluation order: {}", task.target),
+                    smt: session.transcript().map(str::to_owned),
+                });
+            }
             let pre = if task.has_pre {
                 decode_state_with_card(enc, session, "s_cur", None, &[], abstract_card).ok()
             } else {

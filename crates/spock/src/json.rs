@@ -215,8 +215,8 @@ pub fn symbolic_report(
         SymbolicOutcome::Unknown { depth, reason } => {
             (SymKind::Unknown { depth: *depth, reason }, Vec::new())
         }
-        SymbolicOutcome::Error { message, .. } => {
-            (SymKind::Error { message, location }, Vec::new())
+        SymbolicOutcome::Error { message, trace, .. } => {
+            (SymKind::Error { message, location }, trace.iter().map(decoded_state).collect())
         }
     };
     let trace = states.iter().map(|state| Step { program, state }).collect();

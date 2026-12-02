@@ -3,7 +3,11 @@
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    time::Duration,
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +46,195 @@ pub enum CheckSat {
     Unknown(String),
 }
 
+// Process lifecycle: signal cleanup (`SIGTERM`/`SIGINT`) and hard timeout watchdog.
+
+#[cfg(unix)]
+mod unix_proc {
+    use std::sync::{
+        Once,
+        atomic::{AtomicI32, Ordering},
+    };
+
+    const MAX_LIVE_SOLVERS: usize = 64;
+    const SIGINT: i32 = 2;
+    const SIGKILL: i32 = 9;
+    const SIGTERM: i32 = 15;
+    const SIG_DFL: usize = 0;
+    const SIG_IGN: usize = 1;
+
+    static ACTIVE_PIDS: [AtomicI32; MAX_LIVE_SOLVERS] =
+        [const { AtomicI32::new(0) }; MAX_LIVE_SOLVERS];
+    static HANDLERS_INSTALLED: Once = Once::new();
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn raise(sig: i32) -> i32;
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+
+    extern "C" fn handle_termination_signal(sig: i32) {
+        // Async-signal-safe: only atomic loads and POSIX `kill` / `signal` / `raise`.
+        for slot in &ACTIVE_PIDS {
+            let pid = slot.load(Ordering::Relaxed);
+            if pid > 0 {
+                // SAFETY: `pid` is a live child solver registered in `ACTIVE_PIDS`.
+                unsafe {
+                    kill(pid, SIGKILL);
+                }
+            }
+        }
+        // SAFETY: Restore default handler and re-deliver `sig` so the parent sees the exact signal.
+        unsafe {
+            signal(sig, SIG_DFL);
+            raise(sig);
+        }
+    }
+
+    pub fn install_signal_handlers() {
+        HANDLERS_INSTALLED.call_once(|| {
+            let handler = handle_termination_signal as *const () as usize;
+            for sig in [SIGTERM, SIGINT] {
+                // SAFETY: `handle_termination_signal` is an `extern "C"` async-signal-safe fn.
+                unsafe {
+                    let prev = signal(sig, handler);
+                    if prev == SIG_IGN {
+                        signal(sig, SIG_IGN);
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn register_pid(pid: u32) -> Option<usize> {
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            return None;
+        };
+        if pid_i32 <= 0 {
+            return None;
+        }
+        for (i, slot) in ACTIVE_PIDS.iter().enumerate() {
+            if slot.compare_exchange(0, pid_i32, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn unregister_pid(slot: Option<usize>) {
+        if let Some(i) = slot {
+            ACTIVE_PIDS[i].store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub fn kill_pid(pid: u32) {
+        if let Ok(pid_i32) = i32::try_from(pid)
+            && pid_i32 > 0
+        {
+            // SAFETY: Sends `SIGKILL` to a solver child owned by this process.
+            unsafe {
+                kill(pid_i32, SIGKILL);
+            }
+        }
+    }
+}
+
+struct WatchdogEntry {
+    id: u64,
+    deadline: Instant,
+    pid: u32,
+    timed_out: Arc<AtomicBool>,
+}
+
+struct Watchdog {
+    state: Mutex<Vec<WatchdogEntry>>,
+    cvar: Condvar,
+    next_id: AtomicU64,
+}
+
+impl Watchdog {
+    fn global() -> &'static Arc<Watchdog> {
+        static WATCHDOG: OnceLock<Arc<Watchdog>> = OnceLock::new();
+        WATCHDOG.get_or_init(|| {
+            let wd = Arc::new(Watchdog {
+                state: Mutex::new(Vec::new()),
+                cvar: Condvar::new(),
+                next_id: AtomicU64::new(1),
+            });
+            let bg = Arc::clone(&wd);
+            let _ = std::thread::Builder::new().name("spock-smt-watchdog".to_owned()).spawn(
+                move || {
+                    let mut entries = bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        let now = Instant::now();
+                        let mut next_deadline: Option<Instant> = None;
+                        let mut i = 0;
+                        while i < entries.len() {
+                            if entries[i].deadline <= now {
+                                let expired = entries.swap_remove(i);
+                                expired.timed_out.store(true, Ordering::SeqCst);
+                                #[cfg(unix)]
+                                unix_proc::kill_pid(expired.pid);
+                            } else {
+                                next_deadline = Some(match next_deadline {
+                                    Some(prev) => prev.min(entries[i].deadline),
+                                    None => entries[i].deadline,
+                                });
+                                i += 1;
+                            }
+                        }
+                        entries = match next_deadline {
+                            None => bg.cvar.wait(entries).unwrap_or_else(|e| e.into_inner()),
+                            Some(dl) => {
+                                let wait_for = dl.saturating_duration_since(Instant::now());
+                                bg.cvar
+                                    .wait_timeout(entries, wait_for)
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0
+                            }
+                        };
+                    }
+                },
+            );
+            wd
+        })
+    }
+
+    fn arm(&self, deadline: Instant, pid: u32, timed_out: Arc<AtomicBool>) -> WatchdogGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut entries = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            entries.push(WatchdogEntry { id, deadline, pid, timed_out });
+        }
+        self.cvar.notify_one();
+        WatchdogGuard { id }
+    }
+
+    fn disarm(&self, id: u64) {
+        let mut entries = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = entries.iter().position(|e| e.id == id) {
+            entries.swap_remove(pos);
+        }
+    }
+}
+
+struct WatchdogGuard {
+    id: u64,
+}
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        Watchdog::global().disarm(self.id);
+    }
+}
+
+/// Grace period beyond Z3/cvc5's internal `:timeout` / `--tlimit-per` before the watchdog
+/// forcefully kills a solver process that ignores soft timeouts.
+const HARD_TIMEOUT_GRACE: Duration = Duration::from_millis(500);
+
+/// Extra seconds added to Z3's process-wide `-T:<secs>` hard cap above the per-query timeout so
+/// even an uncatchable `SIGKILL` of `spock` cannot leave a runaway `z3` running indefinitely.
+const Z3_PROCESS_TIMEOUT_GRACE_SECS: u64 = 2;
+
 /// A live SMT-LIB2 solver session.
 ///
 /// Queries are isolated via `(reset)` rather than `(push 1)`/`(pop 1)` so Z3 stays in
@@ -49,8 +242,11 @@ pub enum CheckSat {
 /// `(push 1)` soundness bug on datatype + array + quantifier formulas).
 pub struct Session {
     solver: Solver,
+    timeout: Duration,
     timeout_ms: u128,
     child: Child,
+    pid_slot: Option<usize>,
+    spawned_at: Instant,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     transcript: Option<String>,
@@ -60,11 +256,42 @@ pub struct Session {
 impl Session {
     /// Spawns `solver` in SMT-LIB2 mode with a per-query timeout.
     pub fn start(solver: Solver, timeout: Duration, record: bool) -> Result<Self, String> {
-        let mut cmd = Command::new(solver.binary());
+        #[cfg(unix)]
+        unix_proc::install_signal_handlers();
         let ms = timeout.as_millis().max(1);
+        let (child, pid_slot, stdin, stdout) = Self::spawn_child(solver, timeout, ms)?;
+        let mut session = Session {
+            solver,
+            timeout,
+            timeout_ms: ms,
+            child,
+            pid_slot,
+            spawned_at: Instant::now(),
+            stdin,
+            stdout,
+            transcript: record.then(String::new),
+            dirty: false,
+        };
+        session.configure_options()?;
+        Ok(session)
+    }
+
+    fn z3_hard_secs(timeout: Duration) -> u64 {
+        let ceil_secs =
+            timeout.as_secs().saturating_add(u64::from(timeout.subsec_nanos() > 0)).max(1);
+        ceil_secs.saturating_add(Z3_PROCESS_TIMEOUT_GRACE_SECS)
+    }
+
+    fn spawn_child(
+        solver: Solver,
+        timeout: Duration,
+        ms: u128,
+    ) -> Result<(Child, Option<usize>, ChildStdin, BufReader<ChildStdout>), String> {
+        let mut cmd = Command::new(solver.binary());
         match solver {
             Solver::Z3 => {
-                cmd.args(["-in", "-smt2"]);
+                let hard_secs = Self::z3_hard_secs(timeout);
+                cmd.args([&format!("-T:{hard_secs}"), "-in", "-smt2"]);
             }
             Solver::Cvc5 => {
                 cmd.args([
@@ -84,19 +311,33 @@ impl Session {
                 format!("failed to start `{}`: {err}", solver.binary())
             }
         })?;
+        #[cfg(unix)]
+        let pid_slot = unix_proc::register_pid(child.id());
+        #[cfg(not(unix))]
+        let pid_slot = None;
         let stdin = child.stdin.take().ok_or("solver stdin unavailable")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("solver stdout unavailable")?);
-        let mut session = Session {
-            solver,
-            timeout_ms: ms,
-            child,
-            stdin,
-            stdout,
-            transcript: record.then(String::new),
-            dirty: false,
-        };
-        session.configure_options()?;
-        Ok(session)
+        Ok((child, pid_slot, stdin, stdout))
+    }
+
+    fn kill_and_reap(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        #[cfg(unix)]
+        unix_proc::unregister_pid(self.pid_slot.take());
+    }
+
+    fn respawn(&mut self) -> Result<(), String> {
+        self.kill_and_reap();
+        let (child, pid_slot, stdin, stdout) =
+            Self::spawn_child(self.solver, self.timeout, self.timeout_ms)?;
+        self.child = child;
+        self.pid_slot = pid_slot;
+        self.spawned_at = Instant::now();
+        self.stdin = stdin;
+        self.stdout = stdout;
+        self.dirty = false;
+        self.configure_options()
     }
 
     fn configure_options(&mut self) -> Result<(), String> {
@@ -110,12 +351,21 @@ impl Session {
     }
 
     /// Resets the warm solver process back to a clean non-incremental state (no `(push)`/`(pop)`),
-    /// re-applying timeout and model options.
+    /// re-applying timeout and model options. Proactively respawns Z3 before its `-T` process cap
+    /// can affect a later query in a long multi-VC proof.
     pub fn reset(&mut self) -> Result<(), String> {
+        if self.solver == Solver::Z3 {
+            let refresh_after = Duration::from_secs(Self::z3_hard_secs(self.timeout)) / 2;
+            if self.spawned_at.elapsed() >= refresh_after {
+                return self.respawn();
+            }
+        }
         if !self.dirty {
             return Ok(());
         }
-        self.send("(reset)\n")?;
+        if self.send("(reset)\n").is_err() {
+            return self.respawn();
+        }
         self.dirty = false;
         self.configure_options()
     }
@@ -133,28 +383,69 @@ impl Session {
     }
 
     /// Runs `(check-sat)` and parses `sat`, `unsat`, or `unknown` (with `(get-info :reason-unknown)`).
+    /// Enforces a hard wall-clock deadline via the watchdog thread so a solver that ignores its
+    /// internal `:timeout` is killed, cleanly respawned, and reported as `Unknown("timeout")`.
     pub fn check_sat(&mut self) -> Result<CheckSat, String> {
-        self.send("(check-sat)\n")?;
-        let resp = self.read_sexp()?;
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + self.timeout + HARD_TIMEOUT_GRACE;
+        let _guard = Watchdog::global().arm(deadline, self.child.id(), Arc::clone(&timed_out));
+
+        let send_res = self.send("(check-sat)\n");
+        let resp = match send_res {
+            Ok(()) => self.read_sexp(),
+            Err(e) => Err(e),
+        };
+        drop(_guard);
+
+        if timed_out.load(Ordering::SeqCst) {
+            self.respawn()?;
+            return Ok(CheckSat::Unknown("timeout".to_owned()));
+        }
+
+        let resp = match resp {
+            Ok(r) => r,
+            Err(err) if self.solver == Solver::Z3 && err == "solver exited unexpectedly" => {
+                // Z3's `-T` process-wide timeout exits cleanly with `timeout` or EOF.
+                self.respawn()?;
+                return Ok(CheckSat::Unknown("timeout".to_owned()));
+            }
+            Err(err) => return Err(err),
+        };
+
         match resp.as_atom() {
             Some("sat") => Ok(CheckSat::Sat),
             Some("unsat") => Ok(CheckSat::Unsat),
             Some("unknown") => {
-                self.send("(get-info :reason-unknown)\n")?;
-                let info = self.read_sexp().ok();
-                let reason = info
-                    .and_then(|s| match s {
-                        Sexp::List(mut items) if items.len() >= 2 => match items.remove(1) {
-                            Sexp::Atom(r) => Some(r),
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "unknown".to_owned());
+                let reason = self.read_reason_unknown();
                 Ok(CheckSat::Unknown(reason))
+            }
+            Some("timeout") => {
+                self.respawn()?;
+                Ok(CheckSat::Unknown("timeout".to_owned()))
             }
             _ => Err(format!("unexpected solver response to check-sat: {resp:?}")),
         }
+    }
+
+    fn read_reason_unknown(&mut self) -> String {
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _guard = Watchdog::global().arm(deadline, self.child.id(), Arc::clone(&timed_out));
+        let ok = self.send("(get-info :reason-unknown)\n").is_ok();
+        let info = if ok { self.read_sexp().ok() } else { None };
+        drop(_guard);
+        if timed_out.load(Ordering::SeqCst) {
+            let _ = self.respawn();
+            return "timeout".to_owned();
+        }
+        info.and_then(|s| match s {
+            Sexp::List(mut items) if items.len() >= 2 => match items.remove(1) {
+                Sexp::Atom(r) => Some(r),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| "unknown".to_owned())
     }
 
     /// Runs `(get-value (exprs...))` after `Sat`, returning the parsed value for each expression.
@@ -170,8 +461,20 @@ impl Session {
             cmd.push_str(e);
         }
         cmd.push_str("))\n");
-        self.send(&cmd)?;
-        let resp = self.read_sexp()?;
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + self.timeout + HARD_TIMEOUT_GRACE;
+        let _guard = Watchdog::global().arm(deadline, self.child.id(), Arc::clone(&timed_out));
+        let send_res = self.send(&cmd);
+        let resp = match send_res {
+            Ok(()) => self.read_sexp(),
+            Err(e) => Err(e),
+        };
+        drop(_guard);
+        if timed_out.load(Ordering::SeqCst) {
+            self.respawn()?;
+            return Err("solver timed out during get-value".to_owned());
+        }
+        let resp = resp?;
         let Sexp::List(pairs) = resp else {
             return Err(format!("unexpected solver response to get-value: {resp:?}"));
         };
@@ -279,7 +582,41 @@ impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.stdin.write_all(b"(exit)\n");
         let _ = self.stdin.flush();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill_and_reap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_recovers_session_after_hard_timeout() {
+        // Use a short timeout and a query with unbounded nonlinear arithmetic that forces Z3 to
+        // time out (either via `:timeout` or via the hard watchdog), then verify the session
+        // cleanly recovers and answers a subsequent trivial query.
+        let mut session = Session::start(Solver::Z3, Duration::from_millis(200), false)
+            .expect("z3 must be installed");
+        session
+            .send(
+                "(declare-fun f (Int) Int)\n\
+                 (assert (forall ((x Int) (y Int)) (= (f (+ x y)) (+ (* (f x) (f y)) 1))))\n\
+                 (assert (= (f 0) 2))\n",
+            )
+            .unwrap();
+        let started = Instant::now();
+        let res = session.check_sat().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "solver exceeded hard timeout bound: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(res, CheckSat::Unknown(_) | CheckSat::Unsat | CheckSat::Sat),
+            "unexpected result: {res:?}"
+        );
+        session.reset().unwrap();
+        session.send("(declare-const a Int)\n(assert (= a 42))\n").unwrap();
+        assert_eq!(session.check_sat().unwrap(), CheckSat::Sat);
     }
 }

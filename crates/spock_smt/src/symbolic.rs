@@ -58,8 +58,13 @@ pub enum SymbolicOutcome {
     PropertyViolated { name: String, trace: Vec<DecodedState> },
     /// Solver returned `unknown` or timed out at step `depth`.
     Unknown { depth: usize, reason: String },
-    /// Encoding or solver error.
-    Error { message: String, span: Option<Span> },
+    /// Encoding, evaluation, or solver error.
+    Error {
+        message: String,
+        span: Option<Span>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trace: Vec<DecodedState>,
+    },
 }
 
 /// Report of [`check_symbolic`].
@@ -81,7 +86,11 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
             return SymbolicReport {
                 depth_checked: 0,
                 elapsed: started.elapsed(),
-                outcome: SymbolicOutcome::Error { message: err.message, span: err.span },
+                outcome: SymbolicOutcome::Error {
+                    message: err.message,
+                    span: err.span,
+                    trace: Vec::new(),
+                },
                 smt: None,
             };
         }
@@ -92,7 +101,7 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
             return SymbolicReport {
                 depth_checked: 0,
                 elapsed: started.elapsed(),
-                outcome: SymbolicOutcome::Error { message, span: None },
+                outcome: SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
                 smt: None,
             };
         }
@@ -114,13 +123,21 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
         match crate::prove::check_const_checks(&enc, options.solver, &mut session) {
             Ok(crate::prove::ConstCheckResult::AllOk) => {}
             Ok(crate::prove::ConstCheckResult::Failed { message, span }) => {
-                return finish(0, SymbolicOutcome::Error { message, span: Some(span) }, &session);
+                return finish(
+                    0,
+                    SymbolicOutcome::Error { message, span: Some(span), trace: Vec::new() },
+                    &session,
+                );
             }
             Ok(crate::prove::ConstCheckResult::Unknown { reason, .. }) => {
                 return finish(0, SymbolicOutcome::Unknown { depth: 0, reason }, &session);
             }
             Err(message) => {
-                return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
+                return finish(
+                    0,
+                    SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                    &session,
+                );
             }
         }
     }
@@ -145,7 +162,11 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
                     return finish(0, SymbolicOutcome::Unknown { depth: 0, reason }, &session);
                 }
                 Err(message) => {
-                    return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
+                    return finish(
+                        0,
+                        SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                        &session,
+                    );
                 }
             }
         }
@@ -173,7 +194,11 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
                     return finish(0, SymbolicOutcome::Unknown { depth: 0, reason }, &session);
                 }
                 Err(message) => {
-                    return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
+                    return finish(
+                        0,
+                        SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                        &session,
+                    );
                 }
             }
         }
@@ -199,10 +224,17 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
         &base_script,
         &init_choose_defs,
         0,
+        &step_branch_args,
     ) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
-        Err(message) => return finish(0, SymbolicOutcome::Error { message, span: None }, &session),
+        Err(message) => {
+            return finish(
+                0,
+                SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                &session,
+            );
+        }
     }
 
     match check_branches_eval_checks(
@@ -213,10 +245,17 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
         &enc.init_branches,
         None,
         0,
+        &step_branch_args,
     ) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
-        Err(message) => return finish(0, SymbolicOutcome::Error { message, span: None }, &session),
+        Err(message) => {
+            return finish(
+                0,
+                SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                &session,
+            );
+        }
     }
 
     // Check depth 0 (State types, invariants, initial_props).
@@ -232,7 +271,13 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
     ) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
-        Err(message) => return finish(0, SymbolicOutcome::Error { message, span: None }, &session),
+        Err(message) => {
+            return finish(
+                0,
+                SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                &session,
+            );
+        }
     }
 
     // Enforce state constraints on `s_0` before exploring successors (matches `spock_engine`).
@@ -247,10 +292,17 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
         &enc.next_branches,
         Some("s_0"),
         0,
+        &step_branch_args,
     ) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
-        Err(message) => return finish(0, SymbolicOutcome::Error { message, span: None }, &session),
+        Err(message) => {
+            return finish(
+                0,
+                SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                &session,
+            );
+        }
     }
 
     // Unroll steps 1..=depth.
@@ -270,11 +322,16 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
             &base_script,
             &step_choose_defs,
             d,
+            &step_branch_args,
         ) {
             Ok(None) => {}
             Ok(Some(outcome)) => return finish(d, outcome, &session),
             Err(message) => {
-                return finish(d - 1, SymbolicOutcome::Error { message, span: None }, &session);
+                return finish(
+                    d - 1,
+                    SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                    &session,
+                );
             }
         }
 
@@ -291,7 +348,11 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
             Ok(None) => {}
             Ok(Some(outcome)) => return finish(d, outcome, &session),
             Err(message) => {
-                return finish(d - 1, SymbolicOutcome::Error { message, span: None }, &session);
+                return finish(
+                    d - 1,
+                    SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                    &session,
+                );
             }
         }
 
@@ -308,11 +369,16 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
             &enc.next_branches,
             Some(&cur),
             d,
+            &step_branch_args,
         ) {
             Ok(None) => {}
             Ok(Some(outcome)) => return finish(d, outcome, &session),
             Err(message) => {
-                return finish(d, SymbolicOutcome::Error { message, span: None }, &session);
+                return finish(
+                    d,
+                    SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                    &session,
+                );
             }
         }
     }
@@ -520,21 +586,31 @@ fn check_branch_choose_defined(
     base_script: &str,
     choose_defs: &[String],
     d: usize,
+    step_branch_args: &[StepBranchArgs],
 ) -> Result<Option<SymbolicOutcome>, String> {
     if choose_defs.is_empty() {
         return Ok(None);
     }
     let extra = format!("(assert (not {}))\n", smt_and(choose_defs));
-    match run_query(enc, solver, session, base_script, &extra, false)? {
+    match run_query(enc, solver, session, base_script, &extra, true)? {
         (CheckSat::Unsat, _) => Ok(None),
-        (CheckSat::Sat, _) => Ok(Some(SymbolicOutcome::Error {
-            message: "choose found no element for which its condition holds".to_owned(),
-            span: None,
-        })),
+        (CheckSat::Sat, card) => {
+            let trace = if d > 0 {
+                decode_trace(enc, session, d - 1, step_branch_args, card).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Ok(Some(SymbolicOutcome::Error {
+                message: "choose found no element for which its condition holds".to_owned(),
+                span: None,
+                trace,
+            }))
+        }
         (CheckSat::Unknown(reason), _) => Ok(Some(SymbolicOutcome::Unknown { depth: d, reason })),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_branches_eval_checks(
     enc: &Encoded<'_>,
     solver: Solver,
@@ -543,6 +619,7 @@ fn check_branches_eval_checks(
     branches: &[Branch],
     state_var: Option<&str>,
     d: usize,
+    step_branch_args: &[StepBranchArgs],
 ) -> Result<Option<SymbolicOutcome>, String> {
     for (bi, b) in branches.iter().enumerate() {
         if b.eval_checks.is_empty() {
@@ -567,14 +644,28 @@ fn check_branches_eval_checks(
         for ax in &b.axioms {
             writeln!(prefix, "(assert {})", rename_all(ax.clone())).unwrap();
         }
-        for (reason, check_smt) in &b.eval_checks {
-            let cmd = format!("{prefix}(assert (not {}))\n", rename_all(check_smt.clone()));
-            match run_query(enc, solver, session, base_script, &cmd, false)? {
+        for ev in &b.eval_checks {
+            let cmd = format!("{prefix}(assert (not {}))\n", rename_all(ev.smt.clone()));
+            let need_model = !ev.uncertain_order && state_var.is_some();
+            match run_query(enc, solver, session, base_script, &cmd, need_model)? {
                 (CheckSat::Unsat, _) => {}
-                (CheckSat::Sat, _) => {
+                (CheckSat::Sat, card) => {
+                    if ev.uncertain_order {
+                        return Ok(Some(SymbolicOutcome::Unknown {
+                            depth: d,
+                            reason: format!("evaluation order: {}", ev.reason),
+                        }));
+                    }
+                    let act = &enc.program.actions[b.action.index()];
+                    let trace = if state_var.is_some() {
+                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     return Ok(Some(SymbolicOutcome::Error {
-                        message: reason.clone(),
-                        span: None,
+                        message: format!("in action {}: {}", act.name, ev.reason),
+                        span: ev.span.or(Some(act.span)),
+                        trace,
                     }));
                 }
                 (CheckSat::Unknown(r), _) => {
@@ -672,19 +763,31 @@ fn check_depth(
                 writeln!(cmd, "(assert {a})").unwrap();
             }
             writeln!(cmd, "(assert (not (= {s_prev} {s_d})))").unwrap();
-            for (reason, check_smt) in &sp.eval_checks {
-                let mut c = replace_ident(check_smt, "s_cur", &s_prev);
+            for ev in &sp.eval_checks {
+                let mut c = replace_ident(&ev.smt, "s_cur", &s_prev);
                 c = replace_ident(&c, "s_next", &s_d);
                 for sk in &sp.skolems {
                     c = replace_ident(&c, &sk.name, &format!("{}_sp{d}", sk.name));
                 }
                 let ev_cmd = format!("{cmd}(assert (not {c}))\n");
-                match run_query(enc, solver, session, base_script, &ev_cmd, false)? {
+                match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
                     (CheckSat::Unsat, _) => {}
-                    (CheckSat::Sat, _) => {
+                    (CheckSat::Sat, card) => {
+                        if ev.uncertain_order {
+                            return Ok(Some(SymbolicOutcome::Unknown {
+                                depth: d,
+                                reason: format!("evaluation order: {}", ev.reason),
+                            }));
+                        }
+                        let span = ev.span.or_else(|| {
+                            enc.program.fns.iter().find(|f| f.name == sp.name).map(|f| f.span)
+                        });
+                        let trace = decode_trace(enc, session, d, step_branch_args, card)
+                            .unwrap_or_default();
                         return Ok(Some(SymbolicOutcome::Error {
-                            message: reason.clone(),
-                            span: None,
+                            message: format!("in step property {}: {}", sp.name, ev.reason),
+                            span,
+                            trace,
                         }));
                     }
                     (CheckSat::Unknown(r), _) => {
@@ -739,6 +842,8 @@ fn check_state_pred(
         }
         writeln!(prefix, "(assert {a})").unwrap();
     }
+    let pred_kind = if as_property { "property" } else { "invariant" };
+    let pred_span = enc.program.fns.iter().find(|f| f.name == pred.name).map(|f| f.span);
     if !pred.choose_defined.is_empty() {
         let defs: Vec<String> = pred
             .choose_defined
@@ -752,12 +857,18 @@ fn check_state_pred(
             })
             .collect();
         let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
-        match run_query(enc, solver, session, base_script, &def_cmd, false)? {
+        match run_query(enc, solver, session, base_script, &def_cmd, true)? {
             (CheckSat::Unsat, _) => {}
-            (CheckSat::Sat, _) => {
+            (CheckSat::Sat, card) => {
+                let trace =
+                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
                 return Ok(Some(SymbolicOutcome::Error {
-                    message: "choose found no element for which its condition holds".to_owned(),
-                    span: None,
+                    message: format!(
+                        "in {pred_kind} {}: choose found no element for which its condition holds",
+                        pred.name
+                    ),
+                    span: pred_span,
+                    trace,
                 }));
             }
             (CheckSat::Unknown(reason), _) => {
@@ -765,16 +876,28 @@ fn check_state_pred(
             }
         }
     }
-    for (reason, check_smt) in &pred.eval_checks {
-        let mut r = replace_ident(check_smt, "s_cur", &s_d);
+    for ev in &pred.eval_checks {
+        let mut r = replace_ident(&ev.smt, "s_cur", &s_d);
         for sk in &pred.skolems {
             r = replace_ident(&r, &sk.name, &format!("{}_p{d}", sk.name));
         }
         let ev_cmd = format!("{prefix}(assert (not {r}))\n");
-        match run_query(enc, solver, session, base_script, &ev_cmd, false)? {
+        match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
             (CheckSat::Unsat, _) => {}
-            (CheckSat::Sat, _) => {
-                return Ok(Some(SymbolicOutcome::Error { message: reason.clone(), span: None }));
+            (CheckSat::Sat, card) => {
+                if ev.uncertain_order {
+                    return Ok(Some(SymbolicOutcome::Unknown {
+                        depth: d,
+                        reason: format!("evaluation order: {}", ev.reason),
+                    }));
+                }
+                let trace =
+                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::Error {
+                    message: format!("in {pred_kind} {}: {}", pred.name, ev.reason),
+                    span: ev.span.or(pred_span),
+                    trace,
+                }));
             }
             (CheckSat::Unknown(r), _) => {
                 return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason: r }));

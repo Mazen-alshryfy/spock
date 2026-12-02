@@ -198,7 +198,13 @@ pub fn symbolic(sources: &Sources, report: &SymbolicReport) -> String {
         SymbolicOutcome::Unknown { depth, reason } => {
             format!("warning: solver returned unknown at depth {depth}: {reason}\n")
         }
-        SymbolicOutcome::Error { message, span } => sources.error(message.clone(), *span),
+        SymbolicOutcome::Error { message, span, trace } => {
+            let mut out = sources.error(message.clone(), *span);
+            if !trace.is_empty() {
+                out += &behavior("a shortest behavior to a state where this error occurs", trace);
+            }
+            out
+        }
     };
     if let Some(smt) = &report.smt {
         let _ = writeln!(out, "--- smt-lib2 ---\n{smt}");

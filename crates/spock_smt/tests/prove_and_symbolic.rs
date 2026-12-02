@@ -1826,3 +1826,114 @@ model plain { init = State::init; next = State::next; deadlock = false; invarian
     let ad = load_inline_abstract(abs_derived, Some("plain"));
     assert_eq!(prove(&ad, &ProveOptions::default()).outcome, ProveOutcome::Proved);
 }
+
+#[test]
+fn audit13_p1_k_short_circuit_order_choose_and_symbolic_eval_error_trace() {
+    // 1. P1-K: all 8 models of redteam/repros/smt/p1k_wd_short_circuit_order.spock.
+    let p1k = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../redteam/repros/smt/p1k_wd_short_circuit_order.spock"),
+    )
+    .expect("read p1k_wd_short_circuit_order.spock");
+    for m in ["tup", "tup2", "opt", "first_match", "ints", "bools", "atoms"] {
+        let p = load_inline(&p1k, Some(m));
+        let sym = check_symbolic(&p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        assert_eq!(
+            sym.outcome,
+            SymbolicOutcome::Ok,
+            "{m}: symbolic must not report false eval error: {sym:#?}"
+        );
+    }
+    // `sets` quantifies over `Set<Int>`, which has no SMT iteration order -> must degrade to
+    // `Unknown` ("evaluation order"), never a definite exit 150 evaluation error.
+    let sets = load_inline(&p1k, Some("sets"));
+    let sym_sets =
+        check_symbolic(&sets, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+    assert!(
+        matches!(&sym_sets.outcome, SymbolicOutcome::Unknown { reason, .. } if reason.contains("evaluation order")),
+        "sets: symbolic must degrade to unknown (evaluation order): {sym_sets:#?}"
+    );
+    let prv_sets = prove(&sets, &ProveOptions::default());
+    assert!(
+        matches!(&prv_sets.outcome, ProveOutcome::Unknown { .. })
+            && prv_sets.unknowns.iter().any(|u| u.reason.contains("evaluation order")),
+        "sets: prove must degrade to unknown (evaluation order): {prv_sets:#?}"
+    );
+
+    // 2. P1-K: inductive proof with Tuple / Struct / Option / choose short-circuit order.
+    let ind_order = r#"
+type Opt = None | Some(Int);
+struct Pair { a: Int, b: Int }
+struct State {
+    t: Set<(Int, Int)>,
+    p: Set<Pair>,
+    o: Set<Opt>,
+    s: Set<Int>,
+}
+impl State {
+    action init() -> State {
+        State {
+            t: {(0, 0), (1, 0)},
+            p: {Pair { a: 0, b: 0 }, Pair { a: 1, b: 0 }},
+            o: {Opt::None, Opt::Some(0)},
+            s: {0, 1},
+        }
+    }
+    action next(self) -> State { self }
+    fn fixed(self) -> Bool {
+        self.t == {(0, 0), (1, 0)}
+            && self.p == {Pair { a: 0, b: 0 }, Pair { a: 1, b: 0 }}
+            && self.o == {Opt::None, Opt::Some(0)}
+            && self.s == {0, 1}
+    }
+    fn sc_all(self) -> Bool {
+        (any x in self.t { x.0 == 0 || 10 / x.1 > 0 })
+            && (any x in self.p { x.a == 0 || 10 / x.b > 0 })
+            && (any x in self.o { match x { Opt::None => true, Opt::Some(v) => 10 / v > 0 } })
+            && (choose x in self.s { x == 0 || 10 / (x - 1) > 0 }) == 0
+    }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    inductive = [State::fixed];
+    invariants = [State::sc_all];
+}
+"#;
+    let ind_p = load_inline(ind_order, Some("m"));
+    assert_eq!(prove(&ind_p, &ProveOptions::default()).outcome, ProveOutcome::Proved);
+
+    // 3. P3 #1: `--symbolic` evaluation error carries source span, predicate name, and trace.
+    let late = r#"
+struct State { d: Int }
+impl State {
+    action init() -> State { State { d: 2 } }
+    action down(self) -> State {
+        require self.d > 0;
+        Self { d: self.d - 1 }
+    }
+    action next(self) -> State { self.down() }
+    fn late(self) -> Bool { 100 / self.d > 0 || true }
+}
+model late {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::late];
+}
+"#;
+    let late_p = load_inline(late, Some("late"));
+    let sym = check_symbolic(&late_p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+    match &sym.outcome {
+        SymbolicOutcome::Error { message, span, trace } => {
+            assert!(
+                message.contains("State::late") && message.contains("division by zero"),
+                "expected predicate name + reason, got: {message}"
+            );
+            assert!(span.is_some(), "expected source span on symbolic eval error");
+            assert_eq!(trace.len(), 3, "expected 3-state trace (d=2,1,0), got: {trace:#?}");
+        }
+        other => panic!("expected SymbolicOutcome::Error with span+trace, got: {other:#?}"),
+    }
+}
