@@ -15,7 +15,8 @@ or size1..size9 in the same file that check the same invariants and properties):
                            true (on the model, or for an abstract model on some sibling).
   P1 PANIC                 any run panics.
   P2 PROVED-BUT-ERRONEOUS  check fails evaluating the spec (overflow, division by zero, no
-                           `choose` witness, ...), prove says proved or --symbolic says ok.
+                           `choose` witness, a constant outside its type, ...), prove says
+                           proved or --symbolic says ok.
   P2 TRACE-ERROR           X.behavior.txt next to X.spock: spock trace errors or panics.
   P2 SYMBOLIC-TRACE-INVALID  a --symbolic counterexample doesn't replay through spock trace
                            (on the model itself, or for an abstract model on a sibling of
@@ -31,7 +32,7 @@ from common import add_common_args, isolate_cache, out_dir, panicked, run, run_j
 
 SIZE = re.compile(r"^(one|two|three|four|five|size\d+)$")
 EVAL_ERRORS = ("overflow", "division by zero", "no element", "not in the map", "out of range",
-               "index", "no value", "empty")
+               "index", "no value", "empty", "outside its type")
 
 def models_of(spec):
     return re.findall(r"^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)", open(spec).read(), re.M)

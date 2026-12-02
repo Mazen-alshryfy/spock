@@ -1,0 +1,17 @@
+// P2-I: check rejects a constant whose value is outside its declared type, through
+// TypeChecks::constants (spock_engine/src/types.rs:106): "the constant N is outside its type
+// 0..=2", exit 150. prove and check --symbolic never check it, so they say proved and ok.
+// The encoder also assumes every constant is TypeOK (ExprKind::Const(_) => true in
+// expr_is_typeok, spock_smt/src/encode.rs:2214). A derived constant such as
+// `const C: Set<0..=2> = {5};` does the same, though check then rejects every model in its file.
+const N: 0..=2;
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.x == 0 }
+}
+// check: 150. prove and --symbolic must not say 0.
+model outside { const N = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+// The same model with N in range: 0 everywhere.
+model inside { const N = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }

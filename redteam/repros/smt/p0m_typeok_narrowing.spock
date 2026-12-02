@@ -1,0 +1,54 @@
+// P0-M: expr_is_typeok (encode.rs:2211) and expr_is_typeok_in (encode.rs:4050) call a value
+// TypeOK when its parts are TypeOK for their own static types, and arg_tok
+// (encode.rs:1340, 2511, 3816) does the same for helper arguments. The flag is then used under
+// a narrower declared type: a struct field, a variant payload or a helper parameter. The type
+// checker accepts Int where 0..=2 is declared and Set<Int> where Set<0..=2> is, and nothing
+// checks the value at run time outside state fields. So .len(), .max(), .min() and choose
+// enumerate 0..=2, which doesn't hold the real value 5, and prove and --symbolic say proved
+// or ok for invariants that check finds violated in the initial state.
+// Every model below is violated, all but update_guard in the initial state: check exits 12 on each.
+// - field, call_len, call_max, call_choose, result, update_guard: wrong since 4cbb7a4 (the
+//   typeok shortcuts). In update_guard the action's guard reads an out-of-type next state, is
+//   encoded false, and so the violation of the type invariant State.pc: Set<0..=2> is missed.
+// - set_len, set_max, set_choose: wrong since c871842, which made comprehensions over
+//   structs, variants and tuples TypeOK.
+struct P { a: 0..=2, b: 0..=2 }
+struct Q { s: Set<0..=2> }
+struct State { k: Int, s: Set<Int>, pc: Set<0..=2>, done: Bool }
+fn hlen(t: Set<0..=2>) -> Int { t.len() }
+fn hmax(t: Set<0..=2>) -> Int { t.max() }
+fn hchoose(t: Set<0..=2>) -> Int { choose y in t { true } }
+fn narrow(x: Set<Int>) -> Set<0..=2> { x }
+impl State {
+    action init() -> State { State { k: 5, s: {5}, pc: {}, done: false } }
+    action next(self) -> State { self }
+    // pc gets {5}, outside Set<0..=2>: check reports State.pc: Set<0..=2> at depth 1.
+    action go(self) -> State {
+        let n = Self { ..self, pc: self.s };
+        require !self.done && n.pc.max() > 2;
+        Self { ..n, done: true }
+    }
+    action step(self) -> State { any { self.next(), self.go() } }
+    // Q.s is declared Set<0..=2> but holds {5}: max is 5.
+    fn field_max(self) -> Bool { let q = Q { s: self.s }; q.s.max() <= 2 }
+    // The helper's parameter is declared Set<0..=2> but gets {5}.
+    fn call_len(self) -> Bool { hlen(self.s) == 0 }
+    fn call_max(self) -> Bool { hmax(self.s) <= 2 }
+    fn call_choose(self) -> Bool { hchoose(self.s) <= 2 }
+    // The helper's result is declared Set<0..=2> but is {5}.
+    fn result_max(self) -> Bool { narrow(self.s).max() <= 2 }
+    fn tt(self) -> Bool { true }
+    // Three structs, each with b = 5, outside P.b: 0..=2.
+    fn set_len(self) -> Bool { { P { a: x, b: self.k } for x: 0..=2 }.len() != 3 }
+    fn set_max(self) -> Bool { { p.b for p in { P { a: x, b: self.k } for x: 0..=2 } }.max() <= 2 }
+    fn set_choose(self) -> Bool { (choose y in { p.b for p in { P { a: x, b: self.k } for x: 0..=2 } } { true }) <= 2 }
+}
+model field { init = State::init; next = State::next; deadlock = false; invariants = [State::field_max]; }
+model call_len { init = State::init; next = State::next; deadlock = false; invariants = [State::call_len]; }
+model call_max { init = State::init; next = State::next; deadlock = false; invariants = [State::call_max]; }
+model call_choose { init = State::init; next = State::next; deadlock = false; invariants = [State::call_choose]; }
+model result { init = State::init; next = State::next; deadlock = false; invariants = [State::result_max]; }
+model update_guard { init = State::init; next = State::step; deadlock = false; invariants = [State::tt]; }
+model set_len { init = State::init; next = State::next; deadlock = false; invariants = [State::set_len]; }
+model set_max { init = State::init; next = State::next; deadlock = false; invariants = [State::set_max]; }
+model set_choose { init = State::init; next = State::next; deadlock = false; invariants = [State::set_choose]; }

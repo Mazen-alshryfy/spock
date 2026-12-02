@@ -1,6 +1,6 @@
 # Repros
 
-There is one spec per bug. Status is as of 7bb1e5d. Codes are check / prove / `check --symbolic` exit codes.
+There is one spec per bug. Status is as of c871842. Codes are check / prove / `check --symbolic` exit codes.
 
 | File (models) | Bug | Status |
 |---|---|---|
@@ -25,14 +25,16 @@ There is one spec per bug. Status is as of 7bb1e5d. Codes are check / prove / `c
 | `smt/p1h_z3_wrong_sat` (t) | z3 5.4.1 wrong sat in the default core (`z3-bugs/wrong_sat.smt2`) (P1-H) | avoided b233210 (η-reduction), 0/0/0; the z3 bug remains |
 | `smt/p1i_symbolic_assumption_validity` (every, three) | `--symbolic` required assumptions to be valid rather than assuming them (P1-I) | fixed 3690b68 |
 | `smt/p1j_symbolic_choose_under_binder` (set, map, filter) | The `choose` witness obligation under a comprehension binder wasn't guarded by the binder's domain (P1-J) | fixed 3690b68 |
-| `smt/p0l_crosscheck_bound_tuple_witness` (every, four) | The cross-check bound counts only `(declare-const X T_i)` lines, so tuple-valued witnesses aren't counted, and z3's unsat is trusted after sizes 1 and 2 (P0-L) | **open**: four gives 12; `--symbolic --depth 3` on every says ok |
+| `smt/p0l_crosscheck_bound_tuple_witness` (every, four) | The cross-check bound counts only `(declare-const X T_i)` lines, so tuple-valued witnesses aren't counted, and z3's unsat is trusted after sizes 1 and 2 (P0-L) | fixed bd5d011 (bound from the parsed SMT): `--symbolic` on every gives unknown, 15 |
+| `smt/p0m_typeok_narrowing` (field, call_len, call_max, call_choose, result, update_guard; set_len, set_max, set_choose) | A value counts as TypeOK under a narrower declared type (struct field, variant payload, helper parameter or result) when its parts are TypeOK for their own wider types, so `.len()`, `.max()`, `.min()`, `choose` and set `==` enumerate a range that lacks the real value (P0-M) | **open** at c871842: every model 12/0/0, except `--symbolic` 150 on the choose models; the set_* models since c871842 |
 | `p2_min_int_text_trace` + `.behavior.txt` | `i64::MIN` in a text trace | fixed by 96df269 |
 | `p2_prove_cti_decodes_lambda_as_empty` | CTIs decoded lambdas as `{}` | fixed 8dceaea |
 | `smt/p2_cti_probe_window` | CTIs drop values outside the probe window | fixed 3690b68 (interval lambdas decoded directly) |
 | `smt/p2_prove_drops_unknowns` (both, fermat) | prove drops its unknowns when another obligation fails | fixed 3690b68 and 2bf8278 |
 | `smt/p2h_decode_universal_set` (every, one, two) | A set that is every atom of an abstract sort decoded as `{}` (P2-H) | fixed 3690b68 for one atom |
-| `smt/p2_cti_decode_int_shapes` (hole, evens, big; two_intervals, far, neg_gap) | Int sets that aren't intervals or unions of intervals still decode as a silently incomplete set | **open**: hole 37 of 600 elements, evens 19 of 301, big 461 of 200001 |
-| `smt/p2h_decode_universe_two_atoms` (every, two; t, m, r_every) | For an uninstantiated abstract model, co-finite sets and maps decode over the atoms named in the model, or just `n0` (P2-H, rest) | **open**: prints `s = {n0}` as the counterexample to "at most one element" |
+| `smt/p2_cti_decode_int_shapes` (hole, evens, big; two_intervals, far, neg_gap) | Int sets that aren't intervals or unions of intervals still decode as a silently incomplete set | fixed bd5d011: hole 600 of 600, evens 301 of 301; big is reported as not fully decoded (2da6ce8) |
+| `smt/p2h_decode_universe_two_atoms` (every, two; t, m, r_every) | For an uninstantiated abstract model, co-finite sets and maps decode over the atoms named in the model, or just `n0` (P2-H, rest) | fixed bd5d011 (decoded at the smallest finite size): `s = {n0, n1}` |
+| `smt/p2i_smt_constant_outside_type` (outside, inside) | prove and `--symbolic` don't check constants against their declared types, which check does (P2-I) | **open**: outside gives 150/0/0 |
 | `p2_smt_*` | Unknown constants, skolems under binders, tuple sorts (P2-E) | fixed 8dceaea. `skolem_under_binder` c shows P1-J |
 | `smt/p2g_choose_no_witness` | No `choose` witness is an error in check, but SMT took the last candidate | fixed 4cbb7a4, 150/12/150 |
 | `p3_exclusive_range_min` | `lo..hi` with `hi = i64::MIN` reported overflow (`spock_types` lower.rs) | fixed 5758f4d (`RangeSetExcl`) |
