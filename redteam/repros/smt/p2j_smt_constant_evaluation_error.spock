@@ -1,27 +1,38 @@
 // P2-J: check rejects a model whose derived constant fails to evaluate: "evaluating the
 // constant K: division by zero", and the same for choose with no element, integer overflow
-// and a missing map key (exit 150). prove and check --symbolic never evaluate derived
-// constants for errors, so they say proved and ok, even though no invariant mentions them.
+// and a missing map key (exit 150). prove and check --symbolic never evaluated derived
+// constants for errors, so they said proved and ok, even though no invariant mentions them.
+// d634d9f checks those four. Still missed at d634d9f: a map literal with a key twice
+// (dupkey), the remainder overflow MIN % -1 (modmin), and a slice out of range (slice).
 // Each model breaks exactly one constant through a model-given input; fine breaks none.
 const DZ: Int;
 const CH: Int;
 const OV: Int;
 const KM: Int;
+const DUP: Int;
+const RM: Int;
+const SL: Int;
 const MK: Map<Int, Int> = {1 -> 2};
 const Q1: Int = 10 / DZ;
 const Q2: Int = choose x: 0..=2 { x > CH };
 const Q3: Int = 9223372036854775807 - OV;
 const Q4: Int = MK[KM];
+const Q5: Map<Int, Int> = {1 -> 2, DUP -> 3};
+const Q6: Int = (-9223372036854775807 - 1) % RM;
+const Q7: Seq<Int> = [1, 2].slice(1, SL);
 struct State { x: Int }
 impl State {
     action init() -> State { State { x: 0 } }
     action next(self) -> State { self }
     fn ok(self) -> Bool { self.x == 0 }
 }
-// check: 150 on the first four. prove and --symbolic must not say 0.
-model divzero { const DZ = 0; const CH = 0; const OV = 0; const KM = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
-model nochoose { const DZ = 1; const CH = 5; const OV = 0; const KM = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
-model overflow { const DZ = 1; const CH = 0; const OV = -1; const KM = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
-model keymiss { const DZ = 1; const CH = 0; const OV = 0; const KM = 3; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+// check: 150 on every model but fine. prove and --symbolic must not say 0.
+model divzero { const DZ = 0; const CH = 0; const OV = 0; const KM = 1; const DUP = 2; const RM = 1; const SL = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model nochoose { const DZ = 1; const CH = 5; const OV = 0; const KM = 1; const DUP = 2; const RM = 1; const SL = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model overflow { const DZ = 1; const CH = 0; const OV = -1; const KM = 1; const DUP = 2; const RM = 1; const SL = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model keymiss { const DZ = 1; const CH = 0; const OV = 0; const KM = 3; const DUP = 2; const RM = 1; const SL = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model dupkey { const DZ = 1; const CH = 0; const OV = 0; const KM = 1; const DUP = 1; const RM = 1; const SL = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model modmin { const DZ = 1; const CH = 0; const OV = 0; const KM = 1; const DUP = 2; const RM = -1; const SL = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model slice { const DZ = 1; const CH = 0; const OV = 0; const KM = 1; const DUP = 2; const RM = 1; const SL = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
 // 0 everywhere.
-model fine { const DZ = 1; const CH = 0; const OV = 0; const KM = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model fine { const DZ = 1; const CH = 0; const OV = 0; const KM = 1; const DUP = 2; const RM = 1; const SL = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }

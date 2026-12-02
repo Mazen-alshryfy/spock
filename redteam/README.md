@@ -62,6 +62,8 @@ atoms is *abstract*. Its truth is the check of its siblings named `one`..`five` 
   - For a bound model, the counterexample is replayed on the model itself.
   - For an abstract model, it is replayed on each sibling with at least as many atoms as the trace mentions, under every renaming of the decoded atoms `n0, n1, ..`. It is flagged only if a sibling that large exists and none matches.
   - A type-invariant counterexample matches when check names the field (`State.p: ..`) or trace says "outside its type".
+- **P2 PROVE-FALSE-EVAL-ERROR:** check accepts a bound model, and prove or `--symbolic` refuses it with an evaluation error (division by zero, overflow, ...).
+- **P2 SMT-SOLVER-ERROR:** prove or `--symbolic` stops with `solver error`: the encoder sent the solver something it rejects.
 - **P2 TRACE-ERROR:** `X.behavior.txt` next to `X.spock` makes `spock trace` error or panic.
 
 For a spec with an abstract model, `spock test` runs once. It hands abstract models to prove, and its verdict on each one is judged against prove's report and the siblings:

@@ -1,0 +1,20 @@
+// P2-M: d634d9f's constant checks demand every element of an `any`/`all` be well-defined.
+// check stops a quantifier at the first element that decides it, in the set's order, and
+// never evaluates the rest. any x in {0, 1} { x == 0 || 10 / (x - AS) > 0 } is true at x = 0,
+// so with AS = 1 check never divides by zero; all x in {0, 1} { x != 0 && .. } is false at
+// x = 0 likewise. check accepts all three models, but prove and --symbolic refuse
+// any_short and all_short with "evaluating the constant: division by zero" (exit 150).
+const AS: Int;
+const AL: Int;
+const K1: Bool = any x in {0, 1} { x == 0 || 10 / (x - AS) > 0 };
+const K2: Bool = all x in {0, 1} { x != 0 && 10 / (x - AL) > 0 };
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.x == 0 }
+}
+// 0 everywhere: nothing divides by zero in check's evaluation.
+model any_short { const AS = 1; const AL = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model all_short { const AS = 5; const AL = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model control { const AS = 5; const AL = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }

@@ -1,0 +1,15 @@
+// P2: Seq::update is encoded as (seq.update s i (seq.unit v)) (spock_smt encode.rs:3666), a
+// function z3 5.4.1 doesn't have: prove and check --symbolic stop with "solver error: ..
+// unknown constant seq.update ((Seq Int) Int (Seq Int))" (exit 150) on any spec that updates
+// a sequence. check: small is ok, tiny is violated at depth 2.
+// Fix: (seq.++ (seq.extract s 0 i) (seq.unit v) (seq.extract s (+ i 1) (- (seq.len s) i 1))).
+struct State { sq: Seq<Int> }
+impl State {
+    action init() -> State { State { sq: [1, 2] } }
+    action bump(self) -> State { require self.sq[0] < 3; Self { sq: self.sq.update(0, self.sq[0] + 1) } }
+    action next(self) -> State { self.bump() }
+    fn small(self) -> Bool { self.sq[0] <= 3 }
+    fn tiny(self) -> Bool { self.sq[0] <= 2 }
+}
+model small { init = State::init; next = State::next; deadlock = false; invariants = [State::small]; }
+model tiny { init = State::init; next = State::next; deadlock = false; invariants = [State::tiny]; }

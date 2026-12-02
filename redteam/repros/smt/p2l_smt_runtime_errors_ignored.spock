@@ -1,0 +1,24 @@
+// P2-L: prove and check --symbolic ignore evaluation errors in invariants and actions. check
+// stops with an error on a reachable state: division by zero in an invariant (div_inv) or a
+// guard (div_guard), the remainder overflow MIN % -1 (mod_inv, modmin_guard), a map literal
+// with a key twice (dup_action), a slice out of range (slice_action). prove says proved and
+// --symbolic says ok on all six (exit 0), since SMT's div and mod are total and its Int is
+// unbounded. Wrong since at least ce88429. RFD0001 makes these errors; RFD0009 says nothing.
+struct State { x: Int, sq: Seq<Int>, m: Map<Int, Int> }
+impl State {
+    action init() -> State { State { x: 0, sq: [1, 2], m: {1 -> 2} } }
+    action stay(self) -> State { self }
+    action divguard(self) -> State { require 10 / self.x > 0; self }
+    action dup(self) -> State { Self { ..self, m: {self.x -> 1, 0 -> 2} } }
+    action slice(self) -> State { Self { ..self, sq: self.sq.slice(1, 5) } }
+    action modmin(self) -> State { require (-9223372036854775807 - 1) % (self.x - 1) == 0; self }
+    fn div_inv(self) -> Bool { 10 / self.x > 0 || true }
+    fn mod_inv(self) -> Bool { (-9223372036854775807 - 1) % (self.x - 1) == 0 }
+    fn ok(self) -> Bool { true }
+}
+model div_inv { init = State::init; next = State::stay; deadlock = false; invariants = [State::div_inv]; }
+model mod_inv { init = State::init; next = State::stay; deadlock = false; invariants = [State::mod_inv]; }
+model div_guard { init = State::init; next = State::divguard; deadlock = false; invariants = [State::ok]; }
+model dup_action { init = State::init; next = State::dup; deadlock = false; invariants = [State::ok]; }
+model slice_action { init = State::init; next = State::slice; deadlock = false; invariants = [State::ok]; }
+model modmin_guard { init = State::init; next = State::modmin; deadlock = false; invariants = [State::ok]; }

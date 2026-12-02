@@ -17,6 +17,10 @@ or size1..size9 in the same file that check the same invariants and properties):
   P2 PROVED-BUT-ERRONEOUS  check fails evaluating the spec (overflow, division by zero, no
                            `choose` witness, a constant outside its type, ...), prove says
                            proved or --symbolic says ok.
+  P2 PROVE-FALSE-EVAL-ERROR  check accepts a bound model, and prove or --symbolic refuses it
+                           with an evaluation error (division by zero, overflow, ...).
+  P2 SMT-SOLVER-ERROR      prove or --symbolic stops with "solver error": the encoder sent the
+                           solver something it rejects.
   P2 TRACE-ERROR           X.behavior.txt next to X.spock: spock trace errors or panics.
   P2 SYMBOLIC-TRACE-INVALID  a --symbolic counterexample doesn't replay through spock trace
                            (on the model itself, or for an abstract model on a sibling of
@@ -40,7 +44,18 @@ from common import add_common_args, isolate_cache, out_dir, panicked, run, run_j
 
 SIZE = re.compile(r"^(one|two|three|four|five|size\d+)$")
 EVAL_ERRORS = ("overflow", "division by zero", "no element", "not in the map", "isn't in the map",
-               "out of range", "index", "no value", "empty", "outside its type")
+               "out of range", "index", "no value", "empty", "outside its type", "key twice")
+
+def smt_error_flags(cmd, kind, message, truth):
+    """The P2 rules on an SMT run that stopped with an error."""
+    if kind != "error":
+        return []
+    flags = []
+    if "solver error" in message:
+        flags.append(f"P2 SMT-SOLVER-ERROR in {cmd} ({message[:80]})")
+    elif truth["kind"] == "ok" and any(w in message for w in EVAL_ERRORS):
+        flags.append(f"P2 PROVE-FALSE-EVAL-ERROR in {cmd} ({message[:80]})")
+    return flags
 
 def models_of(spec):
     return re.findall(r"^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)", open(spec).read(), re.M)
@@ -151,6 +166,7 @@ def main():
         pk = d["outcome"]["kind"] if d else ("timeout" if code == "timeout" else "crash")
         unchecked = (d or {}).get("unchecked", [])
         r["prove"] = {"kind": pk, "unchecked": unchecked}
+        flags += smt_error_flags("prove", pk, (d or {}).get("outcome", {}).get("message", ""), ex)
         if panicked(err):
             flags.append("P1 PANIC in prove")
         names = {t["name"] for t in viol.values()}
@@ -174,6 +190,7 @@ def main():
             sk = d["outcome"]["kind"] if d else ("timeout" if code == "timeout" else "crash")
             sunchecked = (d or {}).get("unchecked", [])
             r["symbolic"] = {"depth": depth, "kind": sk, "name": (d or {}).get("outcome", {}).get("name")}
+            flags += smt_error_flags("--symbolic", sk, (d or {}).get("outcome", {}).get("message", ""), ex)
             if panicked(err):
                 flags.append("P1 PANIC in --symbolic")
             shallow = {t["name"] for t in viol.values() if t["steps"] == depth}

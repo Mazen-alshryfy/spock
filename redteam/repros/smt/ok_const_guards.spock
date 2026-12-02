@@ -1,0 +1,38 @@
+// Regression (not a bug): derived constants whose every partial operation is guarded, so
+// check evaluates them without error (RFD0001: &&, || and ==> evaluate their right side only
+// when the left doesn't decide; if, match and comprehension filters likewise). d634d9f's
+// constant checks must accept them all: check, prove and --symbolic give 0.
+// differential.py flags a refusal as P2 PROVE-FALSE-EVAL-ERROR.
+const D: Int;
+const MK: Map<Int, Int> = {1 -> 2};
+const SQ: Seq<Int> = [1, 2];
+const ES: Set<Int> = {};
+const O: Option<Int> = None;
+const A: Int = 0;
+fn safe_div(a: Int, b: Int) -> Int { if b == 0 { 0 } else { a / b } }
+const G1: Bool = D != 0 && 10 / D > 1;
+const G2: Bool = D == 0 || 10 / D > 1;
+const G3: Bool = D != 0 ==> 10 / D > 1;
+const G4: Int = if D == 0 { 0 } else { 10 / D };
+const G5: Bool = all x in {1, 2} { 10 / x > 0 };
+const G6: Set<Int> = { 10 / x for x in {0, 1, 2} if x != 0 };
+const G7: Int = choose x in {1, 2, 3} { x > 2 };
+const G8: Int = if 3 in MK.keys() { MK[3] } else { 0 };
+const G9: Int = if SQ.len() > 5 { SQ[5] } else { 0 };
+const G10: Int = if ES.is_empty() { 0 } else { ES.max() };
+const G11: Int = safe_div(10, D);
+const G12: Int = 9223372036854775807 - 1 + 1;
+const G13: Int = -9223372036854775807 - 1;
+const G14: Int = if D > 5 { choose x in {1, 2} { x > D } } else { 0 };
+const G15: Set<Int> = { if x == 0 { 0 } else { 10 / x } for x in {0, 1} };
+const G16: Bool = all x: 0..=2 { x == 0 || 10 / x > 0 };
+const G17: Int = if A == 0 { 1 } else { 10 / A };
+const G18: Bool = D != 0 && (D > 100 || 10 / D > 1);
+const G19: Int = match O { Some(v) => 10 / v, None => 0 };
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.x == 0 }
+}
+model m { const D = 0; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }

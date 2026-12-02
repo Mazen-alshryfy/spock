@@ -1,6 +1,6 @@
 # Repros
 
-There is one spec per bug. Status is as of e58f0b1. Codes are check / prove / `check --symbolic` exit codes.
+There is one spec per bug. Status is as of d634d9f. Codes are check / prove / `check --symbolic` exit codes.
 
 | File (models) | Bug | Status |
 |---|---|---|
@@ -10,8 +10,8 @@ There is one spec per bug. Status is as of e58f0b1. Codes are check / prove / `c
 | `p0_prove_enabled_choose` | `enabled` over a non-Int `choose` (P0-C) | fixed 8dceaea |
 | `p0_prove_refines_choose/` | Refinement through `steps_to` + `choose` (P0-D) | fixed 8dceaea |
 | `p0_prove_refines_fairness/` | Refinement fairness isn't checked by prove | listed as `unchecked` |
-| `p0n_test_ok_but_unchecked` (every, two) | `spock test` passes `expect = ok` on an abstract model that prove proved with a property left unchecked; the property is false (P0-N) | **open** at e58f0b1: both models pass |
-| `p2k_test_cti_as_violation` (every, two) | `spock test` passes `expect = invariant(X)` on a counterexample to induction, though X holds (P2-K) | **open** at e58f0b1: every passes `invariant`, two passes `ok` |
+| `p0n_test_ok_but_unchecked` (every, two) | `spock test` passes `expect = ok` on an abstract model that prove proved with a property left unchecked; the property is false (P0-N) | fixed 6313b4a: every fails with "got unchecked: property 1" |
+| `p2k_test_cti_as_violation` (every, two) | `spock test` passes `expect = invariant(X)` on a counterexample to induction, though X holds (P2-K) | fixed 6313b4a: every fails with "counterexample to induction .., not a reachable violation" |
 | `p0_prove_epr_bound/` h1–h4 | EPR Herbrand bound too small | fixed 681adc9 (h1 fails; h2–h4 unknown). h1 `every` also shows P1-I |
 | `p0_prove_z3_incremental/` | z3 wrong unsat under `(push 1)` | fixed 97f2e92 (no push/pop). The counterexample shows P2-H |
 | `smt/p0h_typeok_state_local` (len, eq, max, helper) | `expr_is_typeok` trusted every State-typed local (P0-H) | fixed 4cbb7a4: eq, max 12/12/12; len, helper 12/150/150 |
@@ -37,7 +37,10 @@ There is one spec per bug. Status is as of e58f0b1. Codes are check / prove / `c
 | `smt/p2_cti_decode_int_shapes` (hole, evens, big; two_intervals, far, neg_gap) | Int sets that aren't intervals or unions of intervals still decode as a silently incomplete set | fixed bd5d011: hole 600 of 600, evens 301 of 301; big is reported as not fully decoded (2da6ce8) |
 | `smt/p2h_decode_universe_two_atoms` (every, two; t, m, r_every) | For an uninstantiated abstract model, co-finite sets and maps decode over the atoms named in the model, or just `n0` (P2-H, rest) | fixed bd5d011 (decoded at the smallest finite size): `s = {n0, n1}` |
 | `smt/p2i_smt_constant_outside_type` (outside, inside) | prove and `--symbolic` don't check constants against their declared types, which check does (P2-I) | fixed aa7282c: outside gives 150/150/150 |
-| `smt/p2j_smt_constant_evaluation_error` (divzero, nochoose, overflow, keymiss; fine) | prove and `--symbolic` don't evaluate derived constants, so a constant that check can't evaluate (division by zero, no `choose` witness, overflow, missing key) still gets proved (P2-J) | **open**: 150/0/0 on the first four |
+| `smt/p2j_smt_constant_evaluation_error` (divzero, nochoose, overflow, keymiss; fine) | prove and `--symbolic` don't evaluate derived constants, so a constant that check can't evaluate (division by zero, no `choose` witness, overflow, missing key) still gets proved (P2-J) | fixed d634d9f for divzero, nochoose, overflow, keymiss (150/150/150); **open** for dupkey, modmin, slice (150/0/0) |
+| `smt/p2m_const_check_short_circuit` (any_short, all_short; control) | d634d9f's constant checks demand every element of an `any`/`all` be well-defined, but check stops at the first deciding element (P2-M) | **open**: any_short and all_short give 0/150/150 |
+| `smt/p2l_smt_runtime_errors_ignored` (div_inv, mod_inv, div_guard, dup_action, slice_action, modmin_guard) | prove and `--symbolic` ignore evaluation errors in invariants and actions, which stop check on a reachable state (P2-L) | **open** since at least ce88429: 150/0/0 |
+| `smt/p2_seq_update_solver_error` (small, tiny) | `Seq::update` is encoded with `seq.update`, which z3 5.4.1 doesn't have: a raw solver error on any spec that updates a sequence | **open**: small 0/150/150, tiny 12/150/150 |
 | `p2_smt_*` | Unknown constants, skolems under binders, tuple sorts (P2-E) | fixed 8dceaea. `skolem_under_binder` c shows P1-J |
 | `smt/p2g_choose_no_witness` | No `choose` witness is an error in check, but SMT took the last candidate | fixed 4cbb7a4, 150/12/150 |
 | `p3_exclusive_range_min` | `lo..hi` with `hi = i64::MIN` reported overflow (`spock_types` lower.rs) | fixed 5758f4d (`RangeSetExcl`) |
