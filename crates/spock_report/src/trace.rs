@@ -71,6 +71,32 @@ impl Run<'_> {
         let model = &program.model.name;
         let mut out = match &report.outcome {
             Outcome::Matches { .. } => String::new(),
+            Outcome::InvariantViolated { name, at, behavior } => {
+                let line = self.line(*at);
+                let where_ = if behavior.last().is_some_and(|m| m.event.is_none()) {
+                    "before"
+                } else {
+                    "at"
+                };
+                let message = format!(
+                    "invariant {name} is violated {where_} line {line} of {}",
+                    self.file.path
+                );
+                self.error_at(*at, message) + &self.behavior(behavior)
+            }
+            Outcome::PropertyViolated { name, at, behavior } => {
+                let line = self.line(*at);
+                let where_ = if behavior.last().is_some_and(|m| m.event.is_none()) {
+                    "before"
+                } else {
+                    "at"
+                };
+                let message = format!(
+                    "property {name} is violated {where_} line {line} of {}",
+                    self.file.path
+                );
+                self.error_at(*at, message) + &self.behavior(behavior)
+            }
             Outcome::Diverges { at, behavior, misses } => {
                 let line = self.line(*at);
                 let message =
@@ -103,6 +129,12 @@ impl Run<'_> {
         let states = |n: usize| if n == 1 { "1 state".to_owned() } else { format!("{n} states") };
         let matched = match (&report.outcome, report.matched) {
             (Outcome::Matches { .. }, _) => format!("ok, a behavior matches all {}", states(total)),
+            (Outcome::InvariantViolated { name, .. }, _) => {
+                format!("invariant {name} is violated on")
+            }
+            (Outcome::PropertyViolated { name, .. }, _) => {
+                format!("property {name} is violated on")
+            }
             (_, 0) => format!("no behavior matches the first of {}", states(total)),
             (_, n) => format!("a behavior matches {n} of {}", states(total)),
         };

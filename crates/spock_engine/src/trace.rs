@@ -19,13 +19,14 @@ use serde::{Deserialize, Serialize};
 use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
 
 use crate::{
-    code::{Arg, Compiled, Site},
+    code::{Arg, Compiled, Fields, Site},
     compile::compile,
     layout::Domain,
     order::cmp,
+    properties,
     report::{State, Value, decode, decode_fields},
     rt::{Error, Heap},
-    search::panic_message,
+    search::{failing, panic_message},
     store::Store,
     vm::Vm,
     word::Word,
@@ -65,6 +66,13 @@ pub enum Outcome {
     /// A behavior of the model matches every event: `behavior`, from its initial state to the
     /// state after the last event, hidden steps included.
     Matches { behavior: Vec<Matched> },
+    /// A state a behavior matching the trace up to `at` can reach violates the invariant
+    /// `name`. `behavior` ends in that state, whose `event` is `Some(at)` or, for a hidden
+    /// step before `at`, `None`.
+    InvariantViolated { name: String, at: usize, behavior: Vec<Matched> },
+    /// An initial state or step along a behavior matching the trace up to `at` violates the
+    /// step or initial property `name`. `behavior` ends in that state.
+    PropertyViolated { name: String, at: usize, behavior: Vec<Matched> },
     /// No behavior matches the events up to `at`, an index into the trace's events, while
     /// `behavior` matches those before it. `misses` says why the event's step fails from a
     /// few of the states the run could be in before it.
@@ -169,7 +177,9 @@ fn run(program: &Program, trace: &Trace, options: &Options, started: Instant) ->
     }
     let store = Store::new(20, 1);
     let mut heap = Heap::new(store.writer(0));
-    let compiled = match compile(program, &[], &[], &mut heap) {
+    let lowered = properties::lower(program);
+    let program = &lowered.program;
+    let compiled = match compile(program, &lowered.initial, &[], &mut heap) {
         Ok(compiled) => compiled,
         Err(err) => return error(err.message, err.span, None),
     };
@@ -225,8 +235,9 @@ fn run(program: &Program, trace: &Trace, options: &Options, started: Instant) ->
     };
     let nodes =
         Nodes { vars: compiled.vars, slots: Vec::new(), args: Vec::new(), nodes: Vec::new() };
+    let mut checks = Vm::new(&compiled.code, compiled.vars);
     let mut check = Check { m: matcher, nodes, generated: 0, most: 0, matched: 0 };
-    let outcome = check.run(&mut heap, &mut vm);
+    let outcome = check.run(&mut heap, &mut vm, &mut checks);
     Report {
         matched: check.matched,
         most: check.most,
@@ -733,6 +744,10 @@ impl Nodes {
 
 /// Why the check stopped before it had an answer.
 enum Stop {
+    /// A state the run could be in violates an invariant: the node of that state.
+    Invariant { name: String, at: u32 },
+    /// An initial state or step the run could take violates a property: the node of that state.
+    Property { name: String, at: u32 },
     /// A state the run could be in is outside its types: the type named.
     Outside { name: String, from: Option<u32> },
     /// The run could be in more states than the options allow.
@@ -765,15 +780,20 @@ struct Check<'a, 's> {
 }
 
 impl<'s> Check<'_, 's> {
-    fn run(&mut self, heap: &mut Heap<'s>, vm: &mut Vm<'_, 's>) -> Outcome {
-        let mut states = match self.initial(heap, vm) {
+    fn run(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
+    ) -> Outcome {
+        let mut states = match self.initial(heap, vm, checks) {
             Ok(states) if states.is_empty() => return self.diverges_initially(heap, vm),
             Ok(states) => states,
             Err(stop) => return self.stopped(0, stop),
         };
         self.matched = 1;
         for i in 1..self.m.lines.len() {
-            match self.step(heap, vm, i, &states) {
+            match self.step(heap, vm, checks, i, &states) {
                 Ok(Stepped::Matched(after)) => states = after,
                 Ok(Stepped::Missed(before)) => return self.diverges(heap, vm, i, &before),
                 Err(stop) => return self.stopped(i, stop),
@@ -784,7 +804,12 @@ impl<'s> Check<'_, 's> {
     }
 
     /// The initial states that match the first event.
-    fn initial(&mut self, heap: &mut Heap<'s>, vm: &mut Vm<'_, 's>) -> Result<Vec<u32>, Stop> {
+    fn initial(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
+    ) -> Result<Vec<u32>, Stop> {
         let m = &self.m;
         let (line, nodes, generated) = (&m.lines[0], &mut self.nodes, &mut self.generated);
         let (mut states, mut stop) = (Vec::new(), None);
@@ -800,8 +825,31 @@ impl<'s> Check<'_, 's> {
                 return Ok(false);
             }
             if !seen.contains(state) {
+                let id = nodes.push(state, ROOT, Step::Init, &[]);
+                match failing(checks, heap, &m.compiled.invariants, state, None, Fields::ALL) {
+                    Ok(Some(name)) => {
+                        stop = Some(Stop::Invariant { name, at: id });
+                        return Ok(false);
+                    }
+                    Err(error) => {
+                        stop = Some(Stop::Spec { error, from: Some(id) });
+                        return Ok(false);
+                    }
+                    Ok(None) => {}
+                }
+                match failing(checks, heap, &m.compiled.initial, state, None, Fields::ALL) {
+                    Ok(Some(name)) => {
+                        stop = Some(Stop::Property { name, at: id });
+                        return Ok(false);
+                    }
+                    Err(error) => {
+                        stop = Some(Stop::Spec { error, from: Some(id) });
+                        return Ok(false);
+                    }
+                    Ok(None) => {}
+                }
                 seen.insert(Box::<[Word]>::from(state));
-                states.push(nodes.push(state, ROOT, Step::Init, &[]));
+                states.push(id);
             }
             if states.len() > m.max_states {
                 stop = Some(Stop::TooMany { from: None });
@@ -825,6 +873,7 @@ impl<'s> Check<'_, 's> {
         &mut self,
         heap: &mut Heap<'s>,
         vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
         i: usize,
         before: &[u32],
     ) -> Result<Stepped, Stop> {
@@ -874,6 +923,54 @@ impl<'s> Check<'_, 's> {
                 if let Some(name) = outside(m, heap.store, succ, Some(&cur[..]), overflow) {
                     stop = Some(Stop::Outside { name, from: Some(from) });
                     return Ok(false);
+                }
+                let seen_state = in_closure.contains(succ) || in_after.contains(succ);
+                let violating_step = if matches {
+                    Step::Event { event, site: emitted.site }
+                } else {
+                    Step::Hidden { site: emitted.site }
+                };
+                // Every state already in `closure` or `after` passed the invariants. For a
+                // new state, `cur` already passed them too, so only invariants reading a
+                // changed field can fail.
+                if !seen_state && !m.compiled.invariants.is_empty() {
+                    let changed = m.compiled.code.layout.changed(&cur, succ);
+                    match failing(checks, heap, &m.compiled.invariants, succ, None, changed) {
+                        Ok(Some(name)) => {
+                            let id = nodes.push(succ, from, violating_step, &args);
+                            stop = Some(Stop::Invariant { name, at: id });
+                            return Ok(false);
+                        }
+                        Err(error) => {
+                            let id = nodes.push(succ, from, violating_step, &args);
+                            stop = Some(Stop::Spec { error, from: Some(id) });
+                            return Ok(false);
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                // A step that doesn't change the state satisfies every step property (RFD0001).
+                if !m.compiled.step_properties.is_empty() && succ != &cur[..] {
+                    match failing(
+                        checks,
+                        heap,
+                        &m.compiled.step_properties,
+                        &cur,
+                        Some(succ),
+                        Fields::ALL,
+                    ) {
+                        Ok(Some(name)) => {
+                            let id = nodes.push(succ, from, violating_step, &args);
+                            stop = Some(Stop::Property { name, at: id });
+                            return Ok(false);
+                        }
+                        Err(error) => {
+                            let id = nodes.push(succ, from, violating_step, &args);
+                            stop = Some(Stop::Spec { error, from: Some(id) });
+                            return Ok(false);
+                        }
+                        Ok(None) => {}
+                    }
                 }
                 if hidden && !in_closure.contains(succ) {
                     in_closure.insert(Box::from(succ));
@@ -1030,6 +1127,12 @@ impl<'s> Check<'_, 's> {
     fn stopped(&self, i: usize, stop: Stop) -> Outcome {
         let line = self.m.trace.events[i].line;
         let (message, span, from) = match stop {
+            Stop::Invariant { name, at } => {
+                return Outcome::InvariantViolated { name, at: i, behavior: self.behavior(at) };
+            }
+            Stop::Property { name, at } => {
+                return Outcome::PropertyViolated { name, at: i, behavior: self.behavior(at) };
+            }
             Stop::Outside { name, from } => {
                 let message = format!(
                     "a state the run could be in at line {line} is outside its type {name}"

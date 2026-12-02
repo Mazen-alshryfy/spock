@@ -752,31 +752,60 @@ mod brute {
         named && state_sees(event, t)
     }
 
-    /// How many events, from `i`, some path from `s`, the state after event i - 1, matches.
-    /// Hidden steps are `hidden`'s, in any number before each event's step.
-    fn longest(events: &[Event], i: usize, s: S, hidden: Option<u32>) -> usize {
-        if i == events.len() {
-            return i;
-        }
-        let mut best = i;
-        if events[i].action.is_none() && state_sees(&events[i], s) {
-            best = best.max(longest(events, i + 1, s, hidden));
-        }
-        for (action, p, t) in steps(s) {
-            if step_sees(&events[i], Some((action, p)), t) {
-                best = best.max(longest(events, i + 1, t, hidden));
-            }
-            // The state graph has no cycles, so hidden steps end.
-            if Some(action) == hidden {
-                best = best.max(longest(events, i, t, hidden));
-            }
-        }
-        best
+    /// Whether `s` satisfies `common::lost_update`'s invariant.
+    pub fn invariant(s: S) -> bool {
+        !(s.pc[0] == DONE && s.pc[1] == DONE) || s.x == 2
     }
 
-    /// How many events, from the first, some behavior matches.
-    pub fn matched(events: &[Event], hidden: Option<u32>) -> usize {
-        if state_sees(&events[0], INIT) { longest(events, 1, INIT, hidden) } else { 0 }
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Expected {
+        Matches,
+        Invariant(usize),
+        Diverges(usize),
+    }
+
+    /// What checking `events` against `common::lost_update` must find.
+    pub fn expected(events: &[Event], hidden: Option<u32>) -> Expected {
+        if !state_sees(&events[0], INIT) {
+            return Expected::Diverges(0);
+        }
+        if !invariant(INIT) {
+            return Expected::Invariant(0);
+        }
+        let mut states = vec![INIT];
+        for (i, event) in events.iter().enumerate().skip(1) {
+            let mut closure = states.clone();
+            let mut after = Vec::new();
+            let mut idx = 0;
+            while idx < closure.len() {
+                let s = closure[idx];
+                idx += 1;
+                if event.action.is_none() && state_sees(event, s) && !after.contains(&s) {
+                    after.push(s);
+                }
+                for (action, p, t) in steps(s) {
+                    let is_hidden = Some(action) == hidden;
+                    let matches = step_sees(event, Some((action, p)), t);
+                    if !is_hidden && !matches {
+                        continue;
+                    }
+                    if !invariant(t) {
+                        return Expected::Invariant(i);
+                    }
+                    if is_hidden && !closure.contains(&t) {
+                        closure.push(t);
+                    }
+                    if matches && !after.contains(&t) {
+                        after.push(t);
+                    }
+                }
+            }
+            if after.is_empty() {
+                return Expected::Diverges(i);
+            }
+            states = after;
+        }
+        Expected::Matches
     }
 }
 
@@ -915,7 +944,7 @@ fn the_answer_is_the_brute_force_one_on_random_traces() {
     let mut reads_hidden = lost_update();
     reads_hidden.model.hidden = vec![ActionId(1)];
     let mut rng = Rng(0x5eed_f00d);
-    let (mut matches, mut diverges) = (0, 0);
+    let (mut matches, mut diverges, mut violated) = (0, 0, 0);
     for case in 0..1000 {
         let events = random_trace(&mut rng);
         // Every third case hides the reads.
@@ -923,25 +952,383 @@ fn the_answer_is_the_brute_force_one_on_random_traces() {
         let program = if hidden.is_some() { &reads_hidden } else { &program };
         let trace = Trace { events: events.clone() };
         let report = validate(program, &trace, &Options::default());
-        let expected = brute::matched(&events, hidden);
-        assert_eq!(report.matched, expected, "case {case}: {events:?}\n{report:?}");
-        match &report.outcome {
-            Outcome::Matches { behavior } => {
-                assert_eq!(expected, events.len());
+        let expected = brute::expected(&events, hidden);
+        match (&report.outcome, expected) {
+            (Outcome::Matches { behavior }, brute::Expected::Matches) => {
+                assert_eq!(report.matched, events.len(), "case {case}");
                 assert_witness(&events, behavior, hidden);
                 matches += 1;
             }
-            Outcome::Diverges { at, behavior, misses } => {
-                assert_eq!(*at, expected, "case {case}");
+            (Outcome::Diverges { at, behavior, misses }, brute::Expected::Diverges(exp)) => {
+                assert_eq!(*at, exp, "case {case}");
+                assert_eq!(report.matched, exp, "case {case}");
                 assert!(!misses.is_empty());
                 if *at > 0 {
                     assert_witness(&events[..*at], behavior, hidden);
                 }
                 diverges += 1;
             }
-            Outcome::Error { message, .. } => panic!("case {case}: {message}"),
+            (
+                Outcome::InvariantViolated { name, at, behavior },
+                brute::Expected::Invariant(exp),
+            ) => {
+                assert_eq!(name, "no_lost_update", "case {case}");
+                assert_eq!(*at, exp, "case {case}");
+                assert_eq!(report.matched, exp, "case {case}");
+                let last = behavior.last().expect("violating state");
+                if last.event.is_some() {
+                    assert_witness(&events[..=*at], behavior, hidden);
+                } else {
+                    assert_witness(&events[..*at], &behavior[..behavior.len() - 1], hidden);
+                }
+                assert!(
+                    !brute::invariant(decode_s(&last.state.fields)),
+                    "case {case}: last state satisfies invariant"
+                );
+                violated += 1;
+            }
+            (other, exp) => panic!("case {case}: expected {exp:?}, got {other:?}"),
         }
     }
-    // Both answers come up often enough to mean something.
-    assert!(matches > 200 && diverges > 200, "{matches} matches, {diverges} divergences");
+    // Every outcome comes up often enough to mean something.
+    assert!(
+        matches > 100 && diverges > 100 && violated > 20,
+        "{matches} matches, {diverges} diverges, {violated} violated"
+    );
+}
+
+fn decode_s(fields: &[Value]) -> brute::S {
+    let Value::Int(x) = fields[0] else { panic!("x") };
+    let Value::Map(pc_map) = &fields[1] else { panic!("pc") };
+    let Value::Map(reg_map) = &fields[2] else { panic!("reg") };
+    let mut pc = [0; 2];
+    for (k, v) in pc_map {
+        let (Value::Atom(_, p), Value::Ctor(_, c, _)) = (k, v) else { panic!("pc entry") };
+        pc[*p as usize] = *c;
+    }
+    let mut reg = [0; 2];
+    for (k, v) in reg_map {
+        let (Value::Atom(_, p), Value::Int(n)) = (k, v) else { panic!("reg entry") };
+        reg[*p as usize] = *n;
+    }
+    brute::S { x, pc, reg }
+}
+
+#[test]
+fn an_invariant_violated_on_an_initial_state_reports_line_1() {
+    let program = load(
+        r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { any x in 0..=1 { State { x } } }
+            action next(self) -> State { self }
+            fn positive(self) -> Bool { self.x > 0 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::positive];
+        }
+        "#,
+        "m",
+    );
+    // Line 1 pins x = 1: the violating initial state x = 0 does not match, so the trace passes.
+    let ok = check(&program, r#"{"state":{"x":1}}"#);
+    assert!(matches!(ok.outcome, Outcome::Matches { .. }), "{ok:?}");
+
+    // Line 1 sees x = 0: violates `State::positive` at event 0.
+    let bad = check(&program, r#"{"state":{"x":0}}"#);
+    assert_eq!(bad.matched, 0);
+    let Outcome::InvariantViolated { name, at, behavior } = bad.outcome else {
+        panic!("expected InvariantViolated, got {:?}", bad.outcome);
+    };
+    assert_eq!(name, "State::positive");
+    assert_eq!(at, 0);
+    assert_eq!(behavior.len(), 1);
+    assert_eq!(behavior[0].event, Some(0));
+    assert_eq!(behavior[0].state.fields, vec![int(0)]);
+}
+
+#[test]
+fn an_invariant_violated_on_an_event_or_hidden_step_stops_there() {
+    let program = load(
+        r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action step(self) -> State { State { x: self.x + 1 } }
+            action bump(self) -> State { State { x: self.x + 2 } }
+            action next(self) -> State { any { self.step(), self.bump() } }
+            fn small(self) -> Bool { self.x <= 1 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            hidden = [State::bump];
+            invariants = [State::small];
+        }
+        "#,
+        "m",
+    );
+    // Hidden `bump` from x = 0 reaches x = 2, violating `State::small` before line 2.
+    let report = check(
+        &program,
+        r#"{"state":{"x":0}}
+{"action":"step","state":{"x":1}}"#,
+    );
+    assert_eq!(report.matched, 1);
+    let Outcome::InvariantViolated { name, at, behavior } = report.outcome else {
+        panic!("expected InvariantViolated, got {:?}", report.outcome);
+    };
+    assert_eq!(name, "State::small");
+    assert_eq!(at, 1);
+    assert_eq!(behavior.len(), 2);
+    assert_eq!(behavior[0].event, Some(0));
+    assert_eq!(behavior[1].event, None);
+    assert_eq!(behavior[1].state.action, Some(action(&program, "State::bump")));
+    assert_eq!(behavior[1].state.fields, vec![int(2)]);
+}
+
+#[test]
+fn a_step_property_is_checked_on_changing_steps_and_skipped_on_stutters() {
+    let program = load(
+        r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action inc(self) -> State { State { x: self.x + 1 } }
+            action dec(self) -> State { State { x: self.x - 1 } }
+            action stay(self) -> State { self }
+            action next(self) -> State { any { self.inc(), self.dec(), self.stay() } }
+            fn monotone(self, next: State) -> Bool { next.x > self.x }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            step_properties = [State::monotone];
+        }
+        "#,
+        "m",
+    );
+    // Both an implicit stutter (unnamed line) and an explicit stutter (`stay`) satisfy
+    // `monotone` because TLA+'s `[][P]_vars` allows stuttering.
+    let ok = check(
+        &program,
+        r#"{"state":{"x":0}}
+{"state":{"x":0}}
+{"action":"stay","state":{"x":0}}
+{"action":"inc","state":{"x":1}}"#,
+    );
+    assert!(matches!(ok.outcome, Outcome::Matches { .. }), "{ok:?}");
+
+    // `dec` changes x from 1 to 0, violating `monotone`.
+    let bad = check(
+        &program,
+        r#"{"state":{"x":0}}
+{"action":"inc","state":{"x":1}}
+{"action":"dec","state":{"x":0}}"#,
+    );
+    assert_eq!(bad.matched, 2);
+    let Outcome::PropertyViolated { name, at, behavior } = bad.outcome else {
+        panic!("expected PropertyViolated, got {:?}", bad.outcome);
+    };
+    assert_eq!(name, "State::monotone");
+    assert_eq!(at, 2);
+    assert_eq!(behavior.len(), 3);
+    assert_eq!(behavior[2].event, Some(2));
+    assert_eq!(behavior[2].state.fields, vec![int(0)]);
+}
+
+#[test]
+fn a_step_property_runs_on_every_parent_even_to_a_seen_successor() {
+    let program = load(
+        r#"
+        struct State { a: Int, b: Int }
+        impl State {
+            action init() -> State { any a in 0..=1 { State { a, b: 0 } } }
+            action merge(self) -> State { State { a: 0, b: 1 } }
+            action next(self) -> State { self.merge() }
+            fn from_zero(self, next: State) -> Bool { self.a == 0 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            step_properties = [State::from_zero];
+        }
+        "#,
+        "m",
+    );
+    // Line 1 leaves `a` open ({0, 1}). From a = 0, merge reaches (0, 1) and passes `from_zero`.
+    // From a = 1, merge reaches the same already-seen state (0, 1) but violates `from_zero`.
+    let bad = check(
+        &program,
+        r#"{"state":{"b":0}}
+{"action":"merge","state":{"a":0,"b":1}}"#,
+    );
+    let Outcome::PropertyViolated { name, at, behavior } = bad.outcome else {
+        panic!("expected PropertyViolated, got {:?}", bad.outcome);
+    };
+    assert_eq!(name, "State::from_zero");
+    assert_eq!(at, 1);
+    assert_eq!(behavior[0].state.fields, vec![int(1), int(0)]);
+    assert_eq!(behavior[1].state.fields, vec![int(0), int(1)]);
+}
+
+#[test]
+fn safety_parts_of_properties_and_check_order_match_model_checking() {
+    let program = load(
+        r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action step(self) -> State { State { x: self.x + 1 } }
+            action next(self) -> State { self.step() }
+            fn le_one(self) -> Bool { self.x <= 1 }
+            fn no_jump(self, next: State) -> Bool { next.x <= 1 }
+            fn starts_positive() -> Temporal { |s: State| s.x > 0 }
+            fn always_small() -> Temporal { always(|s: State| s.x <= 1) }
+        }
+        model init_prop {
+            init = State::init;
+            next = State::next;
+            properties = [State::starts_positive];
+        }
+        model always_prop {
+            init = State::init;
+            next = State::next;
+            properties = [State::always_small];
+        }
+        model inv_before_step {
+            init = State::init;
+            next = State::next;
+            invariants = [State::le_one];
+            step_properties = [State::no_jump];
+        }
+        model type_before_inv {
+            init = State::init;
+            next = State::next;
+            invariants = [State::le_one];
+        }
+        "#,
+        "init_prop",
+    );
+    let r = check(&program, r#"{"state":{"x":0}}"#);
+    assert!(
+        matches!(r.outcome, Outcome::PropertyViolated { ref name, at: 0, .. } if name == "State::starts_positive"),
+        "{r:?}"
+    );
+
+    let always_prog = load(
+        r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action step(self) -> State { State { x: self.x + 1 } }
+            action next(self) -> State { self.step() }
+            fn always_small() -> Temporal { always(|s: State| s.x <= 1) }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            properties = [State::always_small];
+        }
+        "#,
+        "m",
+    );
+    let r = check(
+        &always_prog,
+        r#"{"state":{"x":0}}
+{"action":"step","state":{"x":1}}
+{"action":"step","state":{"x":2}}"#,
+    );
+    assert!(
+        matches!(r.outcome, Outcome::InvariantViolated { ref name, at: 2, .. } if name == "State::always_small"),
+        "{r:?}"
+    );
+
+    let order_prog = load(
+        r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action step(self) -> State { State { x: self.x + 1 } }
+            action next(self) -> State { self.step() }
+            fn le_one(self) -> Bool { self.x <= 1 }
+            fn no_jump(self, next: State) -> Bool { next.x <= 1 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::le_one];
+            step_properties = [State::no_jump];
+        }
+        "#,
+        "m",
+    );
+    // At x = 2, both `le_one` and `no_jump` fail: invariant wins.
+    let r = check(
+        &order_prog,
+        r#"{"state":{"x":0}}
+{"action":"step","state":{"x":1}}
+{"action":"step","state":{"x":2}}"#,
+    );
+    assert!(
+        matches!(r.outcome, Outcome::InvariantViolated { ref name, at: 2, .. } if name == "State::le_one"),
+        "{r:?}"
+    );
+
+    // At x = 3 (outside 0..=2), type error wins over invariant.
+    let type_prog = load(
+        r#"
+        struct State { x: 0..=1 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action step(self) -> State { State { x: self.x + 2 } }
+            action next(self) -> State { self.step() }
+            fn le_one(self) -> Bool { self.x <= 1 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::le_one];
+        }
+        "#,
+        "m",
+    );
+    let r = check(
+        &type_prog,
+        r#"{"state":{"x":0}}
+{"action":"step","state":{}}"#,
+    );
+    assert!(
+        matches!(r.outcome, Outcome::Error { ref message, at: Some(1), .. } if message.contains("outside its type")),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn a_runtime_error_in_an_invariant_is_an_error_with_its_state() {
+    let program = load(
+        r#"
+        struct State { xs: Seq<Int> }
+        impl State {
+            action init() -> State { State { xs: [] } }
+            action next(self) -> State { self }
+            fn bad(self) -> Bool { self.xs[0] == 0 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::bad];
+        }
+        "#,
+        "m",
+    );
+    let r = check(&program, r#"{"state":{"xs":[]}}"#);
+    let Outcome::Error { message, at, behavior, .. } = r.outcome else {
+        panic!("expected Error, got {:?}", r.outcome);
+    };
+    assert_eq!(at, Some(0));
+    assert_eq!(behavior.len(), 1);
+    assert!(message.contains("State::bad"), "{message}");
 }

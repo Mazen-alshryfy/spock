@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-30
-- Updated: 2026-11-30 (slice 1 built: `validate`, `spock_trace` and `spock trace`)
+- Updated: 2026-12-02 (invariants, step properties and safety properties checked on traces)
 
 ## Summary
 
@@ -84,8 +84,9 @@ The research behind this RFD, with sources, is in ai-research,
 - **Refinement.** spock checks that the trace's behaviors meet the spec's (S ∩ T ≠ ∅), not
   that all of them are the spec's: that would be too strong once missing values are chosen
   freely [TV §4.1].
-- **Liveness:** a trace is finite. Invariants aren't checked on the trace's states in this
-  slice either.
+- **Liveness:** a trace is finite. Safety checks — invariants, step properties, and the safety
+  parts of temporal properties — are checked on every state and step a matching behavior can
+  reach.
 - **Logs written in the system's own terms.** A log of events that don't name the spec's
   actions, such as EWD998's Java log, needs a mapping from lines to steps. That comes later
   (see Future possibilities).
@@ -398,6 +399,12 @@ pub struct Report {
 pub enum Outcome {
     /// A behavior that matches every event, hidden steps included.
     Matches { behavior: Vec<Matched> },
+    /// A state a behavior matching up to `at` can reach violates invariant `name`.
+    /// `behavior` ends in that state (`event` is `None` for a hidden step before `at`).
+    InvariantViolated { name: String, at: usize, behavior: Vec<Matched> },
+    /// An initial state or step along a behavior matching up to `at` violates property
+    /// `name`. `behavior` ends in that state.
+    PropertyViolated { name: String, at: usize, behavior: Vec<Matched> },
     /// No behavior matches the event `at`. `behavior` matches the events before it, and
     /// `misses` says why the step fails from a few of the states the run could be in.
     Diverges { at: usize, behavior: Vec<Matched>, misses: Vec<Miss> },
@@ -625,12 +632,12 @@ pub struct Rejected { pub line: Option<u32>, /* the reason */ }
 1. **Where hidden actions are declared:** settled, (a), by Leo, 2026-11-30: a model
    setting, `hidden = [State::lose];`. The model documents how the system is instrumented,
    next to the spec, and every run checks the same way. There is no CLI flag.
-2. **Invariants on the trace:**
-   - (a) leave them out, as this slice does;
-   - (b) check them on every state the run could be in, and report a violation.
-
-   Recommendation (b) for slice 2: a run with more nodes than the model checked can reach a
-   state the spec allows but its invariants forbid. That is a spec bug the trace found.
+2. **Invariants on the trace:** settled, (b), 2026-12-02 (after Poneglyph feedback). Every
+   state a matching behavior can reach — initial, hidden, or after an event — is checked in
+   `spock check`'s order: types first, then `invariants`, then initial parts of `properties`
+   on line 1, and `step_properties` (plus safety parts of `properties` and `refines`) on
+   every changing step. Violations return `InvariantViolated` (exit 12) or `PropertyViolated`
+   (exit 13).
 3. **An unnamed line:**
    - (a) any step of `next`, or a stutter;
    - (b) a step only, with a stutter written as such.
@@ -640,8 +647,10 @@ pub struct Rejected { pub line: Option<u32>, /* the reason */ }
 
 ### During implementation
 
-- How many misses to show, and from which states, when the set before a line is large.
-- The default of `max_states`. One million holds about 100 MB of states.
+- **Misses shown:** settled at the first 3 states before the event (`MISSES = 3`), with up
+  to 8 argument lists (`ARGUMENTS = 8`) and at most 10,000 successors compared
+  (`CANDIDATES = 10_000`).
+- **Default of `max_states`:** settled at 1,000,000 (holds about 100 MB of states).
 
 ### Out of scope
 

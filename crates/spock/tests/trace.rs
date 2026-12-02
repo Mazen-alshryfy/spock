@@ -294,7 +294,7 @@ fn a_behavior_spock_check_printed_reads_back_as_a_trace() {
         assert!(!printed.is_empty(), "{spec}: {}", checked.stdout);
         std::fs::write(dir.path().join("run.trace"), &printed).unwrap();
         let run = spock(dir.path(), &["trace", &path, "run.trace", "--model", model]);
-        assert_eq!(run.code, 0, "{spec}: {}{}\n{printed}", run.stdout, run.stderr);
+        assert_eq!(run.code, checked.code, "{spec}: {}{}\n{printed}", run.stdout, run.stderr);
 
         // And its JSON steps, each a line.
         let (_, report) = json(dir.path(), &["check", &path, "--model", model]);
@@ -302,6 +302,6 @@ fn a_behavior_spock_check_printed_reads_back_as_a_trace() {
             report["trace"].as_array().unwrap().iter().map(|step| format!("{step}\n")).collect();
         std::fs::write(dir.path().join("run.jsonl"), steps.concat()).unwrap();
         let run = spock(dir.path(), &["trace", &path, "run.jsonl", "--model", model]);
-        assert_eq!(run.code, 0, "{spec}: {}{}", run.stdout, run.stderr);
+        assert_eq!(run.code, checked.code, "{spec}: {}{}", run.stdout, run.stderr);
     }
 }

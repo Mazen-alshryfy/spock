@@ -79,7 +79,9 @@ pub fn check(
         Outcome::Matches { .. } => {
             return Ok(Matched { lines: read.events.len(), most: report.most });
         }
-        Outcome::Diverges { at, .. } => Some(file.line(*at)),
+        Outcome::InvariantViolated { at, .. }
+        | Outcome::PropertyViolated { at, .. }
+        | Outcome::Diverges { at, .. } => Some(file.line(*at)),
         Outcome::Error { at, .. } => at.map(|at| file.line(at)),
     };
     Err(Rejected { line, message: spock_report::trace(&sources, &file, &report) })

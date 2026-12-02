@@ -97,3 +97,36 @@ fn a_trace_written_to_a_file_reads_back() {
     assert_eq!(trace.lines().len(), 3);
     assert_eq!(check(SPEC, Some("two"), &trace).unwrap().lines, 3);
 }
+
+#[test]
+fn an_invariant_violation_rejects_at_its_line() {
+    let spec_path =
+        std::env::temp_dir().join(format!("spock-trace-inv-{}.spock", std::process::id()));
+    std::fs::write(
+        &spec_path,
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action incr(self) -> State { State { x: self.x + 1 } }
+    action next(self) -> State { self.incr() }
+    fn at_most_one(self) -> Bool { self.x <= 1 }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::at_most_one];
+}
+"#,
+    )
+    .unwrap();
+    let trace = Trace::new();
+    trace.init(json!({ "x": 0 }));
+    trace.step("incr", (), json!({ "x": 1 }));
+    trace.step("incr", (), json!({ "x": 2 }));
+    let rejected = check(&spec_path, None, &trace).unwrap_err();
+    std::fs::remove_file(&spec_path).unwrap();
+    assert_eq!(rejected.line, Some(3));
+    let printed = rejected.to_string();
+    assert!(printed.contains("invariant State::at_most_one is violated at line 3"), "{printed}");
+}

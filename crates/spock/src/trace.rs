@@ -77,6 +77,8 @@ pub fn run(args: TraceArgs) -> ExitCode {
     }
     ExitCode::from(match report.outcome {
         Outcome::Matches { .. } => 0,
+        Outcome::InvariantViolated { .. } => 12,
+        Outcome::PropertyViolated { .. } => 13,
         Outcome::Diverges { .. } => DIVERGES,
         Outcome::Error { .. } => SPEC_ERROR,
     })

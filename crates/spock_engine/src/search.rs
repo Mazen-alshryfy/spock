@@ -247,7 +247,7 @@ impl Shared<'_> {
 /// state that reads none of the fields in `changed` is skipped: those of a successor, when
 /// the state it came from holds every check, as a state the search explores does.
 #[inline]
-fn failing<'s>(
+pub(crate) fn failing<'s>(
     vm: &mut Vm<'_, 's>,
     heap: &mut Heap<'s>,
     checks: &[Predicate],

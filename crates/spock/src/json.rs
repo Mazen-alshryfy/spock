@@ -290,6 +290,14 @@ struct TraceJson<'a> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum TraceKind<'a> {
     Matches,
+    Invariant {
+        name: &'a str,
+        line: u32,
+    },
+    StepProperty {
+        name: &'a str,
+        line: u32,
+    },
     /// No behavior matches the trace's state at `line`.
     Diverges {
         line: u32,
@@ -315,6 +323,12 @@ pub fn trace_report(
     let line = |event: usize| lines[event];
     let (outcome, behavior) = match &report.outcome {
         trace::Outcome::Matches { behavior } => (TraceKind::Matches, behavior),
+        trace::Outcome::InvariantViolated { name, at, behavior } => {
+            (TraceKind::Invariant { name, line: line(*at) }, behavior)
+        }
+        trace::Outcome::PropertyViolated { name, at, behavior } => {
+            (TraceKind::StepProperty { name, line: line(*at) }, behavior)
+        }
         trace::Outcome::Diverges { at, behavior, misses } => {
             let misses = misses.iter().map(|miss| MissJson { program, miss }).collect();
             (TraceKind::Diverges { line: line(*at), misses }, behavior)
