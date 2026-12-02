@@ -477,11 +477,12 @@ fn prove_total_maps(
 
     // Quick fixpoint: keep only candidates preserved by both `init` and all `next` branches.
     // Reuse one warm solver process with `(reset)` (non-incremental, never `(push 1)`).
-    let mut session = Session::start(
-        options.solver,
-        options.timeout.min(Duration::from_secs(2)),
-        options.dump_smt,
-    )?;
+    let tot_timeout = if options.timeout.is_zero() {
+        Duration::from_secs(2)
+    } else {
+        options.timeout.min(Duration::from_secs(2))
+    };
+    let mut session = Session::start(options.solver, tot_timeout, options.dump_smt)?;
     let assumptions = assumptions_smt(enc);
 
     loop {
@@ -652,52 +653,65 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 writeln!(pre_wd_asserts, "(assert {})", ev.smt).unwrap();
             }
         }
+        for ch in &ind.choose_defined {
+            writeln!(pre_wd_asserts, "(assert {ch})").unwrap();
+        }
         writeln!(pre_block, "(assert {})", ind.smt).unwrap();
     }
     let pre_block_with_wd = format!("{pre_block}{pre_wd_asserts}");
 
     // Rename `s_cur` -> `s_next` in state predicates when asserting the negated post-state goal.
-    let at_next =
-        |pred: &NamedPred| -> (Vec<Skolem>, Vec<String>, String, Vec<crate::encode::EvalCheck>) {
-            let rename = |s: &str| replace_ident(s, "s_cur", "s_next");
-            let skolems = pred
-                .skolems
-                .iter()
-                .map(|sk| Skolem {
-                    name: format!("{}_post", sk.name),
-                    args: sk.args.clone(),
-                    ret: sk.ret.clone(),
-                })
-                .collect::<Vec<_>>();
-            let mut smt = rename(&pred.smt);
-            let mut axioms: Vec<String> = pred.axioms.iter().map(|a| rename(a)).collect();
-            let mut eval_checks: Vec<crate::encode::EvalCheck> = pred
-                .eval_checks
-                .iter()
-                .map(|ev| crate::encode::EvalCheck {
-                    reason: ev.reason.clone(),
-                    smt: rename(&ev.smt),
-                    simple_smt: ev.simple_smt.as_deref().map(rename),
-                    span: ev.span,
-                    uncertain_order: ev.uncertain_order,
-                    map_dom_fn: ev.map_dom_fn.clone(),
-                })
-                .collect();
-            for sk in &pred.skolems {
-                let new = format!("{}_post", sk.name);
-                smt = replace_ident(&smt, &sk.name, &new);
-                for ax in &mut axioms {
-                    *ax = replace_ident(ax, &sk.name, &new);
-                }
-                for ev in &mut eval_checks {
-                    ev.smt = replace_ident(&ev.smt, &sk.name, &new);
-                    if let Some(s) = &mut ev.simple_smt {
-                        *s = replace_ident(s, &sk.name, &new);
-                    }
+    let at_next = |pred: &NamedPred| -> (
+        Vec<Skolem>,
+        Vec<String>,
+        String,
+        Vec<String>,
+        Vec<crate::encode::EvalCheck>,
+    ) {
+        let rename = |s: &str| replace_ident(s, "s_cur", "s_next");
+        let skolems = pred
+            .skolems
+            .iter()
+            .map(|sk| Skolem {
+                name: format!("{}_post", sk.name),
+                args: sk.args.clone(),
+                ret: sk.ret.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut smt = rename(&pred.smt);
+        let mut axioms: Vec<String> = pred.axioms.iter().map(|a| rename(a)).collect();
+        let mut choose_defined: Vec<String> =
+            pred.choose_defined.iter().map(|c| rename(c)).collect();
+        let mut eval_checks: Vec<crate::encode::EvalCheck> = pred
+            .eval_checks
+            .iter()
+            .map(|ev| crate::encode::EvalCheck {
+                reason: ev.reason.clone(),
+                smt: rename(&ev.smt),
+                simple_smt: ev.simple_smt.as_deref().map(rename),
+                span: ev.span,
+                uncertain_order: ev.uncertain_order,
+                map_dom_fn: ev.map_dom_fn.clone(),
+            })
+            .collect();
+        for sk in &pred.skolems {
+            let new = format!("{}_post", sk.name);
+            smt = replace_ident(&smt, &sk.name, &new);
+            for ax in &mut axioms {
+                *ax = replace_ident(ax, &sk.name, &new);
+            }
+            for ch in &mut choose_defined {
+                *ch = replace_ident(ch, &sk.name, &new);
+            }
+            for ev in &mut eval_checks {
+                ev.smt = replace_ident(&ev.smt, &sk.name, &new);
+                if let Some(s) = &mut ev.simple_smt {
+                    *s = replace_ident(s, &sk.name, &new);
                 }
             }
-            (skolems, axioms, smt, eval_checks)
-        };
+        }
+        (skolems, axioms, smt, choose_defined, eval_checks)
+    };
 
     // 1. Initiation: for each `init` branch, check choose witnesses, TypeOK, each inductive
     //    conjunct, and initial_props.
@@ -771,13 +785,29 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             });
         }
         for ind in &enc.inductive {
-            let (sk, ax, post_smt, post_evals) = at_next(ind);
+            let (sk, ax, post_smt, post_choose, post_evals) = at_next(ind);
             let mut prefix = init_prefix.clone();
             for s in &sk {
                 s.declare(&mut prefix);
             }
             for a in ax {
                 writeln!(prefix, "(assert {a})").unwrap();
+            }
+            if !post_choose.is_empty() {
+                let mut body = prefix.clone();
+                writeln!(body, "(assert (not {}))", crate::encode::smt_and(&post_choose)).unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::InitInductive,
+                    label: format!("{branch_name} / {} satisfies choose witness", ind.name),
+                    action: Some(b.action),
+                    target: ind.name.clone(),
+                    fast_body: None,
+                    body,
+                    has_pre: false,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                    uncertain_order: false,
+                });
             }
             for ev in &post_evals {
                 if ev_proved_total(ev) {
@@ -820,13 +850,29 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             });
         }
         for prop in &enc.initial_props {
-            let (sk, ax, post_smt, post_evals) = at_next(prop);
+            let (sk, ax, post_smt, post_choose, post_evals) = at_next(prop);
             let mut prefix = init_prefix.clone();
             for s in &sk {
                 s.declare(&mut prefix);
             }
             for a in ax {
                 writeln!(prefix, "(assert {a})").unwrap();
+            }
+            if !post_choose.is_empty() {
+                let mut body = prefix.clone();
+                writeln!(body, "(assert (not {}))", crate::encode::smt_and(&post_choose)).unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::InitProperty,
+                    label: format!("{branch_name} / {} satisfies choose witness", prop.name),
+                    action: Some(b.action),
+                    target: prop.name.clone(),
+                    fast_body: None,
+                    body,
+                    has_pre: false,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                    uncertain_order: false,
+                });
             }
             for ev in &post_evals {
                 if ev_proved_total(ev) {
@@ -886,7 +932,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         };
 
         if !b.choose_defined.is_empty() {
-            let mut body = step_prefix.clone();
+            let mut body = step_prefix_with_wd.clone();
             writeln!(body, "(assert (not {}))", crate::encode::smt_and(&b.choose_defined)).unwrap();
             tasks.push(VcTask {
                 kind: ObligationKind::StepType,
@@ -981,7 +1027,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 statically_proved += 1;
                 continue;
             }
-            let (sk, ax, post_smt, post_evals) = at_next(ind);
+            let (sk, ax, post_smt, post_choose, post_evals) = at_next(ind);
             let mut prefix = step_prefix.clone();
             let mut wd_prefix = step_prefix_with_wd.clone();
             for s in &sk {
@@ -991,6 +1037,22 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             for a in ax {
                 writeln!(prefix, "(assert {a})").unwrap();
                 writeln!(wd_prefix, "(assert {a})").unwrap();
+            }
+            if !post_choose.is_empty() {
+                let mut body = wd_prefix.clone();
+                writeln!(body, "(assert (not {}))", crate::encode::smt_and(&post_choose)).unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::StepInductive,
+                    label: format!("{act_name} / {} satisfies choose witness", ind.name),
+                    action: Some(b.action),
+                    target: ind.name.clone(),
+                    fast_body: None,
+                    body,
+                    has_pre: true,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                    uncertain_order: false,
+                });
             }
             for ev in &post_evals {
                 if ev_proved_total(ev) {
@@ -1110,7 +1172,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
     //    - Separate `invariants` are checked under `Ind(s_cur) /\ wd(Ind)(s_cur)` here.
     //    - `step_properties` are checked under each `next` branch.
     for inv in &enc.invariants {
-        if inv.eval_checks.is_empty()
+        if (inv.eval_checks.is_empty() && inv.choose_defined.is_empty())
             || (ind_from_invariants
                 && enc
                     .program
@@ -1132,6 +1194,23 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         }
         for a in &inv.axioms {
             writeln!(prefix, "(assert {a})").unwrap();
+        }
+        if !inv.choose_defined.is_empty() {
+            let mut body = prefix.clone();
+            writeln!(body, "(assert (not {}))", crate::encode::smt_and(&inv.choose_defined))
+                .unwrap();
+            tasks.push(VcTask {
+                kind: ObligationKind::SafetyInvariant,
+                label: format!("{} satisfies choose witness", inv.name),
+                action: None,
+                target: inv.name.clone(),
+                fast_body: None,
+                body,
+                has_pre: true,
+                has_post: false,
+                step_args: Vec::new(),
+                uncertain_order: false,
+            });
         }
         for ev in &inv.eval_checks {
             if ev_proved_total(ev) {
@@ -1156,12 +1235,12 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         }
     }
     for sp in &enc.step_properties {
-        if sp.eval_checks.is_empty() {
+        if sp.eval_checks.is_empty() && sp.choose_defined.is_empty() {
             continue;
         }
         for b in &enc.next_branches {
             let act_name = &enc.program.actions[b.action.index()].name;
-            let mut prefix = format!("{pre_block}{}", branch_smt(enc, b, true));
+            let mut prefix = format!("{pre_block_with_wd}{}", branch_smt(enc, b, true));
             for sk in &sp.skolems {
                 sk.declare(&mut prefix);
             }
@@ -1169,6 +1248,23 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 writeln!(prefix, "(assert {a})").unwrap();
             }
             writeln!(prefix, "(assert (not (= s_cur s_next)))").unwrap();
+            if !sp.choose_defined.is_empty() {
+                let mut body = prefix.clone();
+                writeln!(body, "(assert (not {}))", crate::encode::smt_and(&sp.choose_defined))
+                    .unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::StepProperty,
+                    label: format!("{act_name} / {} satisfies choose witness", sp.name),
+                    action: Some(b.action),
+                    target: sp.name.clone(),
+                    fast_body: None,
+                    body,
+                    has_pre: true,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                    uncertain_order: false,
+                });
+            }
             for ev in &sp.eval_checks {
                 if ev_proved_total(ev) {
                     statically_proved += 1;
@@ -1197,15 +1293,31 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         }
     }
     for c in &enc.constraints {
-        if c.eval_checks.is_empty() {
+        if c.eval_checks.is_empty() && c.choose_defined.is_empty() {
             continue;
         }
-        let mut prefix = pre_block.clone();
+        let mut prefix = pre_block_with_wd.clone();
         for sk in &c.skolems {
             sk.declare(&mut prefix);
         }
         for a in &c.axioms {
             writeln!(prefix, "(assert {a})").unwrap();
+        }
+        if !c.choose_defined.is_empty() {
+            let mut body = prefix.clone();
+            writeln!(body, "(assert (not {}))", crate::encode::smt_and(&c.choose_defined)).unwrap();
+            tasks.push(VcTask {
+                kind: ObligationKind::SafetyInvariant,
+                label: format!("{} satisfies choose witness", c.name),
+                action: None,
+                target: c.name.clone(),
+                fast_body: None,
+                body,
+                has_pre: true,
+                has_post: false,
+                step_args: Vec::new(),
+                uncertain_order: false,
+            });
         }
         for ev in &c.eval_checks {
             if ev_proved_total(ev) {
@@ -1230,17 +1342,34 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         }
     }
     for sc in &enc.step_constraints {
-        if sc.eval_checks.is_empty() {
+        if sc.eval_checks.is_empty() && sc.choose_defined.is_empty() {
             continue;
         }
         for b in &enc.next_branches {
             let act_name = &enc.program.actions[b.action.index()].name;
-            let mut prefix = format!("{pre_block}{}", branch_smt(enc, b, true));
+            let mut prefix = format!("{pre_block_with_wd}{}", branch_smt(enc, b, true));
             for sk in &sc.skolems {
                 sk.declare(&mut prefix);
             }
             for a in &sc.axioms {
                 writeln!(prefix, "(assert {a})").unwrap();
+            }
+            if !sc.choose_defined.is_empty() {
+                let mut body = prefix.clone();
+                writeln!(body, "(assert (not {}))", crate::encode::smt_and(&sc.choose_defined))
+                    .unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::StepProperty,
+                    label: format!("{act_name} / {} satisfies choose witness", sc.name),
+                    action: Some(b.action),
+                    target: sc.name.clone(),
+                    fast_body: None,
+                    body,
+                    has_pre: true,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                    uncertain_order: false,
+                });
             }
             for ev in &sc.eval_checks {
                 if ev_proved_total(ev) {
@@ -1323,6 +1452,7 @@ fn read_fields(pred: &NamedPred, state_def_id: usize, num_fields: usize) -> Opti
     let mut mask = 0u64;
     for expr in std::iter::once(&pred.smt)
         .chain(pred.axioms.iter())
+        .chain(pred.choose_defined.iter())
         .chain(pred.eval_checks.iter().map(|ev| &ev.smt))
     {
         let (sexp, rest) = parse_one(expr).ok()?;

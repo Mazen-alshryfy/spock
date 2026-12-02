@@ -4612,6 +4612,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             ));
         };
         if elems.is_empty() {
+            let _ = self.expr(target)?;
             return Ok("0".to_owned());
         }
         let s = self.expr(target)?;
@@ -4649,14 +4650,25 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     fn encode_map_len(&mut self, target: &Expr, span: Span) -> Result<String, EncodeError> {
         let Type::Map(kt, vt) = self.enc.p.tys[target.ty.index()] else { unreachable!() };
         let cv = self.enc.canon(vt).0;
-        // 1. Finite map literal `{k1 -> v1, ...}`: exact dedup key count.
+        // 1. Finite map literal `{k1 -> v1, ...}`: encode keys, values, and duplicate-key
+        //    checks so evaluation errors inside map literals are never skipped.
         if let ExprKind::Map(pairs) = &target.kind {
             if pairs.is_empty() {
                 return Ok("0".to_owned());
             }
             let mut ks = Vec::with_capacity(pairs.len());
-            for (k, _) in pairs {
-                ks.push(self.expr(k)?);
+            for (k, v) in pairs {
+                let sk = self.expr(k)?;
+                let _ = self.expr(v)?;
+                if !ks.is_empty() {
+                    let dup: Vec<String> =
+                        ks.iter().map(|prev| format!("(= {sk} {prev})")).collect();
+                    self.emit_eval_check(
+                        "duplicate key in map literal",
+                        format!("(not {})", smt_or(&dup)),
+                    );
+                }
+                ks.push(sk);
             }
             let mut terms = vec!["1".to_owned()];
             for i in 1..ks.len() {
@@ -4669,15 +4681,84 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 format!("(+ {})", terms.join(" "))
             });
         }
-        // 2. Map comprehension `{ k -> v for k in dom }`: cardinality equals `dom.len()`.
-        if let ExprKind::MapOf { domain, .. } = &target.kind {
-            match domain.as_ref() {
-                Domain::Set(dom) => return self.encode_set_len(dom, span),
+        // 2. Map comprehension `{ k -> v for k in dom }`: encode `value` under the binder so
+        //    its evaluation/choose checks are emitted before returning the domain's cardinality.
+        if let ExprKind::MapOf { local, domain, value } = &target.kind {
+            let dom_len = match domain.as_ref() {
+                Domain::Set(dom) => Some(self.encode_set_len(dom, span)?),
                 Domain::Type(dty) => {
-                    if let Some(keys) = self.enc.domain_type_elements(*dty, 64) {
-                        return Ok(keys.len().to_string());
-                    }
+                    self.enc.domain_type_elements(*dty, 64).map(|keys| keys.len().to_string())
                 }
+            };
+            if let Some(len_smt) = dom_len {
+                let dom_tok = self.domain_binds_typeok(*local, domain);
+                if let Domain::Type(dty) = domain.as_ref()
+                    && let Some(keys) = self.enc.domain_type_elements(*dty, 32)
+                {
+                    for k_smt in keys {
+                        let prev = self.env.insert(*local, k_smt);
+                        let prev_origin = self.origins.remove(local);
+                        let had_tok = if dom_tok {
+                            !self.typeok_locals.insert(*local)
+                        } else {
+                            self.typeok_locals.remove(local)
+                        };
+                        let res = self.expr(value);
+                        if had_tok {
+                            self.typeok_locals.insert(*local);
+                        } else {
+                            self.typeok_locals.remove(local);
+                        }
+                        if let Some(o) = prev_origin {
+                            self.origins.insert(*local, o);
+                        }
+                        match prev {
+                            Some(old) => {
+                                self.env.insert(*local, old);
+                            }
+                            None => {
+                                self.env.remove(local);
+                            }
+                        }
+                        res?;
+                    }
+                } else {
+                    let ksort = self.enc.sort(kt);
+                    let kvar = self.enc.fresh("mk");
+                    let in_dom = self.in_domain(&kvar, kt, domain)?;
+                    let scope_len = self.scope.len();
+                    self.scope.push(ScopeFrame::Bound(kvar.clone(), ksort));
+                    if in_dom != "true" {
+                        self.scope.push(ScopeFrame::Guard(in_dom));
+                    }
+                    let prev = self.env.insert(*local, kvar);
+                    let prev_origin = self.origins.remove(local);
+                    let had_tok = if dom_tok {
+                        !self.typeok_locals.insert(*local)
+                    } else {
+                        self.typeok_locals.remove(local)
+                    };
+                    let res = self.expr(value);
+                    if had_tok {
+                        self.typeok_locals.insert(*local);
+                    } else {
+                        self.typeok_locals.remove(local);
+                    }
+                    if let Some(o) = prev_origin {
+                        self.origins.insert(*local, o);
+                    }
+                    match prev {
+                        Some(old) => {
+                            self.env.insert(*local, old);
+                        }
+                        None => {
+                            self.env.remove(local);
+                        }
+                    }
+                    self.scope.truncate(scope_len);
+                    res?;
+                }
+                return Ok(len_smt);
             }
         }
         // 3. `m.update(k, v)` on single-key map updates.
@@ -4726,6 +4807,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             ));
         };
         if keys.is_empty() {
+            let _ = self.expr(target)?;
             return Ok("0".to_owned());
         }
         let s = self.expr(target)?;

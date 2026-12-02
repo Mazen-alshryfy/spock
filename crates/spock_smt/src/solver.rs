@@ -260,12 +260,12 @@ pub struct Session {
 }
 
 impl Session {
-    /// Spawns `solver` in SMT-LIB2 mode with a per-query timeout.
+    /// Spawns `solver` in SMT-LIB2 mode with a per-query timeout (`Duration::ZERO` = no limit).
     pub fn start(solver: Solver, timeout: Duration, record: bool) -> Result<Self, String> {
         #[cfg(unix)]
         unix_proc::install_signal_handlers();
         let timeout = timeout.min(MAX_SOLVER_TIMEOUT);
-        let ms = timeout.as_millis().max(1);
+        let ms = if timeout.is_zero() { 0 } else { timeout.as_millis().max(1) };
         let (child, pid_slot, stdin, stdout) = Self::spawn_child(solver, timeout, ms)?;
         let mut session = Session {
             solver,
@@ -299,17 +299,17 @@ impl Session {
         let mut cmd = Command::new(solver.binary());
         match solver {
             Solver::Z3 => {
-                let hard_secs = Self::z3_hard_secs(timeout);
-                cmd.args([&format!("-T:{hard_secs}"), "-in", "-smt2"]);
+                if !timeout.is_zero() {
+                    let hard_secs = Self::z3_hard_secs(timeout);
+                    cmd.arg(format!("-T:{hard_secs}"));
+                }
+                cmd.args(["-in", "-smt2"]);
             }
             Solver::Cvc5 => {
-                cmd.args([
-                    "--lang",
-                    "smt2",
-                    "--arrays-exp",
-                    "--pre-skolem-quant=on",
-                    &format!("--tlimit-per={ms}"),
-                ]);
+                cmd.args(["--lang", "smt2", "--arrays-exp", "--pre-skolem-quant=on"]);
+                if !timeout.is_zero() {
+                    cmd.arg(format!("--tlimit-per={ms}"));
+                }
             }
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -352,8 +352,10 @@ impl Session {
     fn configure_options(&mut self) -> Result<(), String> {
         self.send("(set-option :produce-models true)\n")?;
         if self.solver == Solver::Z3 {
-            let ms = self.timeout_ms;
-            self.send(&format!("(set-option :timeout {ms})\n"))?;
+            if !self.timeout.is_zero() {
+                let ms = self.timeout_ms;
+                self.send(&format!("(set-option :timeout {ms})\n"))?;
+            }
             self.send("(set-option :model.compact true)\n")?;
         }
         Ok(())
@@ -363,7 +365,7 @@ impl Session {
     /// re-applying timeout and model options. Proactively respawns Z3 whenever the remaining `-T`
     /// process budget could be less than a full query timeout + grace.
     pub fn reset(&mut self) -> Result<(), String> {
-        if self.solver == Solver::Z3 {
+        if self.solver == Solver::Z3 && !self.timeout.is_zero() {
             let cap = Duration::from_secs(Self::z3_hard_secs(self.timeout));
             let needed = self
                 .timeout
@@ -400,10 +402,12 @@ impl Session {
     /// internal `:timeout` is killed, cleanly respawned, and reported as `Unknown("timeout")`.
     pub fn check_sat(&mut self) -> Result<CheckSat, String> {
         let timed_out = Arc::new(AtomicBool::new(false));
-        let _guard = Instant::now()
-            .checked_add(self.timeout)
-            .and_then(|t| t.checked_add(HARD_TIMEOUT_GRACE))
-            .map(|dl| Watchdog::global().arm(dl, self.child.id(), Arc::clone(&timed_out)));
+        let _guard = (!self.timeout.is_zero()).then(|| {
+            Instant::now()
+                .checked_add(self.timeout)
+                .and_then(|t| t.checked_add(HARD_TIMEOUT_GRACE))
+                .map(|dl| Watchdog::global().arm(dl, self.child.id(), Arc::clone(&timed_out)))
+        });
 
         let send_res = self.send("(check-sat)\n");
         let resp = match send_res {
@@ -477,10 +481,12 @@ impl Session {
         }
         cmd.push_str("))\n");
         let timed_out = Arc::new(AtomicBool::new(false));
-        let _guard = Instant::now()
-            .checked_add(self.timeout)
-            .and_then(|t| t.checked_add(HARD_TIMEOUT_GRACE))
-            .map(|dl| Watchdog::global().arm(dl, self.child.id(), Arc::clone(&timed_out)));
+        let _guard = (!self.timeout.is_zero()).then(|| {
+            Instant::now()
+                .checked_add(self.timeout)
+                .and_then(|t| t.checked_add(HARD_TIMEOUT_GRACE))
+                .map(|dl| Watchdog::global().arm(dl, self.child.id(), Arc::clone(&timed_out)))
+        });
         let send_res = self.send(&cmd);
         let resp = match send_res {
             Ok(()) => self.read_sexp(),

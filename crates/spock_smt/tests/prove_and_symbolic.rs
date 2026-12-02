@@ -2313,3 +2313,95 @@ model ok_2d { init = State::init; next = State::stay; deadlock = false; invarian
         );
     }
 }
+
+#[test]
+fn audit15_part3_p2_q_p2_s_and_timeout_zero() {
+    // 1. P2-Q: `{ k -> v for k in D }.len()` and `{ k -> v }.len()` must still check `v`
+    //    and duplicate map keys.
+    let p2q = r#"
+struct State { sq: Seq<Int>, m: Map<Int, Int> }
+impl State {
+    action init() -> State { State { sq: [7, 8], m: {0 -> 1} } }
+    action stay(self) -> State { self }
+    fn len_seq(self) -> Bool { { x -> self.sq[x] for x in {0, 1, 2} }.len() >= 0 }
+    fn len_div(self) -> Bool { { x -> 10 / (x - 1) for x in {0, 1} }.len() >= 0 }
+    fn len_key(self) -> Bool { { x -> self.m[x] for x in {0, 1} }.len() == 2 }
+    fn len_type(self) -> Bool { { b -> 10 / (if b { 1 } else { 0 }) for b: Bool }.len() == 2 }
+    fn len_lit_val(self) -> Bool { { 0 -> 10 / 0 }.len() == 1 }
+    fn len_lit_dup(self) -> Bool { { 0 -> 1, 0 -> 2 }.len() == 1 }
+    fn ok(self) -> Bool { { x -> self.sq[x] for x in {0, 1} }.len() == 2 }
+}
+model len_seq { init = State::init; next = State::stay; deadlock = false; invariants = [State::len_seq]; }
+model len_div { init = State::init; next = State::stay; deadlock = false; invariants = [State::len_div]; }
+model len_key { init = State::init; next = State::stay; deadlock = false; invariants = [State::len_key]; }
+model len_type { init = State::init; next = State::stay; deadlock = false; invariants = [State::len_type]; }
+model len_lit_val { init = State::init; next = State::stay; deadlock = false; invariants = [State::len_lit_val]; }
+model len_lit_dup { init = State::init; next = State::stay; deadlock = false; invariants = [State::len_lit_dup]; }
+model ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::ok]; }
+"#;
+    for m in ["len_seq", "len_div", "len_key", "len_type", "len_lit_val", "len_lit_dup"] {
+        let p = load_inline(p2q, Some(m));
+        assert!(
+            matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Failed { .. }),
+            "P2-Q {m}: prove must not skip value/dup checks in Map::len"
+        );
+        assert!(
+            matches!(
+                check_symbolic(&p, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() })
+                    .outcome,
+                SymbolicOutcome::Error { .. }
+            ),
+            "P2-Q {m}: symbolic must catch value/dup error in Map::len"
+        );
+    }
+    {
+        let p = load_inline(p2q, Some("ok"));
+        assert!(matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Proved));
+    }
+
+    // 2. P2-S: `prove` must check `choose` witnesses inside invariants, inductive invariants,
+    //    and constraints (not only inside actions).
+    let p2s = r#"
+type Node = | N1 | N2;
+struct State { s: Set<Node>, t: Set<Int>, x: Int }
+impl State {
+    action init() -> State { State { s: {}, t: {}, x: 0 } }
+    action stay(self) -> State { self }
+    fn yes(self) -> Bool { true }
+    fn b_or(self) -> Bool { (choose k in self.s { k == N1 }) == N1 || true }
+    fn d_int_or(self) -> Bool { (choose k in self.t { k == 1 }) == 1 || true }
+    fn f_eq_self(self) -> Bool { (choose k in self.s { true }) == (choose k in self.s { true }) }
+    fn g_int_all(self) -> Bool { all i in {1, 2} { (choose k in self.t { k == i }) == i || true } }
+    fn cons(self) -> Bool { (choose k in self.t { true }) * 0 == 0 }
+}
+model b_or { init = State::init; next = State::stay; deadlock = false; invariants = [State::b_or]; }
+model d_int_or { init = State::init; next = State::stay; deadlock = false; invariants = [State::d_int_or]; }
+model f_eq_self { init = State::init; next = State::stay; deadlock = false; invariants = [State::f_eq_self]; }
+model g_int_all { init = State::init; next = State::stay; deadlock = false; invariants = [State::g_int_all]; }
+model ind_or { init = State::init; next = State::stay; deadlock = false; invariants = [State::yes]; inductive = [State::d_int_or]; }
+model cons { init = State::init; next = State::stay; deadlock = false; invariants = [State::yes]; constraints = [State::cons]; }
+"#;
+    for m in ["b_or", "d_int_or", "f_eq_self", "g_int_all", "ind_or", "cons"] {
+        let p = load_inline(p2s, Some(m));
+        assert!(
+            matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Failed { .. }),
+            "P2-S {m}: prove must check choose witness in predicates"
+        );
+    }
+
+    // 3. P3 #1: `timeout = Duration::ZERO` means no per-query limit consistently in `prove`
+    //    (never clamped to 1 ms).
+    let tc = load_spec("tcommit.spock", Some("three_rms"));
+    let pr = prove(
+        &tc,
+        &ProveOptions {
+            timeout: std::time::Duration::ZERO,
+            dump_smt: true,
+            ..ProveOptions::default()
+        },
+    );
+    assert!(
+        matches!(pr.outcome, ProveOutcome::Proved),
+        "prove --timeout 0 must mean no limit, not 1 ms timeout: {pr:#?}"
+    );
+}
