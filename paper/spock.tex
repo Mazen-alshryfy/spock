@@ -193,7 +193,7 @@ Today, answering those four questions usually requires stitching together four s
 \paragraph{How this paper is organized.}
 We walk through \spock{} (\texttt{v0.8.0}, with post-release fixes from Audit~\#16 noted explicitly) from the ground up:
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
-  \item \textbf{Section~\ref{sec:lang}} gives a guided tour of Typed TLA in \spock{}---types, actions, canonical shorter-first ordering, partiality, and concrete counterexamples.
+  \item \textbf{Section~\ref{sec:lang}} walks through writing and debugging specs in \spock{}---surface ergonomics, state diffs, and counterexamples to induction (CTIs).
   \item \textbf{Section~\ref{sec:arch}} presents the 11-crate workspace (49,049 lines of pure Rust) unified around one typed intermediate representation (\code{spock\_ir}).
   \item \textbf{Section~\ref{sec:engine}} explains the Cranelift JIT explicit-state engine, exact-state storage, symmetry caveats, Tarjan SCC liveness under $\mathsf{WF}/\mathsf{SF}$, and BLAKE3 check caching.
   \item \textbf{Section~\ref{sec:smt}} develops the inductive prover and symbolic checker: inductive well-definedness ($\wdop$) obligations, option-array map encoding, 1D/2D total-map and binder-interval static discharge, two-stage $\wdop$ checking, the pure-Rust EPR/CDCL/RUP solver, warm non-incremental Z3/cvc5 sessions, finite-cardinality cross-checking, and per-VC caching.
@@ -202,40 +202,22 @@ We walk through \spock{} (\texttt{v0.8.0}, with post-release fixes from Audit~\#
   \item \textbf{Sections~\ref{sec:related} and~\ref{sec:future}} position \spock{} against related tools (including SPIN and Mur$\varphi$) and outline the roadmap.
 \end{itemize}
 
-The formal semantics, type soundness, stuttering invariance, $\wdop$ adequacy, and frontier soundness/completeness theorems are presented and mechanized in 2,745 lines of pure Lean~4 in our companion paper~\cite{ostera2026typedtla}.
+The formal foundation---type system, canonical total order, big-step partial operational semantics, temporal/fairness stuttering invariance, the $\wdop$-INV proof calculus, and frontier trace soundness and completeness---is developed and mechanized in 2,745 lines of pure Lean~4 in our companion theory paper~\cite{ostera2026typedtla}. This paper focuses exclusively on the \spock{} language ergonomics, compiler and engine architecture, SMT engineering, test-suite integrations, and empirical evaluation.
 
 % ============================================================================
-\section{A Guided Tour of Typed TLA in \spock{}}
+\section{Writing and Debugging Specs in \spock{}}
 \label{sec:lang}
 
-Classical \tla{}~\cite{lamport1994tla,lamport2002specifying} is built on untyped Zermelo--Fraenkel set theory: every value is a set, and a state invariant \code{TypeOK} is an author-maintained predicate checked dynamically. In \spock{}, types are first-class syntax and semantics.
+Rather than re-deriving Typed TLA's formal typing and operational rules (see~\cite{ostera2026typedtla}), this section highlights the practical surface-language choices that shape day-to-day modeling in \spock{}.
 
-\subsection{Types, Values, and Structural $\typeok$}
+\subsection{Ergonomic Choices for Protocol Engineers}
 
-The core type grammar of \spock{} is:
-\begin{align*}
-\tau ::=\;& \mathsf{Bool} \mid \mathsf{Int} \mid [l..u] \mid A \mid \{c_1,\dots,c_k\} \\
-  &\mid \mathsf{struct}\; S\{\overline{f_i:\tau_i}\} \mid \mathsf{enum}\; E\{\overline{C_i(\overline{\tau_{i,j}})}\} \\
-  &\mid \mathsf{Set}\langle\tau\rangle \mid \mathsf{Map}\langle\tau_k,\tau_v\rangle \mid \mathsf{Seq}\langle\tau\rangle \mid (\tau_1,\dots,\tau_n).
-\end{align*}
-There is deliberately no string type: symbolic identifiers are modeled as typed atom sorts (\code{type RM = \{r1, r2, r3\}}) or tagged algebraic sums (\code{type Msg = | Vote(Node, Int) | Ack(Node)}). Closed integer intervals $[l..u]$ (written \code{l..=u} or \code{l..u+1}) subtype \code{Int} inside expressions, while state boundaries strictly enforce the declared interval bounds as part of the structural type predicate $\typeok_{\tau_S}(s) \triangleq (s \in \llbracket\tau_S\rrbracket)$.
-
-Three surface-language disciplines make specifications easy to read and predictable to compile:
-\begin{enumerate}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
-  \item \textbf{Explicit types, no global inference:} Every state field, function signature, and action parameter carries explicit types; local \code{let} bindings and quantifiers (\code{all x in S \{ ... \}}, \code{any x in S \{ ... \}}) inherit precise element types from their typed domains.
-  \item \textbf{Pure immutable updates:} There is no \code{let mut}; structs update via \code{Self \{ ..self, f: v \}} and maps update via \code{m.update(k, v)}.
-  \item \textbf{Canonical shorter-first value order and deterministic \code{choose}:} Every finite value has a strict total order $\prec_\tau$: primitives, structs, tuples, and tagged sums compare lexicographically, while finite sets, maps, and sequences compare \emph{shorter-first} (by cardinality/length) before breaking ties lexicographically over their canonical elements. Consequently, \code{choose x in S \{ P(x) \}} scans $S$ in $\prec_\tau$ order and deterministically returns the $\prec_\tau$-least witness satisfying $P$ (short-circuiting without evaluating later elements), or raises a runtime error $\bot_{\mathrm{eval}}$ when no witness exists.
-\end{enumerate}
-
-\subsection{Short-Circuiting and Partial Operations}
-
-Every expression evaluates to either a typed value or an explicit evaluation error $\bot_{\mathrm{eval}}$:
-\[
-  \llbracket e \rrbracket_\rho \in \llbracket \tau \rrbracket \cup \{\bot_{\mathrm{eval}}\}.
-\]
-Partial operations---out-of-domain map lookups \code{m[k]}, out-of-bounds sequence indexing, \code{head}/\code{tail} on empty sequences, division or modulo by zero (integer division truncates toward zero, so \code{(-7) / 2 == -3}, matching Rust), empty \code{choose}, and out-of-range state assignments---all produce $\bot_{\mathrm{eval}}$.
-
-Boolean connectives (\code{\&\&}, \code{||}, \code{==>}), conditionals (\code{if}), quantifiers (\code{all}, \code{any}), and \code{choose} evaluate left to right with strict short-circuiting. For example, \code{k in m.dom() \&\& m[k] > 0} never evaluates \code{m[k]} when \code{k} is absent. By contrast, set comprehensions \code{\{ e for x in S if P(x) \}} eagerly evaluate the filter \code{P(x)} across every element of \code{S} to construct the set, so \code{1 in \{ x for x in \{0, 1\} if 10 / x == 10 \}} aborts with division by zero at \code{x = 0}. Keeping these exact rules identical across the Cranelift JIT, the SMT encoder, and the symbolic checker is the cornerstone of \spock{}'s design.
+\spock{} intentionally keeps the surface syntax close to Rust while preserving \tla{}'s action semantics:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \textbf{First-class types instead of informal \code{TypeOK}:} State fields use structs, algebraic sum types (\code{| Working | Prepared | Committed | Aborted}), finite atom sorts (\code{type RM = \{r1, r2, r3\}}), bounded integer intervals (\code{0..=N}), finite sets, maps, and sequences (with no string type). Nested interval bounds are enforced structurally on every state transition.
+  \item \textbf{Explicit types and immutable updates:} Function signatures, action parameters, and state fields carry explicit type annotations; local \code{let} bindings and quantifiers (\code{all x in S \{ ... \}}, \code{any x in S \{ ... \}}) inherit element types from their domains. There is no \code{let mut}: structs update via \code{Self \{ ..self, f: v \}} and maps update via \code{m.update(k, v)}.
+  \item \textbf{Deterministic partial semantics:} Out-of-domain map reads \code{m[k]}, empty sequence \code{head}/\code{tail}, division or modulo by zero (integer division truncates toward zero, matching Rust: \code{(-7) / 2 == -3}), and empty \code{choose} all surface as explicit evaluation errors rather than unconstrained values. Boolean operators (\code{\&\&}, \code{||}, \code{==>}), \code{all}/\code{any}, and \code{choose} short-circuit left to right in canonical shorter-first value order~\cite{ostera2026typedtla}.
+\end{itemize}
 
 \subsection{Reading a Counterexample Diff vs.\ a CTI}
 
@@ -344,24 +326,15 @@ Exploration runs level by level across worker threads:
 
 Finite-state checking catches bugs in milliseconds, yet only certifies small concrete instances ($N = 3$). \code{spock\_smt} lifts the exact same \code{spock\_ir} to \emph{unbounded inductive invariant proofs} (\code{spock prove}) and \emph{bounded symbolic model checking} (\code{spock check -{}-symbolic -{}-depth k}).
 
-\subsection{Why Naive SMT Proofs Fail: Inductive Well-Definedness ($\wdop$)}
+\subsection{Implementing $\wdop$-INV: Obligation Decomposition and Two-Stage Discharge}
 \label{sec:smt-wd}
 
-Consider a tiny specification with an integer state \code{x: Int, d: Int} where \code{d = 0} is reachable and the author writes a tautological-looking inductive invariant \code{inductive = [self.x / self.d == self.x / self.d]}. In classical first-order logic, division is a total uninterpreted-at-zero function, so \code{x / 0 == x / 0} is trivially \emph{valid}! A naive SMT prover encoding only the textbook rules ($I \Rightarrow \mathit{Ind}$ and $\mathit{Ind} \wedge R \Rightarrow \mathit{Ind}'$) cheerfully answers ``proved'' even though \code{spock check} crashes on division by zero.
+In classical first-order logic, partial operations such as \code{x / d} or \code{m[k]} are totalized with arbitrary values on undefined inputs; a naive SMT translation would even ``prove'' \code{inductive = [self.x / self.d == self.x / self.d]} when \code{d = 0} is reachable. \code{spock\_smt} implements the full $\wdop$-INV inductive calculus formalized in~\cite{ostera2026typedtla}, proving well-definedness of \code{init}, \code{next}, the candidate inductive invariant \code{Ind} itself (both initially and inductively across steps), and every target safety invariant.
 
-\spock{} prevents this class of false proofs by making \emph{well-definedness} ($\wdop$) an inductive proof obligation alongside $\mathit{Ind}$ itself:
-\begin{align}
-  &\text{(Init-WD)} && \forall s.\; \wdop(I, s) \wedge \bigl(I(s) \Rightarrow \wdop(\mathit{Ind}, s)\bigr) \label{eq:init-wd} \\
-  &\text{(Init)} && \forall s.\; I(s) \Rightarrow \typeok(s) \wedge \mathit{Ind}(s) \label{eq:init} \\
-  &\text{(Step-WD)} && \forall s.\; \typeok(s) \wedge \mathit{Ind}(s) \wedge \wdop(\mathit{Ind}, s) \Rightarrow \wdop(R, s) \label{eq:step-wd} \\
-  &\text{(Step)} && \forall s, s'.\; \typeok(s) \wedge \mathit{Ind}(s) \wedge R(s, s') \Rightarrow \typeok(s') \wedge \mathit{Ind}(s') \wedge \wdop(\mathit{Ind}, s') \label{eq:step} \\
-  &\text{(Inv-WD)} && \forall s.\; \typeok(s) \wedge \mathit{Ind}(s) \wedge \wdop(\mathit{Ind}, s) \Rightarrow \wdop(I_{\mathrm{inv}}, s) \label{eq:inv-wd} \\
-  &\text{(Safe)} && \forall s.\; \typeok(s) \wedge \mathit{Ind}(s) \Rightarrow I_{\mathrm{inv}}(s). \label{eq:safe}
-\end{align}
-Each obligation splits per action disjunct and per invariant conjunct into independent verification conditions (VCs). Every partial operation---map indexing, sequence indexing, \code{head}/\code{tail}, division/modulo, and \code{choose} witness existence---emits a guarded $\wdop$ check carrying the exact short-circuit path conditions from enclosing \code{\&\&}, \code{||}, \code{==>}, \code{if}, \code{match}, least-element quantifier guards, and full-domain comprehension filters. On the \code{x / d == x / d} example above, \spock{} rejects initiation with exit~12 and a dedicated \code{ObligationKind::WellDefined} diagnostic (\code{division by zero}).
+Each proof obligation is decomposed per action disjunct and per invariant conjunct into independent, parallelizable verification conditions (VCs). Every partial operation emits a guarded $\wdop$ check carrying the exact short-circuit path conditions from enclosing \code{\&\&}, \code{||}, \code{==>}, \code{if}, \code{match}, least-element quantifier guards, and full-domain comprehension filters. When a $\wdop$ check fails, \spock{} exits with code~12 and a dedicated \code{ObligationKind::WellDefined} diagnostic (e.g.\ \code{division by zero} or \code{the key isn't in the map}) alongside a decoded counterexample state.
 
 \paragraph{Two-stage $\wdop(\mathit{Ind})$ discharge.}
-On large specifications such as Lamport's Bakery algorithm (777 VCs), placing the entire conjunction $\wdop(\mathit{Ind})(s)$ in the antecedent of every $\wdop$ query \eqref{eq:step-wd}/\eqref{eq:inv-wd} can bloat the SMT context and stall quantifier instantiation. \spock{} therefore runs a sound two-stage pass on $\wdop$ tasks (while pure consecution and safety tasks omit $\wdop(\mathit{Ind})(s)$ directly): it queries the stronger obligation \emph{without} $\wdop(\mathit{Ind})(s)$ first; if the solver returns \textsc{unsat}, monotonicity of entailment immediately certifies the full obligation. Only on \textsc{sat} or \textsc{unknown} does \spock{} fall back to the full context containing $\wdop(\mathit{Ind})(s)$.
+On large specifications such as Lamport's Bakery algorithm (777 VCs), placing the entire conjunction $\wdop(\mathit{Ind})(s)$ in the antecedent of every $\wdop$ query can bloat the SMT context and stall quantifier instantiation. Following the premise-strengthening theorem in~\cite{ostera2026typedtla}, \code{spock\_smt} runs a sound two-stage pass on $\wdop$ tasks (while pure consecution and safety tasks omit $\wdop(\mathit{Ind})(s)$ directly): it checks the stronger query \emph{without} $\wdop(\mathit{Ind})(s)$ first and only falls back to the full context on \textsc{sat} or \textsc{unknown}.
 
 \subsection{Many-Sorted SMT-LIB2 Encoding, Total Maps, and Binder Intervals}
 
@@ -392,18 +365,9 @@ Obligations outside the built-in EPR fragment run over standard SMT-LIB2 pipes a
 \section{Tying Specifications to Production Code}
 \label{sec:trace}
 
-A specification that lives in a separate directory inevitably drifts from the running implementation. \spock{} bridges that gap with native trace conformance (\code{spock trace}), modeled on stuttering trace refinement~\cite{cirstea2024trace}.
+A specification that lives in a separate directory inevitably drifts from the running implementation. \spock{} bridges that gap with native trace conformance (\code{spock trace}), implementing the action-labeled frontier simulation formalized and proved sound and complete in~\cite{ostera2026typedtla} (following~\cite{cirstea2024trace}).
 
-\begin{definition}[Action-Labeled Trace Conformance]
-Let $e_0, e_1, \dots, e_n$ be an observed NDJSON trace of partial state snapshots with optional action names, where $\mathsf{match}(e_i) \subseteq \llbracket\tau_S\rrbracket$ denotes all spec states agreeing with the observed fields of $e_i$ (automatically intersecting $\typeok_{\tau_S}$). Define the candidate frontier $F_i \subseteq \llbracket\tau_S\rrbracket$ inductively:
-\begin{align*}
-  F_0 &= I \cap \mathsf{match}(e_0), \\
-  F_{i+1} &= \bigl\{ s' \in \mathsf{match}(e_{i+1}) \mid \exists s \in F_i.\; (s, s') \in \Delta(e_{i+1}) \bigr\},
-\end{align*}
-where $\Delta(e_{i+1}) = R \cup \mathrm{Id}$ on unlabeled observations (allowing stuttering) and $\Delta(e_{i+1}) = R_\ell$ on observations naming action $\ell$ (requiring a genuine $\ell$-transition, with optional bounded hidden transitions when configured). The trace \emph{conforms} iff $F_n \neq \emptyset$.
-\end{definition}
-
-Because frontier simulation reuses \code{spock\_engine}'s Cranelift-compiled transition relation, it handles nondeterministic specs and partially observed states (hiding ghost variables) at native speed and reports the exact first divergence index $k$ where $F_k = \emptyset$ along with the closest predecessor states in $F_{k-1}$.
+An implementation emits an NDJSON stream of partial state snapshots with optional action labels. Unlabeled observations permit stuttering steps alongside real transitions, while labeled observations require a genuine transition of the named action (with optional bounded hidden transitions when configured). Because the frontier simulator reuses \code{spock\_engine}'s Cranelift-compiled transition relation, it handles nondeterministic specs and omitted ghost variables at native speed, pinpointing the exact first diverging observation together with the closest surviving predecessor states.
 
 To keep adoption zero-friction across both systems and web stacks, \spock{} ships two thin test integrations with zero production runtime dependencies:
 
