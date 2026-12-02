@@ -3,14 +3,62 @@
 use std::fmt::Write as _;
 
 use spock_engine::State;
+use spock_ir::{Program, Temporal};
 use spock_smt::{
-    DecodedState, ObligationKind, ProveOutcome, ProveReport, SymbolicOutcome, SymbolicReport,
+    DecodedState, Failure, ObligationKind, ProveOutcome, ProveReport, SymbolicOutcome,
+    SymbolicReport,
 };
 
 use crate::{Sources, quote, show, states};
 
 fn as_state(s: &DecodedState) -> State {
     State { action: s.action, args: s.args.clone(), fields: s.fields.clone() }
+}
+
+/// Formats a failed obligation's positive label (`"A preserves B"`, `"A establishes B"`, ...)
+/// as a clear failure message (`"A doesn't preserve B"`, `"A doesn't establish B"`, ...).
+fn failure_headline(f: &Failure) -> String {
+    if f.kind == ObligationKind::Vacuity {
+        return f.label.clone();
+    }
+    for (pos, neg) in [
+        (" preserves ", " doesn't preserve "),
+        (" establishes ", " doesn't establish "),
+        (" satisfies ", " doesn't satisfy "),
+        (" implies ", " doesn't imply "),
+    ] {
+        if let Some((lhs, rhs)) = f.label.split_once(pos) {
+            return format!("{lhs}{neg}{rhs}");
+        }
+    }
+    f.label.clone()
+}
+
+/// Properties and checks of `program` that `spock prove` and `spock check --symbolic` do not
+/// check (deadlock freedom and any temporal property not fully covered by SMT safety extraction).
+pub fn smt_unchecked(program: &Program) -> Vec<String> {
+    let mut out = Vec::new();
+    if program.model.deadlock {
+        out.push("deadlock".to_owned());
+    }
+    for prop in &program.model.properties {
+        if !temporal_is_smt_safety(&prop.formula) {
+            out.push(prop.name.clone());
+        }
+    }
+    out
+}
+
+fn temporal_is_smt_safety(t: &Temporal) -> bool {
+    match t {
+        Temporal::And(xs) => xs.iter().all(temporal_is_smt_safety),
+        Temporal::All(_, _, inner) => temporal_is_smt_safety(inner),
+        Temporal::State(_, _) => true,
+        Temporal::Always(inner) => {
+            matches!(inner.as_ref(), Temporal::State(_, _) | Temporal::Step(_, _))
+        }
+        _ => false,
+    }
 }
 
 /// The report of an inductive proof, as `spock prove` prints it.
@@ -26,17 +74,15 @@ pub fn prove(sources: &Sources, report: &ProveReport) -> String {
                     ObligationKind::Vacuity => None,
                     _ => sources.function(&f.target),
                 };
-                out += &sources.error(f.label.clone(), span);
+                out += &sources.error(failure_headline(f), span);
                 match (&f.cti.pre, &f.cti.post) {
                     (Some(pre), Some(post)) => {
-                        let pair = [as_state(pre), as_state(post)];
                         out += "counterexample to induction:\n";
-                        out += &show::trace(program, &pair);
+                        out += &show::cti(program, &as_state(pre), Some(&as_state(post)));
                     }
                     (Some(pre), None) => {
-                        let one = [as_state(pre)];
                         out += "counterexample state:\n";
-                        out += &show::trace(program, &one);
+                        out += &show::cti(program, &as_state(pre), None);
                     }
                     (None, Some(post)) => {
                         let one = [as_state(post)];
@@ -90,6 +136,10 @@ pub fn prove(sources: &Sources, report: &ProveReport) -> String {
             let _ = writeln!(out, "{model}: error in {elapsed}");
         }
     }
+    let unchecked = smt_unchecked(program);
+    if !unchecked.is_empty() && !matches!(report.outcome, ProveOutcome::Error { .. }) {
+        let _ = writeln!(out, "warning: not checked by `spock prove`: {}", unchecked.join(", "));
+    }
     if let Some(q) = quote::for_prove(model, &report.outcome) {
         out += &q;
     }
@@ -134,6 +184,14 @@ pub fn symbolic(sources: &Sources, report: &SymbolicReport) -> String {
         );
     } else {
         let _ = writeln!(out, "{model}: symbolic, depth {} in {elapsed}", report.depth_checked);
+    }
+    let unchecked = smt_unchecked(program);
+    if !unchecked.is_empty() && !matches!(report.outcome, SymbolicOutcome::Error { .. }) {
+        let _ = writeln!(
+            out,
+            "warning: not checked by `spock check --symbolic`: {}",
+            unchecked.join(", ")
+        );
     }
     if let Some(q) = quote::for_symbolic(model, &report.outcome) {
         out += &q;

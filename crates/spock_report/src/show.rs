@@ -45,6 +45,39 @@ fn diff(program: &Program, path: String, before: &Value, after: &Value, out: &mu
     out.push(format!("{path} = {}", value(program, after)));
 }
 
+/// A counterexample to induction (RFD0009): an arbitrary pre-state satisfying the inductive
+/// invariant (NOT labeled `State::init`), followed optionally by the step and its diff-only
+/// changes to the post-state.
+pub fn cti(program: &Program, pre: &State, post: Option<&State>) -> String {
+    let fields = program.state_fields();
+    let mut out = String::new();
+    out.push_str("  pre-state:\n");
+    for (f, v) in fields.iter().zip(&pre.fields) {
+        let _ = writeln!(out, "    {} = {}", f.name, value(program, v));
+    }
+    if let Some(post) = post {
+        let header = match post.action {
+            Some(id) => call(program, &program.actions[id.index()].name, &post.args),
+            None => "next".to_owned(),
+        };
+        let _ = writeln!(out, "  step: {header}");
+        let mut updates = Vec::new();
+        for (j, (f, v)) in fields.iter().zip(&post.fields).enumerate() {
+            match pre.fields.get(j) {
+                Some(before) => diff(program, f.name.clone(), before, v, &mut updates),
+                None => updates.push(format!("{} = {}", f.name, value(program, v))),
+            }
+        }
+        if updates.is_empty() {
+            updates.push("(no change)".to_owned());
+        }
+        for update in updates {
+            let _ = writeln!(out, "    {update}");
+        }
+    }
+    out
+}
+
 /// A trace, numbered, each state after the first as the updates that reached it, under the
 /// action that took them when the engine knows it.
 pub fn trace(program: &Program, trace: &[State]) -> String {

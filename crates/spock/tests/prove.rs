@@ -81,7 +81,11 @@ model m {
     let out = spock().args(["prove", &spec]).output().unwrap();
     assert_eq!(out.status.code(), Some(12));
     let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("doesn't preserve State::x_nonneg"), "stdout: {stdout}");
     assert!(stdout.contains("counterexample to induction:"), "stdout: {stdout}");
+    assert!(stdout.contains("  pre-state:\n"), "stdout: {stdout}");
+    assert!(stdout.contains("  step: State::step\n"), "stdout: {stdout}");
+    assert!(!stdout.contains("1  State::init"), "CTI pre-state is not initial:\n{stdout}");
     assert!(stdout.contains("— Spock"), "stdout: {stdout}");
 
     let out = spock().args(["prove", &spec, "--json"]).output().unwrap();
@@ -222,4 +226,50 @@ model unbounded {
     assert_eq!(chk.status.code(), Some(150));
     let stderr = String::from_utf8(chk.stderr).unwrap();
     assert!(stderr.contains("spock prove"), "stderr: {stderr}");
+}
+
+#[test]
+fn prove_and_symbolic_report_unchecked_deadlock_and_liveness() {
+    if !has_z3() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_spec(
+        &dir,
+        "live.spock",
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { Self { ..self, x: self.x + 1 } }
+    fn nonneg(self) -> Bool { self.x >= 0 }
+    fn reaches_five() -> Temporal { eventually(|s: State| s.x == 5) }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::nonneg];
+    properties = [State::reaches_five];
+}
+"#,
+    );
+
+    let out = spock().args(["prove", &spec]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("warning: not checked by `spock prove`: deadlock, State::reaches_five"),
+        "stdout: {stdout}"
+    );
+
+    let out = spock().args(["prove", &spec, "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["unchecked"], serde_json::json!(["deadlock", "State::reaches_five"]));
+
+    let out =
+        spock().args(["check", &spec, "--symbolic", "--depth", "2", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["unchecked"], serde_json::json!(["deadlock", "State::reaches_five"]));
 }

@@ -200,6 +200,7 @@ pub fn symbolic_report(
         outcome: SymKind<'a>,
         depth_checked: usize,
         seconds: f64,
+        unchecked: Vec<String>,
         trace: Vec<Step<'a>>,
     }
     let (outcome, states): (SymKind<'_>, Vec<State>) = match &report.outcome {
@@ -227,6 +228,7 @@ pub fn symbolic_report(
         outcome,
         depth_checked: report.depth_checked,
         seconds: report.elapsed.as_secs_f64(),
+        unchecked: spock_report::smt_unchecked(program),
         trace,
     })
 }
@@ -251,6 +253,7 @@ struct ProveJson<'a> {
     failed: usize,
     unknown: usize,
     seconds: f64,
+    unchecked: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     failures: Vec<JsonFailure<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -317,6 +320,7 @@ pub fn prove_error(
         failed: 0,
         unknown: 0,
         seconds: 0.0,
+        unchecked: Vec::new(),
         failures: Vec::new(),
         unknowns: Vec::new(),
     })
@@ -374,6 +378,7 @@ pub fn prove_report(
         failed: report.failed,
         unknown: report.unknown,
         seconds: report.elapsed.as_secs_f64(),
+        unchecked: spock_report::smt_unchecked(program),
         failures,
         unknowns,
     })
