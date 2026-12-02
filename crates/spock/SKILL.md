@@ -7,11 +7,12 @@ description: Write, check and debug `.spock` specs with spock, a model checker w
 
 spock finds the bugs in a design before they are in the code. A spec says what state a
 system has and which steps it may take. `spock check` tries every behavior of a model of the
-spec, and reports the shortest one that breaks an invariant or a property. `spock test` runs
-a directory of models in parallel against each model's `expect` (including bug models).
-`spock trace` checks a log of a real run against the spec and its invariants. spock checks
-the properties TLA+'s TLC checks, and on 180 models ported from the TLA+ examples it gives
-TLC's answers.
+spec, and reports the shortest one that breaks an invariant or a property. `spock prove`
+proves invariants by induction across unbounded types and constants. `spock` (or
+`spock test`) runs a directory of models in parallel against each model's `expect`
+(including bug models). `spock trace` checks a log of a real run against the spec and its
+invariants. spock checks the properties TLA+'s TLC checks, and on 180 models ported from
+the TLA+ examples it gives TLC's answers.
 
 ## Install
 
@@ -19,7 +20,11 @@ TLC's answers.
 $ cargo install --locked spock-cli
 ```
 
-The command is `spock`. `spock skill` prints this file. `spock check --help`,
+Or from npm / Bun (prebuilt binaries for macOS, Linux and Windows): `bun add -D spock-cli`
+and then `bun run spock`.
+
+The command is `spock`. Bare `spock` runs `spock test` on the current directory.
+`spock skill` prints this file. `spock check --help`, `spock prove --help`,
 `spock test --help` and `spock trace --help` list every option.
 
 ## Work in this order
@@ -331,13 +336,22 @@ A model picks the values to check with and what must hold. A file may have sever
   `refines = [other::main via State::as_other];` checks that this spec implements `other`'s
   `main`, through a function from this state to the other's.
 
+- **Inductive invariants and unbounded proof models.** Set `inductive = [State::inv1, ..];`
+  when an inductive invariant is stronger than `invariants`. Models checked by `spock prove`
+  or `spock check --symbolic` may leave abstract types (`type RM;`) and constants
+  (`const N: Int;`) unbound to prove safety for all sizes.
+
 ## Running checks
 
 | Command | Does |
 |---|---|
+| `spock` | defaults to `spock test` across `.` (skips dotfiles, `target`, `node_modules`, `dist`) |
 | `spock check FILE` | checks the file's only model |
 | `spock check FILE --model NAME` | checks one model of several |
+| `spock check FILE --symbolic --depth N` | bounded symbolic model checking via SMT up to N steps |
+| `spock prove FILE [--model NAME]` | automatic inductive proof (pure-Rust EPR + Z3/cvc5) |
 | `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect` |
+| `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) against a model |
 | `--filter SUBSTR` | `spock test`: run only models whose `FILE MODEL` contains SUBSTR |
 | `--workers N` | uses N threads, one per core by default |
 | `--max-distinct N` | stops with an error after N distinct states |
@@ -346,13 +360,14 @@ A model picks the values to check with and what must hold. A file may have sever
 
 | Exit code | Means |
 |---|---|
-| 0 | nothing is violated; for `spock test`, all match; for `spock trace`, a behavior matches |
+| 0 | nothing is violated; for `spock test`, all match; for `spock trace`, a behavior matches; for `spock prove`, all obligations proved |
 | 1 | `spock test`: one or more models didn't match their `expect` |
 | 10 | an assumption is false |
 | 11 | a deadlock |
-| 12 | an invariant, or a field's range, is violated (`spock check` and `spock trace`) |
-| 13 | a step property or temporal property is violated (`spock check` and `spock trace`) |
+| 12 | an invariant, inductive obligation, or field range is violated |
+| 13 | a step property or temporal property is violated |
 | 14 | `spock trace`: no behavior matches the trace |
+| 15 | `spock prove` / `--symbolic`: solver returned `unknown` or timed out |
 | 150 | an error in the spec or the trace, or while checking |
 | 2 | the command line is wrong |
 
@@ -409,7 +424,8 @@ initial, hidden and logged state or step along the trace (exiting 12 or 13 on a 
   number of them may come between two lines.
 - Log a step while the code still holds what makes it atomic, such as its lock. Otherwise
   another step can come between the change and its line.
-- A behavior that `spock check` prints is a trace too.
+- A behavior that `spock check` prints is a trace too. Pass `-` as the trace path
+  (`spock trace jobs.spock - --model finishes --json`) to read a trace from stdin.
 
 In a Rust test, with `spock_trace = "0.6"` and `serde_json = "1"`:
 

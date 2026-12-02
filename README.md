@@ -17,21 +17,30 @@ language that reads like a little Rust. Live long and prosper.
   TLC on the same cores, and it checks a model with 59 million states in 36 seconds on a
   12-core laptop.
 - **Never checks the same thing twice.** If nothing changed, the answer comes from the cache.
-- **Checks your code against the spec.** `spock trace` reads a log of a real run and finds a
-  behavior of the spec that matches it, or the first step the spec doesn't allow.
-- **Ready for CI.** `spock test specs/` checks every model in parallel against its `expect`
-  setting (including bug models that must fail), exit codes say what was found, and `--json`
-  gives the full report.
+- **Proves invariants for all sizes.** `spock prove` verifies inductive invariants across
+  unbounded types (`type RM;`) and constants (`const N: Int;`), using a built-in EPR prover
+  and Z3/cvc5, and decodes failures into concrete two-state counterexamples. `spock check
+  --symbolic --depth N` runs bounded symbolic checking via SMT.
+- **Checks your code against the spec.** `spock trace` reads a log of a real run (from a
+  file or stdin `-`) and finds a behavior of the spec that matches it, or the first step
+  the spec doesn't allow.
+- **Ready for CI.** Running `spock` (or `spock test specs/`) checks every model in parallel
+  against its `expect` setting (including bug models that must fail), exit codes say what
+  was found, and `--json` gives the full report.
 
 ## Install
 
-You need Rust 1.90 or newer.
+From Cargo (Rust 1.90 or newer):
 
 ```console
 $ cargo install --locked spock-cli
 ```
 
-spock is tested on macOS with Apple Silicon.
+Or from npm / Bun (prebuilt binaries for macOS, Linux and Windows):
+
+```console
+$ bun add -D spock-cli && bun run spock
+```
 
 ## Your first spec
 
@@ -234,15 +243,18 @@ the model, `hidden = [State::lose];`, and any number of them may come between tw
   commit, the bakery algorithm, dining philosophers and Dijkstra's termination detection.
 - [The language guide](docs/rfds/RFD0001-spock-language.md#guide-level-explanation) covers
   types, functions, actions, properties, fairness and models.
-- `spock check --help`, `spock test --help` and `spock trace --help` list the options:
-  `--model`, `--filter`, `--workers`, `--json`, `--no-cache` and more.
+- `spock --help`, `spock check --help`, `spock prove --help`, `spock test --help` and
+  `spock trace --help` list the options: `--model`, `--symbolic`, `--depth`, `--filter`,
+  `--workers`, `--json`, `--no-cache` and more. Running bare `spock` defaults to
+  `spock test`.
 - The exit code is 0 when everything holds, 10 for a false assumption, 11 for a deadlock, 12
-  for an invariant, 13 for a property, and 150 for an error in the spec. `spock trace` exits
-  0 when a behavior matches, 12 or 13 when it violates an invariant or step property, and 14
-  when none matches. `spock test` exits 0 when every model matches its `expect`, and 1
-  otherwise.
+  for an invariant, 13 for a property, 15 when an SMT solver returns unknown, and 150 for an
+  error in the spec. `spock trace` exits 0 when a behavior matches, 12 or 13 when it
+  violates an invariant or step property, and 14 when none matches. `spock test` exits 0
+  when every model matches its `expect`, and 1 otherwise.
 - [Trace validation](docs/rfds/RFD0008-trace-validation.md) says how `spock trace` matches
-  a run against the spec.
+  a run against the spec, and [proofs & symbolic checking](docs/rfds/RFD0009-contracts-and-proofs.md)
+  covers `spock prove` and `spock check --symbolic`.
 - `spock skill` prints a skill that teaches coding agents to write, check and trace specs.
   Install it with `mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.md`.
 
