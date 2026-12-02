@@ -449,6 +449,7 @@ pub enum Pattern {
 /// - invariants and constraints: `fn(self: State) -> Bool`.
 /// - step properties and step constraints: `fn(self: State, next: State) -> Bool`.
 /// - `view`: `fn(self: State) -> T`.
+/// - `terminal`: `fn(self: State) -> Bool`, only when `deadlock` is true.
 /// - `hidden`: actions with `self: State`, but `init` and `next`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
@@ -482,6 +483,10 @@ pub struct Model {
     pub view: Option<FnId>,
     /// Whether a state where `next` has no successor, before constraints, is an error.
     pub deadlock: bool,
+    /// When `deadlock` is true, a state with no successor where this `fn(self: State) -> Bool`
+    /// holds is a valid terminal state, not a deadlock (and stutters for liveness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<FnId>,
     pub span: Span,
 }
 

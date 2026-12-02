@@ -392,6 +392,15 @@ fn validate_rejects_wrong_shapes() {
     not_a_predicate.model.invariants.push(FnId(9));
     assert!(not_a_predicate.validate().unwrap_err().message.contains("function 9"));
 
+    let mut terminal = lost_update();
+    terminal.model.terminal = Some(FnId(0));
+    assert_eq!(terminal.validate(), Ok(()));
+    terminal.model.deadlock = false;
+    assert!(terminal.validate().unwrap_err().message.contains("deadlock = false"));
+    terminal.model.deadlock = true;
+    terminal.model.terminal = Some(FnId(9));
+    assert!(terminal.validate().unwrap_err().message.contains("function 9"));
+
     // The engine lists a type's values, so a binder's type must have finitely many.
     let mut infinite = lost_update();
     let int = infinite.intern(Type::Int);

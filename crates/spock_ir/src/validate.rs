@@ -564,6 +564,12 @@ impl<'p> Validator<'p> {
                 ));
             }
         }
+        if let Some(terminal) = m.terminal {
+            if !m.deadlock {
+                return Err(invalid(m.span, "terminal is set on a model with deadlock = false"));
+            }
+            predicate(terminal, 1, "terminal")?;
+        }
         for id in &m.symmetry {
             let def = p.def(self.type_id(*id, m.span)?);
             if !matches!(def.kind, TypeDefKind::Atoms(_)) {

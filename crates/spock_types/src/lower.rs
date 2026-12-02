@@ -498,6 +498,7 @@ const SETTINGS: &[&str] = &[
     "symmetry",
     "view",
     "deadlock",
+    "terminal",
     "hidden",
     "expect",
 ];
@@ -3591,6 +3592,29 @@ impl<'a> Lowerer<'a> {
                 return err(value.span, "deadlock is `true` or `false`");
             };
             m.deadlock = v;
+        }
+        if let Some(value) = settings.get("terminal") {
+            if !m.deadlock {
+                return err(
+                    value.span,
+                    "the model has `deadlock = false`, so `terminal` does nothing",
+                );
+            }
+            let bool_ty = self.program.intern(Type::Bool);
+            let (name, callable) = self.callable(value, "terminal")?;
+            match callable {
+                Callable::Fn { id, params, ret: fn_ret }
+                    if params == [ret] && fn_ret == bool_ty =>
+                {
+                    m.terminal = Some(id);
+                }
+                _ => {
+                    return err(
+                        value.span,
+                        format!("{name} must be fn(self) -> Bool to be terminal"),
+                    );
+                }
+            }
         }
         if let Some(value) = settings.get("properties") {
             for e in self.list(value) {

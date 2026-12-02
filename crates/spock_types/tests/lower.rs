@@ -464,7 +464,7 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(
         error("", "colour = 3;"),
-        "a model has no setting colour; it has init, next, assumptions, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, hidden, expect, spec and refines"
+        "a model has no setting colour; it has init, next, assumptions, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, terminal, hidden, expect, spec and refines"
     );
 }
 
@@ -958,4 +958,30 @@ model m {
         parse_expect("expect = ok(State::small);").unwrap_err()[0].message,
         "`ok` takes no name"
     );
+}
+
+#[test]
+fn terminal_requires_a_state_predicate_and_deadlock_checking() {
+    let source = |setting: &str| {
+        format!(
+            "struct State {{ x: Int }}
+impl State {{
+    action init() -> State {{ State {{ x: 0 }} }}
+    action next(self) -> State {{ require self.x < 3; Self {{ ..self, x: self.x + 1 }} }}
+    fn is_done(self) -> Bool {{ self.x == 3 }}
+    fn count(self) -> Int {{ self.x }}
+}}
+model m {{ init = State::init; next = State::next; {setting} }}"
+        )
+    };
+    let ok = load("t.spock", &source("terminal = State::is_done;"), None).expect("lowers");
+    let id = ok.model.terminal.expect("terminal set");
+    assert_eq!(ok.fns[id.index()].name, "State::is_done");
+
+    let bad_ret = load("t.spock", &source("terminal = State::count;"), None).unwrap_err();
+    assert_eq!(bad_ret.message, "State::count must be fn(self) -> Bool to be terminal");
+
+    let conflict =
+        load("t.spock", &source("deadlock = false; terminal = State::is_done;"), None).unwrap_err();
+    assert_eq!(conflict.message, "the model has `deadlock = false`, so `terminal` does nothing");
 }

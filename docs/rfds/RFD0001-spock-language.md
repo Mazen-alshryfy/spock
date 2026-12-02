@@ -365,6 +365,7 @@ model name {
     symmetry = [Proc];
     view = State::view;
     deadlock = false;              // true by default
+    terminal = State::is_done;     // states where stopping isn't a deadlock
     hidden = [State::lose];        // steps a system's traces don't log
     expect = ok;                   // what `spock test` expects (default: ok)
 }
@@ -384,6 +385,10 @@ changes, so the model can check fewer states than it should, unnoticed, as in TL
 `hidden` lists actions that `next` takes steps of but a system doesn't log, as a lost
 message. When spock checks a trace of the system against the model, any number of their
 steps may come between two lines (RFD0008). Checking the model ignores them.
+
+`terminal` names a `fn(self) -> Bool` of valid terminal states when `deadlock` is true: a
+state with no successor where it holds isn't a deadlock (and stutters forever for liveness),
+while stopping anywhere else still is. It can't be set alongside `deadlock = false;`.
 
 A model may start from another in the same file with `..base;` first:
 `model bug { ..fixed; const CHECK = false; }` keeps `fixed`'s types, constants and
