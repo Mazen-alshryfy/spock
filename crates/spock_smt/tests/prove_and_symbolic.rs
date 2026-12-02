@@ -1937,3 +1937,120 @@ model late {
         other => panic!("expected SymbolicOutcome::Error with span+trace, got: {other:#?}"),
     }
 }
+
+#[test]
+fn audit14_p1_l_m_n_inductive_wd_dependent_quant_and_huge_timeout() {
+    // 1. P1-L: inductive well-definedness (all 6 models prove; unsafe init/step still caught).
+    let p1l = r#"
+struct State { d: Int, x: Int, sq: Seq<Int>, es: Set<Int> }
+impl State {
+    action init() -> State { State { d: 1, x: 0, sq: [7], es: {1} } }
+    action init_zero() -> State { State { d: 0, x: 0, sq: [7], es: {1} } }
+    action stay(self) -> State { self }
+    action recompute(self) -> State { State { ..self, x: 10 / self.d } }
+    action break_d(self) -> State { State { ..self, d: 0 } }
+    fn div_inv(self) -> Bool { 10 / self.d > 0 }
+    fn div_guarded(self) -> Bool { self.d != 0 && 10 / self.d > 0 }
+    fn seq_inv(self) -> Bool { self.sq[0] == 7 }
+    fn max_inv(self) -> Bool { self.es.max() >= 0 }
+}
+model div_stay { init = State::init; next = State::stay; deadlock = false; invariants = [State::div_inv]; }
+model div_guarded { init = State::init; next = State::stay; deadlock = false; invariants = [State::div_guarded]; }
+model seq_stay { init = State::init; next = State::stay; deadlock = false; invariants = [State::seq_inv]; }
+model max_stay { init = State::init; next = State::stay; deadlock = false; invariants = [State::max_inv]; }
+model div_action { init = State::init; next = State::recompute; deadlock = false; invariants = [State::div_inv]; }
+model guarded_action { init = State::init; next = State::recompute; deadlock = false; invariants = [State::div_guarded]; }
+model bad_init { init = State::init_zero; next = State::stay; deadlock = false; invariants = [State::div_inv]; }
+model bad_step { init = State::init; next = State::break_d; deadlock = false; invariants = [State::div_inv]; }
+"#;
+    for m in ["div_stay", "div_guarded", "seq_stay", "max_stay", "div_action", "guarded_action"] {
+        let p = load_inline(p1l, Some(m));
+        assert_eq!(
+            prove(&p, &ProveOptions::default()).outcome,
+            ProveOutcome::Proved,
+            "{m}: must prove inductively"
+        );
+    }
+    for bad in ["bad_init", "bad_step"] {
+        let p = load_inline(p1l, Some(bad));
+        assert!(
+            matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Failed { .. }),
+            "{bad}: unsafe wd must still fail prove"
+        );
+    }
+
+    // 2. P1-M: multi-binder quantifiers with dependent domains match nested `nest()` semantics.
+    let p1m = r#"
+struct State { sq: Seq<Int> }
+impl State {
+    action init() -> State { State { sq: [7, 8] } }
+    action stay(self) -> State { self }
+    fn dep_ok(self) -> Bool { any x in {0, 1}, y in {x * 10} { y == 0 || 10 / (x - 1) > 0 } }
+    fn dep_dom_ok(self) -> Bool { any x in {0, 1}, y in {10 / (1 - x)} { true } }
+    fn dep_dom_all(self) -> Bool { all x in {0, 1}, y in {10 / (1 - x)} { false } }
+    fn dep_miss(self) -> Bool { any x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1 } }
+    fn dep_miss_all(self) -> Bool { all x in {0, 1}, y in {x * 10} { !(x == 0 && y == 10) && (self.sq[2 * x + 1] > 0 || x == 1) } }
+    fn dep_kind(self) -> Bool { any x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 } }
+}
+model dep_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_ok]; }
+model dep_dom_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_dom_ok]; }
+model dep_dom_all { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_dom_all]; }
+model dep_miss { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_miss]; }
+model dep_miss_all { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_miss_all]; }
+model dep_kind { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_kind]; }
+"#;
+    for ok_m in ["dep_ok", "dep_dom_ok"] {
+        let p = load_inline(p1m, Some(ok_m));
+        assert_eq!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Proved, "{ok_m}");
+        assert_eq!(
+            check_symbolic(&p, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() }).outcome,
+            SymbolicOutcome::Ok,
+            "{ok_m}"
+        );
+    }
+    assert!(matches!(
+        check_symbolic(
+            &load_inline(p1m, Some("dep_dom_all")),
+            &SymbolicOptions { depth: 1, ..SymbolicOptions::default() },
+        )
+        .outcome,
+        SymbolicOutcome::InvariantViolated { .. }
+    ));
+    for err_m in ["dep_miss", "dep_miss_all", "dep_kind"] {
+        let p = load_inline(p1m, Some(err_m));
+        assert!(
+            matches!(
+                check_symbolic(&p, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() })
+                    .outcome,
+                SymbolicOutcome::Error { .. }
+            ),
+            "{err_m}: symbolic must catch runtime error"
+        );
+    }
+
+    // 3. P1-N: huge `--timeout` values never panic or trigger Z3 u32 parameter errors.
+    let p = load_inline(p1l, Some("div_stay"));
+    assert_eq!(
+        prove(
+            &p,
+            &ProveOptions {
+                timeout: std::time::Duration::from_secs(u64::MAX),
+                ..ProveOptions::default()
+            }
+        )
+        .outcome,
+        ProveOutcome::Proved
+    );
+    assert_eq!(
+        check_symbolic(
+            &p,
+            &SymbolicOptions {
+                depth: 1,
+                timeout: std::time::Duration::from_secs(u64::MAX),
+                ..SymbolicOptions::default()
+            },
+        )
+        .outcome,
+        SymbolicOutcome::Ok
+    );
+}

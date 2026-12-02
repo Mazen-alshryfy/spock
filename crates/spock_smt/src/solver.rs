@@ -235,6 +235,10 @@ const HARD_TIMEOUT_GRACE: Duration = Duration::from_millis(500);
 /// even an uncatchable `SIGKILL` of `spock` cannot leave a runaway `z3` running indefinitely.
 const Z3_PROCESS_TIMEOUT_GRACE_SECS: u64 = 2;
 
+/// Upper bound on per-query timeouts so Z3's `u32` millisecond `:timeout` parameter and
+/// `Instant::checked_add` never overflow on huge `--timeout` values.
+const MAX_SOLVER_TIMEOUT: Duration = Duration::from_millis(u32::MAX as u64);
+
 /// A live SMT-LIB2 solver session.
 ///
 /// Queries are isolated via `(reset)` rather than `(push 1)`/`(pop 1)` so Z3 stays in
@@ -258,6 +262,7 @@ impl Session {
     pub fn start(solver: Solver, timeout: Duration, record: bool) -> Result<Self, String> {
         #[cfg(unix)]
         unix_proc::install_signal_handlers();
+        let timeout = timeout.min(MAX_SOLVER_TIMEOUT);
         let ms = timeout.as_millis().max(1);
         let (child, pid_slot, stdin, stdout) = Self::spawn_child(solver, timeout, ms)?;
         let mut session = Session {
@@ -387,8 +392,10 @@ impl Session {
     /// internal `:timeout` is killed, cleanly respawned, and reported as `Unknown("timeout")`.
     pub fn check_sat(&mut self) -> Result<CheckSat, String> {
         let timed_out = Arc::new(AtomicBool::new(false));
-        let deadline = Instant::now() + self.timeout + HARD_TIMEOUT_GRACE;
-        let _guard = Watchdog::global().arm(deadline, self.child.id(), Arc::clone(&timed_out));
+        let _guard = Instant::now()
+            .checked_add(self.timeout)
+            .and_then(|t| t.checked_add(HARD_TIMEOUT_GRACE))
+            .map(|dl| Watchdog::global().arm(dl, self.child.id(), Arc::clone(&timed_out)));
 
         let send_res = self.send("(check-sat)\n");
         let resp = match send_res {
@@ -462,8 +469,10 @@ impl Session {
         }
         cmd.push_str("))\n");
         let timed_out = Arc::new(AtomicBool::new(false));
-        let deadline = Instant::now() + self.timeout + HARD_TIMEOUT_GRACE;
-        let _guard = Watchdog::global().arm(deadline, self.child.id(), Arc::clone(&timed_out));
+        let _guard = Instant::now()
+            .checked_add(self.timeout)
+            .and_then(|t| t.checked_add(HARD_TIMEOUT_GRACE))
+            .map(|dl| Watchdog::global().arm(dl, self.child.id(), Arc::clone(&timed_out)));
         let send_res = self.send(&cmd);
         let resp = match send_res {
             Ok(()) => self.read_sexp(),

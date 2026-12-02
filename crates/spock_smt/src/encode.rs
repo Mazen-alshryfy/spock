@@ -3058,6 +3058,39 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(cur)
             }
             ExprKind::Quant { exists, binders, body } => {
+                // Desugar multi-binder quantifiers whose inner domains or body may error into
+                // nested single-binder quantifiers, matching `spock_engine`'s `nest()` order:
+                // each later domain sees the earlier binders and is covered by the outer
+                // short-circuit guard.
+                if self.eval_mode != EvalCheckMode::None
+                    && binders.len() > 1
+                    && (binders[1..].iter().any(|(_, d)| {
+                        matches!(
+                            d,
+                            Domain::Set(s) if expr_may_eval_error(self.enc.p, s, self.eval_mode)
+                        )
+                    }) || expr_may_eval_error(self.enc.p, body, self.eval_mode))
+                {
+                    let inner = Expr {
+                        kind: ExprKind::Quant {
+                            exists: *exists,
+                            binders: binders[1..].to_vec(),
+                            body: body.clone(),
+                        },
+                        ty: e.ty,
+                        span: e.span,
+                    };
+                    let nested = Expr {
+                        kind: ExprKind::Quant {
+                            exists: *exists,
+                            binders: vec![binders[0].clone()],
+                            body: Box::new(inner),
+                        },
+                        ty: e.ty,
+                        span: e.span,
+                    };
+                    return self.expr(&nested);
+                }
                 let mut decls = Vec::with_capacity(binders.len());
                 let mut bnames = Vec::with_capacity(binders.len());
                 let mut btys = Vec::with_capacity(binders.len());

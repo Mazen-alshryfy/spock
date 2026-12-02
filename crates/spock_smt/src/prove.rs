@@ -630,32 +630,51 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         for ax in &ind.axioms {
             writeln!(pre_block, "(assert {ax})").unwrap();
         }
+        for ev in &ind.eval_checks {
+            if !ev.uncertain_order {
+                writeln!(pre_block, "(assert {})", ev.smt).unwrap();
+            }
+        }
         writeln!(pre_block, "(assert {})", ind.smt).unwrap();
     }
 
     // Rename `s_cur` -> `s_next` in state predicates when asserting the negated post-state goal.
-    let at_next = |pred: &NamedPred| -> (Vec<Skolem>, Vec<String>, String) {
-        let rename = |s: &str| replace_ident(s, "s_cur", "s_next");
-        let skolems = pred
-            .skolems
-            .iter()
-            .map(|sk| Skolem {
-                name: format!("{}_post", sk.name),
-                args: sk.args.clone(),
-                ret: sk.ret.clone(),
-            })
-            .collect::<Vec<_>>();
-        let mut smt = rename(&pred.smt);
-        let mut axioms: Vec<String> = pred.axioms.iter().map(|a| rename(a)).collect();
-        for sk in &pred.skolems {
-            let new = format!("{}_post", sk.name);
-            smt = replace_ident(&smt, &sk.name, &new);
-            for ax in &mut axioms {
-                *ax = replace_ident(ax, &sk.name, &new);
+    let at_next =
+        |pred: &NamedPred| -> (Vec<Skolem>, Vec<String>, String, Vec<crate::encode::EvalCheck>) {
+            let rename = |s: &str| replace_ident(s, "s_cur", "s_next");
+            let skolems = pred
+                .skolems
+                .iter()
+                .map(|sk| Skolem {
+                    name: format!("{}_post", sk.name),
+                    args: sk.args.clone(),
+                    ret: sk.ret.clone(),
+                })
+                .collect::<Vec<_>>();
+            let mut smt = rename(&pred.smt);
+            let mut axioms: Vec<String> = pred.axioms.iter().map(|a| rename(a)).collect();
+            let mut eval_checks: Vec<crate::encode::EvalCheck> = pred
+                .eval_checks
+                .iter()
+                .map(|ev| crate::encode::EvalCheck {
+                    reason: ev.reason.clone(),
+                    smt: rename(&ev.smt),
+                    span: ev.span,
+                    uncertain_order: ev.uncertain_order,
+                })
+                .collect();
+            for sk in &pred.skolems {
+                let new = format!("{}_post", sk.name);
+                smt = replace_ident(&smt, &sk.name, &new);
+                for ax in &mut axioms {
+                    *ax = replace_ident(ax, &sk.name, &new);
+                }
+                for ev in &mut eval_checks {
+                    ev.smt = replace_ident(&ev.smt, &sk.name, &new);
+                }
             }
-        }
-        (skolems, axioms, smt)
-    };
+            (skolems, axioms, smt, eval_checks)
+        };
 
     // 1. Initiation: for each `init` branch, check choose witnesses, TypeOK, each inductive
     //    conjunct, and initial_props.
@@ -720,14 +739,33 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             });
         }
         for ind in &enc.inductive {
-            let (sk, ax, post_smt) = at_next(ind);
-            let mut body = init_prefix.clone();
+            let (sk, ax, post_smt, post_evals) = at_next(ind);
+            let mut prefix = init_prefix.clone();
             for s in &sk {
-                s.declare(&mut body);
+                s.declare(&mut prefix);
             }
             for a in ax {
-                writeln!(body, "(assert {a})").unwrap();
+                writeln!(prefix, "(assert {a})").unwrap();
             }
+            for ev in &post_evals {
+                let mut body = prefix.clone();
+                writeln!(body, "(assert (not {}))", ev.smt).unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::InitInductive,
+                    label: format!(
+                        "{branch_name} / {} evaluation well-defined: {}",
+                        ind.name, ev.reason
+                    ),
+                    action: Some(b.action),
+                    target: ind.name.clone(),
+                    body,
+                    has_pre: false,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                    uncertain_order: ev.uncertain_order,
+                });
+            }
+            let mut body = prefix;
             writeln!(body, "(assert (not {post_smt}))").unwrap();
             tasks.push(VcTask {
                 kind: ObligationKind::InitInductive,
@@ -742,14 +780,33 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             });
         }
         for prop in &enc.initial_props {
-            let (sk, ax, post_smt) = at_next(prop);
-            let mut body = init_prefix.clone();
+            let (sk, ax, post_smt, post_evals) = at_next(prop);
+            let mut prefix = init_prefix.clone();
             for s in &sk {
-                s.declare(&mut body);
+                s.declare(&mut prefix);
             }
             for a in ax {
-                writeln!(body, "(assert {a})").unwrap();
+                writeln!(prefix, "(assert {a})").unwrap();
             }
+            for ev in &post_evals {
+                let mut body = prefix.clone();
+                writeln!(body, "(assert (not {}))", ev.smt).unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::InitProperty,
+                    label: format!(
+                        "{branch_name} / {} evaluation well-defined: {}",
+                        prop.name, ev.reason
+                    ),
+                    action: Some(b.action),
+                    target: prop.name.clone(),
+                    body,
+                    has_pre: false,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                    uncertain_order: ev.uncertain_order,
+                });
+            }
+            let mut body = prefix;
             writeln!(body, "(assert (not {post_smt}))").unwrap();
             tasks.push(VcTask {
                 kind: ObligationKind::InitProperty,
@@ -860,14 +917,33 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 statically_proved += 1;
                 continue;
             }
-            let (sk, ax, post_smt) = at_next(ind);
-            let mut body = step_prefix.clone();
+            let (sk, ax, post_smt, post_evals) = at_next(ind);
+            let mut prefix = step_prefix.clone();
             for s in &sk {
-                s.declare(&mut body);
+                s.declare(&mut prefix);
             }
             for a in ax {
-                writeln!(body, "(assert {a})").unwrap();
+                writeln!(prefix, "(assert {a})").unwrap();
             }
+            for ev in &post_evals {
+                let mut body = prefix.clone();
+                writeln!(body, "(assert (not {}))", ev.smt).unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::StepInductive,
+                    label: format!(
+                        "{act_name} / {} evaluation well-defined: {}",
+                        ind.name, ev.reason
+                    ),
+                    action: Some(b.action),
+                    target: ind.name.clone(),
+                    body,
+                    has_pre: true,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                    uncertain_order: ev.uncertain_order,
+                });
+            }
+            let mut body = prefix;
             writeln!(body, "(assert (not {post_smt}))").unwrap();
             tasks.push(VcTask {
                 kind: ObligationKind::StepInductive,
@@ -950,26 +1026,12 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         });
     }
 
-    // 4. Predicate evaluation well-definedness (under `Ind(s_cur)` for state predicates and
-    //    under each `next` branch for step properties).
-    for pred in &enc.inductive {
-        for ev in &pred.eval_checks {
-            // `pre_block` already declares `pred.skolems` and asserts `pred.axioms`.
-            let mut body = pre_block.clone();
-            writeln!(body, "(assert (not {}))", ev.smt).unwrap();
-            tasks.push(VcTask {
-                kind: ObligationKind::StepInductive,
-                label: format!("{} evaluation well-defined: {}", pred.name, ev.reason),
-                action: None,
-                target: pred.name.clone(),
-                body,
-                has_pre: true,
-                has_post: false,
-                step_args: Vec::new(),
-                uncertain_order: ev.uncertain_order,
-            });
-        }
-    }
+    // 4. Non-inductive predicate evaluation well-definedness:
+    //    - `enc.inductive` well-definedness is proved inductively at initiation & consecution
+    //      above (and assumed in `pre_block`, matching `spock check` where a state that errors
+    //      evaluating an invariant cannot satisfy it).
+    //    - Separate `invariants` are checked under `Ind(s_cur) /\ wd(Ind)(s_cur)` here.
+    //    - `step_properties` are checked under each `next` branch.
     for inv in &enc.invariants {
         if inv.eval_checks.is_empty()
             || (ind_from_invariants
@@ -979,6 +1041,11 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     .invariants
                     .iter()
                     .any(|&fid| enc.program.fns[fid.index()].name == inv.name))
+            || (inv.skolems.is_empty()
+                && inv.axioms.is_empty()
+                && enc.inductive.iter().any(|ind| {
+                    ind.skolems.is_empty() && ind.axioms.is_empty() && ind.smt == inv.smt
+                }))
         {
             continue;
         }
@@ -1091,7 +1158,10 @@ fn read_fields(pred: &NamedPred, state_def_id: usize, num_fields: usize) -> Opti
     }
     let prefix = format!("T_{state_def_id}_f");
     let mut mask = 0u64;
-    for expr in std::iter::once(&pred.smt).chain(pred.axioms.iter()) {
+    for expr in std::iter::once(&pred.smt)
+        .chain(pred.axioms.iter())
+        .chain(pred.eval_checks.iter().map(|ev| &ev.smt))
+    {
         let (sexp, rest) = parse_one(expr).ok()?;
         if !rest.trim().is_empty() {
             return None;
