@@ -99,7 +99,7 @@
   Native Compilation, Automatic Proofs, and Trace Conformance\par}
   \vspace{0.7em}
   {\large Leandro Ostera}\\[0.2em]
-  {\small Cloudflare \quad$\cdot$\quad \texttt{leandro@ostera.io} \quad$\cdot$\quad December 2026 \quad$\cdot$\quad Artifact \texttt{v0.10.0}}\\[0.15em]
+  {\small Cloudflare \quad$\cdot$\quad \texttt{leandro@ostera.io} \quad$\cdot$\quad December 2026 \quad$\cdot$\quad Artifact \texttt{v0.10.0} (+ post-release \texttt{main} fixes)}\\[0.15em]
   {\small \url{https://spock.leostera.dev} \quad$\cdot$\quad \url{https://github.com/leostera/spock}}
 \end{center}
 
@@ -112,7 +112,7 @@ Formal verification of concurrent and distributed systems is fragmented across d
 
 This tutorial and systems paper introduces \spock{}, a statically typed, natively compiled specification and verification toolchain grounded in \emph{Typed Temporal Logic of Actions} (formalized and mechanized in Lean~4 in a companion theory paper). \spock{} replaces untyped ZFC set theory with a many-sorted algebraic type system inside a Rust-like surface syntax and lowers every specification to a single typed intermediate representation (\code{spock\_ir}) driving four verification engines: (1)~a Cranelift JIT explicit-state model checker storing exact canonical states (zero lossy fingerprints) in a live-growing value store with parallel BFS, Tarjan SCC liveness under weak and strong fairness, symmetry reduction, and BLAKE3 caching; (2)~an automatic inductive prover combining a pure-Rust EPR/CDCL/RUP solver with warm non-incremental Z3/cvc5 backends, inductive well-definedness ($\wdop$) obligations, 1D/2D total-map inference, binder-interval static discharge, abstract-sort cardinality cross-checking, automatic CTI reachability triage, and per-VC BLAKE3 caching; (3)~bounded symbolic checking; and (4)~action-labeled trace conformance with coverage gates and zero-instrumentation observability adapters connecting real Rust (\code{spock\_trace}) and TypeScript/Cloudflare Workers (\code{vitest-spock}) tests back to the specification.
 
-Across a corpus of 126 specifications and 179 models drawn from \texttt{tlaplus/Examples} and production protocols, \spock{} achieves 176/176 verdict and distinct-state parity on the full \tlc{} oracle run (179/179 on the regression baseline), sustains up to 17.9M generated states/s with exact states, discharges our benchmark inductive proofs in 0.00--0.49\,s cold (0.00--0.03\,s warm), and underwent 16 rounds of dedicated adversarial differential auditing (97 minimized regression specs) that uncovered and eliminated 14 pre-release false-verdict bugs along with trace-serialization, decoding, store-growth, triage, and solver-handling issues.
+Across a corpus of 126 specifications and 179 models drawn from \texttt{tlaplus/Examples} and production protocols, \spock{} achieves 176/176 verdict and distinct-state parity on the full \tlc{} oracle run (179/179 on the regression baseline), sustains up to 17.9M generated states/s with exact states, discharges our benchmark inductive proofs in 0.00--0.49\,s cold (0.00--0.03\,s warm), and underwent 16 rounds of dedicated adversarial differential auditing (97 minimized regression specs) that uncovered and closed 14 pre-release false-verdict bugs along with all P0--P2 trace-serialization, decoding, store-growth, triage, and solver-handling issues.
 \vspace{0.3em}
 
 \noindent\rule{\textwidth}{0.6pt}
@@ -197,7 +197,7 @@ We walk through \spock{} (\texttt{v0.10.0}) from the ground up:
   \item \textbf{Section~\ref{sec:arch}} presents the 11-crate workspace (51,051 lines of pure Rust) unified around one typed intermediate representation (\code{spock\_ir}).
   \item \textbf{Section~\ref{sec:engine}} explains the Cranelift JIT explicit-state engine, exact-state storage with live on-demand store growth, symmetry caveats, Tarjan SCC liveness under $\mathsf{WF}/\mathsf{SF}$, and BLAKE3 check caching.
   \item \textbf{Section~\ref{sec:smt}} develops the inductive prover and symbolic checker: inductive well-definedness ($\wdop$) obligations, option-array map encoding, 1D/2D total-map and binder-interval static discharge, two-stage $\wdop$ checking, the pure-Rust EPR/CDCL/RUP solver, warm non-incremental Z3/cvc5 sessions, finite-cardinality cross-checking, fail-closed decoding, automatic CTI reachability triage, and per-VC caching.
-  \item \textbf{Section~\ref{sec:trace}} shows how action-labeled frontier trace validation, non-gameable coverage gates, and zero-instrumentation observability hooks integrate with Rust and Cloudflare Workers test suites with zero production runtime dependencies.
+  \item \textbf{Section~\ref{sec:trace}} shows how action-labeled frontier trace validation, action/field/stutter coverage gates, and low-friction observability adapters integrate with Rust and Cloudflare Workers test suites with zero production runtime dependencies.
   \item \textbf{Section~\ref{sec:eval}} evaluates \spock{} empirically---oracle parity, explicit throughput, cold/warm proof latencies, the 184-model corpus sweep, and hard-won lessons from 16 rounds of dedicated adversarial differential auditing.
   \item \textbf{Sections~\ref{sec:related} and~\ref{sec:future}} position \spock{} against related tools (including SPIN and Mur$\varphi$) and outline the roadmap.
 \end{itemize}
@@ -226,20 +226,29 @@ When an invariant fails during \code{spock check}, BFS parent pointers produce a
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}
 error: State::decide doesn't preserve State::consistent
+  --> tcommit.spock:47:8
 counterexample to induction:
   pre-state:
     rm_state = {r1 -> Committed, r2 -> Committed, r3 -> Prepared}
   step: State::decide(r3)
     rm_state[r3] = Aborted
 triage: pre-state is reachable in 5 steps (real bug):
-  1  State::init       rm_state = {r1 -> Working, r2 -> Working, r3 -> Working}
-  2  State::prepare(r2)   rm_state[r2] = Prepared
-  3  State::prepare(r1)   rm_state[r1] = Prepared
-  4  State::prepare(r3)   rm_state[r3] = Prepared
-  5  State::decide(r2)    rm_state[r2] = Committed
-  6  State::decide(r1)    rm_state[r1] = Committed
+  1  State::init
+       rm_state = {r1 -> Working, r2 -> Working, r3 -> Working}
+  2  State::prepare(r2)
+       rm_state[r2] = Prepared
+  3  State::prepare(r1)
+       rm_state[r1] = Prepared
+  4  State::prepare(r3)
+       rm_state[r3] = Prepared
+  5  State::decide(r2)
+       rm_state[r2] = Committed
+  6  State::decide(r1)
+       rm_state[r1] = Committed
 \end{lstlisting}
 \end{minipage}
+\vspace{-2pt}
+{\footnotesize\emph{(Source underline snippet elided for brevity.)}}
 
 Because only changed fields appear under \code{step:} and triage immediately classifies reachability, both human engineers and automated verification loops know at once whether to fix the protocol or strengthen \code{inductive = [...]}.
 
@@ -364,8 +373,8 @@ Obligations outside the built-in EPR fragment run over standard SMT-LIB2 pipes a
 \begin{enumerate}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
   \item \textbf{Warm non-incremental \code{(reset)} pools:} Worker threads reuse warm solver processes across VCs via full \code{(reset)} rather than incremental \code{(push 1)}/\code{(pop 1)}, avoiding solver-internal incremental state bugs while preserving full preprocessing tactics. Unsupported cvc5 array-theory errors preserve \code{stderr} across pooled workers, cleanly respawn the child process, and surface as \code{Unknown} with cvc5's reason rather than aborting the run.
   \item \textbf{Finite-cardinality abstract-sort cross-checking:} Every external-solver \textsc{unsat} verdict on a VC containing uninterpreted sorts is cross-checked across every finite cardinality $|A| \in \{1, \dots, B\}$ (for both Z3 and cvc5), where $B$ is a statically computed Herbrand bound capped at $8$ (returning \code{Unknown} if $B > 8$ or no finite bound is inferred).
-  \item \textbf{Fail-closed CTI and symbolic trace decoding:} On \textsc{sat}, \code{spock\_smt} decodes solver models back into canonical \spock{} values. It expands finite-sort \code{exists}/\code{forall} answers returned by Z3 on comprehension lambdas into ground queries, left-folds Z3's n-ary \code{((\_ map op) A B C ...)} model terms into binary form before probing, checks strict equality completeness (\code{(= arr recon)} evaluating to literal \code{true}) for \code{Int} sets and \code{Int}-keyed maps (enumerating closed-lambda members in a fresh solver when outside the probe window), and fails closed if completeness cannot be proved rather than silently dropping elements.
-  \item \textbf{Joint single-instance CTI reachability triage:} For each decoded CTI, \code{spock prove -{}-triage-depth N} (default~6) reuses a single encoded solver session to jointly check whether an execution from \code{init} reaches the CTI's pre-state \emph{and} takes its failing step violating the target predicate inside one consistent model instance (sizing abstract sorts from both pre- and post-states). Matching RFD0001 and \tlc{}'s \code{CONSTRAINT}/\code{ACTION\_CONSTRAINT}, state and step constraints are enforced on explored path steps while leaving the final violating state or step unchecked so real bugs on constrained transitions are never misclassified as unreachable. If depth $d$ returns \textsc{unknown} or hits the time budget, triage emits no verdict rather than a misleading ``strengthen \code{inductive}'' message.
+  \item \textbf{Fail-closed CTI and symbolic trace decoding:} On \textsc{sat}, \code{spock\_smt} decodes solver models back into canonical \spock{} values. It expands finite-sort \code{exists}/\code{forall} answers returned by Z3 on comprehension lambdas into ground queries, left-folds Z3's n-ary \code{((\_ map op) A B C ...)} model terms into binary form before probing (landed on \code{main} right after \texttt{v0.10.0}), checks strict equality completeness (\code{(= arr recon)} evaluating to literal \code{true}) for \code{Int} sets and \code{Int}-keyed maps (enumerating closed-lambda members in a fresh solver when outside the probe window), and fails closed if completeness cannot be proved rather than silently dropping elements.
+  \item \textbf{Joint single-instance CTI reachability triage:} For each decoded invariant or step-property CTI (well-definedness, init, and vacuity failures are not triaged), \code{spock prove -{}-triage-depth N} (default~6, sharing a 4\,s run budget across failures) reuses a single encoded solver session to jointly check whether an execution from \code{init} reaches the CTI's pre-state \emph{and} takes its failing step violating the target predicate inside one consistent model instance (sizing abstract sorts from both pre- and post-states). Matching RFD0001 and \tlc{}'s \code{CONSTRAINT}/\code{ACTION\_CONSTRAINT} (refined on \code{main} right after \texttt{v0.10.0} for constrained final steps and safety targets), state and step constraints are enforced on explored path steps while leaving the final violating state or step unchecked. If depth $d$ returns \textsc{unknown} or hits the time budget, triage omits a verdict rather than issuing a misleading ``strengthen \code{inductive}'' message.
   \item \textbf{Per-VC BLAKE3 caching:} Each proved VC is cached under a BLAKE3 digest of the build ID, solver name and \code{-{}-version}, abstract flag, preamble, assumptions, and exact SMT-LIB2 query (\code{-{}-cache-dir}, bypassable via \code{-{}-no-cache} or \code{SPOCK\_NO\_CACHE=1}). Editing one action re-proves only the VCs whose queries changed.
 \end{enumerate}
 
@@ -377,7 +386,7 @@ A specification that lives in a separate directory inevitably drifts from the ru
 
 An implementation emits an NDJSON stream of partial state snapshots with optional action labels. Unlabeled observations permit stuttering steps alongside real transitions, while labeled observations require a genuine transition of the named action (with optional bounded hidden transitions when configured). Because the frontier simulator reuses \code{spock\_engine}'s Cranelift-compiled transition relation, it handles nondeterministic specs and omitted ghost variables at native speed, pinpointing the exact first diverging observation together with the closest surviving predecessor states.
 
-To keep adoption zero-friction across both systems and web stacks---and prevent trivial vacuous traces that pass by omitting fields or stuttering---\spock{} combines \textbf{zero-instrumentation observability adapters}, \textbf{non-gameable coverage gates}, and \textbf{fail-fast trace decoding} with zero production runtime dependencies:
+To keep adoption low-friction across both systems and web stacks---and rule out vacuous traces that pass by omitting fields or stuttering---\spock{} combines \textbf{observability adapters}, \textbf{action/field/stutter coverage gates}, and \textbf{fail-fast observation decoding} with zero production runtime dependencies:
 
 \paragraph{Rust (\code{spock\_trace}, strictly under \code{[dev-dependencies]}).}
 Applications reuse existing \code{tracing}, \code{log}, structured JSON log files (\code{from\_json\_logs}, including \code{tracing\_subscriber::fmt().json()}), or OTLP/JSON span exports (\code{from\_otel\_json}) alongside explicit builders; \code{cargo test} captures them and validates conformance and action/field coverage directly against the \code{.spock} file:
@@ -395,7 +404,7 @@ fn coordinator_conforms_to_tcommit() {
 \end{minipage}
 
 \paragraph{TypeScript and Cloudflare Workers (\code{vitest-spock}).}
-The npm package separates a pure \code{workerd}-safe trace emitter and structural adapters (zero \code{node:*} imports, zero \code{@opentelemetry/*} dependency) from a Node-side Vitest matcher and plugin invoking the bundled \code{spock-cli} binary. Teams can wire existing logs with zero manual instrumentation via \code{spock(\{ captureConsole: true, spec, model, requireAllActions: true \})}, \code{autoVerifyConsole}, \code{createOtelSpanProcessor}, \code{fromWorkersTail}, or a one-line Cloudflare Tail Worker bridge (\code{createSpockTailHandler}), or assert directly on explicit traces:
+The npm package separates a pure \code{workerd}-safe trace emitter and structural adapters (zero \code{node:*} imports, zero \code{@opentelemetry/*} dependency) from a Node-side Vitest matcher and plugin invoking the bundled \code{spock-cli} binary. When application logs already carry action names and state fields (or via a custom mapper function), teams can wire them without manual trace builders via \code{spock(\{ captureConsole: true, spec, model, requireAllActions: true \})}, \code{autoVerifyConsole}, \code{createOtelSpanProcessor}, \code{fromWorkersTail}, or a one-line Cloudflare Tail Worker bridge (\code{createSpockTailHandler}), or assert directly on explicit traces:
 
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[language=TSCode]
@@ -410,7 +419,7 @@ it("worker durable object conforms to tcommit", async () => {
 \end{minipage}
 
 \paragraph{Coverage gates and fail-fast observation decoding.}
-Both the CLI (\code{spock trace -{}-require-all-actions -{}-require-all-fields -{}-max-stutters N}, exiting with code~16 on unmet coverage) and the Rust/TypeScript libraries derive the expected leaf-action set directly from the engine's compiled tail-call step sites (\code{spock\_engine::trace::step\_actions}) so coverage gates never drift from accepted trace labels. To ensure corrupted runtime values cannot silently degrade into missing-field wildcards, \code{vitest-spock} rejects \code{NaN}, $\pm\infty$, \code{undefined}, functions, and symbols during serialization, \code{spock\_trace} encodes non-finite \code{f64} values as explicit strings, and \code{spock trace} rejects JSON \code{null} in non-\code{Option} state fields (requiring field omission to indicate an unobserved field).
+Both the CLI (\code{spock trace -{}-require-all-actions -{}-require-all-fields -{}-max-stutters N}, exiting with code~16 on unmet coverage) and the Rust/TypeScript libraries enforce that every compiled leaf action (derived directly from \code{spock\_engine::trace::step\_actions}) and every top-level \code{State} field is observed at least once, with at most $N$ stutters. To prevent common serialization hazards from degrading into missing-field wildcards, \code{vitest-spock} rejects \code{NaN}, $\pm\infty$, \code{undefined}, \code{bigint}, functions, symbols, cycles, non-plain class/\code{Map}/\code{Set} instances, and custom \code{toJSON} methods during serialization (hardened on \code{main} right after \texttt{v0.10.0}), \code{spock\_trace} encodes non-finite \code{f64} values as explicit strings and ignores all-unknown empty structs \code{\{\}} for field coverage, and \code{spock trace} (on \code{main}) rejects JSON \code{null} in non-\code{Option} state fields (requiring field omission to indicate an unobserved field).
 
 % ============================================================================
 \section{Empirical Evaluation and Adversarial Auditing}
@@ -483,10 +492,10 @@ Across a full single-worker corpus sweep of 184 models (10\,s per-VC timeout, 24
   \item \textbf{1 model timed out} (\code{yo\_yo five\_nodes}).
 \end{itemize}
 
-\subsection{Lessons from 16 Rounds of Independent Adversarial Auditing}
+\subsection{Lessons from 16 Rounds of Adversarial Auditing}
 \label{sec:redteam}
 
-A false ``proved'' verdict in a verification tool is far worse than a slow prover. Throughout development, \spock{} underwent \textbf{16 rounds of independent auditing by a dedicated read-only adversarial session}, producing 97 minimized regression specifications in \code{redteam/repros/}. The audit harness automatically cross-checks \code{check}, \code{prove}, and \code{-{}-symbolic} against Z3 (with \code{spock\_oracle} and \code{spock\_smt/tests/oracles.rs} covering \tlc{} and cvc5), replays SMT counterexamples against the compiled engine, runs 200-seed decode fuzzing, constrained CTI triage fuzzing (\code{triage\_fuzz.py}), and 45 targeted adversarial interval models, and mutates specs across 2,142 automated BLAKE3 cache-differential checks.
+A false ``proved'' verdict in a verification tool is far worse than a slow prover. Throughout development, \spock{} underwent \textbf{16 rounds of auditing by a dedicated read-only adversarial session}, producing 97 minimized regression specifications in \code{redteam/repros/}. The audit harness automatically cross-checks \code{check}, \code{prove}, and \code{-{}-symbolic} against Z3 (with \code{spock\_oracle} and \code{spock\_smt/tests/oracles.rs} covering \tlc{} and cvc5), replays SMT counterexamples against the compiled engine, runs 200-seed decode fuzzing, constrained CTI triage fuzzing (\code{triage\_fuzz.py}), and 45 targeted adversarial interval models, and mutates specs across 2,142 automated BLAKE3 cache-differential checks.
 
 This adversarial discipline uncovered and eliminated \textbf{14 pre-release false-verdict (P0) soundness bugs} plus a trace-serialization wildcard bug (P0) and decoding, store-growth, triage, and solver-handling issues across Audit~\#16:
 \begin{enumerate}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]

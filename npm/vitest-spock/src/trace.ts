@@ -1,6 +1,17 @@
 import type { SpockSession, Trace, TraceArgs, TraceInput, TraceLine, TraceState } from "./types.js";
 
-function assertValidTraceValue(value: unknown, path: string, lineNumber?: number): void {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function assertValidTraceValue(
+  value: unknown,
+  path: string,
+  lineNumber: number | undefined,
+  seen: Set<object>,
+): void {
   const where = lineNumber !== undefined ? `trace line ${lineNumber} (${path})` : path;
   if (value === undefined) {
     throw new TypeError(
@@ -12,35 +23,56 @@ function assertValidTraceValue(value: unknown, path: string, lineNumber?: number
       `vitest-spock: ${where} is ${String(value)} (JSON.stringify would encode it as null and spock trace treats null as a wildcard)`,
     );
   }
-  if (typeof value === "function" || typeof value === "symbol") {
+  if (typeof value === "bigint" || typeof value === "function" || typeof value === "symbol") {
     throw new TypeError(
       `vitest-spock: ${where} is a ${typeof value}, which cannot be serialized to a spock trace`,
     );
   }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      assertValidTraceValue(value[i], `${path}[${i}]`, lineNumber);
-    }
+  if (typeof value !== "object" || value === null) {
     return;
   }
-  if (typeof value === "object" && value !== null) {
-    for (const key of Object.keys(value as Record<string, unknown>)) {
-      assertValidTraceValue((value as Record<string, unknown>)[key], `${path}.${key}`, lineNumber);
-    }
+  if (seen.has(value)) {
+    throw new TypeError(`vitest-spock: ${where} contains a circular reference`);
   }
+  if (Array.isArray(value)) {
+    seen.add(value);
+    for (let i = 0; i < value.length; i += 1) {
+      assertValidTraceValue(value[i], `${path}[${i}]`, lineNumber, seen);
+    }
+    seen.delete(value);
+    return;
+  }
+  if (!isPlainObject(value)) {
+    const ctorName =
+      (value as { constructor?: { name?: unknown } }).constructor?.name ?? "non-plain object";
+    throw new TypeError(
+      `vitest-spock: ${where} is a ${String(ctorName)} instance (JSON.stringify cannot serialize non-plain objects faithfully; convert it to a plain object or array)`,
+    );
+  }
+  if ("toJSON" in value && typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    throw new TypeError(
+      `vitest-spock: ${where} defines a custom toJSON() method (pass a plain data object instead so serialization cannot drop fields)`,
+    );
+  }
+  seen.add(value);
+  for (const key of Object.keys(value)) {
+    assertValidTraceValue(value[key], `${path}.${key}`, lineNumber, seen);
+  }
+  seen.delete(value);
 }
 
 /**
- * Validates that a `TraceLine` contains no `NaN`, `±Infinity`, `undefined`, `function`, or
- * `symbol` values inside `state` or `args`, preventing JS `JSON.stringify` from silently
- * turning broken runtime values into `null` or omitted wildcards.
+ * Validates that a `TraceLine` contains only plain JSON-faithful data (primitives, arrays, and
+ * plain objects with no `NaN`, `±Infinity`, `undefined`, `bigint`, `function`, `symbol`, class
+ * instances, `Map`/`Set`, custom `toJSON`, or cycles) inside `state` or `args`.
  */
 export function validateTraceLine(line: TraceLine, lineNumber?: number): void {
+  const seen = new Set<object>();
   if (line.args !== undefined) {
-    assertValidTraceValue(line.args, "args", lineNumber);
+    assertValidTraceValue(line.args, "args", lineNumber, seen);
   }
   if (line.state !== undefined) {
-    assertValidTraceValue(line.state, "state", lineNumber);
+    assertValidTraceValue(line.state, "state", lineNumber, seen);
   }
 }
 

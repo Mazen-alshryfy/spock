@@ -1839,7 +1839,7 @@ pub(crate) enum ConstCheckResult {
 /// its own definition so no later constant can mask an earlier failure.
 pub(crate) fn check_const_checks(
     enc: &Encoded<'_>,
-    solver: Solver,
+    _solver: Solver,
     session: &mut Session,
 ) -> Result<ConstCheckResult, String> {
     let run = |session: &mut Session, preamble: &str, body: &str| -> Result<CheckSat, String> {
@@ -1847,8 +1847,7 @@ pub(crate) fn check_const_checks(
         session.send(preamble)?;
         session.send(body)?;
         let sat = session.check_sat()?;
-        if !matches!(sat, CheckSat::Unsat) || enc.abstract_sorts.is_empty() || solver != Solver::Z3
-        {
+        if !matches!(sat, CheckSat::Unsat) || enc.abstract_sorts.is_empty() {
             return Ok(sat);
         }
         let bound = enc.abstract_crosscheck_bound(&format!("{preamble}\n{body}"));

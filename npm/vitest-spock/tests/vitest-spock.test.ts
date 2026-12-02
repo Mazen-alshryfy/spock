@@ -15,6 +15,7 @@ import {
   createCoverageTracker,
   createOtelSpanProcessor,
   createTrace,
+  defaultRecordMapper,
   formatConformanceFailure,
   fromWorkersTail,
   registerSpockMatchers,
@@ -431,5 +432,48 @@ describe("P0-O: reject NaN, Infinity, and undefined instead of turning them into
     await expect(
       emitSpock({ SPOCK_TRACE: dummyBinding }, "s", { action: "incr", state: { x: Number.NaN } }),
     ).rejects.toThrow(/state\.x.*NaN/);
+  });
+
+  test("P2-AC & P3: reject class instances, Map/Set, toJSON, cycles; unwrap spock envelope & preserve numeric time", () => {
+    class Box {
+      #a: number;
+      constructor(a: number) {
+        this.#a = a;
+      }
+      get a() {
+        return this.#a;
+      }
+    }
+    const tClass = createTrace({ x: 0, p: new Box(3) });
+    expect(() => tClass.toNdjson()).toThrow(/Box instance/);
+
+    const tMap = createTrace({ m: new Map([["a", 1]]) });
+    expect(() => tMap.toNdjson()).toThrow(/Map instance/);
+
+    const tSet = createTrace({ s: new Set([1, 2]) });
+    expect(() => tSet.toNdjson()).toThrow(/Set instance/);
+
+    const tToJson = createTrace({
+      p: {
+        a: 1,
+        toJSON() {
+          return undefined;
+        },
+      },
+    });
+    expect(() => tToJson.toNdjson()).toThrow(/custom toJSON/);
+
+    const cyc: Record<string, unknown> = { a: 1 };
+    cyc["self"] = cyc;
+    expect(() => createTrace({ c: cyc }).toNdjson()).toThrow(/circular reference/);
+
+    // P3: defaultRecordMapper preserves numeric `time: 3` and unwraps `{ spock: { ... } }`
+    const flat = defaultRecordMapper({ action: "State::tick", time: 3, x: 1 });
+    expect(flat).toEqual({ action: "State::tick", state: { time: 3, x: 1 } });
+    const nested = defaultRecordMapper({
+      level: "info",
+      spock: { action: "State::tick", state: { time: 3, x: 1 } },
+    });
+    expect(nested).toEqual({ action: "State::tick", state: { time: 3, x: 1 } });
   });
 });

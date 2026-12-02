@@ -694,6 +694,16 @@ fn state_field_names(program: &Program) -> Vec<String> {
     }
 }
 
+fn seen_has_observation(seen: &Seen) -> bool {
+    match seen {
+        Seen::Unknown => false,
+        Seen::Is(_) => true,
+        Seen::Fields(fields) => fields.is_empty() || fields.iter().any(seen_has_observation),
+        Seen::Keys(entries) => entries.iter().any(|(_, v)| seen_has_observation(v)),
+        Seen::Items(items) => items.iter().any(|(_, v)| seen_has_observation(v)),
+    }
+}
+
 fn collect_observed_fields(trace: &spock_ir::Trace, spec_fields: &[String]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for ev in &trace.events {
@@ -703,7 +713,7 @@ fn collect_observed_fields(trace: &spock_ir::Trace, spec_fields: &[String]) -> B
             }
             Seen::Fields(fields) => {
                 for (i, seen) in fields.iter().enumerate() {
-                    if !matches!(seen, Seen::Unknown)
+                    if seen_has_observation(seen)
                         && let Some(name) = spec_fields.get(i)
                     {
                         out.insert(name.clone());

@@ -429,7 +429,7 @@ const UNBOUNDED_SMALL_CHECK_CARD: usize = 4;
 
 fn run_query(
     enc: &Encoded<'_>,
-    solver: Solver,
+    _solver: Solver,
     session: &mut Session,
     base_script: &str,
     extra: &str,
@@ -458,7 +458,7 @@ fn run_query(
         let _ = session.check_sat()?;
         return Ok((CheckSat::Sat, None));
     }
-    if sat == CheckSat::Unsat && !enc.abstract_sorts.is_empty() && solver == Solver::Z3 {
+    if sat == CheckSat::Unsat && !enc.abstract_sorts.is_empty() {
         // Defense-in-depth against Z3 wrong-`unsat` bugs on `declare-sort` + arrays: check
         // finite cardinalities up to the sound Herbrand bound `B` (capped at 8). When `B` is
         // unbounded or exceeds 8 and no small model is `Sat`, degrade to `Unknown`.

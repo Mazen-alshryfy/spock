@@ -24,42 +24,67 @@ function emitToTarget(target: TraceTarget, line: TraceLine): void {
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
 }
 
-/**
- * Default convention mapper for zero-instrumentation structured logs (Workers Logs, Pino,
- * `console.log({ ... })`, or OTel attributes):
- *
- * - Recognizes `{ event: "init", state: { ... } }` or `{ event: "init", x: 0, ... }`
- * - Recognizes `{ action: "incr", args: ["a"], state: { x: 1 } }` or `{ action: "incr", arg: "a", x: 1 }`
- * - Recognizes `{ state: { ... } }` (unlabeled observation)
- * - Strips common logger metadata keys (`level`, `time`, `timestamp`, `msg`, `message`,
- *   `target`, `pid`, `hostname`, `event`, `action`, `args`, `arg`, `spock`) when collecting
- *   flat state fields.
- * - Returns `null` for unrelated logs so noisy application logs are safely ignored.
- */
-const IGNORED_META_KEYS = new Set([
-  "level",
-  "time",
-  "timestamp",
-  "ts",
+const LOG_LEVEL_STRINGS = new Set([
+  "trace",
+  "debug",
+  "info",
+  "log",
+  "warn",
+  "warning",
+  "error",
+  "fatal",
+]);
+
+const CONTROL_KEYS = new Set(["event", "action", "args", "arg", "state", "spock"]);
+
+const LOGGER_STRING_META_KEYS = new Set([
   "msg",
   "message",
   "target",
   "logger",
   "service",
-  "pid",
   "hostname",
-  "event",
-  "action",
-  "args",
-  "arg",
-  "state",
-  "spock",
 ]);
 
+function isIgnoredFlatMetaKey(key: string, value: unknown): boolean {
+  if (CONTROL_KEYS.has(key)) return true;
+  if (key === "level") {
+    return typeof value === "string" && LOG_LEVEL_STRINGS.has(value.toLowerCase());
+  }
+  if (key === "time" || key === "timestamp" || key === "ts") {
+    // Only skip Unix epoch timestamps (>= 2001-09-09 in seconds) or ISO-8601 strings;
+    // preserve small integer logical clocks like `{ action: "State::tick", time: 3 }`.
+    if (typeof value === "number") return Number.isFinite(value) && value >= 1_000_000_000;
+    return typeof value === "string" && /^\d{4}-\d{2}-\d{2}[T ]/.test(value);
+  }
+  if (LOGGER_STRING_META_KEYS.has(key)) {
+    return typeof value === "string";
+  }
+  return false;
+}
+
+/**
+ * Default convention mapper for structured logs (Workers Logs, Pino, `console.log({ ... })`, or
+ * OTel attributes):
+ *
+ * - Unwraps `{ spock: { ... } }` envelopes (matching Rust `spock_trace`)
+ * - Recognizes `{ event: "init", state: { ... } }` or `{ event: "init", x: 0, ... }`
+ * - Recognizes `{ action: "incr", args: ["a"], state: { x: 1 } }` or `{ action: "incr", arg: "a", x: 1 }`
+ * - Recognizes `{ state: { ... } }` (unlabeled observation)
+ * - In flat records (without a nested `state`), skips only genuine logger metadata (log-level
+ *   strings, epoch/ISO timestamps, and string `msg`/`message`/`target`/`logger`/`service`/`hostname`)
+ *   so numeric spec fields like `time: 3` are preserved.
+ * - Returns `null` for unrelated logs so noisy application logs are safely ignored.
+ */
 export function defaultRecordMapper(record: LogRecord): TraceLine | null {
+  if (isPlainObject(record["spock"])) {
+    return defaultRecordMapper(record["spock"]);
+  }
   const event = typeof record["event"] === "string" ? record["event"] : undefined;
   const action = typeof record["action"] === "string" ? record["action"] : undefined;
   const rawState = isPlainObject(record["state"]) ? (record["state"] as TraceState) : undefined;
@@ -78,7 +103,7 @@ export function defaultRecordMapper(record: LogRecord): TraceLine | null {
     const flat: Record<string, unknown> = {};
     let count = 0;
     for (const [k, v] of Object.entries(record)) {
-      if (IGNORED_META_KEYS.has(k)) continue;
+      if (isIgnoredFlatMetaKey(k, v)) continue;
       flat[k] = v;
       count += 1;
     }
