@@ -233,18 +233,50 @@ fn expr_has_index(e: &Expr) -> bool {
     }
 }
 
-/// Returns true when every map index (`m[k]` or nested `m[k]...` update) in the program only
-/// indexes `State` fields whose index is in `proved_total_indices`.
+/// Returns true when every reachable map index (`m[k]` or nested `m[k]...` update) only indexes
+/// a verified `State` parameter's proved-total field (`self.<fi>`), never an arbitrary
+/// `State`-typed value (such as `State { ..self, m: {} }` or a helper's return value).
 fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize]) -> bool {
-    fn is_proved_state_field(program: &Program, m: &Expr, proved: &[usize]) -> bool {
+    fn is_state_param(e: &Expr, state_params: &FxHashSet<LocalId>) -> bool {
+        matches!(&e.kind, ExprKind::Local(lid) if state_params.contains(lid))
+    }
+    fn is_proved_state_field(
+        m: &Expr,
+        proved: &[usize],
+        state_params: &FxHashSet<LocalId>,
+    ) -> bool {
         matches!(
             &m.kind,
             ExprKind::Field(base, fi)
-                if matches!(program.tys[base.ty.index()], Type::Def(tid) if tid == program.state)
-                    && proved.contains(&(*fi as usize))
+                if is_state_param(base, state_params) && proved.contains(&(*fi as usize))
         )
     }
-    fn expr_ok(program: &Program, e: &Expr, proved: &[usize]) -> bool {
+    fn pat_locals(pat: &spock_ir::Pattern, out: &mut Vec<LocalId>) {
+        match pat {
+            spock_ir::Pattern::Wild
+            | spock_ir::Pattern::Bool(_)
+            | spock_ir::Pattern::Int(_)
+            | spock_ir::Pattern::Atom(..) => {}
+            spock_ir::Pattern::Bind(lid) => out.push(*lid),
+            spock_ir::Pattern::Tuple(ps)
+            | spock_ir::Pattern::Ctor(_, _, ps)
+            | spock_ir::Pattern::Or(ps) => {
+                for p in ps {
+                    pat_locals(p, out);
+                }
+            }
+        }
+    }
+    fn expr_ok(
+        program: &Program,
+        e: &Expr,
+        proved: &[usize],
+        state_params: &FxHashSet<LocalId>,
+        depth: usize,
+    ) -> bool {
+        if depth >= 16 {
+            return false;
+        }
         match &e.kind {
             ExprKind::Bool(_)
             | ExprKind::Int(_)
@@ -252,113 +284,285 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             | ExprKind::Const(_)
             | ExprKind::Local(_) => true,
             ExprKind::Field(b, _) | ExprKind::Component(b, _) | ExprKind::Unary(_, b) => {
-                expr_ok(program, b, proved)
+                expr_ok(program, b, proved, state_params, depth)
             }
             ExprKind::Index(m, k) => {
                 let map_ok = !matches!(program.tys[m.ty.index()], Type::Map(_, _))
-                    || is_proved_state_field(program, m, proved);
-                map_ok && expr_ok(program, m, proved) && expr_ok(program, k, proved)
+                    || is_proved_state_field(m, proved, state_params);
+                map_ok
+                    && expr_ok(program, m, proved, state_params, depth)
+                    && expr_ok(program, k, proved, state_params, depth)
             }
-            ExprKind::Binary(_, a, b) => expr_ok(program, a, proved) && expr_ok(program, b, proved),
+            ExprKind::Binary(_, a, b) => {
+                expr_ok(program, a, proved, state_params, depth)
+                    && expr_ok(program, b, proved, state_params, depth)
+            }
+            ExprKind::Call(fid, xs) => {
+                if !xs.iter().all(|x| expr_ok(program, x, proved, state_params, depth)) {
+                    return false;
+                }
+                let callee = &program.fns[fid.index()];
+                let mut callee_params = FxHashSet::default();
+                for (i, a) in xs.iter().enumerate() {
+                    if is_state_param(a, state_params) {
+                        callee_params.insert(LocalId(i as u32));
+                    }
+                }
+                expr_ok(program, &callee.body, proved, &callee_params, depth + 1)
+            }
             ExprKind::Builtin(_, xs)
-            | ExprKind::Call(_, xs)
             | ExprKind::Struct(_, xs)
             | ExprKind::Ctor(_, _, xs)
             | ExprKind::Tuple(xs)
             | ExprKind::Set(xs)
-            | ExprKind::Seq(xs) => xs.iter().all(|x| expr_ok(program, x, proved)),
-            ExprKind::Map(pairs) => pairs
-                .iter()
-                .all(|(k, v)| expr_ok(program, k, proved) && expr_ok(program, v, proved)),
+            | ExprKind::Seq(xs) => {
+                xs.iter().all(|x| expr_ok(program, x, proved, state_params, depth))
+            }
+            ExprKind::Map(pairs) => pairs.iter().all(|(k, v)| {
+                expr_ok(program, k, proved, state_params, depth)
+                    && expr_ok(program, v, proved, state_params, depth)
+            }),
             ExprKind::If { cond, then, otherwise } => {
-                expr_ok(program, cond, proved)
-                    && expr_ok(program, then, proved)
-                    && expr_ok(program, otherwise, proved)
+                expr_ok(program, cond, proved, state_params, depth)
+                    && expr_ok(program, then, proved, state_params, depth)
+                    && expr_ok(program, otherwise, proved, state_params, depth)
             }
             ExprKind::Match { scrutinee, arms } => {
-                expr_ok(program, scrutinee, proved)
-                    && arms.iter().all(|(_, body)| expr_ok(program, body, proved))
+                expr_ok(program, scrutinee, proved, state_params, depth)
+                    && arms.iter().all(|(pat, body)| {
+                        let mut bound = Vec::new();
+                        pat_locals(pat, &mut bound);
+                        let mut inner = state_params.clone();
+                        for lid in bound {
+                            inner.remove(&lid);
+                        }
+                        expr_ok(program, body, proved, &inner, depth)
+                    })
             }
             ExprKind::Update { base, updates } => {
-                expr_ok(program, base, proved)
+                expr_ok(program, base, proved, state_params, depth)
                     && updates.iter().all(|(path, v)| {
-                        expr_ok(program, v, proved)
+                        expr_ok(program, v, proved, state_params, depth)
                             && path.iter().enumerate().all(|(pi, step)| match step {
                                 PathStep::Index(k) => {
                                     let nested_map_ok = pi + 1 == path.len()
                                         || match path.first() {
                                             Some(PathStep::Field(fi))
                                                 if pi == 1
-                                                    && matches!(
-                                                        program.tys[base.ty.index()],
-                                                        Type::Def(tid) if tid == program.state
-                                                    ) =>
+                                                    && is_state_param(base, state_params) =>
                                             {
                                                 proved.contains(&(*fi as usize))
                                             }
                                             _ => false,
                                         };
-                                    nested_map_ok && expr_ok(program, k, proved)
+                                    nested_map_ok
+                                        && expr_ok(program, k, proved, state_params, depth)
                                 }
                                 PathStep::Field(_) | PathStep::Component(_) => true,
                             })
                     })
             }
-            ExprKind::Let { value, body, .. } => {
-                expr_ok(program, value, proved) && expr_ok(program, body, proved)
+            ExprKind::Let { local, value, body } => {
+                if !expr_ok(program, value, proved, state_params, depth) {
+                    return false;
+                }
+                let mut inner = state_params.clone();
+                if is_state_param(value, state_params) {
+                    inner.insert(*local);
+                } else {
+                    inner.remove(local);
+                }
+                expr_ok(program, body, proved, &inner, depth)
             }
             ExprKind::Quant { binders, body, .. } => {
-                binders
-                    .iter()
-                    .all(|(_, d)| !matches!(d, Domain::Set(s) if !expr_ok(program, s, proved)))
-                    && expr_ok(program, body, proved)
+                let mut inner = state_params.clone();
+                for (lid, d) in binders {
+                    if let Domain::Set(s) = d
+                        && !expr_ok(program, s, proved, &inner, depth)
+                    {
+                        return false;
+                    }
+                    inner.remove(lid);
+                }
+                expr_ok(program, body, proved, &inner, depth)
             }
-            ExprKind::Choose { domain, body, .. } => {
-                !matches!(domain.as_ref(), Domain::Set(s) if !expr_ok(program, s, proved))
-                    && expr_ok(program, body, proved)
+            ExprKind::Choose { local, domain, body } => {
+                if let Domain::Set(s) = domain.as_ref()
+                    && !expr_ok(program, s, proved, state_params, depth)
+                {
+                    return false;
+                }
+                let mut inner = state_params.clone();
+                inner.remove(local);
+                expr_ok(program, body, proved, &inner, depth)
             }
             ExprKind::SetOf { binders, filter, value } => {
-                binders
-                    .iter()
-                    .all(|(_, d)| !matches!(d, Domain::Set(s) if !expr_ok(program, s, proved)))
-                    && filter.as_ref().is_none_or(|f| expr_ok(program, f, proved))
-                    && expr_ok(program, value, proved)
+                let mut inner = state_params.clone();
+                for (lid, d) in binders {
+                    if let Domain::Set(s) = d
+                        && !expr_ok(program, s, proved, &inner, depth)
+                    {
+                        return false;
+                    }
+                    inner.remove(lid);
+                }
+                filter.as_ref().is_none_or(|f| expr_ok(program, f, proved, &inner, depth))
+                    && expr_ok(program, value, proved, &inner, depth)
             }
-            ExprKind::MapOf { domain, value, .. } => {
-                !matches!(domain.as_ref(), Domain::Set(s) if !expr_ok(program, s, proved))
-                    && expr_ok(program, value, proved)
+            ExprKind::MapOf { local, domain, value } => {
+                if let Domain::Set(s) = domain.as_ref()
+                    && !expr_ok(program, s, proved, state_params, depth)
+                {
+                    return false;
+                }
+                let mut inner = state_params.clone();
+                inner.remove(local);
+                expr_ok(program, value, proved, &inner, depth)
             }
             ExprKind::Enabled(..) => false,
         }
     }
-    fn step_ok(program: &Program, step: &Step, proved: &[usize]) -> bool {
+    fn step_ok(
+        program: &Program,
+        step: &Step,
+        proved: &[usize],
+        state_params: &FxHashSet<LocalId>,
+        depth: usize,
+    ) -> bool {
+        if depth >= 16 {
+            return false;
+        }
         match step {
             Step::Stop => true,
-            Step::Yield(e) => expr_ok(program, e, proved),
-            Step::Let { value, then, .. } => {
-                expr_ok(program, value, proved) && step_ok(program, then, proved)
+            Step::Yield(e) => expr_ok(program, e, proved, state_params, depth),
+            Step::Let { local, value, then } => {
+                if !expr_ok(program, value, proved, state_params, depth) {
+                    return false;
+                }
+                let mut inner = state_params.clone();
+                if is_state_param(value, state_params) {
+                    inner.insert(*local);
+                } else {
+                    inner.remove(local);
+                }
+                step_ok(program, then, proved, &inner, depth)
             }
-            Step::OneOf { domain, then, .. } => {
-                !matches!(domain, Domain::Set(s) if !expr_ok(program, s, proved))
-                    && step_ok(program, then, proved)
+            Step::OneOf { local, domain, then } => {
+                if let Domain::Set(s) = domain
+                    && !expr_ok(program, s, proved, state_params, depth)
+                {
+                    return false;
+                }
+                let mut inner = state_params.clone();
+                inner.remove(local);
+                step_ok(program, then, proved, &inner, depth)
             }
-            Step::Any(steps) => steps.iter().all(|s| step_ok(program, s, proved)),
+            Step::Any(steps) => {
+                steps.iter().all(|s| step_ok(program, s, proved, state_params, depth))
+            }
             Step::If { cond, then, otherwise } => {
-                expr_ok(program, cond, proved)
-                    && step_ok(program, then, proved)
-                    && step_ok(program, otherwise, proved)
+                expr_ok(program, cond, proved, state_params, depth)
+                    && step_ok(program, then, proved, state_params, depth)
+                    && step_ok(program, otherwise, proved, state_params, depth)
             }
             Step::Match { scrutinee, arms } => {
-                expr_ok(program, scrutinee, proved)
-                    && arms.iter().all(|(_, s)| step_ok(program, s, proved))
+                expr_ok(program, scrutinee, proved, state_params, depth)
+                    && arms.iter().all(|(pat, s)| {
+                        let mut bound = Vec::new();
+                        pat_locals(pat, &mut bound);
+                        let mut inner = state_params.clone();
+                        for lid in bound {
+                            inner.remove(&lid);
+                        }
+                        step_ok(program, s, proved, &inner, depth)
+                    })
             }
-            Step::Bind { args, then, .. } => {
-                args.iter().all(|a| expr_ok(program, a, proved)) && step_ok(program, then, proved)
+            Step::Bind { local, action, args, then } => {
+                if !args.iter().all(|a| expr_ok(program, a, proved, state_params, depth)) {
+                    return false;
+                }
+                let callee = &program.actions[action.index()];
+                let mut callee_params = FxHashSet::default();
+                for (i, a) in args.iter().enumerate() {
+                    if is_state_param(a, state_params) {
+                        callee_params.insert(LocalId(i as u32));
+                    }
+                }
+                if !step_ok(program, &callee.body, proved, &callee_params, depth + 1) {
+                    return false;
+                }
+                let mut inner = state_params.clone();
+                inner.remove(local);
+                step_ok(program, then, proved, &inner, depth)
             }
         }
     }
-    program.fns.iter().all(|f| expr_ok(program, &f.body, proved_total_indices))
-        && program.actions.iter().all(|a| step_ok(program, &a.body, proved_total_indices))
+
+    let empty = FxHashSet::default();
+    let is_state_ty =
+        |ty: Ty| matches!(program.tys[ty.index()], Type::Def(tid) if tid == program.state);
+    let one_state_param = |locals: &[spock_ir::Local]| {
+        let mut s = FxHashSet::default();
+        if locals.first().is_some_and(|l| is_state_ty(l.ty)) {
+            s.insert(LocalId(0));
+        }
+        s
+    };
+
+    if !step_ok(
+        program,
+        &program.actions[program.model.init.index()].body,
+        proved_total_indices,
+        &empty,
+        0,
+    ) {
+        return false;
+    }
+    let next_act = &program.actions[program.model.next.index()];
+    let next_params = one_state_param(&next_act.locals);
+    if !step_ok(program, &next_act.body, proved_total_indices, &next_params, 0) {
+        return false;
+    }
+    for &fid in program
+        .model
+        .invariants
+        .iter()
+        .chain(program.model.inductive.iter())
+        .chain(program.model.constraints.iter())
+    {
+        let f = &program.fns[fid.index()];
+        let params = one_state_param(&f.locals);
+        if !expr_ok(program, &f.body, proved_total_indices, &params, 0) {
+            return false;
+        }
+    }
+    for &fid in &program.model.step_constraints {
+        let f = &program.fns[fid.index()];
+        let mut params = FxHashSet::default();
+        if f.locals.first().is_some_and(|l| is_state_ty(l.ty)) {
+            params.insert(LocalId(0));
+        }
+        if f.locals.get(1).is_some_and(|l| is_state_ty(l.ty)) {
+            params.insert(LocalId(1));
+        }
+        if !expr_ok(program, &f.body, proved_total_indices, &params, 0) {
+            return false;
+        }
+    }
+    for &fid in &program.model.assumptions {
+        let f = &program.fns[fid.index()];
+        if !expr_ok(program, &f.body, proved_total_indices, &empty, 0) {
+            return false;
+        }
+    }
+    for c in &program.consts {
+        if let Some(v) = &c.value
+            && !expr_ok(program, v, proved_total_indices, &empty, 0)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Checks whether the program's types and functions stay inside the EPR fragment.

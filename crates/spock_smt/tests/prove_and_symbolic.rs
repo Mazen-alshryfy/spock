@@ -2121,3 +2121,160 @@ model m { init = State::init; next = State::stay; deadlock = false; invariants =
         "shorter sets must sort before longer sets"
     );
 }
+
+#[test]
+fn audit15_p1_o_p2_o_p2_p_nested_update_out_of_range_key_and_epr_state_origin() {
+    // 1. P1-O: nested map/seq updates inside helpers, lets, nested structs, and invariants
+    //    must close `__u_N` let-binders in scope (never emit "unknown constant __u_N").
+    let p1o = r#"
+const K: Int = 5;
+struct P { a: Int, b: Int }
+struct Inner { pm: Map<0..=1, P> }
+struct State { pm: Map<0..=1, P>, sq: Seq<P>, inner: Inner, x: 0..=1 }
+fn bump(s: State) -> State { State { ..s, pm: s.pm.update(0, P { ..s.pm[0], a: 9 }), x: 1 } }
+fn bump_seq(s: State) -> State { State { ..s, sq: s.sq.update(0, P { ..s.sq[0], a: 9 }), x: 1 } }
+impl State {
+    action init() -> State {
+        State {
+            pm: {0 -> P { a: 1, b: 2 }, 1 -> P { a: 1, b: 2 }},
+            sq: [P { a: 1, b: 2 }],
+            inner: Inner { pm: {0 -> P { a: 1, b: 2 }, 1 -> P { a: 1, b: 2 }} },
+            x: 0,
+        }
+    }
+    action direct(self) -> State { require self.x == 0; State { ..self, pm: self.pm.update(0, P { ..self.pm[0], a: 9 }), x: 1 } }
+    action via_helper(self) -> State { require self.x == 0; bump(self) }
+    action via_let(self) -> State { require self.x == 0; let t = State { ..self, pm: self.pm.update(0, P { ..self.pm[0], a: 9 }) }; State { ..t, x: 1 } }
+    action via_seq_helper(self) -> State { require self.x == 0; bump_seq(self) }
+    action deep(self) -> State { require self.x == 0; State { ..self, inner: Inner { ..self.inner, pm: self.inner.pm.update(0, P { ..self.inner.pm[0], a: 9 }) }, x: 1 } }
+    action missing_in_let(self) -> State { let t = State { ..self, pm: self.pm.update(K, P { ..self.pm[K], a: 9 }) }; self }
+    fn yes(self) -> Bool { true }
+    fn inv_bumped(self) -> Bool { bump(self).pm[0].a == 9 }
+}
+model direct { init = State::init; next = State::direct; deadlock = false; invariants = [State::yes]; }
+model via_helper { init = State::init; next = State::via_helper; deadlock = false; invariants = [State::yes]; }
+model via_let { init = State::init; next = State::via_let; deadlock = false; invariants = [State::yes]; }
+model via_seq_helper { init = State::init; next = State::via_seq_helper; deadlock = false; invariants = [State::yes]; }
+model deep { init = State::init; next = State::deep; deadlock = false; invariants = [State::yes]; }
+model inv_bumped { init = State::init; next = State::direct; deadlock = false; invariants = [State::inv_bumped]; }
+model missing_in_let { init = State::init; next = State::missing_in_let; deadlock = false; invariants = [State::yes]; }
+"#;
+    for m in ["direct", "via_helper", "via_let", "inv_bumped"] {
+        let p = load_inline(p1o, Some(m));
+        assert!(
+            matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Proved),
+            "{m}: expected Proved"
+        );
+        assert!(
+            matches!(
+                check_symbolic(&p, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() })
+                    .outcome,
+                SymbolicOutcome::Ok
+            ),
+            "{m}: expected symbolic Ok"
+        );
+    }
+    for m in ["via_seq_helper", "deep"] {
+        let p = load_inline(p1o, Some(m));
+        assert!(
+            matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Failed { .. }),
+            "{m}: expected inductive CTI (not solver error)"
+        );
+        assert!(
+            matches!(
+                check_symbolic(&p, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() })
+                    .outcome,
+                SymbolicOutcome::Ok
+            ),
+            "{m}: expected symbolic Ok"
+        );
+    }
+    {
+        let p = load_inline(p1o, Some("missing_in_let"));
+        let pr = prove(&p, &ProveOptions::default());
+        assert!(
+            matches!(pr.outcome, ProveOutcome::Failed { .. }),
+            "missing_in_let: expected Failed CTI, got {pr:#?}"
+        );
+        let sym = check_symbolic(&p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        match &sym.outcome {
+            SymbolicOutcome::Error { message, .. } => {
+                assert!(
+                    message.contains("the key isn't in the map"),
+                    "missing_in_let: expected missing-key error, got {message}"
+                );
+            }
+            other => panic!("missing_in_let: expected Error, got {other:#?}"),
+        }
+    }
+
+    // 2. P2-O: proved-total maps must NOT discharge keys outside the declared key type.
+    let p2o = r#"
+const K: Int = 5;
+struct State { m: Map<0..=1, Int>, x: 0..=1 }
+fn narrow(s: State, k: 0..=1) -> Bool { s.m[k] == s.m[k] }
+impl State {
+    action init() -> State { State { m: {0 -> 1, 1 -> 2}, x: 0 } }
+    action stay(self) -> State { self }
+    fn lit_oob(self) -> Bool { self.m[5] == self.m[5] }
+    fn const_oob(self) -> Bool { self.m[K] == self.m[K] }
+    fn expr_oob(self) -> Bool { self.m[self.x + 2] == self.m[self.x + 2] }
+    fn narrow_oob(self) -> Bool { narrow(self, 5) }
+}
+model lit_oob { init = State::init; next = State::stay; deadlock = false; invariants = [State::lit_oob]; }
+model const_oob { init = State::init; next = State::stay; deadlock = false; invariants = [State::const_oob]; }
+model expr_oob { init = State::init; next = State::stay; deadlock = false; invariants = [State::expr_oob]; }
+model narrow_oob { init = State::init; next = State::stay; deadlock = false; invariants = [State::narrow_oob]; }
+"#;
+    for m in ["lit_oob", "const_oob", "expr_oob", "narrow_oob"] {
+        let p = load_inline(p2o, Some(m));
+        let pr = prove(&p, &ProveOptions::default());
+        assert!(
+            matches!(pr.outcome, ProveOutcome::Failed { .. }),
+            "P2-O {m}: prove must not discharge out-of-range key on proved-total map: {pr:#?}"
+        );
+        let sym = check_symbolic(&p, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() });
+        assert!(
+            matches!(sym.outcome, SymbolicOutcome::Error { .. }),
+            "P2-O {m}: symbolic must catch out-of-range key error: {sym:#?}"
+        );
+    }
+
+    // 3. P2-P: EPR must only treat map lookups on the verified `self` parameter as total,
+    //    never on arbitrary `State`-typed values (`let t = State { ..self, m: {} }; t.m[n]`,
+    //    helpers returning modified `State`, or `init`).
+    let p2p = r#"
+type Node;
+struct State { m: Map<Node, Bool> }
+fn wiped(s: State) -> State { State { ..s, m: {} } }
+impl State {
+    action init() -> State { State { m: { n -> true for n: Node } } }
+    action stay(self) -> State { self }
+    fn via_let(self) -> Bool {
+        let t = State { ..self, m: {} };
+        all n: Node { t.m[n] == t.m[n] }
+    }
+    fn via_helper(self) -> Bool {
+        all n: Node { wiped(self).m[n] == wiped(self).m[n] }
+    }
+}
+model via_let { type Node = {n1, n2}; init = State::init; next = State::stay; deadlock = false; invariants = [State::via_let]; }
+model via_helper { type Node = {n1, n2}; init = State::init; next = State::stay; deadlock = false; invariants = [State::via_helper]; }
+"#;
+    for m in ["via_let", "via_helper"] {
+        let p = load_inline(p2p, Some(m));
+        let pr = prove(&p, &ProveOptions::default());
+        assert!(
+            matches!(pr.outcome, ProveOutcome::Failed { .. }),
+            "P2-P {m}: EPR must not treat arbitrary State-typed map as proved total: {pr:#?}"
+        );
+    }
+
+    // 4. Performance regression guard: specs/lock_hs.spock --model two_procs must prove cleanly.
+    let lock_hs = load_spec("lock_hs.spock", Some("two_procs"));
+    let pr = prove(&lock_hs, &ProveOptions::default());
+    assert!(
+        matches!(pr.outcome, ProveOutcome::Proved),
+        "lock_hs two_procs must prove cleanly and fast: {pr:#?}"
+    );
+}

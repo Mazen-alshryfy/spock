@@ -1458,9 +1458,12 @@ impl<'p> Encoder<'p> {
         }
         let mut call_args = vec![cur_var.to_owned()];
         let mut arg_tok = vec![true];
+        let mut arg_origins =
+            vec![(cur_var == "s_cur" || cur_var == "s_next").then_some(ValOrigin::StateParam)];
         if let Some(nv) = next_var {
             call_args.push(nv.to_owned());
             arg_tok.push(true);
+            arg_origins.push((nv == "s_cur" || nv == "s_next").then_some(ValOrigin::StateParam));
         }
         for a in args {
             let p_idx = arg_tok.len();
@@ -1468,9 +1471,10 @@ impl<'p> Encoder<'p> {
             arg_tok.push(
                 ctx.expr_is_typeok(a) && ty_within(ctx.enc.p, &ctx.enc.const_ints, a.ty, param_ty),
             );
+            arg_origins.push(ctx.val_origin(a));
             call_args.push(ctx.expr(a)?);
         }
-        let raw_call = ctx.call_fn(fid, call_args, &arg_tok)?;
+        let raw_call = ctx.call_fn(fid, call_args, &arg_tok, &arg_origins)?;
         let call = if negate { format!("(not {raw_call})") } else { raw_call };
         let smt = if binder_sorts.is_empty() {
             call
@@ -2242,6 +2246,19 @@ enum ScopeFrame {
     ShortCircuitGuard(String),
 }
 
+/// Abstract provenance of an expression for sound static map-key totality discharge.
+#[derive(Clone)]
+enum ValOrigin {
+    /// The verified `State` parameter (`s_cur` or `s_next`).
+    StateParam,
+    /// Top-level field `fi` of the verified `State` parameter (`s_cur.<fi>` or `s_next.<fi>`).
+    StateField(u32),
+    /// A struct value whose fields carry known origins (e.g. `as_lock(self)`).
+    StructFields(Vec<Option<ValOrigin>>),
+    /// A map comprehension `{ k -> v for k: Type(dty) }` total on `dty`.
+    TotalMapOnType(Ty),
+}
+
 struct ExprCtx<'a, 'p> {
     enc: &'a mut Encoder<'p>,
     locals: &'p [spock_ir::Local],
@@ -2256,6 +2273,23 @@ struct ExprCtx<'a, 'p> {
     cur_span: Option<Span>,
     in_unordered_short_circuit: bool,
     typeok_locals: FxHashSet<LocalId>,
+    origins: FxHashMap<LocalId, ValOrigin>,
+}
+
+fn initial_state_origins(
+    p: &Program,
+    locals: &[spock_ir::Local],
+    env: &FxHashMap<LocalId, String>,
+) -> FxHashMap<LocalId, ValOrigin> {
+    let mut origins = FxHashMap::default();
+    for (&lid, name) in env {
+        if (name == "s_cur" || name == "s_next")
+            && matches!(p.tys[locals[lid.index()].ty.index()], Type::Def(tid) if tid == p.state)
+        {
+            origins.insert(lid, ValOrigin::StateParam);
+        }
+    }
+    origins
 }
 
 impl<'a, 'p> ExprCtx<'a, 'p> {
@@ -2264,6 +2298,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         locals: &'p [spock_ir::Local],
         env: FxHashMap<LocalId, String>,
     ) -> Self {
+        let origins = initial_state_origins(enc.p, locals, &env);
         ExprCtx {
             enc,
             locals,
@@ -2278,6 +2313,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             cur_span: None,
             in_unordered_short_circuit: false,
             typeok_locals: FxHashSet::default(),
+            origins,
         }
     }
 
@@ -2287,6 +2323,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         env: FxHashMap<LocalId, String>,
         typeok_locals: &FxHashSet<LocalId>,
     ) -> Self {
+        let origins = initial_state_origins(enc.p, locals, &env);
         ExprCtx {
             enc,
             locals,
@@ -2301,6 +2338,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             cur_span: None,
             in_unordered_short_circuit: false,
             typeok_locals: typeok_locals.clone(),
+            origins,
         }
     }
 
@@ -2370,41 +2408,50 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         cond
     }
 
-    /// Returns true if `expr` denotes the pre-state or post-state parameter (`s_cur`/`s_next`),
-    /// walking through `let`-bound helper parameters (`__arg_N`).
-    fn expr_is_state_param(&self, expr: &Expr) -> bool {
-        let ExprKind::Local(lid) = &expr.kind else {
-            return false;
-        };
-        let Some(mut cur) = self.env.get(lid).map(String::as_str) else {
-            return false;
-        };
-        for _ in 0..8 {
-            if cur == "s_cur" || cur == "s_next" {
-                return true;
-            }
-            match self.scope.iter().rev().find_map(|f| match f {
-                ScopeFrame::Let(v, init) if v == cur => Some(init.as_str()),
-                _ => None,
-            }) {
-                Some(next) => cur = next,
-                None => return false,
-            }
-        }
-        false
+    /// Computes the abstract origin of `e` (whether it refers to `s_cur`/`s_next`, a top-level
+    /// field of it, a struct carrying such fields, or a total map comprehension).
+    fn val_origin(&self, e: &Expr) -> Option<ValOrigin> {
+        val_origin_in(self.enc.p, e, &self.origins, 0)
     }
 
-    /// Returns `Some(fi)` if `base` is `self.<fi>` on the `State` parameter `s_cur` or `s_next`.
-    fn state_map_field(&self, base: &Expr) -> Option<u32> {
-        let ExprKind::Field(s, fi) = &base.kind else {
+    /// Returns the declared key type of top-level `State` field `fi` if it is a `Map`.
+    fn state_map_field_key_ty(&self, fi: u32) -> Option<Ty> {
+        let TypeDefKind::Struct(fields) = &self.enc.p.types[self.enc.p.state.index()].kind else {
             return None;
         };
-        if matches!(self.enc.p.tys[s.ty.index()], Type::Def(tid) if tid == self.enc.p.state)
-            && self.expr_is_state_param(s)
-        {
-            Some(*fi)
-        } else {
-            None
+        let field = fields.get(fi as usize)?;
+        match self.enc.p.tys[field.ty.index()] {
+            Type::Map(kty, _) => Some(kty),
+            _ => None,
+        }
+    }
+
+    /// Returns true if `e` is guaranteed to denote a value satisfying `typeok(dst)`.
+    fn expr_within_ty(&self, e: &Expr, dst: Ty) -> bool {
+        let p = self.enc.p;
+        let const_ints = &self.enc.const_ints;
+        if !self.enc.ty_needs_typeok(dst) && ty_within(p, const_ints, e.ty, dst) {
+            return true;
+        }
+        match &e.kind {
+            ExprKind::Int(n) => match &p.tys[dst.index()] {
+                Type::Int => true,
+                Type::Range { lo, hi } => matches!(
+                    (const_ints.get(lo), const_ints.get(hi)),
+                    (Some(&a), Some(&b)) if a <= *n && *n <= b
+                ),
+                _ => false,
+            },
+            ExprKind::Const(cid) => {
+                if let Type::Range { lo, hi } = &p.tys[dst.index()]
+                    && let (Some(&n), Some(&a), Some(&b)) =
+                        (const_ints.get(cid), const_ints.get(lo), const_ints.get(hi))
+                {
+                    return a <= n && n <= b;
+                }
+                ty_within(p, const_ints, p.consts[cid.index()].ty, dst)
+            }
+            _ => self.expr_is_typeok(e) && ty_within(p, const_ints, e.ty, dst),
         }
     }
 
@@ -2760,12 +2807,27 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 match &self.enc.p.tys[base.ty.index()] {
                     Type::Map(_, v) => {
                         let cv = self.enc.canon(*v).0;
-                        let mf = self.state_map_field(base);
-                        self.emit_eval_check_with_field(
-                            "the key isn't in the map",
-                            format!("((_ is OptSome_{cv}) (select {b} {k}))"),
-                            mf,
-                        );
+                        match self.val_origin(base) {
+                            Some(ValOrigin::TotalMapOnType(dty))
+                                if self.expr_within_ty(key, dty) => {}
+                            Some(ValOrigin::StateField(fi))
+                                if self
+                                    .state_map_field_key_ty(fi)
+                                    .is_some_and(|kty| self.expr_within_ty(key, kty)) =>
+                            {
+                                self.emit_eval_check_with_field(
+                                    "the key isn't in the map",
+                                    format!("((_ is OptSome_{cv}) (select {b} {k}))"),
+                                    Some(fi),
+                                );
+                            }
+                            _ => {
+                                self.emit_eval_check(
+                                    "the key isn't in the map",
+                                    format!("((_ is OptSome_{cv}) (select {b} {k}))"),
+                                );
+                            }
+                        }
                         Ok(format!("(opt_val_{cv} (select {b} {k}))"))
                     }
                     Type::Seq(_) => {
@@ -2969,15 +3031,17 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let callee = &self.enc.p.fns[fid.index()];
                 let mut evaled = Vec::with_capacity(args.len());
                 let mut arg_tok = Vec::with_capacity(args.len());
+                let mut arg_origins = Vec::with_capacity(args.len());
                 for (i, a) in args.iter().enumerate() {
                     let param_ty = callee.locals[i].ty;
                     arg_tok.push(
                         self.expr_is_typeok(a)
                             && ty_within(self.enc.p, &self.enc.const_ints, a.ty, param_ty),
                     );
+                    arg_origins.push(self.val_origin(a));
                     evaled.push(self.expr(a)?);
                 }
-                self.call_fn(*fid, evaled, &arg_tok)
+                self.call_fn(*fid, evaled, &arg_tok, &arg_origins)
             }
             ExprKind::If { cond, then, otherwise } => {
                 let c = self.expr(cond)?;
@@ -3041,10 +3105,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         value.ty,
                         self.locals[local.index()].ty,
                     );
+                let val_origin = self.val_origin(value);
                 let v = self.expr(value)?;
                 let vname = self.enc.fresh("l");
                 self.scope.push(ScopeFrame::Let(vname.clone(), v.clone()));
                 let prev = self.env.insert(*local, vname.clone());
+                let prev_origin = match val_origin {
+                    Some(o) => self.origins.insert(*local, o),
+                    None => self.origins.remove(local),
+                };
                 let had_tok = if val_typeok {
                     !self.typeok_locals.insert(*local)
                 } else {
@@ -3055,6 +3124,14 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     self.typeok_locals.insert(*local);
                 } else {
                     self.typeok_locals.remove(local);
+                }
+                match prev_origin {
+                    Some(o) => {
+                        self.origins.insert(*local, o);
+                    }
+                    None => {
+                        self.origins.remove(local);
+                    }
                 }
                 match prev {
                     Some(old) => {
@@ -3569,6 +3646,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             ExprKind::MapOf { local, domain, value } => {
                 let Type::Map(kt, vt) = self.enc.p.tys[e.ty.index()] else { unreachable!() };
                 let cv = self.enc.canon(vt).0;
+                let dom_tok = self.domain_binds_typeok(*local, domain);
                 // Fast quantifier-free store chain when the key domain is a small finite type
                 // (e.g. `{ t -> ... for t: Tower }`), avoiding nested array lambdas.
                 if let Domain::Type(dty) = domain.as_ref()
@@ -3578,7 +3656,21 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     let mut acc = format!("((as const {sort}) OptNone_{cv})");
                     for k_smt in keys {
                         let prev = self.env.insert(*local, k_smt.clone());
-                        let val = self.expr(value)?;
+                        let prev_origin = self.origins.remove(local);
+                        let had_tok = if dom_tok {
+                            !self.typeok_locals.insert(*local)
+                        } else {
+                            self.typeok_locals.remove(local)
+                        };
+                        let val = self.expr(value);
+                        if had_tok {
+                            self.typeok_locals.insert(*local);
+                        } else {
+                            self.typeok_locals.remove(local);
+                        }
+                        if let Some(o) = prev_origin {
+                            self.origins.insert(*local, o);
+                        }
                         match prev {
                             Some(old) => {
                                 self.env.insert(*local, old);
@@ -3587,6 +3679,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                                 self.env.remove(local);
                             }
                         }
+                        let val = val?;
                         acc = format!("(store {acc} {k_smt} (OptSome_{cv} {val}))");
                     }
                     return Ok(acc);
@@ -3600,7 +3693,21 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     self.scope.push(ScopeFrame::Guard(in_dom.clone()));
                 }
                 let prev = self.env.insert(*local, kvar.clone());
+                let prev_origin = self.origins.remove(local);
+                let had_tok = if dom_tok {
+                    !self.typeok_locals.insert(*local)
+                } else {
+                    self.typeok_locals.remove(local)
+                };
                 let val = self.expr(value);
+                if had_tok {
+                    self.typeok_locals.insert(*local);
+                } else {
+                    self.typeok_locals.remove(local);
+                }
+                if let Some(o) = prev_origin {
+                    self.origins.insert(*local, o);
+                }
                 match prev {
                     Some(old) => {
                         self.env.insert(*local, old);
@@ -4095,30 +4202,42 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     unreachable!()
                 };
                 let bname = self.enc.fresh("u");
+                self.scope.push(ScopeFrame::Let(bname.clone(), cur.clone()));
                 let mut rebuilt = Vec::with_capacity(fields.len());
-                for (i, f) in fields.iter().enumerate() {
-                    let old = format!("(T_{}_f{i} {bname})", tid.0);
-                    if i as u32 == *fi {
-                        rebuilt.push(self.apply_update(old, f.ty, rest, val.clone())?);
-                    } else {
-                        rebuilt.push(old);
+                let res = (|| -> Result<(), EncodeError> {
+                    for (i, f) in fields.iter().enumerate() {
+                        let old = format!("(T_{}_f{i} {bname})", tid.0);
+                        if i as u32 == *fi {
+                            rebuilt.push(self.apply_update(old, f.ty, rest, val.clone())?);
+                        } else {
+                            rebuilt.push(old);
+                        }
                     }
-                }
+                    Ok(())
+                })();
+                self.scope.pop();
+                res?;
                 Ok(format!("(let (({bname} {cur})) (mk_T_{} {}))", tid.0, rebuilt.join(" ")))
             }
             PathStep::Component(ci) => {
                 let Type::Tuple(elems) = &self.enc.p.tys[cur_ty.index()] else { unreachable!() };
                 let ct = self.enc.canon(cur_ty).0;
                 let bname = self.enc.fresh("u");
+                self.scope.push(ScopeFrame::Let(bname.clone(), cur.clone()));
                 let mut rebuilt = Vec::with_capacity(elems.len());
-                for (i, &et) in elems.iter().enumerate() {
-                    let old = format!("(tup_{ct}_{i} {bname})");
-                    if i as u32 == *ci {
-                        rebuilt.push(self.apply_update(old, et, rest, val.clone())?);
-                    } else {
-                        rebuilt.push(old);
+                let res = (|| -> Result<(), EncodeError> {
+                    for (i, &et) in elems.iter().enumerate() {
+                        let old = format!("(tup_{ct}_{i} {bname})");
+                        if i as u32 == *ci {
+                            rebuilt.push(self.apply_update(old, et, rest, val.clone())?);
+                        } else {
+                            rebuilt.push(old);
+                        }
                     }
-                }
+                    Ok(())
+                })();
+                self.scope.pop();
+                res?;
                 Ok(format!("(let (({bname} {cur})) (mk_Tup_{ct} {}))", rebuilt.join(" ")))
             }
             PathStep::Index(key_expr) => {
@@ -4135,7 +4254,20 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         let bname = self.enc.fresh("u");
                         let kname = self.enc.fresh("uk");
                         let old = format!("(opt_val_{cv} (select {bname} {kname}))");
-                        let new_v = self.apply_update(old, *vt, rest, val)?;
+                        self.scope.push(ScopeFrame::Let(bname.clone(), cur.clone()));
+                        self.scope.push(ScopeFrame::Let(kname.clone(), k.clone()));
+                        if !rest.is_empty() {
+                            self.scope.push(ScopeFrame::Guard(format!(
+                                "((_ is OptSome_{cv}) (select {bname} {kname}))"
+                            )));
+                        }
+                        let new_v = self.apply_update(old, *vt, rest, val);
+                        if !rest.is_empty() {
+                            self.scope.pop();
+                        }
+                        self.scope.pop();
+                        self.scope.pop();
+                        let new_v = new_v?;
                         Ok(format!(
                             "(let (({bname} {cur}) ({kname} {k})) \
                              (store {bname} {kname} (OptSome_{cv} {new_v})))"
@@ -4149,7 +4281,16 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                             format!("(and (<= 0 {k}) (< {k} (seq.len {cur})))"),
                         );
                         let old = format!("(seq.nth {bname} {iname})");
-                        let new_v = self.apply_update(old, *et, rest, val)?;
+                        self.scope.push(ScopeFrame::Let(bname.clone(), cur.clone()));
+                        self.scope.push(ScopeFrame::Let(iname.clone(), k.clone()));
+                        self.scope.push(ScopeFrame::Guard(format!(
+                            "(and (<= 0 {iname}) (< {iname} (seq.len {bname})))"
+                        )));
+                        let new_v = self.apply_update(old, *et, rest, val);
+                        self.scope.pop();
+                        self.scope.pop();
+                        self.scope.pop();
+                        let new_v = new_v?;
                         // Z3 5.4.1 does not expose `seq.update`; decompose using standard
                         // `seq.extract` + `seq.unit` + `seq.++` (supported by both Z3 and cvc5).
                         Ok(format!(
@@ -4553,17 +4694,20 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         let f = &self.enc.p.fns[fid.index()];
         let mut evaled = Vec::with_capacity(args.len());
         let mut arg_tok = Vec::with_capacity(args.len());
+        let mut arg_origins = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             let param_ty = f.locals[i].ty;
             arg_tok.push(
                 self.expr_is_typeok(a)
                     && ty_within(self.enc.p, &self.enc.const_ints, a.ty, param_ty),
             );
+            arg_origins.push(self.val_origin(a));
             evaled.push(self.expr(a)?);
         }
         let mut inner_env = FxHashMap::default();
         let mut inner_scope = self.scope.clone();
         let mut inner_tok = FxHashSet::default();
+        let mut inner_origins = FxHashMap::default();
         let mut bindings = Vec::with_capacity(evaled.len());
         for (i, arg) in evaled.into_iter().enumerate() {
             let v = self.enc.fresh("arg");
@@ -4572,6 +4716,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             inner_env.insert(LocalId(i as u32), v);
             if arg_tok[i] {
                 inner_tok.insert(LocalId(i as u32));
+            }
+            if let Some(o) = arg_origins[i].clone() {
+                inner_origins.insert(LocalId(i as u32), o);
             }
         }
         let mut inner = ExprCtx {
@@ -4588,6 +4735,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             cur_span: self.cur_span,
             in_unordered_short_circuit: self.in_unordered_short_circuit,
             typeok_locals: inner_tok,
+            origins: inner_origins,
         };
         let body = encode_body(&mut inner, &f.body)?;
         self.skolems.extend(inner.skolems);
@@ -4607,6 +4755,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         fid: FnId,
         args: Vec<String>,
         arg_typeok: &[bool],
+        arg_origins: &[Option<ValOrigin>],
     ) -> Result<String, EncodeError> {
         if self.enc.fn_defined.contains(&fid) {
             return if args.is_empty() {
@@ -4629,6 +4778,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         let mut inner_env = FxHashMap::default();
         let mut inner_scope = self.scope.clone();
         let mut inner_tok = FxHashSet::default();
+        let mut inner_origins = FxHashMap::default();
         let mut bindings = Vec::with_capacity(args.len());
         for (i, arg) in args.into_iter().enumerate() {
             let v = self.enc.fresh("arg");
@@ -4637,6 +4787,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             inner_env.insert(LocalId(i as u32), v);
             if arg_typeok.get(i).copied().unwrap_or(false) {
                 inner_tok.insert(LocalId(i as u32));
+            }
+            if let Some(o) = arg_origins.get(i).and_then(|o| o.clone()) {
+                inner_origins.insert(LocalId(i as u32), o);
             }
         }
         let mut inner = ExprCtx {
@@ -4653,6 +4806,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             cur_span: self.cur_span,
             in_unordered_short_circuit: self.in_unordered_short_circuit,
             typeok_locals: inner_tok,
+            origins: inner_origins,
         };
         let body = inner.expr(&f.body)?;
         self.skolems.extend(inner.skolems);
@@ -4803,6 +4957,58 @@ pub fn smt_or(parts: &[String]) -> String {
 
 /// True when every runtime value satisfying `typeok(src)` is guaranteed to satisfy `typeok(dst)`.
 ///
+fn val_origin_in(
+    p: &Program,
+    e: &Expr,
+    origins: &FxHashMap<LocalId, ValOrigin>,
+    depth: usize,
+) -> Option<ValOrigin> {
+    if depth >= 8 {
+        return None;
+    }
+    match &e.kind {
+        ExprKind::Local(lid) => origins.get(lid).cloned(),
+        ExprKind::Field(base, fi) => match val_origin_in(p, base, origins, depth + 1)? {
+            ValOrigin::StateParam => Some(ValOrigin::StateField(*fi)),
+            ValOrigin::StructFields(fields) => fields.get(*fi as usize).cloned().flatten(),
+            _ => None,
+        },
+        ExprKind::Struct(_, fields) => Some(ValOrigin::StructFields(
+            fields.iter().map(|f| val_origin_in(p, f, origins, depth + 1)).collect(),
+        )),
+        ExprKind::MapOf { domain, .. } => match domain.as_ref() {
+            Domain::Type(dty) => Some(ValOrigin::TotalMapOnType(*dty)),
+            Domain::Set(_) => None,
+        },
+        ExprKind::Let { local, value, body } => {
+            let mut inner = origins.clone();
+            match val_origin_in(p, value, origins, depth + 1) {
+                Some(o) => {
+                    inner.insert(*local, o);
+                }
+                None => {
+                    inner.remove(local);
+                }
+            }
+            val_origin_in(p, body, &inner, depth + 1)
+        }
+        ExprKind::Call(fid, args) => {
+            let f = &p.fns[fid.index()];
+            if f.recursive {
+                return None;
+            }
+            let mut inner = FxHashMap::default();
+            for (i, a) in args.iter().enumerate() {
+                if let Some(o) = val_origin_in(p, a, origins, depth + 1) {
+                    inner.insert(LocalId(i as u32), o);
+                }
+            }
+            val_origin_in(p, &f.body, &inner, depth + 1)
+        }
+        _ => None,
+    }
+}
+
 /// Outside state fields, Spock accepts widening/narrowing range coercions (e.g. `Int -> 0..=2`,
 /// `Set<Int> -> Set<0..=2>`) without runtime range checks (RFD0001). Propagating `TypeOK` across
 /// any assignment, field/ctor initialization, comprehension, or call boundary MUST check
