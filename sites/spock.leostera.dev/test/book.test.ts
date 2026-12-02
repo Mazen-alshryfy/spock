@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHAPTERS, qaCount } from '../src/book/chapters/index.ts';
-import { inline, orderChoices } from '../src/book/render.ts';
+import { inline } from '../src/book/render.ts';
 import { handle } from '../src/worker.ts';
 
 function resolveSpockBin(): string | null {
@@ -21,7 +21,6 @@ describe('The Little Checker — structure and routing', () => {
   test('all 8 chapters satisfy Socratic invariants', () => {
     expect(CHAPTERS.length).toBe(8);
     const slugs = new Set<string>();
-    const correctPositions = new Set<number>();
 
     for (const [i, ch] of CHAPTERS.entries()) {
       expect(ch.number).toBe(i + 1);
@@ -35,22 +34,10 @@ describe('The Little Checker — structure and routing', () => {
         if (b.kind !== 'qa') continue;
         expect(frameIds.has(b.id)).toBe(false);
         frameIds.add(b.id);
-        expect(b.choices.length).toBeGreaterThanOrEqual(2);
-        expect(b.choices.length).toBeLessThanOrEqual(4);
-        const correct = b.choices.filter((c) => c.correct);
-        expect(correct.length).toBe(1);
-        for (const c of b.choices) {
-          if (!c.correct) {
-            expect((c.hint ?? '').trim().length).toBeGreaterThan(10);
-          }
-        }
-        const ordered = orderChoices(b.choices, `${ch.slug}:${b.id}`);
-        correctPositions.add(ordered.findIndex((c) => c.correct));
+        expect(b.q.length).toBeGreaterThan(0);
+        expect(b.a.length).toBeGreaterThan(0);
       }
     }
-
-    // Deterministic shuffle should spread correct answers across keys 1, 2, 3.
-    expect(correctPositions.size).toBeGreaterThanOrEqual(3);
   });
 
   test('inline formatting escapes HTML, keeps `*` literal in code, and allows bold around code', () => {
@@ -67,7 +54,7 @@ describe('The Little Checker — structure and routing', () => {
     expect(html).toContain('The Little Checker');
   });
 
-  test('GET /book serves the cover, Preface, and all 8 chapters with strict CSP', async () => {
+  test('GET /book serves the cover, Preface for humans + agents, and all 8 chapters with strict CSP', async () => {
     const res = handle(new Request('https://spock.leostera.dev/book'));
     expect(res).not.toBeNull();
     expect(res!.status).toBe(200);
@@ -75,28 +62,28 @@ describe('The Little Checker — structure and routing', () => {
     expect(res!.headers.get('content-security-policy')).toContain("script-src 'self'");
     const html = await res!.text();
     expect(html).toContain('<h1>The Little Checker</h1>');
+    expect(html).toContain('humans');
+    expect(html).toContain('agents');
     expect(html).toContain('Contents');
     for (const ch of CHAPTERS) {
       expect(html).toContain(`/book/${ch.slug}`);
       expect(html).toContain(ch.title);
     }
-    // No inline style attributes or inline scripts (strict CSP).
     expect(html).not.toMatch(/\sstyle="/);
     expect(html).not.toMatch(/<script(?![^>]*\bsrc=)/);
   });
 
-  test('GET /book/:slug serves every chapter cleanly and rejects unknown slugs with 404', async () => {
+  test('GET /book/:slug serves every chapter cleanly as readable Socratic Q&A', async () => {
     for (const ch of CHAPTERS) {
       const res = handle(new Request(`https://spock.leostera.dev/book/${ch.slug}`));
       expect(res?.status).toBe(200);
       const html = await res!.text();
       expect(html).toContain(`<h1 class="chapter-title">${ch.number}. ${ch.title}</h1>`);
-      expect(html).toContain(`data-chapter="${ch.slug}"`);
       expect(html).toContain('/book.css');
       expect(html).toContain('/book.js');
       expect(html).not.toMatch(/\sstyle="/);
-      // No unparsed `**` in rendered prose (ignoring raw markdown inside `data-hint` attributes).
-      expect(html.replace(/data-hint="[^"]*"/g, '')).not.toContain('**');
+      expect(html).not.toContain('**');
+      expect(html).not.toContain('is-locked');
     }
 
     const slashRedirect = handle(new Request('https://spock.leostera.dev/book/'));

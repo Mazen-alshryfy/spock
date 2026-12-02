@@ -1,4 +1,4 @@
-/* The Little Checker — bare, quiet, e-reader book typography on warm paper. */
+/* The Little Checker — bare, quiet e-reader typography on warm paper. */
 :root {
   --paper: #fbf8f4;
   --ink: #1d2122;
@@ -34,8 +34,6 @@
 }
 
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
-@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 
 body {
   margin: 0;
@@ -51,7 +49,7 @@ a {
   text-underline-offset: 4px;
 }
 a:hover { text-decoration-color: var(--ink); }
-a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 ::selection { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 
 code {
@@ -68,7 +66,7 @@ code {
 .page-cover .book { max-width: 660px; }
 .page-chapter .book { max-width: 860px; }
 
-/* Running book header (non-sticky, just like a printed page) */
+/* Quiet running header (non-sticky, like a printed page) */
 .running-head {
   display: flex;
   align-items: baseline;
@@ -166,88 +164,27 @@ code {
   letter-spacing: -0.015em;
 }
 
-/* Two-column Socratic Q&A dialogue — like The Little Schemer / The Little Erlanger */
+/* Two-column Socratic Q&A dialogue */
 .frames { display: flex; flex-direction: column; }
 
 .qa {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 44px;
-  padding: 24px 0 26px;
+  padding: 22px 0 24px;
   border-top: 1px solid var(--rule);
 }
 
 .qa:last-of-type { border-bottom: 1px solid var(--rule); }
-.qa.is-locked, .revealable.is-locked { display: none; }
-
-body.reading-mode .qa.is-locked { display: grid; }
-body.reading-mode .revealable.is-locked { display: block; }
-body.reading-mode .quiz { display: none !important; }
-body.reading-mode .answer { display: block !important; }
 
 .q, .a { min-width: 0; }
 .q p, .a p { margin: 0 0 12px; }
 .q p:last-child, .a p:last-child { margin-bottom: 0; }
 
-/* Quiet paper-like interactive choices */
-.choices {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.choice {
-  display: grid;
-  grid-template-columns: 20px minmax(0, 1fr);
-  gap: 8px;
-  align-items: baseline;
-  width: 100%;
-  padding: 6px 8px;
-  margin: 0 -8px;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--ink);
-  font: 400 17px/1.55 var(--serif);
-  text-align: left;
-  cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-
-.choice:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--ink) 5%, transparent);
-}
-
-.choice-num {
-  font: 500 13px/1 var(--mono);
-  color: var(--ink-3);
-  font-variant-numeric: tabular-nums;
-}
-.choice:hover:not(:disabled) .choice-num { color: var(--accent); }
-
-.choice.is-wrong {
-  color: var(--ink-3);
-  text-decoration: line-through;
-  text-decoration-color: var(--rule);
-  cursor: default;
-}
-
-.hint {
-  margin: 14px 0 0;
-  padding: 2px 0 2px 14px;
-  border-left: 2px solid var(--warn);
-  font-style: italic;
-  font-size: 16px;
-  line-height: 1.55;
-  color: var(--ink-2);
-}
-.hint[hidden] { display: none; }
-.answer[hidden] { display: none; }
-
-/* Bare book code blocks (no window chrome) */
+/* Bare book code blocks */
 .code-box {
-  margin: 14px 0 0;
-  padding: 12px 14px;
+  margin: 12px 0 0;
+  padding: 11px 14px;
   border-left: 2px solid var(--rule);
   background: color-mix(in srgb, var(--ink) 3%, transparent);
   overflow-x: auto;
@@ -268,9 +205,7 @@ body.reading-mode .answer { display: block !important; }
 .code-box.editor .c { color: var(--ink-3); font-style: italic; }
 .code-box.editor .k { color: var(--accent); font-weight: 600; }
 
-.code-box.terminal {
-  border-left-color: var(--ink-3);
-}
+.code-box.terminal { border-left-color: var(--ink-3); }
 .code-box.terminal .e { color: #b53a2a; font-weight: 600; }
 .code-box.terminal .w { color: var(--warn); font-weight: 600; }
 .code-box.terminal .ok { color: #1b7857; font-weight: 600; }
@@ -282,7 +217,7 @@ body.reading-mode .answer { display: block !important; }
   .code-box.terminal .ok { color: #67d6aa; }
 }
 
-/* Framed Law box (classic Little Schemer / Little Erlanger) */
+/* Framed Law box */
 .law {
   margin: 34px 0;
   padding: 24px 28px;
@@ -297,7 +232,7 @@ body.reading-mode .answer { display: block !important; }
 .law p { margin: 0 0 10px; }
 .law p:last-child { margin-bottom: 0; }
 
-/* Classic breather interlude */
+/* Breather interlude */
 .interlude {
   margin: 44px 0;
   text-align: center;
@@ -325,7 +260,7 @@ body.reading-mode .answer { display: block !important; }
 }
 .interlude .reserve p { margin: 0; }
 
-/* Minimal book footer */
+/* Book colophon */
 .colophon {
   margin-top: 48px;
   padding-top: 22px;
@@ -337,10 +272,6 @@ body.reading-mode .answer { display: block !important; }
 .colophon p { margin: 0 0 10px; }
 .colophon p:last-child { margin-bottom: 0; }
 
-.pager {
-  margin-bottom: 14px;
-}
-
 .sep {
   margin: 0 10px;
   color: var(--ink-3);
@@ -351,20 +282,6 @@ body.reading-mode .answer { display: block !important; }
   color: var(--ink-3);
 }
 
-.text-btn {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-decoration: underline;
-  text-decoration-color: var(--rule);
-  text-underline-offset: 3px;
-  cursor: pointer;
-}
-.text-btn:hover { color: var(--ink); text-decoration-color: var(--ink); }
-.text-btn[hidden], .reset-sep[hidden] { display: none; }
-
 /* Mobile */
 @media (max-width: 740px) {
   body { font-size: 17px; }
@@ -374,7 +291,7 @@ body.reading-mode .answer { display: block !important; }
   .chapter-title { font-size: 30px; margin-bottom: 28px; }
   .qa {
     grid-template-columns: 1fr;
-    gap: 18px;
+    gap: 16px;
   }
   .a {
     padding-top: 14px;

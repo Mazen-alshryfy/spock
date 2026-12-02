@@ -1,14 +1,14 @@
 /**
- * Minimal e-reader HTML renderer for *The Little Checker* (`/book` and `/book/:slug`).
+ * Bare e-reader HTML renderer for *The Little Checker* (`/book` and `/book/:slug`).
  *
- * Quiet, bare, content-centered book pages inspired by *The Little Schemer* and
- * *The Little Erlanger*: warm paper, editorial serif prose, two-column Q&A dialogue,
- * framed Laws, and zero UI chrome. Strict-CSP safe (no inline scripts or styles).
+ * Pure rhetorical Socratic Q&A in the spirit of *The Little Schemer* and *The Little Erlanger*:
+ * open a chapter and read straight through on warm paper, with zero quiz gates or UI chrome.
+ * Strict-CSP safe (no inline scripts or styles).
  */
 import { esc } from '../html.ts';
 import { paint } from '../sessions.ts';
 import { CHAPTERS } from './chapters/index.ts';
-import type { Block, Chapter, Choice, CodeBlock, QaFrame } from './types.ts';
+import type { Block, Chapter, CodeBlock, QaFrame } from './types.ts';
 
 /**
  * Render safe inline prose formatting: `` `code` ``, `**bold**`, and `*italic*`.
@@ -38,36 +38,16 @@ function codeBlock(block: CodeBlock): string {
 </figure>`;
 }
 
-/** Deterministic FNV-1a shuffle so the correct answer is evenly spread across keys 1–4. */
-export function orderChoices(choices: readonly Choice[], seedKey: string): readonly Choice[] {
-  const out = [...choices];
-  let h = 2166136261;
-  for (let i = 0; i < seedKey.length; i += 1) {
-    h ^= seedKey.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  for (let i = out.length - 1; i > 0; i -= 1) {
-    h = (Math.imul(h, 1664525) + 1013904223) >>> 0;
-    const j = h % (i + 1);
-    const tmp = out[i]!;
-    out[i] = out[j]!;
-    out[j] = tmp;
-  }
-  return out;
-}
-
 function shell(opts: {
   title: string;
   description: string;
   bodyClass: string;
   body: string;
-  chapterSlug?: string;
   prevHref?: string;
   nextHref?: string;
 }): string {
   const attrs = [
     `class="${opts.bodyClass}"`,
-    opts.chapterSlug ? `data-chapter="${esc(opts.chapterSlug)}"` : '',
     opts.prevHref ? `data-prev-href="${esc(opts.prevHref)}"` : '',
     opts.nextHref ? `data-next-href="${esc(opts.nextHref)}"` : '',
   ]
@@ -97,58 +77,31 @@ ${opts.body}
 </html>`;
 }
 
-function renderQa(frame: QaFrame, index: number, slug: string): string {
-  const ordered = orderChoices(frame.choices, `${slug}:${frame.id}`);
-  const buttons = ordered
-    .map((choice, i) => {
-      const attrs = choice.correct
-        ? 'data-correct="true"'
-        : `data-hint="${esc(choice.hint ?? 'Not quite — try another one.')}"`;
-      return `<button type="button" class="choice" data-key="${i + 1}" ${attrs}>
-        <span class="choice-num">${i + 1}.</span>
-        <span class="choice-label">${inline(choice.label)}</span>
-      </button>`;
-    })
-    .join('\n');
-
-  const isFirst = index === 0;
-  return `<section class="qa frame${isFirst ? ' is-active' : ' is-locked'}" id="${esc(frame.id)}" data-frame-index="${index}" data-frame-id="${esc(frame.id)}" tabindex="-1">
+function renderQa(frame: QaFrame): string {
+  return `<section class="qa" id="${esc(frame.id)}">
   <div class="q">
     ${paragraphs(frame.q)}
     ${frame.qCode ? codeBlock(frame.qCode) : ''}
   </div>
   <div class="a">
-    <div class="quiz" role="group" aria-label="Choose an answer">
-      <div class="choices">
-        ${buttons}
-      </div>
-      <p class="hint" role="status" aria-live="polite" hidden></p>
-    </div>
-    <div class="answer" hidden>
-      ${paragraphs(frame.a)}
-      ${frame.aCode ? codeBlock(frame.aCode) : ''}
-    </div>
+    ${paragraphs(frame.a)}
+    ${frame.aCode ? codeBlock(frame.aCode) : ''}
   </div>
 </section>`;
 }
 
-function renderBlock(block: Block, qaIndex: number, slug: string): string {
-  if (block.kind === 'qa') return renderQa(block, qaIndex, slug);
+function renderBlock(block: Block): string {
+  if (block.kind === 'qa') return renderQa(block);
   if (block.kind === 'law') {
-    return `<section class="law revealable" data-after-qa="${qaIndex - 1}" aria-label="${esc(block.title)}">
+    return `<section class="law" aria-label="${esc(block.title)}">
   <h2>${esc(block.title)}</h2>
   ${paragraphs(block.body)}
 </section>`;
   }
-  if (block.kind === 'interlude') {
-    return `<section class="interlude revealable" data-after-qa="${qaIndex - 1}">
+  return `<section class="interlude">
   <h2>${esc(block.heading)}</h2>
-  <p>${inline(block.note)}</p>
+  ${block.note ? `<p>${inline(block.note)}</p>` : ''}
   ${block.reserve ? `<div class="reserve"><p>${esc(block.reserve)}</p></div>` : ''}
-</section>`;
-  }
-  return `<section class="exhibit revealable" data-after-qa="${qaIndex - 1}">
-  ${block.files.map(codeBlock).join('\n')}
 </section>`;
 }
 
@@ -156,15 +109,6 @@ export function bookChapter(chapter: Chapter): string {
   const idx = CHAPTERS.findIndex((c) => c.slug === chapter.slug);
   const prev = idx > 0 ? CHAPTERS[idx - 1] : undefined;
   const next = idx >= 0 && idx + 1 < CHAPTERS.length ? CHAPTERS[idx + 1] : undefined;
-
-  let q = 0;
-  const renderedBlocks = chapter.blocks
-    .map((block) => {
-      const html = renderBlock(block, q, chapter.slug);
-      if (block.kind === 'qa') q += 1;
-      return html;
-    })
-    .join('\n');
 
   const prevLink = prev
     ? `<a href="/book/${prev.slug}">← ${prev.number}. ${esc(prev.title)}</a>`
@@ -181,7 +125,7 @@ export function bookChapter(chapter: Chapter): string {
 <article class="chapter">
   <h1 class="chapter-title">${chapter.number}. ${esc(chapter.title)}</h1>
   <div class="frames">
-    ${renderedBlocks}
+    ${chapter.blocks.map(renderBlock).join('\n')}
   </div>
 </article>
 
@@ -191,13 +135,6 @@ export function bookChapter(chapter: Chapter): string {
     <span class="sep">&mdash;</span>
     ${nextLink}
   </nav>
-  <p class="quiet-controls">
-    <button type="button" class="text-btn" data-toggle-mode aria-pressed="false">reveal all</button>
-    <span class="sep">·</span>
-    <button type="button" class="text-btn" data-reset-chapter hidden>start chapter over</button>
-    <span class="sep reset-sep" hidden>·</span>
-    <a href="/book">contents</a>
-  </p>
 </footer>`;
 
   return shell({
@@ -205,7 +142,6 @@ export function bookChapter(chapter: Chapter): string {
     description: chapter.summary,
     bodyClass: 'page-chapter',
     body,
-    chapterSlug: chapter.slug,
     prevHref: prev ? `/book/${prev.slug}` : '/book',
     nextHref: next ? `/book/${next.slug}` : undefined,
   });
@@ -222,17 +158,18 @@ export function bookCover(): string {
   const body = `<article class="cover">
   <header class="title-page">
     <h1>The Little Checker</h1>
-    <p class="byline">best enjoyed with tea and biscuits</p>
+    <p class="byline">a little book about Typed TLA, best enjoyed with tea and biscuits</p>
   </header>
 
   <section class="preface">
     <blockquote>
       <p>Systems have states, and systems take steps. Designing a system requires knowing every state it can reach; a good specification says which steps are allowed and what must never go wrong.</p>
     </blockquote>
-    <p>The goal of this little book is to teach you to think in states, actions, invariants, and proofs — starting from zero.</p>
-    <p>To talk about concurrent and distributed systems, we must choose a language. We could use a natural language, like Swedish; we could write untyped blackboard mathematics, and speak TLA+; or we could use a typed language with a checker right beside us, like <a href="/">Spock</a>.</p>
-    <p>Read slowly. Each question on the left invites an answer on the right. Click a choice — or press <code>1</code> through <code>4</code> — to move forward one frame at a time. (Press <code>r</code> if you’d rather read straight through like paper.)</p>
-    <p class="ack">With gratitude to Daniel P. Friedman, Matthias Felleisen, David Thrane Christiansen, and Leslie Lamport.</p>
+    <p>The goal of this book is to teach you to think in <em>states, actions, invariants, and proofs</em> — starting from zero.</p>
+    <p>This is a book for <strong>humans</strong> to read, so we can help our agents write better specifications. Coding agents can already read a syntax reference and produce a specification in seconds; what takes a human mind is knowing what a state ought to hold, which interleavings matter, why a promise is too weak, and whether a counterexample means a broken protocol or a missing idea.</p>
+    <p>To think clearly about concurrent and distributed systems, we need a language. We could use a natural language, like Swedish; we could write untyped blackboard math, and speak TLA+; or we could think in <em>Typed TLA</em> — where every value has a shape, nonsensical questions are forbidden, and a checker like <a href="/">Spock</a> can check our work for us.</p>
+    <p>Read slowly. If you don’t fully understand one chapter, you will understand the next one even less. Read the question on the left, pause for a breath to form your own answer, and then look to the right.</p>
+    <p class="ack">With gratitude to Daniel P. Friedman, Matthias Felleisen, David Thrane Christiansen (<em>The Little Schemer</em> &amp; <em>The Little Typer</em>), and Leslie Lamport.</p>
   </section>
 
   <section class="contents" aria-labelledby="contents-heading">
@@ -251,7 +188,7 @@ export function bookCover(): string {
   return shell({
     title: 'The Little Checker',
     description:
-      'A little book about checking every world, one state at a time — in the spirit of The Little Schemer and The Little Typer.',
+      'A little book for humans about thinking in Typed TLA — states, actions, invariants, fairness, induction, and Spock — in the spirit of The Little Schemer.',
     bodyClass: 'page-cover',
     body,
     nextHref: `/book/${CHAPTERS[0]!.slug}`,
