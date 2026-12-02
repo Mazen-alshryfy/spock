@@ -2252,12 +2252,22 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 }
                 expr_is_typeok_in(&f.body, &callee_tok)
             }
+            ExprKind::Tuple(elems) => elems.iter().all(|el| self.expr_is_typeok(el)),
+            ExprKind::Ctor(_, _, fields) => fields.iter().all(|f| self.expr_is_typeok(f)),
             ExprKind::Set(elems) => elems.is_empty(),
             ExprKind::SetOf { binders, value, .. } => {
-                matches!(
-                    (binders.as_slice(), &value.kind),
-                    ([(lid, Domain::Type(_))], ExprKind::Local(v)) if lid == v
-                )
+                let mut tok = self.typeok_locals.clone();
+                for (lid, dom) in binders {
+                    let dom_ok = match dom {
+                        Domain::Type(_) => true,
+                        Domain::Set(s) => expr_is_typeok_in(s, &tok),
+                    };
+                    if !dom_ok {
+                        return false;
+                    }
+                    tok.insert(*lid);
+                }
+                expr_is_typeok_in(value, &tok)
             }
             _ => false,
         }
@@ -4051,7 +4061,25 @@ fn expr_is_typeok_in(e: &Expr, tok: &FxHashSet<LocalId>) -> bool {
         ExprKind::If { then, otherwise, .. } => {
             expr_is_typeok_in(then, tok) && expr_is_typeok_in(otherwise, tok)
         }
+        ExprKind::Tuple(elems) => elems.iter().all(|el| expr_is_typeok_in(el, tok)),
+        ExprKind::Struct(_, fields) | ExprKind::Ctor(_, _, fields) => {
+            fields.iter().all(|f| expr_is_typeok_in(f, tok))
+        }
         ExprKind::Set(elems) => elems.is_empty(),
+        ExprKind::SetOf { binders, value, .. } => {
+            let mut inner = tok.clone();
+            for (lid, dom) in binders {
+                let dom_ok = match dom {
+                    Domain::Type(_) => true,
+                    Domain::Set(s) => expr_is_typeok_in(s, &inner),
+                };
+                if !dom_ok {
+                    return false;
+                }
+                inner.insert(*lid);
+            }
+            expr_is_typeok_in(value, &inner)
+        }
         _ => false,
     }
 }
@@ -4441,6 +4469,10 @@ fn compute_sort_herbrand_bound(
         }
     }
 
+    let mut define_funs: FxHashMap<&str, &crate::sexp::Sexp> = FxHashMap::default();
+    let mut cache: FxHashMap<(&str, bool, bool), SortArity> = FxHashMap::default();
+    let mut visiting: FxHashSet<(&str, bool, bool)> = FxHashSet::default();
+
     for cmd in sexps {
         let Some(items) = cmd.as_list() else { continue };
         let Some(head) = items.first().and_then(crate::sexp::Sexp::as_atom) else { continue };
@@ -4467,23 +4499,36 @@ fn compute_sort_herbrand_bound(
                     return None;
                 }
             }
-            "define-fun" if items.len() == 5 => {
-                if sexp_is_array_sort(&items[3])
-                    && let Some(name) = items[1].as_atom()
-                {
-                    array_syms.insert(name.to_owned());
+            "define-fun" | "define-fun-rec" if items.len() == 5 => {
+                if let Some(name) = items[1].as_atom() {
+                    if sexp_is_array_sort(&items[3]) {
+                        array_syms.insert(name.to_owned());
+                    }
+                    if let Some(params) = items[2].as_list() {
+                        for param in params {
+                            if let Some([pname, psort]) = param.as_list()
+                                && sexp_is_array_sort(psort)
+                                && let Some(ps) = pname.as_atom()
+                            {
+                                array_syms.insert(ps.to_owned());
+                            }
+                        }
+                    }
+                    define_funs.insert(name, &items[4]);
+                    cache.clear();
                 }
             }
             "assert" if items.len() == 2 => {
-                let delta = assert_herbrand_bound(
+                let mut hctx = HerbrandCtx {
                     p,
-                    &items[1],
                     target_id,
-                    true,
-                    false,
-                    &array_syms,
-                    &mut max_arr_key,
-                );
+                    array_syms: &array_syms,
+                    define_funs: &define_funs,
+                    max_arr_key: &mut max_arr_key,
+                    cache: &mut cache,
+                    visiting: &mut visiting,
+                };
+                let delta = hctx.walk(&items[1], true, false);
                 total = total.add(delta);
             }
             _ => {}
@@ -4493,6 +4538,156 @@ fn compute_sort_herbrand_bound(
     match total {
         SortArity::Finite(n) => Some(n.max(2)),
         SortArity::Unbounded => None,
+    }
+}
+
+struct HerbrandCtx<'a, 'b, 's> {
+    p: &'a Program,
+    target_id: usize,
+    array_syms: &'b FxHashSet<String>,
+    define_funs: &'b FxHashMap<&'s str, &'s crate::sexp::Sexp>,
+    max_arr_key: &'b mut SortArity,
+    cache: &'b mut FxHashMap<(&'s str, bool, bool), SortArity>,
+    visiting: &'b mut FxHashSet<(&'s str, bool, bool)>,
+}
+
+impl<'a, 'b, 's> HerbrandCtx<'a, 'b, 's> {
+    fn walk_define_fun(&mut self, name: &str, pos: bool, under_forall: bool) -> SortArity {
+        let Some((&kname, &body)) = self.define_funs.get_key_value(name) else {
+            return SortArity::Finite(0);
+        };
+        let key = (kname, pos, under_forall);
+        if let Some(&cached) = self.cache.get(&key) {
+            return cached;
+        }
+        if !self.visiting.insert(key) {
+            // Recursive `define-fun-rec` has no finite Herbrand bound.
+            return SortArity::Unbounded;
+        }
+        let res = self.walk(body, pos, under_forall);
+        self.visiting.remove(&key);
+        self.cache.insert(key, res);
+        res
+    }
+
+    fn walk(&mut self, expr: &crate::sexp::Sexp, pos: bool, under_forall: bool) -> SortArity {
+        if let Some(atom) = expr.as_atom() {
+            return self.walk_define_fun(atom, pos, under_forall);
+        }
+        let Some(items) = expr.as_list() else {
+            return SortArity::Finite(0);
+        };
+        let Some(head) = items.first().and_then(crate::sexp::Sexp::as_atom) else {
+            let mut acc = SortArity::Finite(0);
+            for child in items {
+                acc = acc.add(self.walk(child, pos, under_forall));
+            }
+            return acc;
+        };
+        match head {
+            "not" if items.len() == 2 => self.walk(&items[1], !pos, under_forall),
+            "and" | "or" => {
+                let mut acc = SortArity::Finite(0);
+                for child in &items[1..] {
+                    acc = acc.add(self.walk(child, pos, under_forall));
+                }
+                acc
+            }
+            "=>" if items.len() == 3 => {
+                let a = self.walk(&items[1], !pos, under_forall);
+                let b = self.walk(&items[2], pos, under_forall);
+                a.add(b)
+            }
+            "ite" if items.len() == 4 => {
+                let c_pos = self.walk(&items[1], true, under_forall);
+                let c_neg = self.walk(&items[1], false, under_forall);
+                let t = self.walk(&items[2], pos, under_forall);
+                let e = self.walk(&items[3], pos, under_forall);
+                c_pos.add(c_neg).add(t).add(e)
+            }
+            "forall" | "exists" if items.len() == 3 => {
+                let is_existential = (head == "exists" && pos) || (head == "forall" && !pos);
+                let mut binder_arity = SortArity::Finite(0);
+                if let Some(binders) = items[1].as_list() {
+                    for b in binders {
+                        if let Some([_, sort]) = b.as_list() {
+                            binder_arity = binder_arity.add(sexp_sort_arity(
+                                self.p,
+                                sort,
+                                self.target_id,
+                                self.max_arr_key,
+                            ));
+                        }
+                    }
+                }
+                if is_existential {
+                    if under_forall && binder_arity != SortArity::Finite(0) {
+                        return SortArity::Unbounded;
+                    }
+                    let body = self.walk(&items[2], pos, under_forall);
+                    binder_arity.add(body)
+                } else {
+                    let next_forall = under_forall || binder_arity != SortArity::Finite(0);
+                    self.walk(&items[2], pos, next_forall)
+                }
+            }
+            "lambda" if items.len() == 3 => {
+                let mut binder_has_target = false;
+                if let Some(binders) = items[1].as_list() {
+                    for b in binders {
+                        if let Some([_, sort]) = b.as_list() {
+                            let a = sexp_sort_arity(self.p, sort, self.target_id, self.max_arr_key);
+                            *self.max_arr_key = self.max_arr_key.max(a);
+                            if a != SortArity::Finite(0) {
+                                binder_has_target = true;
+                            }
+                        }
+                    }
+                }
+                let nf = under_forall || binder_has_target;
+                let p1 = self.walk(&items[2], true, nf);
+                let p2 = self.walk(&items[2], false, nf);
+                p1.add(p2)
+            }
+            "=" | "distinct" if items.len() >= 3 => {
+                let is_diseq = (head == "=" && !pos) || (head == "distinct" && pos);
+                let mut acc = SortArity::Finite(0);
+                if is_diseq
+                    && items[1..].iter().any(|ch| sexp_looks_like_array(ch, self.array_syms))
+                {
+                    if under_forall && *self.max_arr_key != SortArity::Finite(0) {
+                        return SortArity::Unbounded;
+                    }
+                    acc = acc.add(*self.max_arr_key);
+                }
+                for child in &items[1..] {
+                    let c1 = self.walk(child, true, under_forall);
+                    let c2 = self.walk(child, false, under_forall);
+                    acc = acc.add(c1).add(c2);
+                }
+                acc
+            }
+            "let" if items.len() == 3 => {
+                let mut acc = SortArity::Finite(0);
+                if let Some(bindings) = items[1].as_list() {
+                    for b in bindings {
+                        if let Some([_, val]) = b.as_list() {
+                            let c1 = self.walk(val, true, under_forall);
+                            let c2 = self.walk(val, false, under_forall);
+                            acc = acc.add(c1).add(c2);
+                        }
+                    }
+                }
+                acc.add(self.walk(&items[2], pos, under_forall))
+            }
+            _ => {
+                let mut acc = self.walk_define_fun(head, pos, under_forall);
+                for child in &items[1..] {
+                    acc = acc.add(self.walk(child, pos, under_forall));
+                }
+                acc
+            }
+        }
     }
 }
 
@@ -4519,264 +4714,36 @@ fn sexp_looks_like_array(expr: &crate::sexp::Sexp, array_syms: &FxHashSet<String
     }
 }
 
-fn assert_herbrand_bound(
-    p: &Program,
-    expr: &crate::sexp::Sexp,
-    target_id: usize,
-    pos: bool,
-    under_forall: bool,
-    array_syms: &FxHashSet<String>,
-    max_arr_key: &mut SortArity,
-) -> SortArity {
-    let Some(items) = expr.as_list() else {
-        return SortArity::Finite(0);
-    };
-    let Some(head) = items.first().and_then(crate::sexp::Sexp::as_atom) else {
-        let mut acc = SortArity::Finite(0);
-        for child in items {
-            acc = acc.add(assert_herbrand_bound(
-                p,
-                child,
-                target_id,
-                pos,
-                under_forall,
-                array_syms,
-                max_arr_key,
-            ));
-        }
-        return acc;
-    };
-    match head {
-        "not" if items.len() == 2 => assert_herbrand_bound(
-            p,
-            &items[1],
-            target_id,
-            !pos,
-            under_forall,
-            array_syms,
-            max_arr_key,
-        ),
-        "and" | "or" => {
-            let mut acc = SortArity::Finite(0);
-            for child in &items[1..] {
-                acc = acc.add(assert_herbrand_bound(
-                    p,
-                    child,
-                    target_id,
-                    pos,
-                    under_forall,
-                    array_syms,
-                    max_arr_key,
-                ));
-            }
-            acc
-        }
-        "=>" if items.len() == 3 => {
-            let a = assert_herbrand_bound(
-                p,
-                &items[1],
-                target_id,
-                !pos,
-                under_forall,
-                array_syms,
-                max_arr_key,
-            );
-            let b = assert_herbrand_bound(
-                p,
-                &items[2],
-                target_id,
-                pos,
-                under_forall,
-                array_syms,
-                max_arr_key,
-            );
-            a.add(b)
-        }
-        "ite" if items.len() == 4 => {
-            let c_pos = assert_herbrand_bound(
-                p,
-                &items[1],
-                target_id,
-                true,
-                under_forall,
-                array_syms,
-                max_arr_key,
-            );
-            let c_neg = assert_herbrand_bound(
-                p,
-                &items[1],
-                target_id,
-                false,
-                under_forall,
-                array_syms,
-                max_arr_key,
-            );
-            let t = assert_herbrand_bound(
-                p,
-                &items[2],
-                target_id,
-                pos,
-                under_forall,
-                array_syms,
-                max_arr_key,
-            );
-            let e = assert_herbrand_bound(
-                p,
-                &items[3],
-                target_id,
-                pos,
-                under_forall,
-                array_syms,
-                max_arr_key,
-            );
-            c_pos.add(c_neg).add(t).add(e)
-        }
-        "forall" | "exists" if items.len() == 3 => {
-            let is_existential = (head == "exists" && pos) || (head == "forall" && !pos);
-            let mut binder_arity = SortArity::Finite(0);
-            if let Some(binders) = items[1].as_list() {
-                for b in binders {
-                    if let Some([_, sort]) = b.as_list() {
-                        binder_arity =
-                            binder_arity.add(sexp_sort_arity(p, sort, target_id, max_arr_key));
-                    }
-                }
-            }
-            if is_existential {
-                if under_forall && binder_arity != SortArity::Finite(0) {
-                    return SortArity::Unbounded;
-                }
-                let body = assert_herbrand_bound(
-                    p,
-                    &items[2],
-                    target_id,
-                    pos,
-                    under_forall,
-                    array_syms,
-                    max_arr_key,
-                );
-                binder_arity.add(body)
-            } else {
-                let next_forall = under_forall || binder_arity != SortArity::Finite(0);
-                assert_herbrand_bound(
-                    p,
-                    &items[2],
-                    target_id,
-                    pos,
-                    next_forall,
-                    array_syms,
-                    max_arr_key,
-                )
-            }
-        }
-        "lambda" if items.len() == 3 => {
-            // A lambda defines an array universally over its binder sort: check both polarities
-            // of its body under `under_forall = true` so any nested `exists` over `T_i` flags
-            // `Unbounded`.
-            let mut binder_has_target = false;
-            if let Some(binders) = items[1].as_list() {
-                for b in binders {
-                    if let Some([_, sort]) = b.as_list() {
-                        let a = sexp_sort_arity(p, sort, target_id, max_arr_key);
-                        *max_arr_key = max_arr_key.max(a);
-                        if a != SortArity::Finite(0) {
-                            binder_has_target = true;
-                        }
-                    }
-                }
-            }
-            let nf = under_forall || binder_has_target;
-            let p1 =
-                assert_herbrand_bound(p, &items[2], target_id, true, nf, array_syms, max_arr_key);
-            let p2 =
-                assert_herbrand_bound(p, &items[2], target_id, false, nf, array_syms, max_arr_key);
-            p1.add(p2)
-        }
-        "=" | "distinct" if items.len() >= 3 => {
-            let is_diseq = (head == "=" && !pos) || (head == "distinct" && pos);
-            let mut acc = SortArity::Finite(0);
-            if is_diseq && items[1..].iter().any(|ch| sexp_looks_like_array(ch, array_syms)) {
-                if under_forall && *max_arr_key != SortArity::Finite(0) {
-                    return SortArity::Unbounded;
-                }
-                acc = acc.add(*max_arr_key);
-            }
-            // Equality/distinct can also compare booleans containing quantifiers: walk both
-            // polarities conservatively.
-            for child in &items[1..] {
-                let c1 = assert_herbrand_bound(
-                    p,
-                    child,
-                    target_id,
-                    true,
-                    under_forall,
-                    array_syms,
-                    max_arr_key,
-                );
-                let c2 = assert_herbrand_bound(
-                    p,
-                    child,
-                    target_id,
-                    false,
-                    under_forall,
-                    array_syms,
-                    max_arr_key,
-                );
-                acc = acc.add(c1).add(c2);
-            }
-            acc
-        }
-        "let" if items.len() == 3 => {
-            let mut acc = SortArity::Finite(0);
-            if let Some(bindings) = items[1].as_list() {
-                for b in bindings {
-                    if let Some([_, val]) = b.as_list() {
-                        let c1 = assert_herbrand_bound(
-                            p,
-                            val,
-                            target_id,
-                            true,
-                            under_forall,
-                            array_syms,
-                            max_arr_key,
-                        );
-                        let c2 = assert_herbrand_bound(
-                            p,
-                            val,
-                            target_id,
-                            false,
-                            under_forall,
-                            array_syms,
-                            max_arr_key,
-                        );
-                        acc = acc.add(c1).add(c2);
-                    }
-                }
-            }
-            acc.add(assert_herbrand_bound(
-                p,
-                &items[2],
-                target_id,
-                pos,
-                under_forall,
-                array_syms,
-                max_arr_key,
-            ))
-        }
-        _ => {
-            let mut acc = SortArity::Finite(0);
-            for child in &items[1..] {
-                acc = acc.add(assert_herbrand_bound(
-                    p,
-                    child,
-                    target_id,
-                    pos,
-                    under_forall,
-                    array_syms,
-                    max_arr_key,
-                ));
-            }
-            acc
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn herbrand_analyzer_walks_define_fun_bodies_with_polarity() {
+        let spec = r#"
+type Node;
+struct State { r: Set<(Node, Node)> }
+impl State {
+    action init() -> State { State { r: {} } }
+    action next(self) -> State { self }
+    fn every_has_peer(self) -> Bool { all a: Node { any b: Node { (a, b) in self.r } } }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::every_has_peer]; }
+"#;
+        let prog = spock_types::load_abstract("test.spock", spec, Some("every")).unwrap();
+        let enc = encode_for(&prog, crate::Solver::Z3).unwrap();
+        let smt_pos = format!(
+            "{}\n(declare-const s_0 {})\n(define-fun inv_helper ((s {})) Bool (forall ((a T_0)) (exists ((b T_0)) (select (T_1_f0 s) (mk_Tup_2 a b)))))\n(assert (inv_helper s_0))\n",
+            enc.preamble, enc.state_sort, enc.state_sort
+        );
+        // Positive `forall a: Node. exists b: Node.` inside a `define-fun` has no finite Herbrand bound.
+        assert_eq!(enc.abstract_crosscheck_bound(&smt_pos), None);
+
+        let smt_neg = format!(
+            "{}\n(declare-const s_0 {})\n(define-fun all_nodes ((s {})) Bool (forall ((a T_0) (b T_0) (c T_0)) (= a b)))\n(assert (not (all_nodes s_0)))\n",
+            enc.preamble, enc.state_sort, enc.state_sort
+        );
+        // Negated `forall` with 3 `Node` binders inside a `define-fun` adds 3 existential witnesses.
+        assert_eq!(enc.abstract_crosscheck_bound(&smt_neg), Some(3));
     }
 }

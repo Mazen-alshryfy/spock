@@ -1409,3 +1409,24 @@ model big { init = State::init_big; next = State::next; deadlock = false; invari
         }
     }
 }
+
+#[test]
+fn audit9_p3_tuple_comprehension_len_proves_and_checks_symbolically() {
+    let spec = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool {
+        { (a, b) for a: 0..=2, b: 0..=2 if a < b }.len() == 3
+    }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+"#;
+    let prog = load_inline(spec, Some("m"));
+    assert_eq!(prove(&prog, &ProveOptions::default()).outcome, ProveOutcome::Proved);
+    assert_eq!(
+        check_symbolic(&prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() }).outcome,
+        SymbolicOutcome::Ok
+    );
+}
