@@ -1,0 +1,23 @@
+// P0-L: abstract_crosscheck_bound (encode.rs, 3690b68) counts only (declare-const X T_i)
+// lines. Each hear2 witness is a (Node, Node) tuple, declared as Tup_k, so none is counted,
+// the bound is 2, and z3's unsat at depth 3 is re-asked at sizes 1 and 2 only. The
+// violation needs |Node| = 4: check --model four is violated at depth 3, but
+// --symbolic --depth 3 on every says ok. At size 4 the depth-3 query is sat (z3 lies).
+// Each hear2 step hears two new distinct nodes through one tuple-valued witness; decide needs
+// every node heard. The violation (decided after 2 rounds) needs |Node| = 4, at depth 3.
+type Node;
+struct State { pairs: Set<(Node, Node)>, heard: Set<Node>, rounds: Int, decided: Bool }
+impl State {
+    action init() -> State { State { pairs: { (a, b) for a: Node, b: Node if a != b }, heard: {}, rounds: 0, decided: false } }
+    action hear2(self) -> State {
+        any p in self.pairs {
+            require !(p.0 in self.heard) && !(p.1 in self.heard);
+            Self { ..self, heard: self.heard | {p.0, p.1}, rounds: self.rounds + 1 }
+        }
+    }
+    action decide(self) -> State { require self.heard == { n for n: Node }; Self { ..self, decided: true } }
+    action next(self) -> State { any { self.hear2(), self.decide() } }
+    fn safe(self) -> Bool { !(self.decided && self.rounds >= 2) }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::safe]; }
+model four { type Node = {n1, n2, n3, n4}; init = State::init; next = State::next; deadlock = false; invariants = [State::safe]; }

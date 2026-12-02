@@ -1,0 +1,21 @@
+// P2-H, remaining part (fc4a1db): for an abstract model that wasn't instantiated, the decoder
+// takes the universe to be the atoms named in the model's values, or just n0
+// (decode.rs co-finite set and map branches). An all-true array names no atom, so every
+// counterexample below prints one atom and satisfies the invariant it claims to violate.
+// Each invariant fails exactly when Node has 2 or more elements.
+type Node;
+const A: Node;
+struct State { s: Set<Node>, t: Set<Node>, m: Map<Node, Int>, r: Set<(Node, Node)>, k: Int }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, t: { n for n: Node } - {A}, m: { n -> 0 for n: Node }, r: { (a, b) for a: Node, b: Node }, k: 0 } }
+    action next(self) -> State { Self { ..self, k: 1 - self.k } }
+    fn one_s(self) -> Bool { all a in self.s { all b in self.s { a == b } } }
+    fn empty_t(self) -> Bool { self.t == {} }
+    fn one_key(self) -> Bool { all a in self.m.keys() { all b in self.m.keys() { a == b } } }
+    fn one_pair(self) -> Bool { all p in self.r { p.0 == p.1 } }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::one_s]; }
+model two { type Node = {n1, n2}; const A = n1; init = State::init; next = State::next; deadlock = false; invariants = [State::one_s]; }
+model t_every { init = State::init; next = State::next; deadlock = false; invariants = [State::empty_t]; }
+model m_every { init = State::init; next = State::next; deadlock = false; invariants = [State::one_key]; }
+model r_every { init = State::init; next = State::next; deadlock = false; invariants = [State::one_pair]; }

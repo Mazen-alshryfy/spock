@@ -2,16 +2,18 @@
 """Abstract-type fuzzer for spock prove and spock check --symbolic.
 
 Each seed is a random spec over `type Node;` (an optional `const A: Node`, fields from
-Set<Node>, Bool, Set<(Node, Node)>, Map<Node, Bool>, Option<Node>), with a model `every`
-(abstract: every size) and models size1..size4. spock check on the sizes is the truth:
-  PROVE        prove `every` says proved, check finds an invariant violated at size 1..3.
-  SYMBOLIC     check finds a violation in <= 3 states, --symbolic --depth 2 on `every` says ok.
-               Re-run through z3tap + crosscheck: "Z3-LIE" means z3 answered unsat to a query
-               that is sat with Node finite, i.e. a solver bug rather than an encoding bug.
+Set<Node>, Bool, Set<(Node, Node)>, Map<Node, Bool>, Option<Node>; actions bind nodes with
+`any v: Node` and pairs with `any v in self.r`), with a model `every` (abstract: every size)
+and models size1..size4. spock check on the sizes 1..--max-size is the truth:
+  PROVE        prove `every` says proved, check finds an invariant violated at some size.
+  SYMBOLIC     check finds a violation in <= 4 states, and --symbolic on `every` at that depth
+               says ok. Re-run through z3tap + crosscheck: "Z3-LIE" means z3 answered unsat to
+               a query that is sat with Node finite (sizes 1..--max-size), i.e. a solver bug
+               that spock's own cross-check should have caught, not an encoding bug.
   EPR-vs-SMT   prove says proved, prove --dump-smt (no EPR fast path, fresh solver) fails.
 Finds are appended to OUT/FOUND.log and their specs kept as OUT/f_<seed>.spock.
 
-usage: abstract_fuzz.py FROM TO [--jobs N] [--spock BIN] [--out DIR]
+usage: abstract_fuzz.py FROM TO [--jobs N] [--max-size 4] [--spock BIN] [--out DIR]
 """
 import argparse
 import concurrent.futures as cf
@@ -228,6 +230,11 @@ class Gen:
             env.append(v)
             head += f"any {v}: Node {{ "
             tail += " }"
+        if "r" in self.fields and r.random() < 0.35:
+            v = self.var()  # a tuple-valued witness: two nodes the cross-check bound must count
+            env += [f"{v}.0", f"{v}.1"]
+            head += f"any {v} in self.r {{ "
+            tail += " }"
         g = ""
         if r.random() < 0.8:
             g = f"require {self.bool_expr(env, 2)}; "
@@ -257,7 +264,8 @@ class Gen:
             elif t == "Bool":
                 vals.append(f"b: {r.choice(['true', 'false'])}")
             elif t == "Set<(Node, Node)>":
-                opts = ["{}"] + ([f"{{({n}, {n})}}"] if n else [])
+                opts = ["{}", "{ (a, b) for a: Node, b: Node }",
+                        "{ (a, b) for a: Node, b: Node if a != b }"] + ([f"{{({n}, {n})}}"] if n else [])
                 vals.append(f"r: {r.choice(opts)}")
             elif t == "Map<Node, Bool>":
                 vals.append(f"m: {{ n -> {r.choice(['true', 'false'])} for n: Node }}")
@@ -297,6 +305,9 @@ class Gen:
         return "\n".join(lines) + "\n"
 
 
+MAX_SIZE = 4
+
+
 def run(args, timeout):
     try:
         p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
@@ -333,7 +344,8 @@ def z3_lies(cmd):
                 continue
             sorts = crosscheck.SORT.findall(q)
             if sorts and crosscheck.answer(q, 20) == "unsat" and any(
-                    crosscheck.answer(crosscheck.finite(q, sorts, k), 20) == "sat" for k in (1, 2, 3)):
+                    crosscheck.answer(crosscheck.finite(q, sorts, k), 20) == "sat"
+                    for k in range(1, MAX_SIZE + 1)):
                 lies += 1
     shutil.rmtree(tap, ignore_errors=True)
     return lies
@@ -348,14 +360,15 @@ def one(seed):
         f.write(src)
     code, out = run([S, "prove", path, "--model", "every", "--timeout", "2", "--workers", "1"], 60)
     stats[f"prove{code}"] = 1
-    checks = {k: check_json(path, f"size{k}") for k in range(1, 4)}
+    checks = {k: check_json(path, f"size{k}") for k in range(1, MAX_SIZE + 1)}
     viol = {k: v for k, v in checks.items() if v[0] == "invariant"}
     found = []
     if code == 0 and viol:
         found.append(("PROVE", viol))
-    short = {k: v for k, v in viol.items() if v[1] <= 3}
+    short = {k: v for k, v in viol.items() if v[1] <= 4}
     if short:
-        cmd = [S, "check", path, "--model", "every", "--symbolic", "--depth", "2", "--timeout", "5"]
+        depth = min(v[1] for v in short.values()) - 1
+        cmd = [S, "check", path, "--model", "every", "--symbolic", "--depth", str(depth), "--timeout", "5"]
         sc, so = run(cmd, 90)
         stats[f"sym{sc}"] = 1
         if sc == 0:
@@ -377,8 +390,12 @@ def main():
     ap.add_argument("lo", type=int)
     ap.add_argument("hi", type=int)
     ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--max-size", type=int, default=4, choices=range(1, 5),
+                    help="judge with check at sizes 1..N (the spec has size1..size4)")
     add_common_args(ap, "abstract_fuzz")
     a = ap.parse_args()
+    global MAX_SIZE
+    MAX_SIZE = a.max_size
     isolate_cache()
     S, OUT = a.spock, out_dir("abstract_fuzz", a.out)
     total = {}

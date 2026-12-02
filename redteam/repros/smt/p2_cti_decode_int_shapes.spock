@@ -1,0 +1,22 @@
+// P2, probe window, remaining part (7bb1e5d): interval lambdas and unions of intervals now
+// decode exactly (two_intervals, neg_gap), but other Int sets still print a silently
+// incomplete set, both in --symbolic and prove CTIs. hole decodes 37 of 600 elements,
+// evens 19 of 301, big 461 of 200001. Each invariant fails at the initial state; compare
+// with check, or replay the symbolic trace.
+struct State { s: Set<Int>, k: Int }
+impl State {
+    action init_two_intervals() -> State { State { s: (0..=10) | (1000..=1010), k: 0 } }
+    action init_hole() -> State { State { s: (0..=600) - {300}, k: 0 } }
+    action init_evens() -> State { State { s: { x * 2 for x in 0..=300 }, k: 0 } }
+    action init_far() -> State { State { s: {5, 100000}, k: 0 } }
+    action init_big() -> State { State { s: (-100000..=100000), k: 0 } }
+    action init_neg_gap() -> State { State { s: (-900..=-800) | (800..=900), k: 0 } }
+    action next(self) -> State { self }
+    fn no5(self) -> Bool { !(5 in self.s) && !(0 in self.s) && !(-850 in self.s) }
+}
+model two_intervals { init = State::init_two_intervals; next = State::next; deadlock = false; invariants = [State::no5]; }
+model hole { init = State::init_hole; next = State::next; deadlock = false; invariants = [State::no5]; }
+model evens { init = State::init_evens; next = State::next; deadlock = false; invariants = [State::no5]; }
+model far { init = State::init_far; next = State::next; deadlock = false; invariants = [State::no5]; }
+model big { init = State::init_big; next = State::next; deadlock = false; invariants = [State::no5]; }
+model neg_gap { init = State::init_neg_gap; next = State::next; deadlock = false; invariants = [State::no5]; }
