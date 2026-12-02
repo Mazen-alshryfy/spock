@@ -7,6 +7,7 @@
 \usepackage{microtype}
 \usepackage{amsmath,amssymb,amsthm,stmaryrd}
 \usepackage{booktabs}
+\usepackage{tabularx}
 \usepackage{xcolor}
 \usepackage{fancyhdr}
 \usepackage{titlesec}
@@ -20,7 +21,7 @@
 \setlength{\headheight}{19pt}
 \fancyhf{}
 \fancyhead[L]{\footnotesize\textsc{Typed Temporal Logic of Actions}}
-\fancyhead[R]{\footnotesize\textsc{Formal Foundations}}
+\fancyhead[R]{\footnotesize\textsc{Formal Foundations (Mechanized in Lean 4)}}
 \fancyfoot[C]{\footnotesize\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
 \renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height \headrulewidth\hfill}}
@@ -36,6 +37,7 @@
 \newtheorem{theorem}{Theorem}[section]
 \newtheorem{lemma}[theorem]{Lemma}
 \newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{corollary}[theorem]{Corollary}
 \theoremstyle{remark}
 \newtheorem{remark}{Remark}[section]
 
@@ -70,6 +72,7 @@
 \newcommand{\matchop}{\mathsf{match}}
 \newcommand{\WF}{\mathsf{WF}}
 \newcommand{\SF}{\mathsf{SF}}
+\newcommand{\leanid}[1]{\texttt{\scriptsize #1}}
 
 \begin{document}
 
@@ -81,7 +84,7 @@
   \vspace{0.85em}
   {\large Leandro Ostera}\\[0.25em]
   {\small Cloudflare \quad$\cdot$\quad \texttt{leandro@ostera.io}}\\[0.2em]
-  {\small \url{https://spock.leostera.dev}}\\[0.35em]
+  {\small \url{https://spock.leostera.dev} \quad$\cdot$\quad Lean 4 Mechanization: \texttt{formal/TypedTLA/}}\\[0.35em]
   {\small December 2026}
 \end{center}
 
@@ -92,7 +95,7 @@
 \noindent
 We formalize \emph{Typed Temporal Logic of Actions} (\ttla{}), a statically typed, many-sorted reformulation of Lamport's Temporal Logic of Actions designed so that a single formal specification admits exact explicit-state model checking, sound first-order inductive verification, bounded symbolic checking, and runtime trace conformance without semantic drift.
 
-Unlike classical untyped \tla{} over Zermelo--Fraenkel set theory, \ttla{} equips every specification with an algebraic type system comprising booleans, integers, closed integer intervals, finite atom sets, uninterpreted sorts, records, tagged sums, finite sets, finite maps, and finite sequences. We define: (1) a static type system and structural $\typeok$ semantics; (2) an inductively defined canonical strict total order $(\sem{\tau}, \prec_\tau)$ giving deterministic Hilbert choice; (3) a big-step partial operational semantics with explicit evaluation errors ($\err$) and strict left-to-right short-circuiting, together with type soundness; (4) a stuttering-invariant behavioral semantics with weak and strong fairness; (5) a \emph{well-definedness-guarded inductive proof calculus} ($\wdop$-INV) in many-sorted first-order logic, proving soundness of $\wdop$-guarded induction, two-stage premise strengthening, inductive total-map and binder-interval static discharge, an Effectively Propositional (EPR) decidable fragment, and a precise soundness boundary between mathematical integers ($\mathcal{M}_{\mathbb{Z}}$) and bounded machine integers ($\mathcal{M}_{\mathbb{I}_{64}}$); and (6) a nondeterministic frontier calculus for stuttering trace refinement proved both sound and complete.
+Unlike classical untyped \tla{} over Zermelo--Fraenkel set theory, \ttla{} equips every specification with an algebraic type system comprising booleans, integers, closed integer intervals, finite atom sets, uninterpreted sorts, records, tagged sums, finite sets, finite maps, and finite sequences. We define: (1) a static type system and structural $\typeok$ semantics; (2) an inductively defined canonical strict total order $(\sem{\tau}, \prec_\tau)$ yielding deterministic Hilbert choice and order-independent well-defined quantification; (3) a big-step partial operational semantics with explicit evaluation errors ($\err$) and strict left-to-right short-circuiting, together with type soundness; (4) complete linear-time temporal and fairness semantics ($\Box, \Diamond, \leadsto, \WF, \SF$) with stuttering invariance; (5) a \emph{well-definedness-guarded inductive proof calculus} ($\wdop$-INV) in many-sorted first-order logic, proving adequacy of $\wdop$, soundness of $\wdop$-guarded induction, two-stage premise strengthening, inductive total-map and binder-interval static discharge, an Effectively Propositional (EPR) decidable fragment, and a one-directional soundness boundary between mathematical integers ($\mathcal{M}_{\mathbb{Z}}$) and bounded machine integers ($\mathcal{M}_{\mathbb{I}_{64}}$); and (6) a nondeterministic frontier calculus for action-labeled stuttering trace refinement proved both sound and complete. Every core theorem in this paper is machine-checked in pure Lean~4 (2,626 lines, zero \texttt{sorry}, zero custom axioms).
 \vspace{0.3em}
 \noindent\rule{\textwidth}{0.6pt}
 \vspace{0.8em}
@@ -105,16 +108,17 @@ Unlike classical untyped \tla{} over Zermelo--Fraenkel set theory, \ttla{} equip
 
 Lamport's Temporal Logic of Actions (\tla{})~\cite{lamport1994tla,lamport2002specifying} established an enduring foundation for specifying and verifying concurrent and distributed systems: a system is a state-transition formula $I \wedge \Box[R]_v \wedge F$, stuttering invariance enables hierarchical refinement, and safety and liveness live inside one logic.
 
-Classical \tla{}, however, is built upon untyped Zermelo--Fraenkel set theory (ZFC). That choice carries three subtle theoretical tensions whenever one attempts to unify multiple verification modalities---finite-state exploration, automatic first-order inductive proving, symbolic bounded model checking, and runtime trace validation---over a single specification:
+Classical \tla{}, however, is built upon untyped Zermelo--Fraenkel set theory (ZFC). That choice creates three theoretical tensions whenever one attempts to unify multiple verification modalities---finite-state exploration, automatic first-order inductive proving, symbolic bounded model checking, and runtime trace validation---over a single specification:
 \begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
-  \item \textbf{Implicit domain invariants:} In untyped \tla{}, structural typing ($\typeok$) is an informal convention rather than part of the language's semantics. Translating untyped specifications into many-sorted SMT logics requires external type inference or annotations~\cite{konnov2019apalache}.
+  \item \textbf{Implicit domain invariants:} In untyped \tla{}, structural typing ($\typeok$) is an author-maintained convention rather than part of the language's semantics. Translating untyped specifications into many-sorted SMT logics requires external type inference or annotations~\cite{konnov2019apalache}.
   \item \textbf{Underspecified partial operations and Hilbert choice:} In untyped classical logic, an out-of-domain function application $f[x]$ (where $x \notin \dom(f)$) or an unsatisfiable $\textsc{choose}\; x.\; P(x)$ still denotes an arbitrary value. An explicit model checker raises a runtime error, whereas a naive SMT encoding treats the value as unconstrained---opening a soundness chasm where a prover can certify a specification that crashes during execution.
   \item \textbf{Semantic divergence across backends:} Without a single formal operational semantics governing short-circuiting, partial operations, deterministic choice, and stuttering observations, finite-state checking, inductive proving, and trace conformance can silently verify different mathematical objects.
 \end{enumerate}
 
 This paper presents \textbf{Typed Temporal Logic of Actions (\ttla{})}, a self-contained formal theory resolving these tensions. Every \ttla{} specification defines one canonical mathematical transition system whose type discipline, evaluation errors, short-circuit rules, and canonical value order are fixed once and preserved across explicit-state semantics, first-order inductive proofs, and runtime trace refinement.
 
-\paragraph{Paper organization.} Section~\ref{sec:syntax} defines the syntax and static type system of \ttla{}. Section~\ref{sec:semantics} develops its semantic domains, canonical total order, deterministic choice, big-step partial operational semantics, and stuttering-invariant behavioral semantics. Section~\ref{sec:inductive} formalizes the $\wdop$-guarded inductive proof calculus ($\wdop$-INV) and establishes soundness theorems for $\wdop$-induction, two-stage premise strengthening, inductive total-map/interval static discharge, the EPR fragment, and integer-model refinement. Section~\ref{sec:trace} defines stuttering trace refinement and proves soundness and completeness of frontier simulation. Section~\ref{sec:related} situates \ttla{} among related formalisms, and Section~\ref{sec:conclusion} concludes with a note on the reference implementation.
+\paragraph{Mechanization and paper organization.}
+All core meta-theoretic results in this paper are mechanically verified in pure Lean~4 (\texttt{v4.36.0}, zero Mathlib dependencies, zero \texttt{sorry}, zero custom axioms; Section~\ref{sec:lean}). Section~\ref{sec:syntax} defines the syntax and static type system of \ttla{}. Section~\ref{sec:semantics} develops its semantic domains, canonical total order, deterministic choice, big-step partial operational semantics, and complete temporal/fairness semantics. Section~\ref{sec:inductive} formalizes the $\wdop$-guarded inductive proof calculus ($\wdop$-INV), its optimization theorems, the EPR fragment, and integer-model refinement. Section~\ref{sec:trace} defines action-labeled stuttering trace refinement and proves soundness and completeness of frontier simulation. Section~\ref{sec:litmus} walks through three concrete litmus specifications, Section~\ref{sec:lean} summarizes the Lean~4 mechanization, Section~\ref{sec:related} situates \ttla{} among related formalisms (explicitly tabulating divergences from classical \tla{}), and Section~\ref{sec:conclusion} concludes.
 
 % ============================================================================
 \section{Syntax and Static Type System}
@@ -146,16 +150,14 @@ a ::=\;& e \mid \req\; e;\; a \mid \kw{let}\; x = e;\; a \\
 \Phi ::=\;& P \mid \Box\Phi \mid \Diamond\Phi \mid \Phi_1 \leadsto \Phi_2 \\
   &\mid \neg\Phi \mid \Phi_1 \wedge \Phi_2 \mid \Phi_1 \vee \Phi_2.
 \end{align*}
-Here $[l..u]$ ($l, u \in \mathbb{Z},\; l \le u$) is a closed bounded integer interval, $\oplus \in \{+, -, \times, \div, \bmod, =, \neq, <, \le, >, \ge\}$, $\{e \mid f \mapsto e'\}$ is immutable record update, and $P$ ranges over state predicates (pure boolean expressions over the current state $s$) or step predicates over $(s, s')$.
+Here $[l..u]$ ($l, u \in \mathbb{Z},\; l \le u$) is a closed bounded integer interval, $\oplus \in \{+, -, \times, \div, \bmod, =, \neq, <, \le, >, \ge\}$, $\{e \mid f \mapsto e'\}$ is immutable record update, and $P$ ranges over state predicates over $s$ (or step predicates over $(s, s')$).
 \end{definition}
 
-A \emph{specification} fixes a state type $\tau_S$, an interpretation $\Sigma$ mapping each abstract sort $A \in \mathcal{A}$ either to a finite nonempty atom set $\{c_1,\dots,c_k\}$ (\emph{concrete model}) or leaving $A$ uninterpreted (\emph{abstract model}), an initial action $a_{\mathrm{init}}$ producing states of type $\tau_S$, a next-state action $a_{\mathrm{next}}$ parameterized by the current state $s : \tau_S$ producing next states of type $\tau_S$, safety invariants $\{P_j\}$, step properties $\{Q_k\}$, temporal properties $\{\Phi_r\}$, and fairness assumptions $F$.
+A \emph{specification} fixes a state type $\tau_S$, an interpretation $\Sigma$ mapping each abstract sort $A \in \mathcal{A}$ either to a finite nonempty atom set $\{c_1,\dots,c_k\}$ (\emph{concrete model}) or leaving $A$ uninterpreted (\emph{abstract model}), an initial action $a_{\mathrm{init}}$, a next-state action $a_{\mathrm{next}}$ parameterized by $s : \tau_S$, safety invariants $\{P_j\}$, step properties $\{Q_k\}$, temporal properties $\{\Phi_r\}$, and fairness assumptions $F$.
 
 \subsection{Static Typing Rules}
 
-A typing context $\Gamma$ maps variables $x$ to types $\tau$. Because bounded intervals $[l..u]$ are subtypes of $\intt$ at expression level (while checked dynamically at state boundaries and range-typed positions), we write $\tau_1 <: \tau_2$ for the reflexive-transitive closure of $[l..u] <: \intt$ lifted covariantly to records, sums, tuples, sets, sequences, and map codomains.
-
-Figure~\ref{fig:typing} presents representative static typing rules for expressions ($\Gamma \vdash e : \tau$) and nondeterministic actions ($\Gamma \vdash a : \tau_S$). All variables carry explicit types at declaration boundaries; local bindings (\kw{let}, quantifiers, comprehensions, \oneof{}) propagate precise element types from their domain expressions.
+A typing context $\Gamma$ maps variables $x$ to types $\tau$. Bounded intervals $[l..u]$ are subtypes of $\intt$ at expression level (while enforced dynamically at state boundaries and range-typed positions); write $\tau_1 <: \tau_2$ for the reflexive-transitive closure of $[l..u] <: \intt$ lifted covariantly to records, sums, tuples, sets, sequences, and map codomains. Figure~\ref{fig:typing} lists selected static typing rules ($\Gamma \vdash e : \tau$ and $\Gamma \vdash a : \tau_S$); the full core rule set is mechanized in \leanid{TypedTLA/Syntax.lean}.
 
 \begin{figure*}[t]
 \centering
@@ -214,33 +216,39 @@ The semantic domain $\sem{\tau}_\Sigma$ of every type $\tau$ is defined inductiv
 The \emph{structural type predicate} of $\tau$ is $\typeok_\tau(v) \triangleq (v \in \sem{\tau}_\Sigma)$.
 \end{definition}
 
-Note that in \ttla{}, $\typeok_{\tau_S}$ is \emph{not} merely a user-written convention: it is induced canonically by $\tau_S$, including every nested interval bound $[l..u]$ inside structs, sums, sets, maps, and sequences.
+In \ttla{}, $\typeok_{\tau_S}$ is induced canonically by $\tau_S$, including every nested interval bound $[l..u]$ inside structs, sums, sets, maps, and sequences.
 
 \subsection{Canonical Strict Total Order and Deterministic Choice}
 
-In untyped \tla{}, $\textsc{choose}\; x \in S.\; P(x)$ selects an arbitrary fixed witness via Hilbert's $\varepsilon$-operator, making choice non-canonical across tools. \ttla{} fixes a canonical total order on every type domain.
+In classical untyped \tla{}, $\textsc{choose}\; x \in S.\; P(x)$ selects an arbitrary fixed witness via Hilbert's $\varepsilon$-operator. \ttla{} fixes a canonical strict total order $\prec_\tau$ on every type domain, compatible with equality.
 
 \begin{definition}[Canonical Strict Total Order $\prec_\tau$]
-For each type $\tau$, define $\prec_\tau$ on $\sem{\tau}_\Sigma$ inductively:
+Define a three-way comparator $\mathrm{cmp}_\tau : \sem{\tau}_\Sigma \times \sem{\tau}_\Sigma \to \{\mathsf{lt}, \mathsf{eq}, \mathsf{gt}\}$ (with $x \prec_\tau y \iff \mathrm{cmp}_\tau(x, y) = \mathsf{lt}$) inductively:
 \begin{itemize}[leftmargin=1.2em,itemsep=1pt,topsep=2pt]
-  \item $\mathsf{false} \prec_\bool \mathsf{true}$; natural integer order $<$ on $\intt$ and $[l..u]$; lexicographic byte order on $\strt$; declaration order $c_1 \prec \dots \prec c_k$ on $\{c_1,\dots,c_k\}$; and $\prec_A$ on $\Sigma(A)$.
-  \item Lexicographic field order on records and tuples; constructor-index then lexicographic payload order on tagged sums.
-  \item For finite sets $S_1, S_2 \in \sem{\sett{\tau}}_\Sigma$, compare $|S_1|$ vs.\ $|S_2|$ first, breaking ties lexicographically over their $\prec_\tau$-sorted element sequences.
-  \item For finite maps $m_1, m_2 \in \sem{\mapt{\tau_k}{\tau_v}}_\Sigma$, compare their $\prec_{\tau_k}$-sorted key-value lists lexicographically under $(\prec_{\tau_k}, \prec_{\tau_v})$.
-  \item For finite sequences $q_1, q_2 \in \sem{\seqt{\tau}}_\Sigma$, compare lengths or lexicographically over $(\prec_\tau)$ (standard length-then-lexicographic order).
+  \item $\mathsf{false} \prec_\bool \mathsf{true}$; standard $<$ on $\intt$ and $[l..u]$; lexicographic byte order on $\strt$; declaration order $c_1 \prec \dots \prec c_k$ on finite atoms; and $\prec_A$ on $\Sigma(A)$.
+  \item \textbf{Records and tuples:} lexicographic order over declared fields.
+  \item \textbf{Tagged sums:} compare constructor declaration index $i$ vs.\ $j$ first; when $i = j$, compare payloads lexicographically.
+  \item \textbf{Finite sets:} compare cardinality $|S_1|$ vs.\ $|S_2|$ first; break ties lexicographically over the unique $\prec_\tau$-sorted element sequences.
+  \item \textbf{Finite maps:} compare domain size $|\dom(m_1)|$ vs.\ $|\dom(m_2)|$ first; break ties lexicographically over the unique $\prec_{\tau_k}$-sorted key-value lists under $(\prec_{\tau_k}, \prec_{\tau_v})$ (thus maps with distinct domains are always totally ordered and compatible with extensional equality).
+  \item \textbf{Finite sequences:} compare length $|q_1|$ vs.\ $|q_2|$ first; break ties lexicographically under $\prec_\tau$.
 \end{itemize}
 \end{definition}
 
+\begin{remark}[Effectiveness Scope of $\prec_\tau$]
+The canonical comparator $\mathrm{cmp}_\tau$ is required to be \emph{effectively computable} on all finitely represented values arising in explicit-state model checking, trace validation, and decoded finite SMT counterexamples. When an abstract proof model contains uninterpreted sorts $A \in \mathcal{A}$ or symbolic maps over unbounded domains, values are manipulated symbolically in $\mathsf{FOL}_{\text{DT}+\text{Arr}+\mathbb{Z}}$; the existence of a strict total order $\prec_A$ suffices to axiomatize $\cho$ without enumerating infinite domains.
+\end{remark}
+
 \begin{proposition}[Well-Ordering of Finite Subsets]
-For every type $\tau$, $(\sem{\tau}_\Sigma, \prec_\tau)$ is a strict total order. Consequently, every nonempty finite subset $W \subseteq_{\mathrm{fin}} \sem{\tau}_\Sigma$ possesses a unique $\prec_\tau$-minimum element $\min_{\prec_\tau}(W)$.
+\label{prop:wellorder}
+For every type $\tau$, $\mathrm{cmp}_\tau$ satisfies $\mathrm{cmp}_\tau(x,y)=\mathsf{eq} \iff x=y$, antisymmetry $\mathrm{cmp}_\tau(x,y)^{\mathrm{swap}}=\mathrm{cmp}_\tau(y,x)$, and strict transitivity, so $(\sem{\tau}_\Sigma, \prec_\tau)$ is a strict total order. Consequently, every nonempty finite subset $W \subseteq_{\mathrm{fin}} \sem{\tau}_\Sigma$ has a unique $\prec_\tau$-minimum $\min_{\prec_\tau}(W)$ depending only on set membership.
 \end{proposition}
 \begin{proof}
-Immediate by structural induction on $\tau$: irreflexivity, asymmetry, and transitivity are preserved by Cartesian lexicographic products, disjoint sums, and sorted finite-sequence encodings of finite sets and maps. Every nonempty finite totally ordered set has a unique minimum.
+Mechanized by mutual structural induction over value constructors, lists, and key-value pair lists in \leanid{TypedTLA/Order.lean} (\leanid{Val.cmp\_eq\_iff}, \leanid{Val.cmp\_swap}, \leanid{Val.cmp\_lt\_trans}, \leanid{well\_order\_fin}, \leanid{chooseMin\_ext}).
 \end{proof}
 
 \subsection{Big-Step Partial Operational Semantics}
 
-Let $\rho$ be a value environment mapping variables to values, and let $r \in \mathcal{R} = \mathcal{V}_{\mathrm{val}} \cup \{\err\}$ denote an evaluation outcome, where $\err$ represents an explicit runtime evaluation error. We write $\rho \vdash e \Downarrow r$ for big-step evaluation. Figure~\ref{fig:opsem} defines the core partial-operation, short-circuit, and deterministic-choice rules.
+Let $\rho$ map variables to values and let $r \in \mathcal{V}_{\mathrm{val}} \cup \{\err\}$ denote either a value or an explicit evaluation error $\err$. Figure~\ref{fig:opsem} gives the core partial-operation, short-circuit, and deterministic-choice rules for $\rho \vdash e \Downarrow r$.
 
 \begin{figure*}[t]
 \centering
@@ -257,83 +265,94 @@ Let $\rho$ be a value environment mapping variables to values, and let $r \in \m
 \irule{E-MapOk}{\rho \vdash e_m \Downarrow m \quad \rho \vdash e_k \Downarrow k \quad k \in \dom(m)}{\rho \vdash e_m[e_k] \Downarrow m(k)}
 \qquad
 \irule{E-MapErr}{\rho \vdash e_m \Downarrow m \quad \rho \vdash e_k \Downarrow k \quad k \notin \dom(m)}{\rho \vdash e_m[e_k] \Downarrow \err}
+\qquad
+\irule{E-DivZero}{\rho \vdash e_1 \Downarrow n \quad \rho \vdash e_2 \Downarrow 0}{\rho \vdash e_1 \div e_2 \Downarrow \err}
 \]
 \vspace{4pt}
 \[
 \irule{E-ForallTrue}{\rho \vdash e_S \Downarrow S \quad \forall v \in S.\; \rho[x\mapsto v] \vdash e \Downarrow \mathsf{true}}{\rho \vdash (\forall x \in e_S.\; e) \Downarrow \mathsf{true}}
 \qquad
-\irule{E-ForallShort}{\rho \vdash e_S \Downarrow S \quad v_0 = \min_{\prec_\tau}\{v \in S \mid \rho[x\mapsto v] \vdash e \Downarrow \mathsf{false}\} \quad \forall v \prec_\tau v_0.\; \rho[x\mapsto v] \vdash e \Downarrow \mathsf{true}}{\rho \vdash (\forall x \in e_S.\; e) \Downarrow \mathsf{false}}
+\irule{E-ForallShort}{\rho \vdash e_S \Downarrow S \quad v_0 = \min_{\prec_\tau}\{v \in S \mid \rho[x\mapsto v] \vdash e \Downarrow \mathsf{false}\} \quad \forall v \in S.\; v \prec_\tau v_0 \Rightarrow \rho[x\mapsto v] \vdash e \Downarrow \mathsf{true}}{\rho \vdash (\forall x \in e_S.\; e) \Downarrow \mathsf{false}}
+\]
+\vspace{4pt}
+\[
+\irule{E-ForallErr}{\rho \vdash e_S \Downarrow S \quad v_0 \in S \quad \rho[x\mapsto v_0] \vdash e \Downarrow \err \quad \forall v \in S.\; v \prec_\tau v_0 \Rightarrow \rho[x\mapsto v] \vdash e \Downarrow \mathsf{true}}{\rho \vdash (\forall x \in e_S.\; e) \Downarrow \err}
 \]
 \vspace{4pt}
 \[
 \irule{E-ChooseOk}{\rho \vdash e_S \Downarrow S \quad \forall v \in S.\; \rho[x\mapsto v] \vdash e \Downarrow b_v \in \sem{\bool} \quad W = \{v \in S \mid b_v = \mathsf{true}\} \neq \emptyset}{\rho \vdash (\cho\; x \in e_S.\; e) \Downarrow \min_{\prec_\tau}(W)}
-\]
-\vspace{4pt}
-\[
-\irule{E-ChooseEmpty}{\rho \vdash e_S \Downarrow S \quad \forall v \in S.\; \rho[x\mapsto v] \vdash e \Downarrow \mathsf{false}}{\rho \vdash (\cho\; x \in e_S.\; e) \Downarrow \err}
 \qquad
-\irule{E-DivZero}{\rho \vdash e_1 \Downarrow n \quad \rho \vdash e_2 \Downarrow 0}{\rho \vdash e_1 \div e_2 \Downarrow \err}
+\irule{E-ChooseEmpty}{\rho \vdash e_S \Downarrow S \quad \forall v \in S.\; \rho[x\mapsto v] \vdash e \Downarrow \mathsf{false}}{\rho \vdash (\cho\; x \in e_S.\; e) \Downarrow \err}
 \]
-\caption{Selected big-step partial operational rules of \ttla{} ($\rho \vdash e \Downarrow r$, where $r \in \sem{\tau} \cup \{\err\}$). Strict left-to-right short-circuiting applies analogously to $\vee$, $\Rightarrow$, $\kw{if}$, $\exists$, and comprehension filters.}
+\caption{Big-step partial operational rules of \ttla{} ($\rho \vdash e \Downarrow r$, where $r \in \sem{\tau} \cup \{\err\}$). Analogous short-circuit and error-propagation rules govern $\vee$, $\Rightarrow$, $\kw{if}$, $\exists$, sequence $\kw{head}/\kw{tail}$, and eager set comprehensions (complete executable semantics in \leanid{TypedTLA/Eval.lean}).}
 \label{fig:opsem}
 \end{figure*}
 
-Notice an important subtlety in \textsc{E-ChooseOk}: even though choice selects $\min_{\prec_\tau}(W)$, a strict \ttla{} evaluator checks that $e$ is defined on the witnesses up to (and in the static well-definedness calculus of Section~\ref{sec:inductive}, conservatively over all of) $S$. Specifically, any error encountered before a short-circuiting false/true witness propagates immediately as $\err$.
+\paragraph{Quantifiers, partiality, and order independence.}
+Rules \textsc{E-ForallShort} and \textsc{E-ForallErr} traverse finite domain $S$ in canonical $\prec_\tau$ order: if the $\prec_\tau$-least element failing to evaluate to $\mathsf{true}$ evaluates to $\mathsf{false}$, the quantifier short-circuits to $\mathsf{false}$; if it evaluates to $\err$, the quantifier propagates $\err$. Thus, on \emph{ill-defined} predicates where one element yields $\mathsf{false}$ and another yields $\err$, the outcome depends deterministically on $\prec_\tau$. On \emph{well-defined} predicates, however, ordering never affects the boolean result:
+
+\begin{proposition}[Order Independence of Well-Defined Quantifiers]
+\label{prop:order-indep}
+If $\forall v \in S.\; \rho[x\mapsto v] \vdash e \Downarrow b_v \in \sem{\bool}$ (no element yields $\err$), then traversing $S$ under any strict total order $\prec'$ yields the identical boolean outcome for both $\forall x \in S.\; e$ and $\exists x \in S.\; e$.
+\end{proposition}
+\begin{proof}
+Mechanized in \leanid{TypedTLA/Order.lean} (\leanid{forall\_order\_indep}) and \leanid{TypedTLA/Inductive.lean} (\leanid{any\_order\_indep}).
+\end{proof}
 
 \begin{theorem}[Static Type Soundness]
 \label{thm:typesound}
-Let $\Gamma \vdash e : \tau$ and suppose $\rho \models \Gamma$ (i.e., $\rho(x) \in \sem{\Gamma(x)}_\Sigma$ for all $x \in \dom(\Gamma)$). If $\rho \vdash e \Downarrow r$, then either $r = \err$ or $r \in \sem{\tau^\uparrow}_\Sigma$, where $\tau^\uparrow$ widens bounded intervals $[l..u]$ to $\intt$. Furthermore, if every interval coercion succeeds, $r \in \sem{\tau}_\Sigma$.
+Let $\Gamma \vdash e : \tau$ and suppose $\rho \models \Gamma$ (i.e., $\rho(x) \in \sem{\Gamma(x)^\uparrow}_\Sigma$ for all $x \in \dom(\Gamma)$, where $\tau^\uparrow$ widens bounded intervals $[l..u]$ to $\intt$). If $\rho \vdash e \Downarrow r$, then either $r = \err$ or $r \in \sem{\tau^\uparrow}_\Sigma$. Furthermore, if every interval coercion succeeds, $r \in \sem{\tau}_\Sigma$.
 \end{theorem}
 \begin{proof}
-By structural induction on the typing derivation $\Gamma \vdash e : \tau$. Base cases (literals and variables) hold by $\rho \models \Gamma$. Partial operations (\textsc{E-MapOk}, \textsc{E-DivZero}, \textsc{E-ChooseOk}, sequence head/tail/index) either return $\err$ or produce a value inhabiting the statically declared codomain/element type. Record updates, map updates, comprehensions, and conditionals preserve codomains by the induction hypothesis; subtyping \textsc{T-Sub} preserves membership in $\sem{\tau^\uparrow}_\Sigma$ since $\sem{[l..u]}_\Sigma \subseteq \sem{\intt}_\Sigma$.
+By structural induction on the typing derivation $\Gamma \vdash e : \tau$; mechanized in full in \leanid{TypedTLA/Eval.lean} (\leanid{type\_soundness}).
 \end{proof}
 
-\subsection{Action Evaluation and Behavioral Semantics}
+\subsection{Actions, Temporal Operators, and Stuttering Invariance}
 
-Nondeterministic actions evaluate via a set-valued judgment $\rho \vdash a \Downarrow_{\mathrm{act}} (V, E)$, where $V \subseteq \sem{\tau_S^\uparrow}_\Sigma$ is the set of successor states generated and $E \in \{\mathsf{ok}, \err\}$ records whether any reachable branch encountered an evaluation error or violated $\typeok_{\tau_S}$:
-\begin{itemize}[leftmargin=1.2em,itemsep=1pt,topsep=2pt]
-  \item $\req\; e;\; a$: evaluate $e$; if $\mathsf{false}$, return $(\emptyset, \mathsf{ok})$; if $\err$, return $(\emptyset, \err)$; if $\mathsf{true}$, evaluate $a$.
-  \item $\any\{a_1,\dots,a_m\}$: union the generated state sets $V_i$, propagating $\err$ if any branch errs.
-  \item $\oneof\; x \in e_S;\; a$: evaluate $e_S \Downarrow S$ (propagating $\err$) and union $\rho[x \mapsto v] \vdash a$ over all $v \in S$.
-  \item Every candidate state $s' \in V$ is checked against $\typeok_{\tau_S}(s')$; failure signals a type-range violation.
-\end{itemize}
+Nondeterministic actions evaluate via $\rho \vdash a \Downarrow_{\mathrm{act}} (V, E)$ with $V \subseteq \sem{\tau_S^\uparrow}_\Sigma$ and $E \in \{\mathsf{ok}, \err\}$: $\req\; e;\; a$ yields $(\emptyset, \mathsf{ok})$ when $e \Downarrow \mathsf{false}$, propagates $\err$, and otherwise evaluates $a$; $\any\{a_i\}$ and $\oneof\; x \in e_S;\; a$ union successor sets while propagating any branch error. Every candidate successor $s' \in V$ is checked against $\typeok_{\tau_S}(s')$.
 
-\begin{definition}[Induced Transition System and Fair Behaviors]
-A concrete or abstract specification induces a transition system $\mathcal{M}_\Sigma = (S, I, R, F)$ where $S = \sem{\tau_S}_\Sigma$, $I = \{s \in S \mid \emptyset \vdash a_{\mathrm{init}} \Downarrow_{\mathrm{act}} s\}$, and $R = \{(s, s') \in S \times S \mid [s_{\mathrm{self}} \mapsto s] \vdash a_{\mathrm{next}} \Downarrow_{\mathrm{act}} s'\}$.
-
-A \emph{behavior} is an infinite sequence $\sigma = s_0, s_1, s_2, \dots \in S^\omega$. For a step action $A \subseteq R$, write $\mathrm{Enabled}(A)(s) \triangleq \exists s' \neq s.\; (s, s') \in A$. A behavior $\sigma$ satisfies:
-\begin{align*}
+\begin{definition}[Transition System, Temporal Semantics, and Fairness]
+A specification induces $\mathcal{M}_\Sigma = (S, I, R, F)$ with $S = \sem{\tau_S}_\Sigma$, $I \subseteq S$, $R \subseteq S \times S$. For an infinite behavior $\sigma = s_0, s_1, \dots \in S^\omega$, write $\sigma^{(k)}$ for the shifted suffix $i \mapsto s_{k+i}$. Temporal satisfaction $\sigma \models \Phi$ is defined inductively:
+{\small\begin{align*}
+\sigma &\models P &&\iff P(s_0), \\
+\sigma &\models \neg\Phi &&\iff \neg(\sigma \models \Phi), \quad (\text{similarly } \wedge, \vee), \\
+\sigma &\models \Box\Phi &&\iff \forall k \ge 0.\; \sigma^{(k)} \models \Phi, \\
+\sigma &\models \Diamond\Phi &&\iff \exists k \ge 0.\; \sigma^{(k)} \models \Phi, \\
+\sigma &\models \Phi_1 \leadsto \Phi_2 &&\iff \forall k.\; \sigma^{(k)} \models \Phi_1 \Rightarrow \exists m \ge k.\; \sigma^{(m)} \models \Phi_2.
+\end{align*}}
+For any step sub-relation $A \subseteq R$, write $\langle A \rangle(s, s') \triangleq A(s, s') \wedge s' \neq s$ and $\mathrm{Enabled}(A)(s) \triangleq \exists s'.\; \langle A \rangle(s, s')$. Action safety and fairness are interpreted on $\sigma$ by:
+{\small\begin{align*}
 \sigma \models \Box[R]_s &\iff \forall i \ge 0.\; (s_i, s_{i+1}) \in R \cup \idrel, \\
-\sigma \models \WF(A) &\iff (\Box\Diamond\neg\mathrm{Enabled}(A))(\sigma) \vee (\Box\Diamond A)(\sigma), \\
-\sigma \models \SF(A) &\iff (\Diamond\Box\neg\mathrm{Enabled}(A))(\sigma) \vee (\Box\Diamond A)(\sigma).
-\end{align*}
+\sigma \models \WF(A) &\iff \bigl(\forall k.\, \exists m \ge k.\, \neg\mathrm{Enabled}(A)(s_m)\bigr) \\
+  &\qquad\vee \bigl(\forall k.\, \exists m \ge k.\, \langle A \rangle(s_m, s_{m+1})\bigr), \\
+\sigma \models \SF(A) &\iff \bigl(\exists k.\, \forall m \ge k.\, \neg\mathrm{Enabled}(A)(s_m)\bigr) \\
+  &\qquad\vee \bigl(\forall k.\, \exists m \ge k.\, \langle A \rangle(s_m, s_{m+1})\bigr).
+\end{align*}}
 Let $\mathrm{Beh}(\mathcal{M}_\Sigma) = \{\sigma \in S^\omega \mid s_0 \in I \wedge \sigma \models \Box[R]_s \wedge \forall f \in F.\; \sigma \models f\}$.
 \end{definition}
 
+A behavior $\sigma_1$ is a \emph{stuttering expansion} of $\sigma_2$ if there exists a monotone, surjective, unit-step map $f : \mathbb{N} \to \mathbb{N}$ ($f(0)=0$, $f(i+1) \in \{f(i), f(i)+1\}$, $\forall n.\,\exists i.\, n \le f(i)$) with $\sigma_1(i) = \sigma_2(f(i))$ for all $i$. Two behaviors $\sigma_1, \sigma_2$ are \emph{stuttering equivalent} ($\sigma_1 \approx_{\mathrm{st}} \sigma_2$) iff they share a common stuttering base $\tau$.
+
 \begin{theorem}[Stuttering Invariance]
 \label{thm:stutter}
-Let $\natural : S^\omega \to S^\omega$ collapse finite consecutive duplicates in a behavior (leaving infinite stuttering tails unchanged). For every \ttla{} specification $\mathcal{M}_\Sigma$ and every temporal formula $\Phi$ without a next-state operator $\bigcirc$, if $\natural(\sigma_1) = \natural(\sigma_2)$ then:
-\begin{gather*}
-  \sigma_1 \in \mathrm{Beh}(\mathcal{M}_\Sigma) \iff \sigma_2 \in \mathrm{Beh}(\mathcal{M}_\Sigma), \\
-  \sigma_1 \models \Phi \iff \sigma_2 \models \Phi.
-\end{gather*}
+If $\sigma_1 \approx_{\mathrm{st}} \sigma_2$, then $\sigma_1(0) = \sigma_2(0)$, $\sigma_1 \models \Box[R]_s \iff \sigma_2 \models \Box[R]_s$, $\sigma_1 \models \Phi \iff \sigma_2 \models \Phi$ for every temporal formula $\Phi$, $\sigma_1 \models \WF(A) \iff \sigma_2 \models \WF(A)$, and $\sigma_1 \models \SF(A) \iff \sigma_2 \models \SF(A)$.
 \end{theorem}
 \begin{proof}
-Directly follows Lamport~\cite{lamport1994tla}: $\Box[R]_s$ permits arbitrary finite stuttering steps $(s, s) \in \idrel$; $\WF(A)$ and $\SF(A)$ depend only on non-stuttering $A$-steps ($s' \neq s$) and state-predicate enablement; and $\Phi$ is generated solely from state predicates, boolean connectives, $\Box$, $\Diamond$, and $\leadsto$, all of which are invariant under $\natural$.
+Mechanized in \leanid{TypedTLA/Temporal.lean} (\leanid{stuttering\_invariance}) by induction on $\Phi$ using suffix-reindexing invariance of $f$.
 \end{proof}
 
 % ============================================================================
 \section{Well-Defined Inductive Proof Calculus}
 \label{sec:inductive}
 
-We now formalize the deductive proof theory of \ttla{} in many-sorted first-order logic with algebraic datatypes, extensional arrays, and integer arithmetic ($\mathsf{FOL}_{\text{DT}+\text{Arr}+\mathbb{Z}}$).
+We now formalize the deductive safety calculus of \ttla{} in many-sorted first-order logic with algebraic datatypes, extensional arrays, and integer arithmetic ($\mathsf{FOL}_{\text{DT}+\text{Arr}+\mathbb{Z}}$).
 
 \subsection{Short-Circuit-Preserving Well-Definedness ($\wdop$)}
 
 To close the soundness gap between runtime evaluation errors ($\err$) and total classical first-order logic, we define a syntactic well-definedness predicate $\wdop(e)$ simultaneously with the total first-order translation $\widehat{e}$.
 
 \begin{definition}[Well-Definedness Translation $\wdop(e)$]
-For any pure expression $e$ under context $\Gamma$, $\wdop(e)$ is a first-order formula defined recursively by:
+For any pure expression $e$ under context $\Gamma$, $\wdop(e)$ is defined recursively:
 {\small\begin{align*}
 \wdop(x) &= \wdop(b) = \wdop(n) = \wdop(c) = \top, \\
 \wdop(\neg e) &= \wdop(e), \\
@@ -351,7 +370,7 @@ For any pure expression $e$ under context $\Gamma$, $\wdop(e)$ is a first-order 
 \wdop(\cho\; x \in e_S.\; e_P) &= \wdop(e_S) \wedge \bigl(\forall x \in \widehat{e_S}.\; \wdop(e_P)\bigr) \\
   &\quad\wedge \bigl(\exists x \in \widehat{e_S}.\; \widehat{e_P}\bigr).
 \end{align*}}
-For nondeterministic actions, $\wdop$ threads branch path conditions:
+For nondeterministic actions, $\wdop$ threads branch guards:
 \begin{align*}
 \wdop(\req\; e;\; a) &= \wdop(e) \wedge (\widehat{e} \Rightarrow \wdop(a)), \\
 \wdop(\any\{a_1,\dots,a_m\}) &= \textstyle\bigwedge_{i=1}^m \wdop(a_i), \\
@@ -361,23 +380,34 @@ For nondeterministic actions, $\wdop$ threads branch path conditions:
 
 \begin{lemma}[Adequacy of $\wdop$]
 \label{lem:wd-adequacy}
-Fix a mathematical-integer interpretation $\Sigma$ ($\mathbb{D}_{\mathrm{int}} = \mathbb{Z}$) and a well-typed environment $\rho \models \Gamma$. If $\Sigma, \rho \models \wdop(e)$, then:
+Fix a mathematical-integer interpretation $\Sigma$ ($\mathbb{D}_{\mathrm{int}} = \mathbb{Z}$) and a well-typed environment $\rho \models \Gamma$. If $\Gamma \vdash e : \tau$ and $\Sigma, \rho \models \wdop(e)$, then:
 \begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=2pt]
   \item Evaluation terminates without error: $\rho \vdash e \Downarrow v$ for some $v \neq \err$; and
   \item Semantic agreement holds: $v = \sem{\widehat{e}}_{\Sigma,\rho}$.
 \end{enumerate}
 \end{lemma}
 \begin{proof}
-By structural induction on $e$. For $e_1 \wedge e_2$, $\wdop(e_1 \wedge e_2)$ yields $\wdop(e_1)$, so by IH $\rho \vdash e_1 \Downarrow b_1 = \sem{\widehat{e_1}}$. If $b_1 = \mathsf{false}$, rule \textsc{E-AndFalse} returns $\mathsf{false} = \sem{\widehat{e_1 \wedge e_2}}$ without evaluating $e_2$. If $b_1 = \mathsf{true}$, then $\widehat{e_1} \Rightarrow \wdop(e_2)$ gives $\wdop(e_2)$, so by IH $\rho \vdash e_2 \Downarrow b_2 = \sem{\widehat{e_2}}$ and \textsc{E-AndTrue} agrees. For $e_m[e_k]$, $\wdop$ ensures $k \in \dom(m)$, triggering \textsc{E-MapOk}. For $\forall x \in e_S.\; e$, universally quantifying $\wdop(e)$ over $x \in \widehat{e_S}$ guarantees no element yields $\err$, hence \textsc{E-ForallTrue}/\textsc{E-ForallShort} agrees with classical $\forall$. For $\cho\; x \in e_S.\; e_P$, $\wdop$ ensures totality of $e_P$ on $S$ and nonemptiness of $W$, so \textsc{E-ChooseOk} returns a witness $v^* \in S$ satisfying $e_P(v^*)$ (with uniqueness axioms over $\prec_\tau$ when needed).
+By full structural induction on $\Gamma \vdash e : \tau$; mechanized in \leanid{TypedTLA/Inductive.lean} (\leanid{wd\_adequacy}). Key cases:
+\begin{itemize}[leftmargin=1.2em,itemsep=1pt,topsep=1pt]
+  \item \textbf{Short-circuiting ($e_1 \wedge e_2$):} $\wdop(e_1 \wedge e_2)$ yields $\wdop(e_1)$; by IH and Theorem~\ref{thm:typesound}, $e_1 \Downarrow b_1 = \sem{\widehat{e_1}}$. If $b_1 = \mathsf{false}$, \textsc{E-AndFalse} returns $\mathsf{false}$ without evaluating $e_2$. If $b_1 = \mathsf{true}$, $\widehat{e_1} \Rightarrow \wdop(e_2)$ activates IH on $e_2$.
+  \item \textbf{Partial ops ($e_m[e_k]$, $e_1 \div e_2$, $\kw{head}$):} $\wdop$ supplies $k \in \dom(m)$, $\widehat{e_2} \neq 0$, and $\kw{len}(\widehat{e}) > 0$, directly enabling the non-error operational rules.
+  \item \textbf{Quantifiers ($\forall x \in e_S.\; e$):} $\forall x \in \widehat{e_S}.\; \wdop(e)$ guarantees every element evaluates cleanly to a boolean; Proposition~\ref{prop:order-indep} ensures canonical sorted traversal agrees with classical $\forall$.
+  \item \textbf{Choice ($\cho\; x \in e_S.\; e_P$):} totality of $e_P$ on $S$ and $\exists x \in \widehat{e_S}.\; \widehat{e_P}$ guarantee the witness set $W$ is nonempty, so \textsc{E-ChooseOk} returns $\min_{\prec_\tau}(W)$.
+\end{itemize}
 \end{proof}
 
-\begin{remark}[Comprehension Filter Soundness]
-Note the rule $\wdop(\{e \mid x \in e_S,\, e_P\}) = \wdop(e_S) \wedge \forall x \in \widehat{e_S}.\; (\wdop(e_P) \wedge (\widehat{e_P} \Rightarrow \wdop(e)))$. When checking membership $y \in \{x \mid x \in e_S,\, e_P(x)\}$, one might be tempted to check $\wdop(e_P(y))$ only at the single queried element $y$. That shortcut is \emph{unsound} under strict comprehension semantics: evaluating the set comprehension evaluates $e_P(x)$ across \emph{every} $x \in e_S$, so an error at any $x \neq y$ aborts with $\err$. Closing $\wdop(e_P)$ over the entire binder domain $\widehat{e_S}$ preserves exact agreement with eager operational semantics.
+\begin{remark}[Comprehension Filter Soundness and Counterexample]
+\label{rem:comp}
+When encoding set-comprehension membership $y \in \{x \mid x \in e_S,\, e_P(x)\}$, it is tempting to shortcut $\wdop$ by checking $\wdop(e_P(y))$ only at the single queried element $y$. That optimization is \emph{unsound} under strict comprehension semantics. Consider the concrete expression (verified in \leanid{TypedTLA/Eval.lean} as \leanid{comprehension\_filter\_counterexample}):
+\[
+  1 \in \{x \in \{0, 1\} \mid 10 \div x = 10\}.
+\]
+At the queried element $x = 1$, the filter $10 \div 1 = 10$ is completely well-defined and true; yet eagerly constructing $\{x \in \{0, 1\} \mid 10 \div x = 10\}$ evaluates $10 \div 0$ and aborts with $\err$. Closing $\wdop(e_P)$ universally over the entire binder domain $\widehat{e_S}$ eliminates this soundness bug.
 \end{remark}
 
 \subsection{The $\wdop$-INV Proof Rules and Soundness}
 
-Let $\mathit{Ind}(s)$ be a candidate inductive invariant and $I_{\mathrm{inv}}(s)$ the target safety invariant. The $\wdop$-INV calculus consists of six first-order obligations:
+Let $\mathit{Ind}(s)$ be a candidate inductive state predicate and $I_{\mathrm{inv}}(s)$ the target safety invariant. The $\wdop$-INV calculus consists of six first-order obligations:
 \begin{align}
   &\text{(Init-WD)} && \forall s.\; \wdop(a_{\mathrm{init}}) \label{eq:t-init-wd} \\
   &\text{(Init)} && \forall s.\; \widehat{I}(s) \Rightarrow \typeok_{\tau_S}(s) \wedge \widehat{\mathit{Ind}}(s) \label{eq:t-init} \\
@@ -390,9 +420,13 @@ Let $\mathit{Ind}(s)$ be a candidate inductive invariant and $I_{\mathrm{inv}}(s
   &\text{(Safe)} && \forall s.\; \typeok_{\tau_S}(s) \wedge \widehat{\mathit{Ind}}(s) \Rightarrow \widehat{I_{\mathrm{inv}}}(s). \label{eq:t-safe}
 \end{align}
 
+\begin{remark}[Scope: Safety and Stuttering]
+$\wdop$-INV is a \emph{safety} calculus: fairness assumptions $F$ do not appear in \eqref{eq:t-init-wd}--\eqref{eq:t-safe} (unbounded liveness via ranking functions or liveness-to-safety reductions is left to future work). Because $\typeok_{\tau_S}$ and $\mathit{Ind}$ are state predicates, preservation across stuttering steps $(s, s) \in \idrel$ holds automatically without additional obligations.
+\end{remark}
+
 \begin{theorem}[Soundness of $\wdop$-INV]
 \label{thm:wd-inv}
-If obligations \eqref{eq:t-init-wd}--\eqref{eq:t-safe} are valid in $\mathsf{FOL}_{\text{DT}+\text{Arr}+\mathbb{Z}}$ for interpretation $\Sigma$ (or valid over all nonempty interpretations $\Sigma$ of abstract sorts $\mathcal{A}$), then for every reachable state $s$ of $\mathcal{M}_{\Sigma,\mathbb{Z}}$:
+If obligations \eqref{eq:t-init-wd}--\eqref{eq:t-safe} are valid in $\mathsf{FOL}_{\text{DT}+\text{Arr}+\mathbb{Z}}$ for interpretation $\Sigma$ (or over all nonempty interpretations $\Sigma$ of $\mathcal{A}$), then for every reachable state $s$ of $\mathcal{M}_{\Sigma,\mathbb{Z}}$ (including under stuttering):
 \begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=2pt]
   \item Neither $a_{\mathrm{init}}$ nor $a_{\mathrm{next}}(s)$ nor $I_{\mathrm{inv}}(s)$ evaluates to $\err$;
   \item $s \in \sem{\tau_S}_\Sigma$ ($\typeok_{\tau_S}(s)$ holds); and
@@ -400,33 +434,23 @@ If obligations \eqref{eq:t-init-wd}--\eqref{eq:t-safe} are valid in $\mathsf{FOL
 \end{enumerate}
 \end{theorem}
 \begin{proof}
-By induction on the length $k \ge 0$ of any finite execution prefix $s_0, s_1, \dots, s_k$ of $\mathcal{M}_{\Sigma,\mathbb{Z}}$:
-\begin{itemize}[leftmargin=1.2em,itemsep=1pt,topsep=2pt]
-  \item \textbf{Base ($k=0$):} By \eqref{eq:t-init-wd} and Lemma~\ref{lem:wd-adequacy}, $a_{\mathrm{init}}$ evaluates without $\err$ and every initial state $s_0 \in I$ satisfies $\widehat{I}(s_0)$. By \eqref{eq:t-init}, $\typeok_{\tau_S}(s_0) \wedge \widehat{\mathit{Ind}}(s_0)$ holds.
-  \item \textbf{Step ($k \to k+1$):} By IH, $s_k$ satisfies $\typeok_{\tau_S}(s_k) \wedge \widehat{\mathit{Ind}}(s_k)$. By \eqref{eq:t-step-wd} and Lemma~\ref{lem:wd-adequacy}, $a_{\mathrm{next}}(s_k)$ evaluates without $\err$, and every successor $s_{k+1}$ satisfies $\widehat{R}(s_k, s_{k+1})$ (or $s_{k+1} = s_k$ on a stuttering step). By \eqref{eq:t-step}, $\typeok_{\tau_S}(s_{k+1}) \wedge \widehat{\mathit{Ind}}(s_{k+1})$ holds.
-\end{itemize}
-Finally, for every reachable state $s_k$, \eqref{eq:t-inv-wd} and Lemma~\ref{lem:wd-adequacy} ensure $I_{\mathrm{inv}}(s_k)$ evaluates without $\err$ to $\sem{\widehat{I_{\mathrm{inv}}}}(s_k)$, which equals $\mathsf{true}$ by \eqref{eq:t-safe}.
+By induction on reachability combined with Lemma~\ref{lem:wd-adequacy}; mechanized in \leanid{TypedTLA/Inductive.lean} (\leanid{wd\_inv\_sound}, zero axioms).
 \end{proof}
 
 \subsection{Sound Optimization Theorems for SMT Discharge}
 
-Discharging obligations \eqref{eq:t-init-wd}--\eqref{eq:t-safe} directly via general SMT solvers can become slow when $\wdop(\mathit{Ind})$ or dynamic map-domain checks introduce redundant quantified formulas. We prove two structural optimizations that are \emph{sound by construction}.
-
 \begin{theorem}[Soundness of Two-Stage Premise Strengthening]
 \label{thm:twostage}
-Let $\Gamma_{\mathrm{pre}}(s) \triangleq \typeok_{\tau_S}(s) \wedge \widehat{\mathit{Ind}}(s)$ and let $\Gamma_{\mathrm{pre}}^+(s) \triangleq \Gamma_{\mathrm{pre}}(s) \wedge \wdop(\mathit{Ind})(s)$. For any step or safety goal $\psi(s, s')$:
+Let $\Gamma_{\mathrm{pre}}(s) \triangleq \typeok_{\tau_S}(s) \wedge \widehat{\mathit{Ind}}(s)$ and $\Gamma_{\mathrm{pre}}^+(s) \triangleq \Gamma_{\mathrm{pre}}(s) \wedge \wdop(\mathit{Ind})(s)$. For any step or safety goal $\psi(s, s')$:
 \[
   \models \bigl(\Gamma_{\mathrm{pre}}(s) \Rightarrow \psi(s, s')\bigr)
   \quad\Longrightarrow\quad
   \models \bigl(\Gamma_{\mathrm{pre}}^+(s) \Rightarrow \psi(s, s')\bigr).
 \]
-Equivalently, unsatisfiability of $\Gamma_{\mathrm{pre}}(s) \wedge \neg\psi(s, s')$ implies unsatisfiability of $\Gamma_{\mathrm{pre}}^+(s) \wedge \neg\psi(s, s')$.
 \end{theorem}
 \begin{proof}
-Immediate by monotonicity of classical entailment: $\Gamma_{\mathrm{pre}}^+(s) \models \Gamma_{\mathrm{pre}}(s)$.
+By monotonicity of entailment ($\Gamma_{\mathrm{pre}}^+ \models \Gamma_{\mathrm{pre}}$); mechanized in \leanid{TypedTLA/Inductive.lean} (\leanid{two\_stage\_strengthening\_sound}, zero axioms).
 \end{proof}
-
-In practice, dropping $\wdop(\mathit{Ind})(s)$ from the antecedent first (falling back to $\Gamma_{\mathrm{pre}}^+$ only on \textsc{sat}/\textsc{unknown}) avoids quantifier-instantiation explosions on large invariants without weakening soundness.
 
 \begin{theorem}[Soundness of Inductive Total-Map and Interval Discharge]
 \label{thm:totalmap}
@@ -435,56 +459,57 @@ Let $f$ be a state field of type $\mapt{\tau_k}{\tau_v}$ and $D \subseteq \sem{\
   \item $\forall s.\; \widehat{I}(s) \Rightarrow \dom(s.f) = D$; and
   \item $\forall s, s'.\; \typeok_{\tau_S}(s) \wedge \dom(s.f) = D \wedge \widehat{R}(s, s') \Rightarrow \dom(s'.f) = D$.
 \end{enumerate}
-Let $\mathcal{I}_\Gamma(e_k) = [a, b]$ be a sound closed-interval abstraction of an integer key expression $e_k$ (i.e., for every $\rho \models \Gamma$, $\rho \vdash e_k \Downarrow n \implies a \le n \le b$). If $D = [l, u]$ and $l \le a \le b \le u$, then $\widehat{e_k} \in \dom(s.f)$ holds on every reachable state $s$ and may be discharged statically as $\top$.
+Let $\mathcal{I}_\Gamma(e_k) = [a, b]$ be a sound closed-interval abstraction of an integer key expression $e_k$. If $D = [l, u]$ and $l \le a \le b \le u$, then $\widehat{e_k} \in \dom(s.f)$ holds on every reachable state $s$ and may be discharged statically as $\top$.
 \end{theorem}
 \begin{proof}
-Conditions (1) and (2) establish $\dom(s.f) = D$ as an inductive invariant of $\mathcal{M}_\Sigma$. Soundness of the interval abstraction over closed ranges ($[l..u]$), set literals, set differences ($\mathcal{I}(S_1 \setminus S_2) \subseteq \mathcal{I}(S_1)$), intersections ($\mathcal{I}(S_1 \cap S_2) = [\max(a_1, a_2), \min(b_1, b_2)]$, vacuous if empty), unions (interval hull of nonempty operands), identity comprehensions, $\typeok$ $\sett{[l..u]}$ fields, $\kw{let}$ bindings, and parameter passing guarantees $l \le a \le \widehat{e_k} \le b \le u$, hence $\widehat{e_k} \in D = \dom(s.f)$.
+By induction on reachability; mechanized in \leanid{TypedTLA/Inductive.lean} (\leanid{total\_map\_interval\_discharge\_sound}). An identical induction extends to two-dimensional total maps $f : \mapt{\tau_1}{\mapt{\tau_2}{\tau_v}}$.
 \end{proof}
-
-An identical induction extends to nested two-dimensional total maps $f : \mapt{\tau_1}{\mapt{\tau_2}{\tau_v}}$ with invariant outer domain $D_1$ and uniform inner domain $D_2$.
 
 \subsection{Decidable EPR Fragment}
 
 \begin{proposition}[EPR Fragment of \ttla{}]
 \label{prop:epr}
-Suppose a \ttla{} specification uses only abstract sorts $A \in \mathcal{A}$, finite enumerations, booleans, finite-domain structs/enums, and maps whose domains are abstract or finite sorts, with no $\intt$ arithmetic and no quantifier alternations introducing Skolem functions of arity $\ge 1$ (prenex form $\exists^*\forall^*$ after Skolemization of the negated VC). Then every obligation in \eqref{eq:t-init-wd}--\eqref{eq:t-safe} lies in the Bernays--Sch\"onfinkel (EPR) fragment of many-sorted first-order logic~\cite{ramsey1930,padon2016ivy} and is \emph{decidable} by finite grounding over the Herbrand universe of Skolem constants.
+Suppose a \ttla{} specification uses only abstract sorts $A \in \mathcal{A}$, finite enumerations, booleans, finite-domain records/sums, and maps whose domains are abstract or finite sorts, with no $\intt$ arithmetic and no quantifier alternations introducing Skolem functions of arity $\ge 1$ (prenex form $\exists^*\forall^*$ after Skolemization of the negated VC). Then every obligation in \eqref{eq:t-init-wd}--\eqref{eq:t-safe} lies in the Bernays--Sch\"onfinkel (EPR) fragment of many-sorted first-order logic~\cite{ramsey1930,padon2016ivy} and is \emph{decidable} by finite grounding over the Herbrand universe of Skolem constants.
 \end{proposition}
 \begin{proof}
-Without function symbols of arity $\ge 1$ on uninterpreted sorts, the Herbrand universe of each sort $A \in \mathcal{A}$ in the Skolemized negated obligation consists solely of the finitely many Skolem constants of sort $A$ (or a single fresh constant if none occur). By Herbrand's theorem, the universally quantified matrix is satisfiable iff its finite ground instantiation over this Herbrand universe is propositionally satisfiable.
+Without function symbols of arity $\ge 1$ on uninterpreted sorts, the Herbrand universe of each $A \in \mathcal{A}$ consists solely of the finitely many Skolem constants of sort $A$ (or one fresh constant if none occur). By Herbrand's theorem, satisfiability reduces to finite propositional grounding.
 \end{proof}
+
+In practice, once inductive total-map inference (Theorem~\ref{thm:totalmap}) eliminates dynamic domain guards on protocol maps such as \texttt{rm\_state: Map<RM, RMState>} or quorum tables, many distributed commit and lock protocols fall directly inside this decidable EPR fragment.
 
 \subsection{Mathematical vs.\ Machine Integers}
 
-Explicit-state checkers execute on 64-bit signed integers ($\mathbb{I}_{64}$) and raise $\err$ on overflow, whereas inductive proofs and symbolic checking operate over unbounded mathematical integers $\mathbb{Z}$ (matching \textsc{TLAPS}~\cite{cousineau2012tlaps} and Apalache~\cite{konnov2019apalache}). The exact semantic relationship is clean and one-directional:
+Explicit-state checkers execute on 64-bit signed integers ($\mathbb{I}_{64}$) and raise $\err$ on overflow, whereas inductive proofs and symbolic checking operate over unbounded mathematical integers $\mathbb{Z}$ (matching \textsc{TLAPS}~\cite{cousineau2012tlaps} and Apalache~\cite{konnov2019apalache}).
 
 \begin{theorem}[Refinement of Overflow-Free $\mathcal{M}_{\mathbb{I}_{64}}$ by $\mathcal{M}_{\mathbb{Z}}$]
 \label{thm:int-refine}
-Every finite execution prefix $\sigma = s_0, \dots, s_k$ of $\mathcal{M}_{\Sigma, \mathbb{I}_{64}}$ that encounters no 64-bit integer overflow is also a valid execution prefix of $\mathcal{M}_{\Sigma, \mathbb{Z}}$. Consequently, if $\mathcal{M}_{\Sigma, \mathbb{Z}}$ satisfies a safety invariant $I_{\mathrm{inv}}$ (e.g., via Theorem~\ref{thm:wd-inv}), then no overflow-free execution of $\mathcal{M}_{\Sigma, \mathbb{I}_{64}}$ can violate $I_{\mathrm{inv}}$.
+Every finite execution prefix $\sigma = s_0, \dots, s_k$ of $\mathcal{M}_{\Sigma, \mathbb{I}_{64}}$ that encounters no 64-bit integer overflow is also a valid execution prefix of $\mathcal{M}_{\Sigma, \mathbb{Z}}$. Consequently, if $\mathcal{M}_{\Sigma, \mathbb{Z}}$ satisfies a safety invariant $I_{\mathrm{inv}}$ (via Theorem~\ref{thm:wd-inv}), then no overflow-free execution of $\mathcal{M}_{\Sigma, \mathbb{I}_{64}}$ can violate $I_{\mathrm{inv}}$.
 \end{theorem}
 \begin{proof}
-When every intermediate integer result lies in $\mathbb{I}_{64}$, every arithmetic and comparison operation on $\mathbb{I}_{64}$ coincides identically with its operation on $\mathbb{Z}$. Hence the evaluation derivations of $a_{\mathrm{init}}$, $a_{\mathrm{next}}$, and $I_{\mathrm{inv}}$ coincide state-for-state in $\mathcal{M}_{\Sigma, \mathbb{I}_{64}}$ and $\mathcal{M}_{\Sigma, \mathbb{Z}}$.
+Mechanized in \leanid{TypedTLA/Inductive.lean} (\leanid{math\_int\_refines\_i64}).
 \end{proof}
+
+\paragraph{Recommended verification workflow.}
+The converse of Theorem~\ref{thm:int-refine} does not hold: an unbounded proof over $\mathbb{Z}$ does not by itself rule out 64-bit overflow during finite execution (which concrete checking surfaces as $\err$). Engineers therefore either (a) strengthen $\mathit{Ind}$ with explicit integer bounds $[l..u] \subseteq \mathbb{I}_{64}$ on counters/timestamps, or (b) treat concrete overflow as a bounded-execution rejection rather than a safety violation of the mathematical protocol.
 
 % ============================================================================
 \section{Stuttering Trace Refinement}
 \label{sec:trace}
 
-To connect abstract \ttla{} specifications to real system executions without requiring an implementation to expose every ghost variable or fire on every single internal step, we formalize \emph{stuttering trace refinement}~\cite{cirstea2024trace}.
+To connect abstract \ttla{} specifications to real system executions~\cite{cirstea2024trace}, we formalize partial observations with optional action labels and prove soundness and completeness of frontier simulation.
 
 \begin{definition}[Partial Observation and Stuttering Conformance]
-Let $\mathcal{M}_\Sigma = (S, I, R, F)$ be a finite-state \ttla{} transition system and let $\mathcal{O}$ be a space of runtime observations $e$ (each specifying a partial assignment to fields of $\tau_S$ and optionally an action label $\ell(e)$ restricting $R$ to a sub-relation $R_{\ell(e)} \subseteq R$, with $R_{\bot} = R$). Let $\matchop : \mathcal{O} \to \mathcal{P}(S)$ map each observation to all states agreeing with its observed fields.
+Let $\mathcal{M}_\Sigma = (S, I, R, F)$ be a \ttla{} transition system (so every state $s \in S = \sem{\tau_S}_\Sigma$ automatically satisfies $\typeok_{\tau_S}$, including all nested interval bounds), equipped with action-labeled sub-relations $R_\ell \subseteq R$ for $\ell \in \mathcal{L}$ (and $R_\bot = R$). Let $\mathcal{O}$ be a space of runtime observations $e$ with partial-state matching predicate $\matchop(e) \subseteq S$ and optional label $\ell(e) \in \mathcal{L} \cup \{\bot\}$.
 
-A finite observed trace $\tau_{\mathrm{obs}} = (e_0, e_1, \dots, e_n) \in \mathcal{O}^{n+1}$ \emph{conforms} to $\mathcal{M}_\Sigma$ iff there exists a finite state sequence $s_0, s_1, \dots, s_n \in S^{n+1}$ such that:
+A finite observed trace $\tau_{\mathrm{obs}} = (e_0, e_1, \dots, e_n)$ \emph{conforms} to $\mathcal{M}_\Sigma$ iff there exists a finite state sequence $s_0, s_1, \dots, s_n \in S^{n+1}$ (a valid stuttering prefix of a behavior of $\mathcal{M}_\Sigma$) such that:
 \begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=2pt]
   \item $s_0 \in I \cap \matchop(e_0)$; and
   \item For every $0 \le i < n$, $s_{i+1} \in \matchop(e_{i+1})$ and $(s_i, s_{i+1}) \in R_{\ell(e_{i+1})} \cup \idrel$.
 \end{enumerate}
 \end{definition}
 
-Because observations may omit unobserved (ghost) state fields or collapse nondeterministic choices, a single observed prefix can correspond to multiple consistent specification states. We capture all of them simultaneously via a \emph{nondeterministic frontier}.
-
 \begin{definition}[Frontier Simulation]
-Given $\tau_{\mathrm{obs}} = (e_0, \dots, e_n)$, define the candidate state frontiers $F_0, \dots, F_n \subseteq S$ inductively:
+Given $\tau_{\mathrm{obs}} = (e_0, \dots, e_n)$, define the candidate frontiers $F_0, \dots, F_n \subseteq S$ inductively:
 \begin{align*}
   F_0 &= I \cap \matchop(e_0), \\
   F_{i+1} &= \bigl\{ s' \in \matchop(e_{i+1}) \;\big|\; \\
@@ -498,48 +523,117 @@ For every observed trace $\tau_{\mathrm{obs}} = (e_0, \dots, e_n)$:
 \[
   F_n \neq \emptyset \iff \tau_{\mathrm{obs}} \text{ conforms to } \mathcal{M}_\Sigma.
 \]
-Moreover, if $F_n = \emptyset$, the least index $k \le n$ with $F_k = \emptyset$ is the exact first observation that admits no valid stuttering continuation from any prefix matching $(e_0, \dots, e_{k-1})$.
+Moreover, emptiness is monotone ($F_k = \emptyset \implies F_j = \emptyset$ for all $j \ge k$), so the least index $k \le n$ with $F_k = \emptyset$ is the exact first observation admitting no valid stuttering continuation.
 \end{theorem}
 \begin{proof}
-We prove the stronger invariant by induction on $k \in \{0, \dots, n\}$:
-\begin{gather*}
-  s \in F_k \iff \exists s_0, \dots, s_k \text{ matching } (e_0, \dots, e_k) \\
-  \text{with } s_k = s.
-\end{gather*}
-For $k=0$, $s \in F_0 \iff s \in I \cap \matchop(e_0)$, which holds immediately. For $k \to k+1$:
-{\small\begin{align*}
-  &s' \in F_{k+1} \\
-  &\iff s' \in \matchop(e_{k+1}) \wedge \exists s \in F_k.\; (s, s') \in R_{\ell(e_{k+1})} \cup \idrel \\
-  &\iff s' \in \matchop(e_{k+1}) \wedge \exists s_0,\dots,s_k \text{ matching } (e_0,\dots,e_k) \\
-  &\qquad \wedge\; (s_k, s') \in R_{\ell(e_{k+1})} \cup \idrel \quad \text{(by IH)} \\
-  &\iff \exists s_0,\dots,s_{k+1} \text{ matching } (e_0,\dots,e_{k+1}),\; s_{k+1} = s'.
-\end{align*}}
-Instantiating at $k = n$ yields $F_n \neq \emptyset \iff \tau_{\mathrm{obs}}$ conforms to $\mathcal{M}_\Sigma$. Monotonicity of emptiness ($F_k = \emptyset \implies F_j = \emptyset$ for all $j \ge k$) gives the exact first divergence index.
+We prove $s \in F_k \iff \exists s_0, \dots, s_k$ witnessing $(e_0, \dots, e_k)$ with $s_k = s$ by snoc induction on the observation list; mechanized in \leanid{TypedTLA/Trace.lean} (\leanid{frontier\_sound\_and\_complete}, \leanid{frontier\_empty\_monotone}).
 \end{proof}
 
+\begin{corollary}[Unenabled Action Labels and Refinement Link]
+\label{cor:label}
+If observation $e_{i+1}$ logs an action label $\ell$ that is not enabled from any state in $F_i$, then $F_{i+1} \subseteq F_i \cap \matchop(e_{i+1})$; hence whenever the observed state changes ($F_i \cap \matchop(e_{i+1}) = \emptyset$), the frontier immediately dies ($F_{i+1} = \emptyset$). Mechanized in \leanid{TypedTLA/Trace.lean} (\leanid{unenabled\_label\_cannot\_step}, zero axioms). Viewed through Cirstea et al.~\cite{cirstea2024trace}, $F_n \neq \emptyset$ is equivalent to the existence of a stuttering-refinement mapping projecting a finite prefix of $\mathcal{M}_\Sigma$ onto $\tau_{\mathrm{obs}}$.
+\end{corollary}
+
 % ============================================================================
-\section{Related Work}
+\section{Worked Litmus Specifications}
+\label{sec:litmus}
+
+To illustrate how the operational semantics, $\wdop$-INV calculus, and frontier conformance interact on edge cases, Table~\ref{tab:litmus} summarizes three minimal litmus specifications:
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Partial vs.\ total map read:} State $m : \mapt{[0..3]}{\intt}$ initialized over $[0..3]$ with action reading $m[k]$. If $k \in [0..3]$ (e.g., via \oneof{} or interval-bounded helper), Theorem~\ref{thm:totalmap} discharges $k \in \dom(m)$ statically and $\wdop$-INV succeeds. If $k = 4$, explicit checking aborts with $\err$, $\wdop$-INV rejects \eqref{eq:t-step-wd} with a well-definedness counterexample, and a trace logging a step from $k=4$ fails conformance.
+  \item \textbf{Empty \cho{} and comprehension filter:} Expression $1 \in \{x \in \{0,1\} \mid 10 \div x = 10\}$ (Remark~\ref{rem:comp}) or $\cho\; x \in S.\; P(x)$ when $\{x \in S \mid P(x)\} = \emptyset$. Both operational evaluation and $\wdop$-INV reject the spec with $\err$ / failed \eqref{eq:t-inv-wd}---never silently substituting an unconstrained witness as in classical untyped \tla{}.
+  \item \textbf{Counter overflow ($\mathcal{M}_{\mathbb{Z}}$ vs.\ $\mathcal{M}_{\mathbb{I}_{64}}$) and trace mismatch:} State $c : \intt$ with $c' = c + 1$ and invariant $c \ge 0$. $\wdop$-INV proves $c \ge 0$ over $\mathcal{M}_{\mathbb{Z}}$; by Theorem~\ref{thm:int-refine}, every overflow-free 64-bit run preserves $c \ge 0$, whereas hitting $2^{63}-1$ raises $\err$ in $\mathcal{M}_{\mathbb{I}_{64}}$. A runtime trace logging $(c=0) \to_{\text{inc}} (c=1) \to_{\text{inc}} (c=3)$ yields $F_0=\{0\}$, $F_1=\{1\}$, and $F_2=\emptyset$, pinpointing index $k=2$ as the exact divergence.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}l l l X@{}}
+\toprule
+\textbf{Litmus} & \textbf{Operational} & \textbf{$\wdop$-INV} & \textbf{Trace Frontier} \\
+\midrule
+Total map $k\in[0..3]$ & Ok & Proved (static $\dom$) & $F_n \neq \emptyset$ \\
+Partial map $k=4$ & $\err$ & Fails \eqref{eq:t-step-wd} & $F_k = \emptyset$ \\
+Filter $10\div 0$ / empty $\cho$ & $\err$ & Fails \eqref{eq:t-inv-wd} & No valid step \\
+Counter $c'=c+1$ & $\err$ at $2^{63}$ & Proved ($\mathcal{M}_{\mathbb{Z}}$) & Exact index $k$ on skip \\
+\bottomrule
+\end{tabularx}
+\caption{Side-by-side behavior of operational evaluation, $\wdop$-INV, and frontier trace validation on litmus edge cases.}
+\label{tab:litmus}
+\end{table}
+
+% ============================================================================
+\section{Lean 4 Mechanization}
+\label{sec:lean}
+
+To eliminate proof-sketch gaps, we mechanized the core meta-theory of \ttla{} in \textbf{2,626 lines of pure Lean~4 (\texttt{v4.36.0})} under \texttt{formal/TypedTLA/}, with \emph{zero external library dependencies}, \emph{zero \texttt{sorry}}, and \emph{zero custom axioms} (verified via \texttt{\#print axioms} in \leanid{TypedTLA.lean}; constructive theorems \leanid{wd\_inv\_sound}, \leanid{two\_stage\_strengthening\_sound}, and \leanid{unenabled\_label\_cannot\_step} depend on \emph{no axioms at all}). Table~\ref{tab:lean} maps each theorem in this paper to its verified Lean~4 identifier.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}l l X@{}}
+\toprule
+\textbf{Paper Result} & \textbf{File} & \textbf{Lean 4 Theorem} \\
+\midrule
+Total order $\prec_\tau$ & \leanid{Order.lean} & \leanid{Val.cmp\_eq\_iff}, \leanid{cmp\_swap}, \leanid{cmp\_lt\_trans} \\
+Prop.~\ref{prop:wellorder} & \leanid{Order.lean} & \leanid{well\_order\_fin}, \leanid{chooseMin\_ext} \\
+Prop.~\ref{prop:order-indep} & \leanid{Order.lean} & \leanid{forall\_order\_indep} \\
+Thm.~\ref{thm:typesound} & \leanid{Eval.lean} & \leanid{type\_soundness} \\
+Rem.~\ref{rem:comp} & \leanid{Eval.lean} & \leanid{comprehension\_filter\_counterexample} \\
+Thm.~\ref{thm:stutter} & \leanid{Temporal.lean} & \leanid{stuttering\_invariance} \\
+Lem.~\ref{lem:wd-adequacy} & \leanid{Inductive.lean} & \leanid{wd\_adequacy} \\
+Thm.~\ref{thm:wd-inv} & \leanid{Inductive.lean} & \leanid{wd\_inv\_sound} (0 axioms) \\
+Thm.~\ref{thm:twostage} & \leanid{Inductive.lean} & \leanid{two\_stage\_strengthening\_sound} (0 ax.) \\
+Thm.~\ref{thm:totalmap} & \leanid{Inductive.lean} & \leanid{total\_map\_interval\_discharge\_sound} \\
+Thm.~\ref{thm:int-refine} & \leanid{Inductive.lean} & \leanid{math\_int\_refines\_i64} \\
+Thm.~\ref{thm:trace} & \leanid{Trace.lean} & \leanid{frontier\_sound\_and\_complete} \\
+Thm.~\ref{thm:trace} & \leanid{Trace.lean} & \leanid{frontier\_empty\_monotone} \\
+Cor.~\ref{cor:label} & \leanid{Trace.lean} & \leanid{unenabled\_label\_cannot\_step} (0 ax.) \\
+\bottomrule
+\end{tabularx}
+\caption{Correspondence between paper theorems and the pure Lean~4 mechanization (\texttt{formal/TypedTLA/}, 2,626 LOC, \texttt{lake build} clean).}
+\label{tab:lean}
+\end{table}
+
+% ============================================================================
+\section{Related Work and Divergence from Classical \tla{}}
 \label{sec:related}
 
-\paragraph{Untyped \tla{}, \textsc{TLC}, and \textsc{TLAPS}.}
-\ttla{} directly inherits Lamport's action logic, stuttering invariance, and weak/strong fairness~\cite{lamport1994tla,lamport2002specifying}. Whereas \textsc{TLC}~\cite{yu1999tlc} explores finite untyped models and \textsc{TLAPS}~\cite{cousineau2012tlaps} discharges proofs in a separate untyped proof system, \ttla{} builds static many-sorted typing, structural $\typeok$, deterministic choice, and explicit $\wdop$ obligations directly into one shared semantics.
+Table~\ref{tab:tla-diff} makes explicit the four deliberate semantic divergences between classical untyped \tla{}~\cite{lamport1994tla,lamport2002specifying} and \ttla{}. Any translator between the two must choose explicit policies for partial \cho{} (inserting a nonemptiness guard or default witness) and out-of-domain function application.
 
-\paragraph{Apalache and Quint.}
-Apalache~\cite{konnov2019apalache} introduced symbolic SMT model checking and the Snowcat type system for \tla{}; Quint~\cite{quint2023} provides a statically typed modern syntax lowered to Apalache. \ttla{} complements this lineage by formalizing explicit partial-operation well-definedness ($\wdop$-INV), inductive 1D/2D total-map and binder-interval static discharge, an explicit EPR fragment, and stuttering frontier trace refinement under one semantics shared with explicit-state checking.
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabularx}{\columnwidth}{@{}l X X@{}}
+\toprule
+\textbf{Aspect} & \textbf{Classical \tla{} (ZFC)} & \textbf{\ttla{}} \\
+\midrule
+$\typeok$ & User-maintained invariant & Structural, induced by $\tau_S$ \\
+Empty $\cho$ & Total (unspecified value) & Partial ($\err$; $\wdop$ requires $\exists$) \\
+$m[k],\, k\notin\dom(m)$ & Unspecified value in logic & Partial ($\err$; $\wdop$ requires $k\in\dom$) \\
+$\cho$ witness & Arbitrary fixed $\varepsilon$-choice & Canonical $\min_{\prec_\tau}$ on finite sets \\
+\bottomrule
+\end{tabularx}
+\caption{Explicit semantic differences between classical \tla{} and \ttla{}.}
+\label{tab:tla-diff}
+\end{table}
 
-\paragraph{Ivy and Alloy.}
-Ivy~\cite{padon2016ivy} pioneered interactive protocol verification inside the decidable EPR fragment of first-order logic so that solver queries remain predictable and produce finite countermodels. \ttla{} preserves an EPR fragment (Proposition~\ref{prop:epr}) while allowing general linear arithmetic, sequences, and finite sets via $\mathsf{FOL}_{\text{DT}+\text{Arr}+\mathbb{Z}}$, backed by explicit-state checking and fairness-aware temporal liveness. Alloy~\cite{jackson2012alloy} analyzes relational models within bounded scopes via SAT, whereas \ttla{} targets unbounded inductive safety and infinite fair behaviors.
+\paragraph{\textsc{TLC}, \textsc{TLAPS}, Apalache, and Quint.}
+Whereas \textsc{TLC}~\cite{yu1999tlc} explores finite untyped models and \textsc{TLAPS}~\cite{cousineau2012tlaps} operates in an untyped proof system, Apalache~\cite{konnov2019apalache} introduced symbolic SMT checking with Snowcat types and Quint~\cite{quint2023} provides a statically typed modern syntax lowered to Apalache. \ttla{} contributes a unified, Lean-mechanized semantics explicitly bridging partial operational errors ($\wdop$-INV), total-map/interval static discharge, EPR decidability, and frontier trace refinement.
 
-\paragraph{Code-level verifiers (CBMC, Kani, Verus).}
-CBMC~\cite{clarke2004cbmc}, Kani~\cite{vanhattum2022kani}, and Verus~\cite{lattuada2023verus} verify C and Rust implementations directly---establishing memory safety, absence of undefined behavior, and functional correctness on concrete code. \ttla{} operates one abstraction level higher: verifying concurrent protocol designs, distributed interleavings, crash-recovery state machines, and temporal liveness, while bridging back to running implementations via stuttering trace refinement (Section~\ref{sec:trace}).
+\paragraph{Ivy, Alloy, and Code-Level Verifiers.}
+Ivy~\cite{padon2016ivy} pioneered protocol verification inside the decidable EPR fragment; \ttla{} retains an EPR fragment (Proposition~\ref{prop:epr}) while supporting full linear arithmetic, sequences, and finite sets. Alloy~\cite{jackson2012alloy} targets bounded relational scopes via SAT. Code-level verifiers---CBMC~\cite{clarke2004cbmc}, Kani~\cite{vanhattum2022kani}, and Verus~\cite{lattuada2023verus}---verify memory safety and functional properties directly on C/Rust code; \ttla{} operates one abstraction layer higher at the distributed-protocol level while connecting back to implementations via stuttering trace refinement (Section~\ref{sec:trace}).
 
 % ============================================================================
 \section{Conclusion and Realization}
 \label{sec:conclusion}
 
-We have presented \emph{Typed Temporal Logic of Actions} (\ttla{}), a statically typed, many-sorted foundation for temporal action specifications. By unifying algebraic types, structural $\typeok$, canonical total order with deterministic Hilbert choice, explicit short-circuiting partial semantics, $\wdop$-guarded first-order induction, sound static domain/interval discharge, an EPR decidable fragment, and complete frontier trace refinement, \ttla{} ensures that explicit-state model checking, unbounded proofs, symbolic checking, and runtime trace validation all reason about the exact same mathematical system.
+We have formalized \emph{Typed Temporal Logic of Actions} (\ttla{}) and mechanically verified its core meta-theory in 2,626 lines of pure Lean~4. By unifying structural $\typeok$, canonical total ordering with deterministic choice, short-circuiting partial evaluation, $\wdop$-guarded first-order induction, sound static domain/interval discharge, EPR decidability, and complete frontier trace refinement, \ttla{} guarantees that explicit-state model checkers, inductive provers, symbolic engines, and trace validators reason about the exact same formal transition system.
 
-\ttla{} is realized in the open-source \textsc{Spock} toolchain (described in a companion systems paper~\cite{ostera2026spock}), which pairs a Cranelift-compiled exact-state model checker, a pure-Rust EPR/CDCL/RUP + Z3/cvc5 inductive prover, and Rust/TypeScript trace conformance collectors---achieving 179/179 exact parity with \textsc{TLC} across a corpus of 126 specifications and zero soundness discrepancies across 15 rounds of adversarial differential verification.
+\ttla{} is realized in the open-source \textsc{Spock} toolchain (described in a companion systems paper~\cite{ostera2026spock}), which pairs a Cranelift-compiled exact-state model checker, a pure-Rust EPR/CDCL/RUP + Z3/cvc5 inductive prover, and Rust/TypeScript trace conformance collectors---achieving 179/179 exact parity with \textsc{TLC} across 126 specifications and zero soundness discrepancies across 15 rounds of adversarial differential verification.
 
 \bibliographystyle{plain}
 \bibliography{references}

@@ -1,0 +1,6 @@
+name = "TypedTLA"
+version = "0.1.0"
+defaultTargets = ["TypedTLA"]
+
+[[lean_lib]]
+name = "TypedTLA"
