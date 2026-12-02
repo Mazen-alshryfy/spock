@@ -139,3 +139,42 @@ fn spock_test_fails_when_a_model_misses_its_expect() {
     );
     assert!(run.stdout.contains("4 models: 3 passed, 1 failed"), "{}", run.stdout);
 }
+
+#[test]
+fn bare_spock_runs_test_and_skips_ignored_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("specs")).unwrap();
+    fs::write(dir.path().join("specs/counter.spock"), SUITE_SPEC).unwrap();
+    // Ignored directories with broken specs must be skipped.
+    for ignored in [".git", "node_modules", "target", "dist"] {
+        let p = dir.path().join(ignored);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("broken.spock"), "this is not valid spock {{{").unwrap();
+    }
+
+    // Bare `spock` (no args) scans `.` and runs all models.
+    let run = spock(dir.path(), &[]);
+    assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("4 models: 4 passed"), "{}", run.stdout);
+
+    // `spock specs/` passes paths straight to test.
+    let run = spock(dir.path(), &["specs"]);
+    assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("4 models: 4 passed"), "{}", run.stdout);
+
+    // `spock --filter fixed --json` passes flags straight to test.
+    let run = spock(dir.path(), &["--filter", "fixed", "--json"]);
+    assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    let v: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(v["passed"], 1);
+    assert_eq!(v["failed"], 0);
+    assert_eq!(v["results"][0]["model"], "fixed");
+
+    // `--help` and `--version` still work.
+    let help = spock(dir.path(), &["--help"]);
+    assert_eq!(help.code, 0);
+    assert!(help.stdout.contains("check") && help.stdout.contains("prove"), "{}", help.stdout);
+    let ver = spock(dir.path(), &["--version"]);
+    assert_eq!(ver.code, 0);
+    assert!(ver.stdout.starts_with("spock "), "{}", ver.stdout);
+}

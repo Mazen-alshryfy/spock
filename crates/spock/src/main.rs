@@ -44,8 +44,20 @@ const SPEC_ERROR: u8 = 150;
 const SKILL: &str = include_str!("../SKILL.md");
 
 /// 🖖 Spock checks models of `.spock` files: TLA's logic of actions, in a small Rust.
+///
+/// With no subcommand, runs `spock test` across `.spock` files in the current directory
+/// (or any paths and test options passed directly, as `spock`, `spock specs/`, or
+/// `spock --filter foo`).
 #[derive(clap::Parser)]
-#[command(name = "spock", version)]
+#[command(name = "spock", version, args_conflicts_with_subcommands = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    test: test_cmd::TestArgs,
+}
+
+#[derive(clap::Subcommand)]
 enum Command {
     /// Check a model of a `.spock` file.
     ///
@@ -126,15 +138,17 @@ struct CheckArgs {
 }
 
 fn main() -> ExitCode {
-    match Command::parse() {
-        Command::Check(args) => check(args),
-        Command::Prove(args) => prove::run(args),
-        Command::Trace(args) => trace::run(args),
-        Command::Test(args) => test_cmd::run(args),
-        Command::Skill => {
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::Check(args)) => check(args),
+        Some(Command::Prove(args)) => prove::run(args),
+        Some(Command::Trace(args)) => trace::run(args),
+        Some(Command::Test(args)) => test_cmd::run(args),
+        Some(Command::Skill) => {
             print!("{SKILL}");
             ExitCode::SUCCESS
         }
+        None => test_cmd::run(cli.test),
     }
 }
 

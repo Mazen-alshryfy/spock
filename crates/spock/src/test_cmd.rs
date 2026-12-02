@@ -200,7 +200,8 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if path.is_dir() {
-            if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules") {
+            if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules" | "dist")
+            {
                 continue;
             }
             walk_dir(&path, out)?;
