@@ -12,6 +12,10 @@ fn load_inline(source: &str, model: Option<&str>) -> Program {
     spock_types::load_all("test.spock", source, model).expect("valid spec")
 }
 
+fn load_inline_abstract(source: &str, model: Option<&str>) -> Program {
+    spock_types::load_abstract("test.spock", source, model).expect("valid abstract spec")
+}
+
 fn load_spec(file: &str, model: Option<&str>) -> Program {
     let path = format!("{}/../../specs/{file}", env!("CARGO_MANIFEST_DIR"));
     let source = std::fs::read_to_string(&path).expect("read spec");
@@ -567,4 +571,233 @@ model m { init = State::init; next = State::next; deadlock = false; properties =
         matches!(r.outcome, SymbolicOutcome::InvariantViolated { .. }),
         "symbolic must find violation: {r:#?}"
     );
+}
+
+#[test]
+fn epr_never_falsely_proves_underbounded_or_forall_exists_specs() {
+    let h1 = r#"
+type Node;
+const A: Node;
+const B: Node;
+struct State { r: Set<(Node, Node)> }
+impl State {
+    action init() -> State {
+        any y: Node { require y != A && y != B; State { r: {(A, y)} } }
+    }
+    action del(self) -> State { Self { r: {} } }
+    fn irreflexive(self) -> Bool { all p in self.r { p.0 != p.1 } }
+    fn a_has_successor(self) -> Bool { A in { p.0 for p in self.r } }
+    fn nothing_into_b(self) -> Bool { all p in self.r { p.1 != B } }
+}
+fn distinct() -> Bool { A != B }
+model every {
+    assumptions = [distinct];
+    init = State::init;
+    next = State::del;
+    deadlock = false;
+    invariants = [State::irreflexive, State::a_has_successor, State::nothing_into_b];
+}
+"#;
+    let r = prove(&load_inline_abstract(h1, Some("every")), &ProveOptions::default());
+    assert!(matches!(r.outcome, ProveOutcome::Failed { .. }), "h1 must fail: {r:#?}");
+
+    let h2 = r#"
+type Node;
+struct State { r: Set<(Node, Node)>, on: Bool }
+impl State {
+    action init() -> State {
+        any x: Node { any y: Node { any z: Node {
+            require x != y && y != z && x != z;
+            State { r: {(x, y), (y, z), (z, x)}, on: false }
+        } } }
+    }
+    action turn_on(self) -> State {
+        require self.total() && self.irreflexive() && self.asymmetric();
+        Self { ..self, on: true }
+    }
+    fn total(self) -> Bool {
+        { x for x: Node if any y: Node { (x, y) in self.r } } == { n for n: Node }
+    }
+    fn irreflexive(self) -> Bool { all p in self.r { p.0 != p.1 } }
+    fn asymmetric(self) -> Bool { all p in self.r { !((p.1, p.0) in self.r) } }
+    fn off(self) -> Bool { !self.on }
+}
+model every { init = State::init; next = State::turn_on; deadlock = false; invariants = [State::off]; }
+"#;
+    let h3 = r#"
+type Node;
+struct State { r: Set<(Node, Node)>, on: Bool }
+impl State {
+    action init() -> State {
+        any x: Node { any y: Node { any z: Node {
+            require x != y && y != z && x != z;
+            State { r: {(x, y), (y, z), (z, x)}, on: false }
+        } } }
+    }
+    action turn_on(self) -> State {
+        require self.total() && self.irreflexive() && self.asymmetric();
+        Self { ..self, on: true }
+    }
+    fn total(self) -> Bool {
+        let succ = { x for x: Node if any y: Node { (x, y) in self.r } };
+        all n: Node { n in succ }
+    }
+    fn irreflexive(self) -> Bool { all p in self.r { p.0 != p.1 } }
+    fn asymmetric(self) -> Bool { all p in self.r { !((p.1, p.0) in self.r) } }
+    fn off(self) -> Bool { !self.on }
+}
+model every { init = State::init; next = State::turn_on; deadlock = false; invariants = [State::off]; }
+"#;
+    let h4 = r#"
+type Node;
+struct State { r: Set<(Node, Node)>, on: Bool }
+fn covers(s: Set<Node>) -> Bool { all n: Node { n in s } }
+impl State {
+    action init() -> State {
+        any x: Node { any y: Node { any z: Node {
+            require x != y && y != z && x != z;
+            State { r: {(x, y), (y, z), (z, x)}, on: false }
+        } } }
+    }
+    action turn_on(self) -> State {
+        require covers({ x for x: Node if any y: Node { (x, y) in self.r } });
+        require all p in self.r { p.0 != p.1 && !((p.1, p.0) in self.r) };
+        Self { ..self, on: true }
+    }
+    fn off(self) -> Bool { !self.on }
+}
+model every { init = State::init; next = State::turn_on; deadlock = false; invariants = [State::off]; }
+"#;
+    let h5_quant_domain = r#"
+type Node;
+struct State { r: Set<(Node, Node)>, on: Bool }
+impl State {
+    action init() -> State {
+        any x: Node { any y: Node { any z: Node {
+            require x != y && y != z && x != z;
+            State { r: {(x, y), (y, z), (z, x)}, on: false }
+        } } }
+    }
+    action turn_on(self) -> State {
+        require all x in { a for a: Node if !(any y: Node { (a, y) in self.r }) } { false };
+        require all p in self.r { p.0 != p.1 && !((p.1, p.0) in self.r) };
+        Self { ..self, on: true }
+    }
+    fn off(self) -> Bool { !self.on }
+}
+model every { init = State::init; next = State::turn_on; deadlock = false; invariants = [State::off]; }
+"#;
+    for (label, src) in [
+        ("h2_set_equality", h2),
+        ("h3_let", h3),
+        ("h4_call", h4),
+        ("h5_quant_domain", h5_quant_domain),
+    ] {
+        let r = prove(&load_inline_abstract(src, Some("every")), &ProveOptions::default());
+        assert_ne!(
+            r.outcome,
+            ProveOutcome::Proved,
+            "{label} has a 3-node counterexample and must NEVER be proved: {r:#?}"
+        );
+    }
+}
+
+#[test]
+fn differential_epr_soundness_against_explicit_engine_sizes_1_to_4() {
+    // Systematic grid of relational specs (including subtle combinations of `SetOf`, `==`, `<=`,
+    // `let`, helpers, and quantifiers). Whenever `prove` returns `Proved`, `spock_engine::check`
+    // MUST pass on every finite instantiation of size 1, 2, 3, and 4.
+    let templates = [
+        // 1. Safe: monotone subset preservation.
+        (
+            "State { a: Set<Node>, b: Set<Node> }",
+            "State { a: {}, b: {} }",
+            "any x: Node { Self { a: self.a | {x}, b: self.b | {x} } }",
+            "self.a <= self.b",
+            true,
+        ),
+        // 2. Buggy: removes from `b` without removing from `a`.
+        (
+            "State { a: Set<Node>, b: Set<Node> }",
+            "any x: Node { State { a: {x}, b: {x} } }",
+            "any x: Node { Self { ..self, b: self.b - {x} } }",
+            "self.a <= self.b",
+            false,
+        ),
+        // 3. Buggy: 3-node distinctness needed in comprehension over relation.
+        (
+            "State { r: Set<(Node, Node)>, bad: Bool }",
+            "any x: Node { any y: Node { any z: Node { require x != y && y != z && x != z; State { r: {(x, y), (y, z)}, bad: false } } } }",
+            "require any a: Node { any b: Node { (a, b) in self.r && b in { p.0 for p in self.r } && a != b } }; Self { ..self, bad: true }",
+            "!self.bad",
+            false,
+        ),
+        // 4. Safe: map tracks membership of set.
+        (
+            "State { s: Set<Node>, m: Map<Node, Bool> }",
+            "State { s: {}, m: { n -> false for n: Node } }",
+            "any x: Node { Self { s: self.s | {x}, m: self.m.update(x, true) } }",
+            "all n: Node { (n in self.s) == self.m[n] }",
+            true,
+        ),
+        // 5. Buggy: comprehension equality hides 2-node witness.
+        (
+            "State { s: Set<Node>, bad: Bool }",
+            "any x: Node { any y: Node { require x != y; State { s: {x}, bad: false } } }",
+            "require self.s != { n for n: Node } && self.s != {}; Self { ..self, bad: true }",
+            "!self.bad",
+            false,
+        ),
+        // 6. Buggy: `let`-bound comprehension over `self.r`.
+        (
+            "State { r: Set<(Node, Node)>, bad: Bool }",
+            "any x: Node { any y: Node { require x != y; State { r: {(x, y)}, bad: false } } }",
+            "let dom = { p.0 for p in self.r }; let cod = { p.1 for p in self.r }; require dom != cod; Self { ..self, bad: true }",
+            "!self.bad",
+            false,
+        ),
+    ];
+
+    let atoms_for =
+        |n: usize| -> String { (1..=n).map(|i| format!("n{i}")).collect::<Vec<_>>().join(", ") };
+
+    for (idx, (fields, init, next, inv, expect_proved)) in templates.iter().enumerate() {
+        let mut src = format!(
+            "type Node;\n\
+             struct {fields}\n\
+             impl State {{\n\
+                 action init() -> State {{ {init} }}\n\
+                 action next(self) -> State {{ {next} }}\n\
+                 fn inv(self) -> Bool {{ {inv} }}\n\
+             }}\n\
+             model every {{ init = State::init; next = State::next; deadlock = false; invariants = [State::inv]; }}\n"
+        );
+        for n in 1..=4 {
+            src.push_str(&format!(
+                "model m{n} {{ type Node = {{{}}}; init = State::init; next = State::next; deadlock = false; invariants = [State::inv]; }}\n",
+                atoms_for(n)
+            ));
+        }
+
+        let proved_res =
+            prove(&load_inline_abstract(&src, Some("every")), &ProveOptions::default());
+        if *expect_proved {
+            assert_eq!(proved_res.outcome, ProveOutcome::Proved, "case {idx} should prove");
+        }
+        if proved_res.outcome == ProveOutcome::Proved {
+            for n in 1..=4 {
+                let prog = load_inline(&src, Some(&format!("m{n}")));
+                let chk = engine_check(
+                    &prog,
+                    &EngineOptions { workers: 2, progress: false, max_distinct: Some(50_000) },
+                );
+                assert_eq!(
+                    chk.outcome,
+                    EngineOutcome::Ok,
+                    "SOUNDNESS VIOLATION on case {idx} at size {n}: prove said Proved but engine found {:?}",
+                    chk.outcome
+                );
+            }
+        }
+    }
 }

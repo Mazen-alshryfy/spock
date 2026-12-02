@@ -560,11 +560,57 @@ fn add_ty_bounds(program: &Program, ty: Ty, bounds: &mut FxHashMap<TypeId, usize
 
 fn count_consts_bounds(program: &Program, bounds: &mut FxHashMap<TypeId, usize>) -> bool {
     for c in &program.consts {
-        if c.value.is_none() && !add_ty_bounds(program, c.ty, bounds) {
-            return false;
+        match &c.value {
+            None => {
+                if !add_ty_bounds(program, c.ty, bounds) {
+                    return false;
+                }
+            }
+            Some(v) => {
+                if !count_stored_value_bounds(program, v, false, bounds) {
+                    return false;
+                }
+            }
         }
     }
     true
+}
+
+/// True if `ty` is or contains a `Set` or `Map` whose element/key type contains `Abstract`.
+/// Comparing two values of such a type (`==`, `!=`, `<=`) introduces a quantifier over the
+/// abstract sort, and binding/storing such a value in a `let`, `call` arg, `const`, or `State`
+/// field allows arbitrary later inspection under universal quantifiers.
+fn ty_has_extensional_abstract(program: &Program, ty: Ty) -> bool {
+    match &program.tys[ty.index()] {
+        Type::Bool => false,
+        Type::Set(et) => ty_contains_abstract(program, *et),
+        Type::Map(kt, vt) => {
+            ty_contains_abstract(program, *kt) || ty_has_extensional_abstract(program, *vt)
+        }
+        Type::Tuple(tys) => tys.iter().any(|&t| ty_has_extensional_abstract(program, t)),
+        Type::Def(tid) => match &program.types[tid.index()].kind {
+            TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
+            TypeDefKind::Struct(fields) => {
+                fields.iter().any(|f| ty_has_extensional_abstract(program, f.ty))
+            }
+            TypeDefKind::Variant(ctors) => ctors
+                .iter()
+                .any(|c| c.fields.iter().any(|f| ty_has_extensional_abstract(program, f.ty))),
+        },
+        _ => true,
+    }
+}
+
+/// Analyzes an expression whose value is bound (`let`, `call` arg, `const`, `match` scrutinee,
+/// action yield, or collection element) and may later be inspected under a universal quantifier.
+fn count_stored_value_bounds(
+    program: &Program,
+    e: &Expr,
+    under_univ: bool,
+    bounds: &mut FxHashMap<TypeId, usize>,
+) -> bool {
+    let next_univ = under_univ || ty_has_extensional_abstract(program, e.ty);
+    count_expr_bounds_both(program, e, next_univ, bounds)
 }
 
 fn count_state_bounds(program: &Program, bounds: &mut FxHashMap<TypeId, usize>) -> bool {
@@ -591,8 +637,7 @@ fn count_branch_bounds(
                 }
             }
             BranchOp::Let(_, e) => {
-                // Conservative: expressions inside `let` may appear in either polarity.
-                if !count_expr_bounds_both(program, e, false, bounds) {
+                if !count_stored_value_bounds(program, e, false, bounds) {
                     return false;
                 }
             }
@@ -602,20 +647,20 @@ fn count_branch_bounds(
                 }
             }
             BranchOp::MatchArm(e, _, _) => {
-                if !count_expr_bounds_both(program, e, false, bounds) {
+                if !count_stored_value_bounds(program, e, false, bounds) {
                     return false;
                 }
             }
             BranchOp::EnterAction(args) => {
                 for a in args {
-                    if !count_expr_bounds_both(program, a, false, bounds) {
+                    if !count_stored_value_bounds(program, a, false, bounds) {
                         return false;
                     }
                 }
             }
         }
     }
-    count_expr_bounds_both(program, &b.yield_expr, false, bounds)
+    count_stored_value_bounds(program, &b.yield_expr, false, bounds)
 }
 
 /// Adds existential witness bounds for a disequality `a != b` on extensional types (`Set`/`Map`
@@ -690,13 +735,16 @@ fn count_expr_bounds(
         }
         ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) => {
             // `a == b` in negative polarity or `a != b` in positive polarity on Set/Map is an
-            // existential witness `∃k: K. a[k] != b[k]`.
+            // existential witness `∃k: K. a[k] != b[k]`. Conversely, `a == b` in positive
+            // polarity or `a != b` in negative polarity on Set/Map is a universal quantifier
+            // `∀k: K. a[k] == b[k]`, so inner operands are evaluated under `under_univ = true`.
             let is_diseq = (*op == BinOp::Ne) == pos;
             if is_diseq && !add_extensional_witness_bounds(program, a.ty, under_univ, bounds) {
                 return false;
             }
-            count_expr_bounds_both(program, a, under_univ, bounds)
-                && count_expr_bounds_both(program, b, under_univ, bounds)
+            let next_univ = under_univ || (!is_diseq && ty_has_extensional_abstract(program, a.ty));
+            count_expr_bounds_both(program, a, next_univ, bounds)
+                && count_expr_bounds_both(program, b, next_univ, bounds)
         }
         ExprKind::Binary(BinOp::Subset, a, b) => {
             // `a <= b` is `∀x. x in a ==> x in b` (antitone in `a`, monotone in `b`).
@@ -730,27 +778,26 @@ fn count_expr_bounds(
             for (_, dom) in binders {
                 let binder_ty = match dom {
                     Domain::Type(ty) => *ty,
-                    Domain::Set(se) => {
-                        if !count_expr_bounds_both(program, se, next_under_univ, bounds) {
-                            return false;
-                        }
-                        match program.tys[se.ty.index()] {
-                            Type::Set(et) => et,
-                            _ => return false,
-                        }
-                    }
+                    Domain::Set(se) => match program.tys[se.ty.index()] {
+                        Type::Set(et) => et,
+                        _ => return false,
+                    },
                 };
-                if is_existential {
-                    if ty_contains_abstract(program, binder_ty) {
-                        if next_under_univ {
-                            return false; // ∀∃ over Abstract -> out of EPR!
-                        }
-                        if !add_ty_bounds(program, binder_ty, bounds) {
-                            return false;
-                        }
-                    }
-                } else if ty_contains_abstract(program, binder_ty) {
+                if !is_existential && ty_contains_abstract(program, binder_ty) {
                     next_under_univ = true;
+                }
+                if let Domain::Set(se) = dom
+                    && !count_expr_bounds_both(program, se, next_under_univ, bounds)
+                {
+                    return false;
+                }
+                if is_existential && ty_contains_abstract(program, binder_ty) {
+                    if next_under_univ {
+                        return false; // ∀∃ over Abstract -> out of EPR!
+                    }
+                    if !add_ty_bounds(program, binder_ty, bounds) {
+                        return false;
+                    }
                 }
             }
             count_expr_bounds(program, body, pos, next_under_univ, bounds)
@@ -761,15 +808,15 @@ fn count_expr_bounds(
                 && count_expr_bounds(program, otherwise, pos, under_univ, bounds)
         }
         ExprKind::Match { scrutinee, arms } => {
-            count_expr_bounds_both(program, scrutinee, under_univ, bounds)
+            count_stored_value_bounds(program, scrutinee, under_univ, bounds)
                 && arms.iter().all(|(_, b)| count_expr_bounds(program, b, pos, under_univ, bounds))
         }
         ExprKind::Let { value, body, .. } => {
-            count_expr_bounds_both(program, value, under_univ, bounds)
+            count_stored_value_bounds(program, value, under_univ, bounds)
                 && count_expr_bounds(program, body, pos, under_univ, bounds)
         }
         ExprKind::Call(fid, args) => {
-            args.iter().all(|a| count_expr_bounds_both(program, a, under_univ, bounds))
+            args.iter().all(|a| count_stored_value_bounds(program, a, under_univ, bounds))
                 && count_expr_bounds(
                     program,
                     &program.fns[fid.index()].body,
@@ -790,11 +837,11 @@ fn count_expr_bounds(
         | ExprKind::Ctor(_, _, args)
         | ExprKind::Tuple(args)
         | ExprKind::Set(args) => {
-            args.iter().all(|a| count_expr_bounds_both(program, a, under_univ, bounds))
+            args.iter().all(|a| count_stored_value_bounds(program, a, under_univ, bounds))
         }
         ExprKind::Map(pairs) => pairs.iter().all(|(k, v)| {
-            count_expr_bounds_both(program, k, under_univ, bounds)
-                && count_expr_bounds_both(program, v, under_univ, bounds)
+            count_stored_value_bounds(program, k, under_univ, bounds)
+                && count_stored_value_bounds(program, v, under_univ, bounds)
         }),
         ExprKind::Update { base, updates } => {
             count_expr_bounds_both(program, base, under_univ, bounds)
@@ -804,13 +851,14 @@ fn count_expr_bounds(
                         PathStep::Index(k) => {
                             count_expr_bounds_both(program, k, under_univ, bounds)
                         }
-                    }) && count_expr_bounds_both(program, v, under_univ, bounds)
+                    }) && count_stored_value_bounds(program, v, under_univ, bounds)
                 })
         }
         ExprKind::SetOf { binders, filter, value } => {
             // Identity filter comprehension `{ x for x: T if filter }` has `y in S <=> filter[x:=y]`
             // (zero extra quantifier, monotone in `filter`). General comprehensions introduce an
-            // existential in `pos` (universal in `!pos`).
+            // existential over EVERY binder (both `Domain::Type` and `Domain::Set`) in `pos`
+            // (and a universal quantifier in `!pos`).
             let is_identity = matches!(
                 (binders.as_slice(), &value.kind),
                 ([(lid, Domain::Type(_))], ExprKind::Local(v)) if lid == v
@@ -818,28 +866,42 @@ fn count_expr_bounds(
             let mut next_univ = under_univ;
             if !is_identity {
                 for (_, d) in binders {
-                    if domain_has_abstract(program, d) {
-                        if pos {
-                            if next_univ {
-                                return false;
-                            }
-                            if let Domain::Type(ty) = d
-                                && !add_ty_bounds(program, *ty, bounds)
-                            {
-                                return false;
-                            }
-                        } else {
-                            next_univ = true;
+                    let binder_ty = match d {
+                        Domain::Type(ty) => *ty,
+                        Domain::Set(se) => match program.tys[se.ty.index()] {
+                            Type::Set(et) => et,
+                            _ => return false,
+                        },
+                    };
+                    if !pos && ty_contains_abstract(program, binder_ty) {
+                        next_univ = true;
+                    }
+                    if let Domain::Set(se) = d
+                        && !count_expr_bounds_both(program, se, next_univ, bounds)
+                    {
+                        return false;
+                    }
+                    if pos && ty_contains_abstract(program, binder_ty) {
+                        if next_univ {
+                            return false;
+                        }
+                        if !add_ty_bounds(program, binder_ty, bounds) {
+                            return false;
                         }
                     }
                 }
             }
             filter.as_ref().is_none_or(|f| count_expr_bounds(program, f, pos, next_univ, bounds))
-                && count_expr_bounds_both(program, value, next_univ, bounds)
+                && count_stored_value_bounds(program, value, next_univ, bounds)
         }
         ExprKind::MapOf { domain, value, .. } => {
             let next_univ = under_univ || domain_has_abstract(program, domain);
-            count_expr_bounds_both(program, value, next_univ, bounds)
+            if let Domain::Set(se) = domain.as_ref()
+                && !count_expr_bounds_both(program, se, next_univ, bounds)
+            {
+                return false;
+            }
+            count_stored_value_bounds(program, value, next_univ, bounds)
         }
         _ => false,
     }

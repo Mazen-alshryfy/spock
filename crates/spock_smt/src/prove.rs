@@ -753,7 +753,7 @@ fn written_fields(next_expr: &str, state_def_id: usize, num_fields: usize) -> Op
     }
     let mut mask = 0u64;
     for (i, arg) in items[1..].iter().enumerate() {
-        let accessor = format!("f_{state_def_id}_{i}");
+        let accessor = format!("T_{state_def_id}_f{i}");
         let unchanged = matches!(
             arg.as_list(),
             Some([Sexp::Atom(f), Sexp::Atom(s)]) if f == &accessor && s == "s_cur"
@@ -771,7 +771,7 @@ fn read_fields(pred: &NamedPred, state_def_id: usize, num_fields: usize) -> Opti
     if num_fields > 64 || !pred.skolems.is_empty() {
         return None;
     }
-    let prefix = format!("f_{state_def_id}_");
+    let prefix = format!("T_{state_def_id}_f");
     let mut mask = 0u64;
     for expr in std::iter::once(&pred.smt).chain(pred.axioms.iter()) {
         let (sexp, rest) = parse_one(expr).ok()?;
@@ -944,11 +944,11 @@ mod tests {
     fn written_fields_detects_stutter_partial_update_and_fallback() {
         assert_eq!(written_fields("s_cur", 2, 3), Some(0));
         assert_eq!(
-            written_fields("(mk_T_2 (f_2_0 s_cur) (+ (f_2_1 s_cur) 1) (f_2_2 s_cur))", 2, 3),
+            written_fields("(mk_T_2 (T_2_f0 s_cur) (+ (T_2_f1 s_cur) 1) (T_2_f2 s_cur))", 2, 3),
             Some(0b010)
         );
         assert_eq!(
-            written_fields("(mk_T_2 (f_2_0 s_cur) (f_2_1 s_cur) (f_2_2 s_cur))", 2, 3),
+            written_fields("(mk_T_2 (T_2_f0 s_cur) (T_2_f1 s_cur) (T_2_f2 s_cur))", 2, 3),
             Some(0)
         );
         // Arbitrary non-constructor expression falls back conservatively to None (all written).
@@ -959,7 +959,7 @@ mod tests {
     fn read_fields_tracks_field_accesses_and_falls_back_on_raw_state_or_skolems() {
         let pred = NamedPred {
             name: "p".into(),
-            smt: "(and (= (f_2_0 s_cur) 1) (> (f_2_2 s_cur) 0))".into(),
+            smt: "(and (= (T_2_f0 s_cur) 1) (> (T_2_f2 s_cur) 0))".into(),
             skolems: Vec::new(),
             axioms: Vec::new(),
         };
@@ -977,7 +977,7 @@ mod tests {
         // Skolemized predicates (`choose`, `.min()`) fall back conservatively.
         let sk = NamedPred {
             name: "p".into(),
-            smt: "(= (f_2_0 s_cur) choose_1)".into(),
+            smt: "(= (T_2_f0 s_cur) choose_1)".into(),
             skolems: vec![Skolem::constant("choose_1".into(), "Int".into())],
             axioms: Vec::new(),
         };
