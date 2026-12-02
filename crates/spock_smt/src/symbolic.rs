@@ -1538,7 +1538,9 @@ fn triage_single_cti(
             if enc.state_typeok && !checking_typeok {
                 writeln!(query_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))").unwrap();
             }
-            append_step_constraints(enc, &mut query_tail, post_step);
+            // Note: per RFD0001 (like TLC's ACTION_CONSTRAINT), step constraints are enforced on
+            // path steps `1..=d` (limiting further exploration), NOT on the final violating step
+            // `s_d -> s_post`, whose successor is still checked for invariants/step properties.
             let mut post_eqs = Vec::with_capacity(post_smts.len());
             for (fi, val_smt) in post_smts.iter().enumerate() {
                 post_eqs.push(format!("(= (T_{}_f{fi} s_{post_step}) {val_smt})", program.state.0));

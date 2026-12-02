@@ -2785,4 +2785,32 @@ fn audit_16_part2_p1r_p2y_p3_regressions() {
         panic!("p3 expected InvariantViolated, got {:?}", p3_rep.outcome);
     };
     assert_eq!(trace.len(), 3, "p3 trace must decode all 3 states cleanly");
+
+    // P2-AA: a real bug whose final step fails a `step_constraint` is still reachable & checked
+    // per RFD0001 (TLC ACTION_CONSTRAINT), so triage must classify it `Reachable`, not `Unreachable`.
+    let p2aa_src = r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action inc(self) -> State { require self.x < 3; State { x: self.x + 1 } }
+    fn safe(self) -> Bool { self.x <= 1 }
+    fn small_step(_self: State, next: State) -> Bool { next.x <= 1 }
+}
+model m {
+    init = State::init;
+    next = State::inc;
+    invariants = [State::safe];
+    step_constraints = [State::small_step];
+    deadlock = false;
+}
+"#;
+    let p2aa_prog = load_inline(p2aa_src, Some("m"));
+    let p2aa_rep = prove(&p2aa_prog, &ProveOptions { no_cache: true, ..Default::default() });
+    let p2aa_triaged = triage_failure_ctis(&p2aa_prog, &p2aa_rep, &TriageOptions::default());
+    assert!(
+        p2aa_triaged.iter().any(
+            |r| matches!(r, Some(CtiReachability::Reachable { witness }) if witness.len() == 2)
+        ),
+        "P2-AA real bug failing final step_constraint must triage Reachable in 1 step: {p2aa_triaged:?}"
+    );
 }
