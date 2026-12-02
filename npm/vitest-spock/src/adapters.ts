@@ -368,8 +368,12 @@ export type AutoVerifyConsoleOptions = Readonly<{
   mapper?: RecordMapper<LogRecord> | undefined;
   /** Forward intercepted calls to the original console. Defaults to `true`. */
   passthrough?: boolean | undefined;
+  /** Require every leaf action reachable from `model.next` across the suite. */
+  requireAllActions?: boolean | undefined;
   /** Suite-level action coverage requirement checked in `afterAll`. */
   requireActions?: readonly string[] | undefined;
+  /** Require every `State` field to be observed across the suite. */
+  requireAllFields?: boolean | undefined;
   /** Suite-level state-field coverage requirement checked in `afterAll`. */
   requireFields?: readonly string[] | undefined;
   /** Suite-level stutter budget checked in `afterAll`. */
@@ -429,12 +433,16 @@ export function autoVerifyConsole(options: AutoVerifyConsoleOptions): void {
     }
     if (
       snap.traces > 0 &&
-      (options.requireActions !== undefined ||
+      (options.requireAllActions === true ||
+        options.requireActions !== undefined ||
+        options.requireAllFields === true ||
         options.requireFields !== undefined ||
         options.maxStutters !== undefined)
     ) {
       tracker.assertCoverage({
+        requireAllActions: options.requireAllActions,
         requireActions: options.requireActions,
+        requireAllFields: options.requireAllFields,
         requireFields: options.requireFields,
         maxStutters: options.maxStutters,
       });

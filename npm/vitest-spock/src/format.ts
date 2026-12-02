@@ -55,6 +55,12 @@ export function formatConformanceFailure(
     case "matches":
       return `Trace conformed to ${target} (${report.matched}/${report.states} matched).`;
 
+    case "coverage":
+      return [
+        `Trace conformed to ${target}, but failed coverage gate:`,
+        ...out.errors.map((e) => `  - ${e}`),
+      ].join("\n");
+
     case "skipped":
       return `Spock conformance check skipped for ${target}: ${out.reason}`;
 

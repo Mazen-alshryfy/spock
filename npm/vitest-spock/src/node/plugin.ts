@@ -14,8 +14,12 @@ export type SpockPluginOptions = NodeRunnerOptions &
     spec?: string | undefined;
     /** Optional model name inside `spec` used when `captureConsole` is enabled. */
     model?: string | undefined;
+    /** Require every leaf action reachable from `model.next` across the suite. */
+    requireAllActions?: boolean | undefined;
     /** Suite-level required action names checked in `afterAll`. */
     requireActions?: readonly string[] | undefined;
+    /** Require every `State` field to be observed across the suite. */
+    requireAllFields?: boolean | undefined;
     /** Suite-level required observed field names checked in `afterAll`. */
     requireFields?: readonly string[] | undefined;
     /** Suite-level maximum pure stutter observations checked in `afterAll`. */
@@ -62,8 +66,12 @@ export function setupNodeSpock(options?: SpockPluginOptions | undefined): void {
     autoVerifyConsole({
       spec,
       model: options?.model ?? process.env["VITEST_SPOCK_MODEL"],
+      requireAllActions:
+        options?.requireAllActions ?? process.env["VITEST_SPOCK_REQUIRE_ALL_ACTIONS"] === "1",
       requireActions:
         options?.requireActions ?? parseCsvEnv(process.env["VITEST_SPOCK_REQUIRE_ACTIONS"]),
+      requireAllFields:
+        options?.requireAllFields ?? process.env["VITEST_SPOCK_REQUIRE_ALL_FIELDS"] === "1",
       requireFields:
         options?.requireFields ?? parseCsvEnv(process.env["VITEST_SPOCK_REQUIRE_FIELDS"]),
       maxStutters: Number.isNaN(maxStutters) ? undefined : maxStutters,
@@ -91,9 +99,11 @@ export function spock(options?: SpockPluginOptions | undefined): {
       if (options?.captureConsole) env["VITEST_SPOCK_CAPTURE_CONSOLE"] = "1";
       if (options?.spec) env["VITEST_SPOCK_SPEC"] = options.spec;
       if (options?.model) env["VITEST_SPOCK_MODEL"] = options.model;
+      if (options?.requireAllActions) env["VITEST_SPOCK_REQUIRE_ALL_ACTIONS"] = "1";
       if (options?.requireActions && options.requireActions.length > 0) {
         env["VITEST_SPOCK_REQUIRE_ACTIONS"] = options.requireActions.join(",");
       }
+      if (options?.requireAllFields) env["VITEST_SPOCK_REQUIRE_ALL_FIELDS"] = "1";
       if (options?.requireFields && options.requireFields.length > 0) {
         env["VITEST_SPOCK_REQUIRE_FIELDS"] = options.requireFields.join(",");
       }

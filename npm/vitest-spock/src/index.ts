@@ -53,6 +53,7 @@ export type {
   Trace,
   TraceArgs,
   TraceCheckRequest,
+  TraceCoverageSummary,
   TraceDifference,
   TraceInput,
   TraceLine,

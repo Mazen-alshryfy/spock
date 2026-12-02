@@ -83,13 +83,17 @@ export async function toConformTo(
   if (report.outcome.kind === "matches") {
     options?.coverage?.record(report, observedLines);
     const hasCoverageGate =
+      options?.requireAllActions === true ||
       options?.requireActions !== undefined ||
+      options?.requireAllFields === true ||
       options?.requireFields !== undefined ||
       options?.maxStutters !== undefined;
     if (hasCoverageGate) {
       const snap = extractTraceCoverage(report, observedLines);
       const cov = evaluateCoverage(snap, {
+        requireAllActions: options?.requireAllActions,
         requireActions: options?.requireActions,
+        requireAllFields: options?.requireAllFields,
         requireFields: options?.requireFields,
         maxStutters: options?.maxStutters,
       });
@@ -100,7 +104,9 @@ export async function toConformTo(
             `Trace conformed to ${report.spec} (${report.model ?? "default"}), but failed coverage gate:\n${cov.message}`,
           actual: snap,
           expected: {
+            requireAllActions: options?.requireAllActions,
             requireActions: options?.requireActions,
+            requireAllFields: options?.requireAllFields,
             requireFields: options?.requireFields,
             maxStutters: options?.maxStutters,
           },

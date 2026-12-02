@@ -56,9 +56,21 @@ export type TraceMiss = Readonly<{
   why: TraceWhy;
 }>;
 
+/** Coverage summary emitted by `spock trace --json` on conforming traces. */
+export type TraceCoverageSummary = Readonly<{
+  actions: readonly string[];
+  leaf_actions: readonly string[];
+  missing_actions: readonly string[];
+  observed_fields: readonly string[];
+  spec_fields: readonly string[];
+  missing_fields: readonly string[];
+  stutters: number;
+}>;
+
 /** Discriminated outcome of `spock trace --json`. */
 export type TraceOutcome =
   | Readonly<{ kind: "matches" }>
+  | Readonly<{ kind: "coverage"; errors: readonly string[] }>
   | Readonly<{ kind: "invariant"; name: string; line: number }>
   | Readonly<{ kind: "step_property"; name: string; line: number }>
   | Readonly<{ kind: "diverges"; line: number; misses: readonly TraceMiss[] }>
@@ -83,6 +95,7 @@ export type TraceReport = Readonly<{
   generated: number;
   seconds: number;
   behavior: readonly MatchedStep[];
+  coverage?: TraceCoverageSummary | undefined;
 }>;
 
 /** Policy when the `spock` CLI binary cannot be located on the host. */
@@ -90,8 +103,12 @@ export type MissingBinaryPolicy = "fail" | "skip";
 
 /** Coverage requirements enforced against one trace or a suite tracker. */
 export type CoverageRequirement = Readonly<{
+  /** Require every leaf action reachable from `model.next` to be exercised. */
+  requireAllActions?: boolean | undefined;
   /** Action names that must be exercised (matches `"State::foo"` or short `"foo"`). */
   requireActions?: readonly string[] | undefined;
+  /** Require every field of `State` to be observed at least once. */
+  requireAllFields?: boolean | undefined;
   /** Top-level `State` fields that must be observed at least once. */
   requireFields?: readonly string[] | undefined;
   /** Maximum allowed pure-stutter observations after `init`. */
@@ -104,7 +121,9 @@ export type CoverageSnapshot = Readonly<{
   lines: number;
   stutters: number;
   actions: readonly string[];
+  leafActions: readonly string[];
   fields: readonly string[];
+  specFields: readonly string[];
 }>;
 
 /** Result of evaluating a [`CoverageRequirement`]. */
@@ -135,8 +154,12 @@ export type ConformOptions = Readonly<{
   onMissingBinary?: MissingBinaryPolicy | undefined;
   /** Clear a live `SpockSession` buffer after validating. Defaults to `false`. */
   clear?: boolean | undefined;
+  /** Require every leaf action reachable from `model.next` to fire in this trace. */
+  requireAllActions?: boolean | undefined;
   /** Require each named action (short or `State::` qualified) to fire in this trace. */
   requireActions?: readonly string[] | undefined;
+  /** Require every `State` field to be observed in this trace. */
+  requireAllFields?: boolean | undefined;
   /** Require each named top-level `State` field to be observed in this trace. */
   requireFields?: readonly string[] | undefined;
   /** Fail if more than this many non-initial observations matched purely by stuttering. */

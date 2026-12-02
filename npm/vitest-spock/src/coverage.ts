@@ -52,9 +52,11 @@ export function extractTraceCoverage(
   return {
     traces: 1,
     lines: observedLines.length,
-    stutters,
-    actions: [...actions].sort(),
-    fields: [...fields].sort(),
+    stutters: report.coverage?.stutters ?? stutters,
+    actions: report.coverage ? [...report.coverage.actions].sort() : [...actions].sort(),
+    leafActions: report.coverage ? [...report.coverage.leaf_actions].sort() : [],
+    fields: report.coverage ? [...report.coverage.observed_fields].sort() : [...fields].sort(),
+    specFields: report.coverage ? [...report.coverage.spec_fields].sort() : [],
   };
 }
 
@@ -67,6 +69,13 @@ export function evaluateCoverage(
   const fieldSet = new Set(snapshot.fields);
 
   const missingActions: string[] = [];
+  if (req.requireAllActions) {
+    for (const leaf of snapshot.leafActions) {
+      if (!actionMatches(actionSet, leaf) && !missingActions.includes(leaf)) {
+        missingActions.push(leaf);
+      }
+    }
+  }
   if (req.requireActions !== undefined) {
     for (const wanted of req.requireActions) {
       if (!actionMatches(actionSet, wanted) && !missingActions.includes(wanted)) {
@@ -76,6 +85,13 @@ export function evaluateCoverage(
   }
 
   const missingFields: string[] = [];
+  if (req.requireAllFields) {
+    for (const field of snapshot.specFields) {
+      if (!fieldSet.has(field) && !missingFields.includes(field)) {
+        missingFields.push(field);
+      }
+    }
+  }
   if (req.requireFields !== undefined) {
     for (const wanted of req.requireFields) {
       if (!fieldSet.has(wanted) && !missingFields.includes(wanted)) {
@@ -116,14 +132,18 @@ export function createCoverageTracker(): CoverageTracker {
   let lines = 0;
   let stutters = 0;
   const actions = new Set<string>();
+  const leafActions = new Set<string>();
   const fields = new Set<string>();
+  const specFields = new Set<string>();
 
   const snapshot = (): CoverageSnapshot => ({
     traces,
     lines,
     stutters,
     actions: [...actions].sort(),
+    leafActions: [...leafActions].sort(),
     fields: [...fields].sort(),
+    specFields: [...specFields].sort(),
   });
 
   return {
@@ -134,7 +154,9 @@ export function createCoverageTracker(): CoverageTracker {
       lines += delta.lines;
       stutters += delta.stutters;
       for (const a of delta.actions) actions.add(a);
+      for (const a of delta.leafActions) leafActions.add(a);
       for (const f of delta.fields) fields.add(f);
+      for (const f of delta.specFields) specFields.add(f);
     },
     snapshot,
     check(req: CoverageRequirement): CoverageResult {
@@ -151,7 +173,9 @@ export function createCoverageTracker(): CoverageTracker {
       lines = 0;
       stutters = 0;
       actions.clear();
+      leafActions.clear();
       fields.clear();
+      specFields.clear();
     },
   };
 }

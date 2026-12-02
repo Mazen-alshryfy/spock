@@ -248,11 +248,15 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
       coverage: tracker,
     });
     tracker.assertCoverage({
+      requireAllActions: true,
+      requireAllFields: true,
       requireActions: ["State::prepare", "decide"],
       requireFields: ["rm_state"],
       maxStutters: 0,
     });
     expect(tracker.snapshot().traces).toBe(2);
+    expect(tracker.snapshot().leafActions).toEqual(["State::decide", "State::prepare"]);
+    expect(tracker.snapshot().specFields).toEqual(["rm_state"]);
   });
 
   test("zero-instrumentation adapters: captureConsole, OTel SpanProcessor, and Workers Tail", async () => {
@@ -270,8 +274,8 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
     }
     await expect(cap.trace).toConformTo(COUNTER_SPEC, {
       model: "two",
-      requireActions: ["incr"],
-      requireFields: ["x", "done"],
+      requireAllActions: true,
+      requireAllFields: true,
       maxStutters: 0,
     });
 
