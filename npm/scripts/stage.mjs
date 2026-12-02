@@ -103,7 +103,7 @@ function stagePlatform({ target, binary, out, version }) {
     license: "MIT",
     repository: {
       type: "git",
-      url: "https://github.com/leostera/spock.git",
+      url: "git+https://github.com/leostera/spock.git",
     },
     homepage: "https://github.com/leostera/spock",
     os: spec.os,

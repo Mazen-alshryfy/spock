@@ -142,6 +142,10 @@ jobs:
 
       - name: Stage main spock-cli npm package
         run: |
+          chmod 0755 dist/npm/spock-darwin-arm64/bin/spock \
+                     dist/npm/spock-darwin-x64/bin/spock \
+                     dist/npm/spock-linux-x64/bin/spock \
+                     dist/npm/spock-linux-arm64/bin/spock
           VERSION="${{ inputs.version }}"
           if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
