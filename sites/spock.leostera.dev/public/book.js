@@ -1,9 +1,8 @@
-// Interactive progression, keyboard navigation, reading mode, and localStorage persistence
-// for *The Little Checker*. Zero dependencies, synchronous updates, strict-CSP safe.
+// Quiet interactive progression, keyboard shortcuts, reading mode, and localStorage persistence
+// for *The Little Checker*. Zero dependencies, strict-CSP safe.
 (() => {
   const STORAGE_KEY = 'spock:little-checker:v1';
 
-  /** @returns {{ mode: 'interactive' | 'reading', done: Record<string, string[]> }} */
   function loadState() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
@@ -22,7 +21,7 @@
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
-      // Ignore private-mode / quota errors gracefully.
+      // Ignore storage errors in private browsing.
     }
   }
 
@@ -31,13 +30,9 @@
   const chapterSlug = body.dataset.chapter || null;
   const frames = [...document.querySelectorAll('.qa.frame')];
   const revealables = [...document.querySelectorAll('.revealable')];
-  const modeButtons = [...document.querySelectorAll('[data-toggle-mode]')];
-  const progText = document.querySelector('[data-prog-text]');
-  const progFill = document.querySelector('[data-prog-fill]');
+  const modeBtn = document.querySelector('[data-toggle-mode]');
   const resetBtn = document.querySelector('[data-reset-chapter]');
-  const rail = document.getElementById('book-rail');
-  const backdrop = document.querySelector('.rail-backdrop');
-  const keysDialog = document.getElementById('keys-dialog');
+  const resetSep = document.querySelector('.reset-sep');
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   let activeIndex = 0;
@@ -47,59 +42,12 @@
     return new Set(Array.isArray(arr) ? arr : []);
   }
 
-  function updateTocAndCover() {
-    let totalDone = 0;
-    let totalAll = 0;
-    let firstIncompleteHref = null;
-    let firstIncompleteLabel = null;
-
-    for (const link of document.querySelectorAll('[data-toc-slug]')) {
-      const slug = link.dataset.tocSlug;
-      const total = Number(link.dataset.tocTotal || 0);
-      const count = Math.min(doneSetFor(slug).size, total);
-      totalDone += count;
-      totalAll += total;
-      const stat = link.querySelector('.toc-stat');
-      if (stat) stat.textContent = count >= total && total > 0 ? `${count}/${total} ✓` : `${count}/${total}`;
-      link.classList.toggle('is-done', count >= total && total > 0);
-      if (!firstIncompleteHref && count < total) {
-        firstIncompleteHref = link.getAttribute('href');
-        const num = link.querySelector('.toc-num')?.textContent || '';
-        firstIncompleteLabel = count > 0 ? `Continue Chapter ${num} →` : `Start Chapter ${num} →`;
-      }
-    }
-
-    for (const row of document.querySelectorAll('[data-index-slug]')) {
-      const slug = row.dataset.indexSlug;
-      const total = Number(row.dataset.indexTotal || 0);
-      const count = Math.min(doneSetFor(slug).size, total);
-      const badge = row.querySelector('[data-index-prog]');
-      if (badge) badge.textContent = count >= total && total > 0 ? `${count} / ${total} ✓` : `${count} / ${total}`;
-      row.classList.toggle('is-done', count >= total && total > 0);
-    }
-
-    const overall = document.querySelector('[data-overall-prog]');
-    if (overall && totalAll > 0) {
-      overall.textContent = `${totalDone} / ${totalAll} frames answered`;
-    }
-
-    const cta = document.querySelector('[data-continue-cta]');
-    if (cta && totalDone > 0 && firstIncompleteHref && firstIncompleteLabel) {
-      cta.setAttribute('href', firstIncompleteHref);
-      cta.textContent = firstIncompleteLabel;
-    } else if (cta && totalDone >= totalAll && totalAll > 0) {
-      cta.textContent = 'Revisit Chapter 1 →';
-    }
-  }
-
   function applyReadingMode() {
     const reading = state.mode === 'reading';
     body.classList.toggle('reading-mode', reading);
-    for (const btn of modeButtons) {
-      btn.setAttribute('aria-pressed', String(reading));
-      if (btn.classList.contains('topbar-mode')) {
-        btn.textContent = reading ? 'Quiz mode' : 'Read all';
-      }
+    if (modeBtn) {
+      modeBtn.setAttribute('aria-pressed', String(reading));
+      modeBtn.textContent = reading ? 'interactive mode' : 'reveal all';
     }
   }
 
@@ -108,7 +56,6 @@
     const done = doneSetFor(chapterSlug);
     const total = frames.length;
 
-    // Determine highest unlocked index: first unanswered frame (or hash target).
     let highestUnlocked = 0;
     for (let i = 0; i < total; i += 1) {
       const id = frames[i].dataset.frameId;
@@ -120,7 +67,6 @@
       }
     }
 
-    // If URL hash points to a later frame, unlock up to it so permalinks always work.
     const hashId = window.location.hash.replace(/^#/, '');
     if (hashId) {
       const targetIdx = frames.findIndex((f) => f.dataset.frameId === hashId);
@@ -144,7 +90,6 @@
       if (answer) answer.hidden = !isDone;
     });
 
-    // Reveal laws / interludes / exhibits once the preceding Q&A frame has been answered.
     revealables.forEach((el) => {
       const after = Number(el.dataset.afterQa ?? -1);
       const unlocked =
@@ -154,24 +99,20 @@
       el.classList.toggle('is-locked', !unlocked);
     });
 
-    const completed = frames.filter((f) => done.has(f.dataset.frameId)).length;
-    if (progText) progText.textContent = `${completed} / ${total}`;
-    if (progFill) progFill.style.width = total > 0 ? `${Math.round((completed / total) * 100)}%` : '0%';
-    if (resetBtn) resetBtn.hidden = completed === 0;
+    const hasProgress = frames.some((f) => done.has(f.dataset.frameId));
+    if (resetBtn) resetBtn.hidden = !hasProgress;
+    if (resetSep) resetSep.hidden = !hasProgress;
   }
 
-  function focusFrame(idx, scroll = true) {
+  function focusFrame(idx) {
     if (idx < 0 || idx >= frames.length) return;
     if (frames[idx].classList.contains('is-locked') && state.mode !== 'reading') return;
     activeIndex = idx;
     renderChapter();
-    if (scroll) {
-      frames[idx].scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' });
-    }
+    frames[idx].scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' });
   }
 
   function renderHint(el, raw) {
-    // Render inline `code` and *em* safely via DOM nodes (no innerHTML).
     el.textContent = '';
     const parts = raw.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g);
     for (const part of parts) {
@@ -207,11 +148,8 @@
       state.done[chapterSlug] = [...done];
       saveState(state);
       if (hintEl) hintEl.hidden = true;
-      const nextIdx = Math.min(idx + 1, frames.length - 1);
-      activeIndex = nextIdx;
+      activeIndex = Math.min(idx + 1, frames.length - 1);
       renderChapter();
-      updateTocAndCover();
-      // Gently bring the newly revealed answer & next question into comfortable view.
       const target = idx + 1 < frames.length ? frames[idx + 1] : frame;
       const rect = target.getBoundingClientRect();
       if (rect.bottom > window.innerHeight - 40 || rect.top < 60) {
@@ -223,11 +161,10 @@
     btn.classList.add('is-wrong');
     btn.disabled = true;
     if (hintEl) {
-      renderHint(hintEl, btn.dataset.hint || 'Not quite — try another answer!');
+      renderHint(hintEl, btn.dataset.hint || 'Not quite — try another answer.');
     }
   }
 
-  // Click handlers on choices.
   for (const frame of frames) {
     frame.addEventListener('click', (e) => {
       const btn = e.target.closest('.choice');
@@ -243,19 +180,15 @@
     });
   }
 
-  // Reading mode toggle.
-  for (const btn of modeButtons) {
-    btn.addEventListener('click', () => {
-      state.mode = state.mode === 'reading' ? 'interactive' : 'reading';
-      saveState(state);
-      applyReadingMode();
-    });
-  }
+  modeBtn?.addEventListener('click', () => {
+    state.mode = state.mode === 'reading' ? 'interactive' : 'reading';
+    saveState(state);
+    applyReadingMode();
+  });
 
-  // Reset chapter progress (destructive -> explicit confirm).
   if (resetBtn && chapterSlug) {
     resetBtn.addEventListener('click', () => {
-      if (!window.confirm('Reset your answered frames in this chapter?')) return;
+      if (!window.confirm('Start this chapter over?')) return;
       delete state.done[chapterSlug];
       saveState(state);
       activeIndex = 0;
@@ -268,56 +201,14 @@
         if (hint) hint.hidden = true;
       }
       renderChapter();
-      updateTocAndCover();
       frames[0]?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' });
     });
   }
 
-  // Mobile drawer.
-  function setDrawer(open) {
-    if (!rail || !backdrop) return;
-    rail.classList.toggle('is-open', open);
-    backdrop.hidden = !open;
-  }
-  document.querySelector('[data-open-drawer]')?.addEventListener('click', () => setDrawer(true));
-  for (const el of document.querySelectorAll('[data-close-drawer]')) {
-    el.addEventListener('click', () => setDrawer(false));
-  }
-
-  // Keyboard shortcuts modal.
-  function setKeys(open) {
-    if (!keysDialog) return;
-    keysDialog.hidden = !open;
-    const toggle = document.querySelector('[data-toggle-keys]');
-    if (toggle) toggle.setAttribute('aria-expanded', String(open));
-  }
-  document.querySelector('[data-toggle-keys]')?.addEventListener('click', () => {
-    setKeys(Boolean(keysDialog?.hidden));
-  });
-  document.querySelector('[data-close-keys]')?.addEventListener('click', () => setKeys(false));
-  keysDialog?.addEventListener('click', (e) => {
-    if (e.target === keysDialog) setKeys(false);
-  });
-
-  // Keyboard navigation.
   document.addEventListener('keydown', (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-
-    if (e.key === 'Escape') {
-      setKeys(false);
-      setDrawer(false);
-      return;
-    }
-
-    if (e.key === '?') {
-      e.preventDefault();
-      setKeys(Boolean(keysDialog?.hidden));
-      return;
-    }
-
-    if (!keysDialog?.hidden) return;
 
     if (e.key === 'r' || e.key === 'R') {
       e.preventDefault();
@@ -367,7 +258,6 @@
     }
   });
 
-  // Initial synchronous hydration.
   applyReadingMode();
   if (chapterSlug) {
     const done = doneSetFor(chapterSlug);
@@ -375,5 +265,4 @@
     activeIndex = firstUnanswered === -1 ? Math.max(frames.length - 1, 0) : firstUnanswered;
     renderChapter();
   }
-  updateTocAndCover();
 })();

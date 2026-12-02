@@ -75,7 +75,7 @@ describe('The Little Checker — structure and routing', () => {
     expect(res!.headers.get('content-security-policy')).toContain("script-src 'self'");
     const html = await res!.text();
     expect(html).toContain('<h1>The Little Checker</h1>');
-    expect(html).toContain('Preface');
+    expect(html).toContain('Contents');
     for (const ch of CHAPTERS) {
       expect(html).toContain(`/book/${ch.slug}`);
       expect(html).toContain(ch.title);
@@ -90,7 +90,7 @@ describe('The Little Checker — structure and routing', () => {
       const res = handle(new Request(`https://spock.leostera.dev/book/${ch.slug}`));
       expect(res?.status).toBe(200);
       const html = await res!.text();
-      expect(html).toContain(`<h1>${ch.title}</h1>`);
+      expect(html).toContain(`<h1 class="chapter-title">${ch.number}. ${ch.title}</h1>`);
       expect(html).toContain(`data-chapter="${ch.slug}"`);
       expect(html).toContain('/book.css');
       expect(html).toContain('/book.js');
