@@ -1,0 +1,18 @@
+[package]
+name = "spock_smt"
+description = "SMT-backed symbolic model checking and automatic inductive proofs for spock (RFD0009)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rayon = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+spock_ir = { workspace = true }
+
+[dev-dependencies]
+spock_engine = { workspace = true }
+spock_types = { workspace = true }

@@ -1,0 +1,400 @@
+//! Decodes SMT-LIB2 model values returned by `(get-value ...)` into `spock_ir::Value`.
+
+use rustc_hash::FxHashMap;
+use spock_ir::{ActionId, Program, Ty, Type, TypeDefKind, TypeId, Value};
+
+use crate::{encode::Encoded, sexp::Sexp, solver::Session};
+
+/// A decoded state with its fields in declaration order (and optional step action + args).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecodedState {
+    pub action: Option<ActionId>,
+    pub args: Vec<Value>,
+    pub fields: Vec<Value>,
+}
+
+/// Decodes a `State` SMT expression from a `Sat` solver `session`.
+pub fn decode_state(
+    enc: &Encoded<'_>,
+    session: &mut Session,
+    state_expr: &str,
+    action: Option<ActionId>,
+    args: &[(String, Ty, String)],
+) -> Result<DecodedState, String> {
+    let TypeDefKind::Struct(fields) = &enc.program.types[enc.program.state.index()].kind else {
+        return Err("state type is not a struct".to_owned());
+    };
+    let mut queries = Vec::with_capacity(fields.len() + args.len());
+    for fi in 0..fields.len() {
+        queries.push(format!("(T_{}_f{fi} {state_expr})", enc.program.state.0));
+    }
+    for (_, _, expr) in args {
+        queries.push(expr.clone());
+    }
+    let sexps = session.get_values(&queries)?;
+    let mut dec = Decoder { enc, session, abstract_atoms: FxHashMap::default() };
+    let mut decoded_fields = Vec::with_capacity(fields.len());
+    for (field, sexp) in fields.iter().zip(sexps.iter()) {
+        let sexp = expand_lets(sexp, &FxHashMap::default());
+        decoded_fields.push(dec.value(&sexp, field.ty)?);
+    }
+    let mut decoded_args = Vec::with_capacity(args.len());
+    for ((_, ty, _), sexp) in args.iter().zip(sexps[fields.len()..].iter()) {
+        let sexp = expand_lets(sexp, &FxHashMap::default());
+        decoded_args.push(dec.value(&sexp, *ty)?);
+    }
+    Ok(DecodedState { action, args: decoded_args, fields: decoded_fields })
+}
+
+/// Decodes an integer SMT expression from a `Sat` solver `session`.
+pub fn decode_int(session: &mut Session, expr: &str) -> Result<i64, String> {
+    let vals = session.get_values(&[expr.to_owned()])?;
+    parse_int(&vals[0])
+}
+
+struct Decoder<'a, 'p> {
+    enc: &'a Encoded<'p>,
+    session: &'a mut Session,
+    abstract_atoms: FxHashMap<(TypeId, String), u32>,
+}
+
+impl<'a, 'p> Decoder<'a, 'p> {
+    fn program(&self) -> &'p Program {
+        self.enc.program
+    }
+
+    fn value(&mut self, sexp: &Sexp, ty: Ty) -> Result<Value, String> {
+        match &self.program().tys[ty.index()] {
+            Type::Bool => match sexp.as_atom() {
+                Some("true") => Ok(Value::Bool(true)),
+                Some("false") => Ok(Value::Bool(false)),
+                _ => Err(format!("expected Bool from solver, got {sexp:?}")),
+            },
+            Type::Int | Type::Range { .. } => Ok(Value::Int(parse_int(sexp)?)),
+            Type::Def(id) => self.decode_def(sexp, *id),
+            Type::Tuple(elems) => {
+                let elems = elems.clone();
+                if elems.is_empty() {
+                    return Ok(Value::Tuple(Vec::new()));
+                }
+                let list = sexp
+                    .as_list()
+                    .ok_or_else(|| format!("expected Tuple constructor, got {sexp:?}"))?;
+                let mut out = Vec::with_capacity(elems.len());
+                for (sub, &et) in list.iter().skip(1).zip(elems.iter()) {
+                    out.push(self.value(sub, et)?);
+                }
+                Ok(Value::Tuple(out))
+            }
+            Type::Seq(elem) => {
+                let elem = *elem;
+                let mut items = Vec::new();
+                self.decode_seq(sexp, elem, &mut items)?;
+                Ok(Value::Seq(items))
+            }
+            Type::Set(elem) => {
+                let elem = *elem;
+                self.decode_set(sexp, elem)
+            }
+            Type::Map(k, v) => {
+                let (k, v) = (*k, *v);
+                self.decode_map(sexp, k, v)
+            }
+        }
+    }
+
+    fn decode_def(&mut self, sexp: &Sexp, id: TypeId) -> Result<Value, String> {
+        match &self.program().types[id.index()].kind {
+            TypeDefKind::Atoms(names) => {
+                let atom = sexp
+                    .as_atom()
+                    .ok_or_else(|| format!("expected atom for T_{}, got {sexp:?}", id.0))?;
+                let prefix = format!("T_{}_a", id.0);
+                if let Some(rest) = atom.strip_prefix(&prefix)
+                    && let Ok(idx) = rest.parse::<u32>()
+                    && (idx as usize) < names.len()
+                {
+                    return Ok(Value::Atom(id, idx));
+                }
+                // Fallback for uninterpreted/abstract atom symbols (e.g. `T_0!val!0`).
+                let next = self.abstract_atoms.len() as u32;
+                let idx = *self.abstract_atoms.entry((id, atom.to_owned())).or_insert(next);
+                Ok(Value::Atom(id, idx))
+            }
+            TypeDefKind::Struct(fields) => {
+                let field_tys: Vec<Ty> = fields.iter().map(|f| f.ty).collect();
+                if field_tys.is_empty() {
+                    return Ok(Value::Struct(id, Vec::new()));
+                }
+                let list = sexp
+                    .as_list()
+                    .ok_or_else(|| format!("expected struct constructor, got {sexp:?}"))?;
+                let mut out = Vec::with_capacity(field_tys.len());
+                for (sub, fty) in list.iter().skip(1).zip(field_tys) {
+                    out.push(self.value(sub, fty)?);
+                }
+                Ok(Value::Struct(id, out))
+            }
+            TypeDefKind::Variant(ctors) => {
+                let (head, args): (&str, &[Sexp]) = match sexp {
+                    Sexp::Atom(s) => (s.as_str(), &[]),
+                    Sexp::List(items) => {
+                        let h = items
+                            .first()
+                            .and_then(Sexp::as_atom)
+                            .ok_or_else(|| format!("expected variant ctor, got {sexp:?}"))?;
+                        (h, &items[1..])
+                    }
+                };
+                let prefix = format!("T_{}_c", id.0);
+                let ci: u32 = head
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("unexpected variant ctor `{head}` for T_{}", id.0))?;
+                let field_tys: Vec<Ty> = ctors[ci as usize].fields.iter().map(|f| f.ty).collect();
+                let mut out = Vec::with_capacity(field_tys.len());
+                for (sub, fty) in args.iter().zip(field_tys) {
+                    out.push(self.value(sub, fty)?);
+                }
+                Ok(Value::Ctor(id, ci, out))
+            }
+        }
+    }
+
+    fn decode_seq(&mut self, sexp: &Sexp, elem: Ty, out: &mut Vec<Value>) -> Result<(), String> {
+        if let Some(items) = sexp.as_list() {
+            match items.first().and_then(Sexp::as_atom) {
+                Some("as") => {
+                    // `(as seq.empty (Seq ...))`
+                    return Ok(());
+                }
+                Some("seq.unit") if items.len() == 2 => {
+                    out.push(self.value(&items[1], elem)?);
+                    return Ok(());
+                }
+                Some("seq.++") => {
+                    for sub in &items[1..] {
+                        self.decode_seq(sub, elem, out)?;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        if sexp.as_atom() == Some("seq.empty") {
+            return Ok(());
+        }
+        Err(format!("unexpected Seq value from solver: {sexp:?}"))
+    }
+
+    fn decode_set(&mut self, sexp: &Sexp, elem: Ty) -> Result<Value, String> {
+        let mut entries = Vec::new();
+        let mut default_in = false;
+        if self.collect_array_stores(sexp, &mut entries, &mut default_in, true)? {
+            // If finite domain & default_in is true (complement representation), enumerate finite
+            // elements to get the exact positive set.
+            if default_in && let Some(dom) = self.finite_domain_values(elem) {
+                let mut set = Vec::new();
+                for (smt_e, val_e) in dom {
+                    let q = format!("(select {} {smt_e})", format_sexp(sexp));
+                    if let Ok(res) = self.session.get_values(&[q])
+                        && res[0].as_atom() == Some("true")
+                    {
+                        set.push(val_e);
+                    }
+                }
+                return Ok(Value::Set(set));
+            }
+            let mut present: Vec<(Value, bool)> = Vec::new();
+            for (k_sexp, v_sexp) in entries {
+                let kv = self.value(&k_sexp, elem)?;
+                let is_in = v_sexp.as_atom() == Some("true");
+                if let Some(slot) = present.iter_mut().find(|(x, _)| *x == kv) {
+                    slot.1 = is_in;
+                } else {
+                    present.push((kv, is_in));
+                }
+            }
+            let items = present.into_iter().filter(|(_, b)| *b).map(|(v, _)| v).collect();
+            return Ok(Value::Set(items));
+        }
+        // Fallback: if element type is small & finite, probe each element directly.
+        if let Some(dom) = self.finite_domain_values(elem) {
+            let arr = format_sexp(sexp);
+            let queries: Vec<String> =
+                dom.iter().map(|(smt_e, _)| format!("(select {arr} {smt_e})")).collect();
+            if let Ok(res) = self.session.get_values(&queries) {
+                let items = dom
+                    .into_iter()
+                    .zip(res)
+                    .filter(|(_, r)| r.as_atom() == Some("true"))
+                    .map(|((_, v), _)| v)
+                    .collect();
+                return Ok(Value::Set(items));
+            }
+        }
+        Ok(Value::Set(Vec::new()))
+    }
+
+    fn decode_map(&mut self, sexp: &Sexp, kty: Ty, vty: Ty) -> Result<Value, String> {
+        let mut entries = Vec::new();
+        let mut default_some = false;
+        let parsed = self.collect_array_stores(sexp, &mut entries, &mut default_some, false)?;
+        // For finite key domains (e.g. Atoms, Bool, small Range), probing every key gives the
+        // cleanest, exact map regardless of whether Z3 returned `store` or `lambda`.
+        if (!parsed || default_some)
+            && let Some(dom) = self.finite_domain_values(kty)
+        {
+            let arr = format_sexp(sexp);
+            let queries: Vec<String> =
+                dom.iter().map(|(smt_k, _)| format!("(select {arr} {smt_k})")).collect();
+            if let Ok(res) = self.session.get_values(&queries) {
+                let mut pairs = Vec::new();
+                for ((_, kv), opt_sexp) in dom.into_iter().zip(res) {
+                    let opt_sexp = expand_lets(&opt_sexp, &FxHashMap::default());
+                    if let Some(val) = self.decode_opt(&opt_sexp, vty)? {
+                        pairs.push((kv, val));
+                    }
+                }
+                return Ok(Value::Map(pairs));
+            }
+        }
+        let mut pairs: Vec<(Value, Option<Value>)> = Vec::new();
+        for (k_sexp, opt_sexp) in entries {
+            let kv = self.value(&k_sexp, kty)?;
+            let vv = self.decode_opt(&opt_sexp, vty)?;
+            if let Some(slot) = pairs.iter_mut().find(|(k, _)| *k == kv) {
+                slot.1 = vv;
+            } else {
+                pairs.push((kv, vv));
+            }
+        }
+        let out = pairs.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
+        Ok(Value::Map(out))
+    }
+
+    fn decode_opt(&mut self, sexp: &Sexp, vty: Ty) -> Result<Option<Value>, String> {
+        let none_name = format!("OptNone_{}", vty.0);
+        let some_name = format!("OptSome_{}", vty.0);
+        if sexp.as_atom() == Some(none_name.as_str()) {
+            return Ok(None);
+        }
+        if let Some(items) = sexp.as_list()
+            && items.len() == 2
+            && items[0].as_atom() == Some(some_name.as_str())
+        {
+            return Ok(Some(self.value(&items[1], vty)?));
+        }
+        Err(format!("unexpected Option value for Opt_{}: {sexp:?}", vty.0))
+    }
+
+    /// Unwinds nested `(store (store ((as const ...) default) k1 v1) k2 v2)` in chronological
+    /// order (earliest store first). Returns `false` if the array is a `lambda` or unknown form.
+    fn collect_array_stores(
+        &self,
+        sexp: &Sexp,
+        out: &mut Vec<(Sexp, Sexp)>,
+        default_truthy: &mut bool,
+        is_set: bool,
+    ) -> Result<bool, String> {
+        let Some(items) = sexp.as_list() else {
+            return Ok(false);
+        };
+        if items.len() == 4 && items[0].as_atom() == Some("store") {
+            let ok = self.collect_array_stores(&items[1], out, default_truthy, is_set)?;
+            out.push((items[2].clone(), items[3].clone()));
+            return Ok(ok);
+        }
+        if items.len() == 2
+            && let Some(head) = items[0].as_list()
+            && head.len() == 3
+            && head[0].as_atom() == Some("as")
+            && head[1].as_atom() == Some("const")
+        {
+            *default_truthy = if is_set {
+                items[1].as_atom() == Some("true")
+            } else {
+                items[1].as_list().is_some()
+            };
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn finite_domain_values(&mut self, ty: Ty) -> Option<Vec<(String, Value)>> {
+        match &self.program().tys[ty.index()] {
+            Type::Bool => Some(vec![
+                ("false".to_owned(), Value::Bool(false)),
+                ("true".to_owned(), Value::Bool(true)),
+            ]),
+            Type::Range { lo, hi } => {
+                let (&lo, &hi) = (self.enc.const_ints.get(lo)?, self.enc.const_ints.get(hi)?);
+                if lo > hi || hi - lo > 64 {
+                    return None;
+                }
+                Some((lo..=hi).map(|n| (crate::encode::smt_int(n), Value::Int(n))).collect())
+            }
+            Type::Def(id) => match &self.program().types[id.index()].kind {
+                TypeDefKind::Atoms(names) if names.len() <= 64 => Some(
+                    (0..names.len())
+                        .map(|a| (format!("T_{}_a{a}", id.0), Value::Atom(*id, a as u32)))
+                        .collect(),
+                ),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+fn parse_int(sexp: &Sexp) -> Result<i64, String> {
+    match sexp {
+        Sexp::Atom(s) => s.parse::<i64>().map_err(|_| format!("expected Int, got `{s}`")),
+        Sexp::List(items) if items.len() == 2 && items[0].as_atom() == Some("-") => {
+            let pos = items[1]
+                .as_atom()
+                .and_then(|s| s.parse::<i128>().ok())
+                .ok_or_else(|| format!("expected negative Int, got {sexp:?}"))?;
+            i64::try_from(-pos).map_err(|_| format!("integer out of i64 range: -{pos}"))
+        }
+        _ => Err(format!("expected Int, got {sexp:?}")),
+    }
+}
+
+fn expand_lets(sexp: &Sexp, env: &FxHashMap<String, Sexp>) -> Sexp {
+    match sexp {
+        Sexp::Atom(s) => env.get(s).cloned().unwrap_or_else(|| sexp.clone()),
+        Sexp::List(items) => {
+            if items.len() == 3
+                && items[0].as_atom() == Some("let")
+                && let Some(bindings) = items[1].as_list()
+            {
+                let mut next_env = env.clone();
+                for b in bindings {
+                    if let Some([Sexp::Atom(name), val]) = b.as_list() {
+                        let expanded = expand_lets(val, env);
+                        next_env.insert(name.clone(), expanded);
+                    }
+                }
+                return expand_lets(&items[2], &next_env);
+            }
+            Sexp::List(items.iter().map(|x| expand_lets(x, env)).collect())
+        }
+    }
+}
+
+fn format_sexp(sexp: &Sexp) -> String {
+    match sexp {
+        Sexp::Atom(s) => {
+            if s.contains('!') || s.contains(' ') {
+                format!("|{s}|")
+            } else {
+                s.clone()
+            }
+        }
+        Sexp::List(items) => {
+            let inner: Vec<String> = items.iter().map(format_sexp).collect();
+            format!("({})", inner.join(" "))
+        }
+    }
+}
