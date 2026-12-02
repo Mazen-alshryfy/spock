@@ -17,6 +17,7 @@ use spock_ir::{ActionId, Program, Span};
 use crate::{
     decode::{DecodedState, decode_state},
     encode::{Branch, Encoded, NamedPred, encode},
+    sexp::{Sexp, parse_one},
     solver::{CheckSat, Session, Solver},
 };
 
@@ -160,6 +161,24 @@ struct VcTask {
 /// by induction using an external SMT solver.
 pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
     let started = Instant::now();
+
+    // 0. Fast path: pure-Rust in-process EPR + CDCL + RUP prover (microseconds, zero external
+    //    solver). Falls back seamlessly to SMT-LIB2 for out-of-fragment specs or CTI decoding.
+    if !options.dump_smt
+        && let crate::epr::EprStatus::Proved { obligations, proved_total_maps } =
+            crate::epr::try_prove(program, options.check_vacuity)
+    {
+        return ProveReport {
+            obligations,
+            proved: obligations,
+            failed: 0,
+            unknown: 0,
+            proved_total_maps,
+            elapsed: started.elapsed(),
+            outcome: ProveOutcome::Proved,
+        };
+    }
+
     let enc = match encode(program) {
         Ok(enc) => enc,
         Err(err) => {
@@ -248,13 +267,25 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
         }
     };
 
-    // 3. Build all proof obligations.
-    let tasks = build_tasks(&enc, &proved_dom_fns);
-    let total = tasks.len();
+    // 3. Build all proof obligations (with static frame/identity pruning).
+    let (tasks, statically_proved) = build_tasks(&enc, &proved_dom_fns);
+    let total = tasks.len() + statically_proved;
 
-    // 4. Execute obligations in parallel.
+    // 4. Execute remaining obligations in parallel, reusing one warm solver session per worker
+    //    thread (preamble + assumptions loaded once, each VC isolated in push/pop).
+    let assumptions = assumptions_smt(&enc);
     let run_all = || -> Vec<VcResult> {
-        tasks.par_iter().map(|task| run_task(&enc, task, options)).collect()
+        if options.dump_smt {
+            tasks.par_iter().map(|task| run_task_fresh(&enc, &assumptions, task, options)).collect()
+        } else {
+            tasks
+                .par_iter()
+                .map_init(
+                    || Option::<Session>::None,
+                    |slot, task| run_task_pooled(&enc, &assumptions, slot, task, options),
+                )
+                .collect()
+        }
     };
     let results = if options.workers > 0 {
         match rayon::ThreadPoolBuilder::new().num_threads(options.workers).build() {
@@ -262,7 +293,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
             Err(e) => {
                 return ProveReport {
                     obligations: total,
-                    proved: 0,
+                    proved: statically_proved,
                     failed: 0,
                     unknown: 0,
                     proved_total_maps,
@@ -275,7 +306,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
         run_all()
     };
 
-    let mut proved = 0;
+    let mut proved = statically_proved;
     let mut failures = Vec::new();
     let mut unknowns = Vec::new();
     for res in results {
@@ -347,10 +378,17 @@ fn prove_total_maps(
     if enc.total_map_candidates.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let mut active: Vec<(String, String)> = enc
+    let mut active: Vec<(usize, String, String)> = enc
         .total_map_candidates
         .iter()
-        .map(|(_, name, fn_name)| (fn_name.clone(), name.clone()))
+        .map(|(fi, name, fn_name)| (*fi, fn_name.clone(), name.clone()))
+        .collect();
+    let state_def_id = enc.program.state.0 as usize;
+    let num_fields = state_field_count(enc.program);
+    let branch_writes: Vec<Option<u64>> = enc
+        .next_branches
+        .iter()
+        .map(|b| written_fields(&b.next, state_def_id, num_fields))
         .collect();
     let state_ty =
         enc.program.tys.iter().position(|t| *t == spock_ir::Type::Def(enc.program.state)).unwrap();
@@ -368,7 +406,7 @@ fn prove_total_maps(
     loop {
         let mut keep = Vec::with_capacity(active.len());
         let mut dropped = false;
-        for (fn_name, field_name) in &active {
+        for (field_idx, fn_name, field_name) in &active {
             // 1. Check `Init => fn_name(s_next)` for every init branch.
             let mut ok = true;
             for b in &enc.init_branches {
@@ -396,15 +434,22 @@ fn prove_total_maps(
                 dropped = true;
                 continue;
             }
-            // 2. Check `TypeOK(s_cur) /\ all active(s_cur) /\ Next => fn_name(s_next)`.
-            for b in &enc.next_branches {
+            // 2. Check `TypeOK(s_cur) /\ all active(s_cur) /\ Next => fn_name(s_next)`,
+            //    skipping branches that leave `field_idx` syntactically unchanged.
+            for (b, writes) in enc.next_branches.iter().zip(&branch_writes) {
+                if let Some(w) = writes
+                    && *field_idx < 64
+                    && (w & (1u64 << *field_idx)) == 0
+                {
+                    continue;
+                }
                 session.push()?;
                 let mut q = String::new();
                 writeln!(q, "(declare-const s_cur {})", enc.state_sort).unwrap();
                 if enc.state_typeok {
                     writeln!(q, "(assert {})", typeok("s_cur")).unwrap();
                 }
-                for (afn, _) in &active {
+                for (_, afn, _) in &active {
                     writeln!(q, "(assert ({afn} s_cur))").unwrap();
                 }
                 for (n, s) in &b.skolems {
@@ -426,7 +471,7 @@ fn prove_total_maps(
                 }
             }
             if ok {
-                keep.push((fn_name.clone(), field_name.clone()));
+                keep.push((*field_idx, fn_name.clone(), field_name.clone()));
             } else {
                 dropped = true;
             }
@@ -437,16 +482,21 @@ fn prove_total_maps(
         }
     }
 
-    let fns = active.iter().map(|(f, _)| f.clone()).collect();
-    let names = active.into_iter().map(|(_, n)| n).collect();
+    let fns = active.iter().map(|(_, f, _)| f.clone()).collect();
+    let names = active.into_iter().map(|(_, _, n)| n).collect();
     Ok((fns, names))
 }
 
-fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> Vec<VcTask> {
+fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, usize) {
     let mut tasks = Vec::new();
+    let mut statically_proved = 0usize;
+    let state_def_id = enc.program.state.0 as usize;
+    let num_fields = state_field_count(enc.program);
     let state_ty =
         enc.program.tys.iter().position(|t| *t == spock_ir::Type::Def(enc.program.state)).unwrap();
     let typeok_call = |var: &str| format!("(typeok_{state_ty} {var})");
+    let ind_reads: Vec<Option<u64>> =
+        enc.inductive.iter().map(|ind| read_fields(ind, state_def_id, num_fields)).collect();
 
     // Pre-state assumptions for consecution and implication: `TypeOK(s_cur) /\ doms(s_cur) /\ Ind(s_cur)`.
     let mut pre_block = String::new();
@@ -547,26 +597,39 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> Vec<VcTask> {
         }
     }
 
-    // 2. Consecution: for each `next` branch, check TypeOK, each inductive conjunct, and step_properties.
+    // 2. Consecution: for each `next` branch, check TypeOK, each inductive conjunct, and
+    //    step_properties, statically pruning obligations untouched by the branch's write set.
     for b in &enc.next_branches {
         let act_name = &enc.program.actions[b.action.index()].name;
+        let writes = written_fields(&b.next, state_def_id, num_fields);
+        let is_stutter = writes == Some(0);
         let step_prefix = format!("{pre_block}{}", branch_smt(enc, b, true));
 
         if enc.state_typeok {
-            let mut body = step_prefix.clone();
-            writeln!(body, "(assert (not {}))", typeok_call("s_next")).unwrap();
-            tasks.push(VcTask {
-                kind: ObligationKind::StepType,
-                label: format!("{act_name} preserves State types"),
-                action: Some(b.action),
-                target: "State types".to_owned(),
-                body,
-                has_pre: true,
-                has_post: true,
-                step_args: b.args.clone(),
-            });
+            if is_stutter {
+                statically_proved += 1;
+            } else {
+                let mut body = step_prefix.clone();
+                writeln!(body, "(assert (not {}))", typeok_call("s_next")).unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::StepType,
+                    label: format!("{act_name} preserves State types"),
+                    action: Some(b.action),
+                    target: "State types".to_owned(),
+                    body,
+                    has_pre: true,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                });
+            }
         }
-        for ind in &enc.inductive {
+        for (ind, reads) in enc.inductive.iter().zip(&ind_reads) {
+            if let (Some(w), Some(r)) = (writes, *reads)
+                && (w & r) == 0
+            {
+                statically_proved += 1;
+                continue;
+            }
             let (sk, ax, post_smt) = at_next(ind);
             let mut body = step_prefix.clone();
             for (n, s) in sk {
@@ -588,6 +651,10 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> Vec<VcTask> {
             });
         }
         for sp in &enc.step_properties {
+            if is_stutter {
+                statically_proved += 1;
+                continue;
+            }
             let mut body = step_prefix.clone();
             for (n, s) in &sp.skolems {
                 writeln!(body, "(declare-const {n} {s})").unwrap();
@@ -612,9 +679,17 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> Vec<VcTask> {
     }
 
     // 3. Implication: `Ind(s_cur) => Inv(s_cur)` for every invariant not already identical to Ind.
-    //    (When `inductive` is a separate setting in `spock_ir`, this checks `Ind => Invariants`;
-    //     for `always(state)` temporal properties it already checks `Ind => prop`.)
     for inv in &enc.invariants {
+        if inv.skolems.is_empty()
+            && inv.axioms.is_empty()
+            && enc
+                .inductive
+                .iter()
+                .any(|ind| ind.skolems.is_empty() && ind.axioms.is_empty() && ind.smt == inv.smt)
+        {
+            statically_proved += 1;
+            continue;
+        }
         let mut body = pre_block.clone();
         for (n, s) in &inv.skolems {
             writeln!(body, "(declare-const {n} {s})").unwrap();
@@ -635,7 +710,85 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> Vec<VcTask> {
         });
     }
 
-    tasks
+    (tasks, statically_proved)
+}
+
+fn state_field_count(program: &Program) -> usize {
+    match &program.types[program.state.index()].kind {
+        spock_ir::TypeDefKind::Struct(fields) => fields.len(),
+        _ => 0,
+    }
+}
+
+/// Returns the exact bitmask of `State` fields modified by `next_expr` (relative to `s_cur`),
+/// or `None` if the write set cannot be determined statically (conservative: all fields).
+fn written_fields(next_expr: &str, state_def_id: usize, num_fields: usize) -> Option<u64> {
+    if num_fields > 64 {
+        return None;
+    }
+    let (sexp, rest) = parse_one(next_expr).ok()?;
+    if !rest.trim().is_empty() {
+        return None;
+    }
+    if sexp.as_atom() == Some("s_cur") {
+        return Some(0);
+    }
+    let items = sexp.as_list()?;
+    let ctor = format!("mk_T_{state_def_id}");
+    if items.first().and_then(Sexp::as_atom) != Some(ctor.as_str()) || items.len() != num_fields + 1
+    {
+        return None;
+    }
+    let mut mask = 0u64;
+    for (i, arg) in items[1..].iter().enumerate() {
+        let accessor = format!("f_{state_def_id}_{i}");
+        let unchanged = matches!(
+            arg.as_list(),
+            Some([Sexp::Atom(f), Sexp::Atom(s)]) if f == &accessor && s == "s_cur"
+        );
+        if !unchanged {
+            mask |= 1u64 << i;
+        }
+    }
+    Some(mask)
+}
+
+/// Returns the exact bitmask of `State` fields read by `pred` (over `s_cur`), or `None` if
+/// `pred` uses `s_cur` directly (e.g. passed to a helper function) or introduces skolems.
+fn read_fields(pred: &NamedPred, state_def_id: usize, num_fields: usize) -> Option<u64> {
+    if num_fields > 64 || !pred.skolems.is_empty() {
+        return None;
+    }
+    let prefix = format!("f_{state_def_id}_");
+    let mut mask = 0u64;
+    for expr in std::iter::once(&pred.smt).chain(pred.axioms.iter()) {
+        let (sexp, rest) = parse_one(expr).ok()?;
+        if !rest.trim().is_empty() {
+            return None;
+        }
+        if !collect_reads(&sexp, &prefix, num_fields, &mut mask) {
+            return None;
+        }
+    }
+    Some(mask)
+}
+
+fn collect_reads(sexp: &Sexp, prefix: &str, num_fields: usize, mask: &mut u64) -> bool {
+    match sexp {
+        Sexp::Atom(s) => s != "s_cur",
+        Sexp::List(items) => {
+            if let [Sexp::Atom(f), Sexp::Atom(arg)] = items.as_slice()
+                && arg == "s_cur"
+                && let Some(idx_str) = f.strip_prefix(prefix)
+                && let Ok(idx) = idx_str.parse::<usize>()
+                && idx < num_fields
+            {
+                *mask |= 1u64 << idx;
+                return true;
+            }
+            items.iter().all(|child| collect_reads(child, prefix, num_fields, mask))
+        }
+    }
 }
 
 fn branch_smt(enc: &Encoded<'_>, b: &Branch, _has_pre: bool) -> String {
@@ -654,27 +807,77 @@ fn branch_smt(enc: &Encoded<'_>, b: &Branch, _has_pre: bool) -> String {
     out
 }
 
-fn run_task(enc: &Encoded<'_>, task: &VcTask, options: &ProveOptions) -> VcResult {
+fn run_task_fresh(
+    enc: &Encoded<'_>,
+    assumptions: &str,
+    task: &VcTask,
+    options: &ProveOptions,
+) -> VcResult {
     let mut session = match Session::start(options.solver, options.timeout, options.dump_smt) {
         Ok(s) => s,
         Err(e) => return VcResult::Error(e),
     };
-    let mut send = || -> Result<CheckSat, String> {
-        session.send(&enc.preamble)?;
-        session.send(&assumptions_smt(enc))?;
-        session.send(&task.body)?;
-        session.check_sat()
-    };
-    match send() {
+    let sat = session
+        .send(&enc.preamble)
+        .and_then(|()| session.send(assumptions))
+        .and_then(|()| session.send(&task.body))
+        .and_then(|()| session.check_sat());
+    finish_task(enc, &mut session, task, sat)
+}
+
+fn run_task_pooled(
+    enc: &Encoded<'_>,
+    assumptions: &str,
+    slot: &mut Option<Session>,
+    task: &VcTask,
+    options: &ProveOptions,
+) -> VcResult {
+    // Incremental `(push)/(pop)` skips some of Z3's non-incremental preprocessing tactics, so cap
+    // the warm-pool attempt at 1 s and retry once in a fresh non-incremental session on `Unknown`.
+    let pool_timeout = options.timeout.min(Duration::from_secs(1));
+    if slot.is_none() {
+        match Session::start(options.solver, pool_timeout, false) {
+            Ok(mut s) => {
+                if let Err(e) = s.send(&enc.preamble).and_then(|()| s.send(assumptions)) {
+                    return VcResult::Error(e);
+                }
+                *slot = Some(s);
+            }
+            Err(e) => return VcResult::Error(e),
+        }
+    }
+    let session = slot.as_mut().expect("session initialized");
+    let query =
+        session.push().and_then(|()| session.send(&task.body)).and_then(|()| session.check_sat());
+    let res = finish_task(enc, session, task, query);
+    // Pop back to the shared preamble + assumptions frame; drop the worker on error/timeout so
+    // the next task on this thread gets a clean solver process.
+    let keep = matches!(res, VcResult::Proved | VcResult::Failed(_)) && session.pop().is_ok();
+    if !keep {
+        *slot = None;
+    }
+    if matches!(res, VcResult::Unknown(_)) {
+        return run_task_fresh(enc, assumptions, task, options);
+    }
+    res
+}
+
+fn finish_task(
+    enc: &Encoded<'_>,
+    session: &mut Session,
+    task: &VcTask,
+    sat: Result<CheckSat, String>,
+) -> VcResult {
+    match sat {
         Ok(CheckSat::Unsat) => VcResult::Proved,
         Ok(CheckSat::Sat) => {
             let pre = if task.has_pre {
-                decode_state(enc, &mut session, "s_cur", None, &[]).ok()
+                decode_state(enc, session, "s_cur", None, &[]).ok()
             } else {
                 None
             };
             let post = if task.has_post {
-                decode_state(enc, &mut session, "s_next", task.action, &task.step_args).ok()
+                decode_state(enc, session, "s_next", task.action, &task.step_args).ok()
             } else {
                 None
             };
@@ -719,4 +922,53 @@ pub(crate) fn replace_ident(input: &str, from: &str, to: &str) -> String {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn written_fields_detects_stutter_partial_update_and_fallback() {
+        assert_eq!(written_fields("s_cur", 2, 3), Some(0));
+        assert_eq!(
+            written_fields("(mk_T_2 (f_2_0 s_cur) (+ (f_2_1 s_cur) 1) (f_2_2 s_cur))", 2, 3),
+            Some(0b010)
+        );
+        assert_eq!(
+            written_fields("(mk_T_2 (f_2_0 s_cur) (f_2_1 s_cur) (f_2_2 s_cur))", 2, 3),
+            Some(0)
+        );
+        // Arbitrary non-constructor expression falls back conservatively to None (all written).
+        assert_eq!(written_fields("(helper s_cur)", 2, 3), None);
+    }
+
+    #[test]
+    fn read_fields_tracks_field_accesses_and_falls_back_on_raw_state_or_skolems() {
+        let pred = NamedPred {
+            name: "p".into(),
+            smt: "(and (= (f_2_0 s_cur) 1) (> (f_2_2 s_cur) 0))".into(),
+            skolems: Vec::new(),
+            axioms: Vec::new(),
+        };
+        assert_eq!(read_fields(&pred, 2, 3), Some(0b101));
+
+        // Passing `s_cur` directly to a helper function falls back conservatively.
+        let raw = NamedPred {
+            name: "p".into(),
+            smt: "(fn_7 s_cur)".into(),
+            skolems: Vec::new(),
+            axioms: Vec::new(),
+        };
+        assert_eq!(read_fields(&raw, 2, 3), None);
+
+        // Skolemized predicates (`choose`, `.min()`) fall back conservatively.
+        let sk = NamedPred {
+            name: "p".into(),
+            smt: "(= (f_2_0 s_cur) choose_1)".into(),
+            skolems: vec![("choose_1".into(), "Int".into())],
+            axioms: Vec::new(),
+        };
+        assert_eq!(read_fields(&sk, 2, 3), None);
+    }
 }

@@ -7,8 +7,10 @@
 //! - [`prove`]: automatic inductive-invariant proofs split per `(action, conjunct)` in parallel,
 //!   with decoded two-state counterexamples to induction (TLAPS's common case).
 
+mod cdcl;
 mod decode;
 mod encode;
+mod epr;
 mod prove;
 mod sexp;
 mod solver;
