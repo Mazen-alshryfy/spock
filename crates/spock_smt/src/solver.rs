@@ -42,16 +42,23 @@ pub enum CheckSat {
     Unknown(String),
 }
 
-/// A live incremental SMT-LIB2 solver session.
+/// A live SMT-LIB2 solver session.
+///
+/// Queries are isolated via `(reset)` rather than `(push 1)`/`(pop 1)` so Z3 stays in
+/// non-incremental mode (full preprocessing tactics and immune to Z3 5.4.1's incremental
+/// `(push 1)` soundness bug on datatype + array + quantifier formulas).
 pub struct Session {
+    solver: Solver,
+    timeout_ms: u128,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     transcript: Option<String>,
+    dirty: bool,
 }
 
 impl Session {
-    /// Spawns `solver` in incremental SMT-LIB2 mode with a per-query timeout.
+    /// Spawns `solver` in SMT-LIB2 mode with a per-query timeout.
     pub fn start(solver: Solver, timeout: Duration, record: bool) -> Result<Self, String> {
         let mut cmd = Command::new(solver.binary());
         let ms = timeout.as_millis().max(1);
@@ -60,7 +67,7 @@ impl Session {
                 cmd.args(["-in", "-smt2"]);
             }
             Solver::Cvc5 => {
-                cmd.args(["--lang", "smt2", "--incremental", &format!("--tlimit-per={ms}")]);
+                cmd.args(["--lang", "smt2", &format!("--tlimit-per={ms}")]);
             }
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -73,13 +80,41 @@ impl Session {
         })?;
         let stdin = child.stdin.take().ok_or("solver stdin unavailable")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("solver stdout unavailable")?);
-        let mut session = Session { child, stdin, stdout, transcript: record.then(String::new) };
-        session.send("(set-option :produce-models true)\n")?;
-        if solver == Solver::Z3 {
-            session.send(&format!("(set-option :timeout {ms})\n"))?;
-            session.send("(set-option :model.compact true)\n")?;
-        }
+        let mut session = Session {
+            solver,
+            timeout_ms: ms,
+            child,
+            stdin,
+            stdout,
+            transcript: record.then(String::new),
+            dirty: false,
+        };
+        session.configure_options()?;
         Ok(session)
+    }
+
+    fn configure_options(&mut self) -> Result<(), String> {
+        self.send("(set-option :produce-models true)\n")?;
+        if self.solver == Solver::Z3 {
+            let ms = self.timeout_ms;
+            self.send(&format!("(set-option :timeout {ms})\n"))?;
+            self.send("(set-option :model.compact true)\n")?;
+        }
+        Ok(())
+    }
+
+    /// Resets the warm solver process back to a clean non-incremental state (no `(push)`/`(pop)`),
+    /// re-applying timeout and model options.
+    pub fn reset(&mut self) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if let Some(log) = &mut self.transcript {
+            log.clear();
+        }
+        self.send("(reset)\n")?;
+        self.dirty = false;
+        self.configure_options()
     }
 
     /// Sends raw SMT-LIB2 commands to the solver without expecting output.
@@ -87,18 +122,11 @@ impl Session {
         if let Some(log) = &mut self.transcript {
             log.push_str(commands);
         }
+        self.dirty = true;
         self.stdin
             .write_all(commands.as_bytes())
             .map_err(|err| format!("writing to solver: {err}"))?;
         self.stdin.flush().map_err(|err| format!("flushing solver: {err}"))
-    }
-
-    pub fn push(&mut self) -> Result<(), String> {
-        self.send("(push 1)\n")
-    }
-
-    pub fn pop(&mut self) -> Result<(), String> {
-        self.send("(pop 1)\n")
     }
 
     /// Runs `(check-sat)` and parses `sat`, `unsat`, or `unknown` (with `(get-info :reason-unknown)`).

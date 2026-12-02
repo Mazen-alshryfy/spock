@@ -1753,6 +1753,14 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     UnOp::Neg => Ok(format!("(- {x})")),
                 }
             }
+            ExprKind::Binary(BinOp::In, a, b) => {
+                let sa = self.expr(a)?;
+                if let ExprKind::SetOf { binders, filter, value } = &b.kind {
+                    return self.encode_setof_member(&sa, binders, filter.as_deref(), value);
+                }
+                let sb = self.expr(b)?;
+                Ok(format!("(select {sb} {sa})"))
+            }
             ExprKind::Binary(op, a, b) => {
                 let sa = self.expr(a)?;
                 let sb = self.expr(b)?;
@@ -2121,47 +2129,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 }
                 let esort = self.enc.sort(et);
                 let el = self.enc.fresh("el");
-                let mut decls = Vec::with_capacity(binders.len());
-                let mut conds = Vec::new();
-                let mut saved = Vec::with_capacity(binders.len());
-                let scope_len = self.scope.len();
-                for (lid, dom) in binders {
-                    let bname = self.enc.fresh("sb");
-                    let bty = self.locals[lid.index()].ty;
-                    let bsort = self.enc.sort(bty);
-                    let c = self.in_domain(&bname, bty, dom)?;
-                    if c != "true" {
-                        conds.push(c);
-                    }
-                    decls.push(format!("({bname} {bsort})"));
-                    self.scope.push(ScopeFrame::Bound(bname.clone(), bsort));
-                    saved.push((*lid, self.env.insert(*lid, bname)));
-                }
-                let body_res = (|| -> Result<(), EncodeError> {
-                    if let Some(f) = filter {
-                        conds.push(self.expr(f)?);
-                    }
-                    let val = self.expr(value)?;
-                    conds.push(format!("(= {el} {val})"));
-                    Ok(())
-                })();
-                self.scope.truncate(scope_len);
-                for (lid, prev) in saved.into_iter().rev() {
-                    match prev {
-                        Some(old) => {
-                            self.env.insert(lid, old);
-                        }
-                        None => {
-                            self.env.remove(&lid);
-                        }
-                    }
-                }
-                body_res?;
-                Ok(format!(
-                    "(lambda (({el} {esort})) (exists ({}) {}))",
-                    decls.join(" "),
-                    smt_and(&conds)
-                ))
+                self.scope.push(ScopeFrame::Bound(el.clone(), esort.clone()));
+                let mem = self.encode_setof_member(&el, binders, filter.as_deref(), value);
+                self.scope.pop();
+                Ok(format!("(lambda (({el} {esort})) {})", mem?))
             }
             ExprKind::MapOf { local, domain, value } => {
                 let Type::Map(kt, vt) = self.enc.p.tys[e.ty.index()] else { unreachable!() };
@@ -2256,6 +2227,54 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(smt_or(&disj))
             }
         }
+    }
+
+    /// Encodes `el_smt in { value for binders if filter }` directly as `(exists (binders) ...)`,
+    /// avoiding a redundant `(select (lambda ...) el_smt)` wrapper.
+    fn encode_setof_member(
+        &mut self,
+        el_smt: &str,
+        binders: &[(LocalId, Domain)],
+        filter: Option<&Expr>,
+        value: &Expr,
+    ) -> Result<String, EncodeError> {
+        let mut decls = Vec::with_capacity(binders.len());
+        let mut conds = Vec::new();
+        let mut saved = Vec::with_capacity(binders.len());
+        let scope_len = self.scope.len();
+        for (lid, dom) in binders {
+            let bname = self.enc.fresh("sb");
+            let bty = self.locals[lid.index()].ty;
+            let bsort = self.enc.sort(bty);
+            let c = self.in_domain(&bname, bty, dom)?;
+            if c != "true" {
+                conds.push(c);
+            }
+            decls.push(format!("({bname} {bsort})"));
+            self.scope.push(ScopeFrame::Bound(bname.clone(), bsort));
+            saved.push((*lid, self.env.insert(*lid, bname)));
+        }
+        let body_res = (|| -> Result<(), EncodeError> {
+            if let Some(f) = filter {
+                conds.push(self.expr(f)?);
+            }
+            let val = self.expr(value)?;
+            conds.push(format!("(= {el_smt} {val})"));
+            Ok(())
+        })();
+        self.scope.truncate(scope_len);
+        for (lid, prev) in saved.into_iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.env.insert(lid, old);
+                }
+                None => {
+                    self.env.remove(&lid);
+                }
+            }
+        }
+        body_res?;
+        Ok(format!("(exists ({}) {})", decls.join(" "), smt_and(&conds)))
     }
 
     fn builtin(

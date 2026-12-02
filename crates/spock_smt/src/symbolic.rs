@@ -106,27 +106,15 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
             smt: session.transcript().map(str::to_owned),
         };
 
-    if let Err(message) = session.send(&enc.preamble) {
-        return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
-    }
+    let mut base_script = enc.preamble.clone();
 
-    // Check each assumption first.
+    // Check each assumption first (non-incremental `(reset)` query per check).
     for (name, smt) in &enc.assumptions {
-        if let Err(message) = session.push() {
-            return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
-        }
-        if let Err(message) = session.send(&format!("(assert (not {smt}))\n")) {
-            return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
-        }
-        match session.check_sat() {
+        match run_query(&mut session, &base_script, &format!("(assert (not {smt}))\n")) {
             Ok(CheckSat::Unsat) => {
-                let _ = session.pop();
-                if let Err(message) = session.send(&format!("(assert {smt})\n")) {
-                    return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
-                }
+                writeln!(base_script, "(assert {smt})").unwrap();
             }
             Ok(CheckSat::Sat) => {
-                let _ = session.pop();
                 return finish(
                     0,
                     SymbolicOutcome::AssumptionViolated { name: name.clone() },
@@ -134,7 +122,6 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
                 );
             }
             Ok(CheckSat::Unknown(reason)) => {
-                let _ = session.pop();
                 return finish(0, SymbolicOutcome::Unknown { depth: 0, reason }, &session);
             }
             Err(message) => {
@@ -152,23 +139,18 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
         enc.program.tys.iter().position(|t| *t == spock_ir::Type::Def(enc.program.state)).unwrap();
 
     // Unroll step 0 (`s_0` from `init`).
-    let init_step_skolems = match assert_step(&enc, &mut session, &enc.init_branches, None, 0) {
-        Ok(sk) => sk,
-        Err(message) => return finish(0, SymbolicOutcome::Error { message, span: None }, &session),
-    };
+    let init_step_skolems = append_step(&enc, &mut base_script, &enc.init_branches, None, 0);
     let mut step_branch_args: Vec<StepBranchArgs> = vec![init_step_skolems];
 
     // Check depth 0 (State types, invariants, initial_props).
-    match check_depth(&enc, &mut session, state_ty, 0, &step_branch_args, true) {
+    match check_depth(&enc, &mut session, &base_script, state_ty, 0, &step_branch_args, true) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
         Err(message) => return finish(0, SymbolicOutcome::Error { message, span: None }, &session),
     }
 
     // Enforce state constraints on `s_0` before exploring successors (matches `spock_engine`).
-    if let Err(message) = assert_state_constraints(&enc, &mut session, 0) {
-        return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
-    }
+    append_state_constraints(&enc, &mut base_script, 0);
 
     // Unroll steps 1..=depth.
     for d in 1..=options.depth {
@@ -176,15 +158,10 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
             return finish(options.depth, SymbolicOutcome::Ok, &session);
         }
         let prev = format!("s_{}", d - 1);
-        let args = match assert_step(&enc, &mut session, &enc.next_branches, Some(&prev), d) {
-            Ok(sk) => sk,
-            Err(message) => {
-                return finish(d - 1, SymbolicOutcome::Error { message, span: None }, &session);
-            }
-        };
+        let args = append_step(&enc, &mut base_script, &enc.next_branches, Some(&prev), d);
         step_branch_args.push(args);
 
-        match check_depth(&enc, &mut session, state_ty, d, &step_branch_args, false) {
+        match check_depth(&enc, &mut session, &base_script, state_ty, d, &step_branch_args, false) {
             Ok(None) => {}
             Ok(Some(outcome)) => return finish(d, outcome, &session),
             Err(message) => {
@@ -193,32 +170,30 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
         }
 
         // Enforce state & step constraints on `(s_{d-1}, s_d)` before exploring depth `d + 1`.
-        if let Err(message) = assert_state_constraints(&enc, &mut session, d) {
-            return finish(d, SymbolicOutcome::Error { message, span: None }, &session);
-        }
-        if let Err(message) = assert_step_constraints(&enc, &mut session, d) {
-            return finish(d, SymbolicOutcome::Error { message, span: None }, &session);
-        }
+        append_state_constraints(&enc, &mut base_script, d);
+        append_step_constraints(&enc, &mut base_script, d);
     }
 
     finish(options.depth, SymbolicOutcome::Ok, &session)
 }
 
-fn assert_state_constraints(
-    enc: &Encoded<'_>,
-    session: &mut Session,
-    d: usize,
-) -> Result<(), String> {
+fn run_query(session: &mut Session, base_script: &str, extra: &str) -> Result<CheckSat, String> {
+    session.reset()?;
+    session.send(base_script)?;
+    session.send(extra)?;
+    session.check_sat()
+}
+
+fn append_state_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
     if enc.constraints.is_empty() {
-        return Ok(());
+        return;
     }
     let s_d = format!("s_{d}");
-    let mut cmd = String::new();
     for (ci, c) in enc.constraints.iter().enumerate() {
         let mut smt = replace_ident(&c.smt, "s_cur", &s_d);
         for sk in &c.skolems {
             let sk_d = format!("{}_c{d}_{ci}", sk.name);
-            sk.declare_as(&sk_d, &mut cmd);
+            sk.declare_as(&sk_d, script);
             smt = replace_ident(&smt, &sk.name, &sk_d);
         }
         for ax in &c.axioms {
@@ -226,30 +201,24 @@ fn assert_state_constraints(
             for sk in &c.skolems {
                 a = replace_ident(&a, &sk.name, &format!("{}_c{d}_{ci}", sk.name));
             }
-            writeln!(cmd, "(assert {a})").unwrap();
+            writeln!(script, "(assert {a})").unwrap();
         }
-        writeln!(cmd, "(assert {smt})").unwrap();
+        writeln!(script, "(assert {smt})").unwrap();
     }
-    session.send(&cmd)
 }
 
-fn assert_step_constraints(
-    enc: &Encoded<'_>,
-    session: &mut Session,
-    d: usize,
-) -> Result<(), String> {
+fn append_step_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
     if enc.step_constraints.is_empty() {
-        return Ok(());
+        return;
     }
     let s_prev = format!("s_{}", d - 1);
     let s_d = format!("s_{d}");
-    let mut cmd = String::new();
     for (ci, sc) in enc.step_constraints.iter().enumerate() {
         let mut smt = replace_ident(&sc.smt, "s_cur", &s_prev);
         smt = replace_ident(&smt, "s_next", &s_d);
         for sk in &sc.skolems {
             let sk_d = format!("{}_sc{d}_{ci}", sk.name);
-            sk.declare_as(&sk_d, &mut cmd);
+            sk.declare_as(&sk_d, script);
             smt = replace_ident(&smt, &sk.name, &sk_d);
         }
         for ax in &sc.axioms {
@@ -258,25 +227,23 @@ fn assert_step_constraints(
             for sk in &sc.skolems {
                 a = replace_ident(&a, &sk.name, &format!("{}_sc{d}_{ci}", sk.name));
             }
-            writeln!(cmd, "(assert {a})").unwrap();
+            writeln!(script, "(assert {a})").unwrap();
         }
-        writeln!(cmd, "(assert {smt})").unwrap();
+        writeln!(script, "(assert {smt})").unwrap();
     }
-    session.send(&cmd)
 }
 
 /// Declares `s_{d}` and `act_{d}` and asserts that `(s_{d-1} -> s_{d})` is one of `branches`.
 /// Returns, per branch, the renamed argument `(name, ty, smt_expr)` for decoding.
-fn assert_step(
+fn append_step(
     enc: &Encoded<'_>,
-    session: &mut Session,
+    script: &mut String,
     branches: &[Branch],
     prev_state: Option<&str>,
     d: usize,
-) -> Result<StepBranchArgs, String> {
-    let mut cmd = String::new();
-    writeln!(cmd, "(declare-const s_{d} {})", enc.state_sort).unwrap();
-    writeln!(cmd, "(declare-const act_{d} Int)").unwrap();
+) -> StepBranchArgs {
+    writeln!(script, "(declare-const s_{d} {})", enc.state_sort).unwrap();
+    writeln!(script, "(declare-const act_{d} Int)").unwrap();
     let mut disj = Vec::with_capacity(branches.len());
     let mut per_branch_args = Vec::with_capacity(branches.len());
 
@@ -292,7 +259,7 @@ fn assert_step(
             s
         };
         for sk in &b.skolems {
-            sk.declare_as(&format!("{}_{tag}", sk.name), &mut cmd);
+            sk.declare_as(&format!("{}_{tag}", sk.name), script);
         }
         let mut parts = vec![format!("(= act_{d} {bi})")];
         for ax in &b.axioms {
@@ -311,14 +278,14 @@ fn assert_step(
         per_branch_args.push(renamed_args);
     }
 
-    writeln!(cmd, "(assert {})", smt_or(&disj)).unwrap();
-    session.send(&cmd)?;
-    Ok(per_branch_args)
+    writeln!(script, "(assert {})", smt_or(&disj)).unwrap();
+    per_branch_args
 }
 
 fn check_depth(
     enc: &Encoded<'_>,
     session: &mut Session,
+    base_script: &str,
     state_ty: usize,
     d: usize,
     step_branch_args: &[StepBranchArgs],
@@ -328,20 +295,20 @@ fn check_depth(
 
     // 1. Check state range types (`TypeOK`) first (RFD0001 order).
     if enc.state_typeok {
-        session.push()?;
-        session.send(&format!("(assert (not (typeok_{state_ty} {s_d})))\n"))?;
-        match session.check_sat()? {
-            CheckSat::Unsat => session.pop()?,
+        match run_query(
+            session,
+            base_script,
+            &format!("(assert (not (typeok_{state_ty} {s_d})))\n"),
+        )? {
+            CheckSat::Unsat => {}
             CheckSat::Sat => {
                 let trace = decode_trace(enc, session, d, step_branch_args)?;
-                session.pop()?;
                 return Ok(Some(SymbolicOutcome::InvariantViolated {
                     name: "State types".to_owned(),
                     trace,
                 }));
             }
             CheckSat::Unknown(reason) => {
-                session.pop()?;
                 return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
             }
         }
@@ -349,7 +316,9 @@ fn check_depth(
 
     // 2. Check invariants in declaration order.
     for inv in &enc.invariants {
-        if let Some(outcome) = check_state_pred(enc, session, inv, d, step_branch_args, false)? {
+        if let Some(outcome) =
+            check_state_pred(enc, session, base_script, inv, d, step_branch_args, false)?
+        {
             return Ok(Some(outcome));
         }
     }
@@ -357,7 +326,8 @@ fn check_depth(
     // 3. On depth 0, check initial properties.
     if is_init {
         for prop in &enc.initial_props {
-            if let Some(outcome) = check_state_pred(enc, session, prop, d, step_branch_args, true)?
+            if let Some(outcome) =
+                check_state_pred(enc, session, base_script, prop, d, step_branch_args, true)?
             {
                 return Ok(Some(outcome));
             }
@@ -368,7 +338,6 @@ fn check_depth(
     if d >= 1 {
         let s_prev = format!("s_{}", d - 1);
         for sp in &enc.step_properties {
-            session.push()?;
             let mut cmd = String::new();
             let mut smt = replace_ident(&sp.smt, "s_cur", &s_prev);
             smt = replace_ident(&smt, "s_next", &s_d);
@@ -387,19 +356,16 @@ fn check_depth(
             }
             writeln!(cmd, "(assert (not (= {s_prev} {s_d})))").unwrap();
             writeln!(cmd, "(assert (not {smt}))").unwrap();
-            session.send(&cmd)?;
-            match session.check_sat()? {
-                CheckSat::Unsat => session.pop()?,
+            match run_query(session, base_script, &cmd)? {
+                CheckSat::Unsat => {}
                 CheckSat::Sat => {
                     let trace = decode_trace(enc, session, d, step_branch_args)?;
-                    session.pop()?;
                     return Ok(Some(SymbolicOutcome::PropertyViolated {
                         name: sp.name.clone(),
                         trace,
                     }));
                 }
                 CheckSat::Unknown(reason) => {
-                    session.pop()?;
                     return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
                 }
             }
@@ -412,13 +378,13 @@ fn check_depth(
 fn check_state_pred(
     enc: &Encoded<'_>,
     session: &mut Session,
+    base_script: &str,
     pred: &NamedPred,
     d: usize,
     step_branch_args: &[StepBranchArgs],
     as_property: bool,
 ) -> Result<Option<SymbolicOutcome>, String> {
     let s_d = format!("s_{d}");
-    session.push()?;
     let mut cmd = String::new();
     let mut smt = replace_ident(&pred.smt, "s_cur", &s_d);
     for sk in &pred.skolems {
@@ -434,15 +400,10 @@ fn check_state_pred(
         writeln!(cmd, "(assert {a})").unwrap();
     }
     writeln!(cmd, "(assert (not {smt}))").unwrap();
-    session.send(&cmd)?;
-    match session.check_sat()? {
-        CheckSat::Unsat => {
-            session.pop()?;
-            Ok(None)
-        }
+    match run_query(session, base_script, &cmd)? {
+        CheckSat::Unsat => Ok(None),
         CheckSat::Sat => {
             let trace = decode_trace(enc, session, d, step_branch_args)?;
-            session.pop()?;
             let outcome = if as_property {
                 SymbolicOutcome::PropertyViolated { name: pred.name.clone(), trace }
             } else {
@@ -450,10 +411,7 @@ fn check_state_pred(
             };
             Ok(Some(outcome))
         }
-        CheckSat::Unknown(reason) => {
-            session.pop()?;
-            Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }))
-        }
+        CheckSat::Unknown(reason) => Ok(Some(SymbolicOutcome::Unknown { depth: d, reason })),
     }
 }
 

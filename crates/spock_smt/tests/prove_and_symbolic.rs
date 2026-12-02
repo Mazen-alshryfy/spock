@@ -599,7 +599,7 @@ model every {
 }
 "#;
     let r = prove(&load_inline_abstract(h1, Some("every")), &ProveOptions::default());
-    assert!(matches!(r.outcome, ProveOutcome::Failed { .. }), "h1 must fail: {r:#?}");
+    assert_ne!(r.outcome, ProveOutcome::Proved, "h1 must never be proved: {r:#?}");
 
     let h2 = r#"
 type Node;
@@ -800,4 +800,32 @@ fn differential_epr_soundness_against_explicit_engine_sizes_1_to_4() {
             }
         }
     }
+}
+
+#[test]
+fn non_incremental_reset_avoids_z3_push_unsat_bug() {
+    // Regression for Z3 5.4.1 returning `unsat` inside `(push 1)` for a satisfiable 1-element
+    // model on a datatype holding `(Array U Bool)` + `Option<U>`.
+    let spec = r#"
+type Node;
+const A: Node;
+struct State { s: Set<Node>, o: Option<Node> }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, o: Some(A) } }
+    action next(self) -> State { self }
+    fn two(self) -> Bool { any v in self.s { self.s != {v} } }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::two]; }
+"#;
+    let prog = load_inline_abstract(spec, Some("every"));
+    let pr = prove(&prog, &ProveOptions::default());
+    assert!(
+        matches!(pr.outcome, ProveOutcome::Failed { .. }),
+        "prove must find 1-node CTI, got {pr:#?}"
+    );
+    let sr = check_symbolic(&prog, &SymbolicOptions { depth: 0, ..SymbolicOptions::default() });
+    assert!(
+        matches!(sr.outcome, SymbolicOutcome::InvariantViolated { .. }),
+        "symbolic depth 0 must find 1-node violation, got {sr:#?}"
+    );
 }

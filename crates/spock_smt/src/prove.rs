@@ -397,11 +397,10 @@ fn prove_total_maps(
     };
 
     // Quick fixpoint: keep only candidates preserved by both `init` and all `next` branches.
-    // Usually converges in 1 pass (<10 ms).
+    // Reuse one warm solver process with `(reset)` (non-incremental, never `(push 1)`).
     let mut session =
         Session::start(options.solver, options.timeout.min(Duration::from_secs(2)), false)?;
-    session.send(&enc.preamble)?;
-    session.send(&assumptions_smt(enc))?;
+    let assumptions = assumptions_smt(enc);
 
     loop {
         let mut keep = Vec::with_capacity(active.len());
@@ -410,7 +409,7 @@ fn prove_total_maps(
             // 1. Check `Init => fn_name(s_next)` for every init branch.
             let mut ok = true;
             for b in &enc.init_branches {
-                session.push()?;
+                session.reset()?;
                 let mut q = String::new();
                 for sk in &b.skolems {
                     sk.declare(&mut q);
@@ -422,9 +421,10 @@ fn prove_total_maps(
                 writeln!(q, "(declare-const s_next {})", enc.state_sort).unwrap();
                 writeln!(q, "(assert (= s_next {}))", b.next).unwrap();
                 writeln!(q, "(assert (not ({fn_name} s_next)))").unwrap();
+                session.send(&enc.preamble)?;
+                session.send(&assumptions)?;
                 session.send(&q)?;
                 let sat = session.check_sat()?;
-                session.pop()?;
                 if sat != CheckSat::Unsat {
                     ok = false;
                     break;
@@ -443,7 +443,7 @@ fn prove_total_maps(
                 {
                     continue;
                 }
-                session.push()?;
+                session.reset()?;
                 let mut q = String::new();
                 writeln!(q, "(declare-const s_cur {})", enc.state_sort).unwrap();
                 if enc.state_typeok {
@@ -462,9 +462,10 @@ fn prove_total_maps(
                 writeln!(q, "(declare-const s_next {})", enc.state_sort).unwrap();
                 writeln!(q, "(assert (= s_next {}))", b.next).unwrap();
                 writeln!(q, "(assert (not ({fn_name} s_next)))").unwrap();
+                session.send(&enc.preamble)?;
+                session.send(&assumptions)?;
                 session.send(&q)?;
                 let sat = session.check_sat()?;
-                session.pop()?;
                 if sat != CheckSat::Unsat {
                     ok = false;
                     break;
@@ -844,32 +845,26 @@ fn run_task_pooled(
     task: &VcTask,
     options: &ProveOptions,
 ) -> VcResult {
-    // Incremental `(push)/(pop)` skips some of Z3's non-incremental preprocessing tactics, so cap
-    // the warm-pool attempt at 1 s and retry once in a fresh non-incremental session on `Unknown`.
-    let pool_timeout = options.timeout.min(Duration::from_secs(1));
+    // Reuse one warm solver process per worker thread, resetting via `(reset)` before each VC
+    // rather than `(push 1)`/`(pop 1)` so Z3 runs full non-incremental tactics and avoids its
+    // incremental `(push 1)` soundness bug.
     if slot.is_none() {
-        match Session::start(options.solver, pool_timeout, false) {
-            Ok(mut s) => {
-                if let Err(e) = s.send(&enc.preamble).and_then(|()| s.send(assumptions)) {
-                    return VcResult::Error(e);
-                }
-                *slot = Some(s);
-            }
+        match Session::start(options.solver, options.timeout, false) {
+            Ok(s) => *slot = Some(s),
             Err(e) => return VcResult::Error(e),
         }
     }
     let session = slot.as_mut().expect("session initialized");
-    let query =
-        session.push().and_then(|()| session.send(&task.body)).and_then(|()| session.check_sat());
+    let query = session
+        .reset()
+        .and_then(|()| session.send(&enc.preamble))
+        .and_then(|()| session.send(assumptions))
+        .and_then(|()| session.send(&task.body))
+        .and_then(|()| session.check_sat());
     let res = finish_task(enc, session, task, query);
-    // Pop back to the shared preamble + assumptions frame; drop the worker on error/timeout so
-    // the next task on this thread gets a clean solver process.
-    let keep = matches!(res, VcResult::Proved | VcResult::Failed(_)) && session.pop().is_ok();
-    if !keep {
+    // Drop the worker on solver error so the next task on this thread gets a fresh process.
+    if matches!(res, VcResult::Error(_)) {
         *slot = None;
-    }
-    if matches!(res, VcResult::Unknown(_)) {
-        return run_task_fresh(enc, assumptions, task, options);
     }
     res
 }
