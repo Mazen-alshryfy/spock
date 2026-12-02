@@ -33,15 +33,15 @@ corpus manifests. It went with the interpreter. Its lessons stay:
 
 Leo also decided that the oracle runs
 [everystate](https://github.com/mattzcarey/everystate), a TLA+ checker in Rust that gives
-TLC's answers, vendored in `crates/everystate`. One-worker TLC can't check every model:
-bcast_folklore's run filled the disk, and others take hours. everystate keeps its states in
-memory and is faster, so it answers where TLC can't, and its answers beside TLC's check
-both.
+TLC's answers, as an external binary (`--everystate` or on `PATH`). One-worker TLC can't
+check every model: bcast_folklore's run filled the disk, and others take hours. everystate
+keeps its states in memory and is faster, so it answers where TLC can't, and its answers
+beside TLC's check both.
 
 ## Guide-level explanation
 
 ```console
-$ cargo gc build --release -p spock-cli -p spock_oracle -p everystate
+$ cargo gc build --release -p spock-cli -p spock_oracle
 $ target/release/spock_oracle --examples ~/src/tlaplus/Examples
 PASS specs/die_hard.spock die_hard: the same problem, after 7 states
        spock:      invariant State::not_solved violated, after 7 states, 14 distinct, 73 generated, depth 7
@@ -73,8 +73,8 @@ PASS specs/bcast_folklore.spock four: the same distinct states and depth; held t
   `~/.cache/spock/tlc-deps/community/modules.jar`, with the Java overrides that
   YoYoAllGraphs needs, and tlapm's library, `~/.cache/spock/tlc-deps/tlapm/library`, with
   `TLAPS`, which EWD840, Peterson and Paxos use. It says how to fetch whichever is missing.
-- `--everystate` names everystate's binary, `target/release/everystate` by default, which
-  `cargo gc build --release -p everystate` builds. `--no-everystate` runs TLC alone.
+- `--everystate` names everystate's binary, `everystate` on `PATH` by default.
+  `--no-everystate` runs TLC alone.
 - `--filter TEXT` checks the pairs whose paths, or spec and model, contain `TEXT`:
   `--filter "acp_sb.spock ac5"`.
 - `--tlc-only` prints TLC's answers, filling the cache, and checks nothing.
@@ -315,9 +315,7 @@ counterexample's length.
 What everystate prints is cached in `target/spock-oracle/everystate.json`, keyed as TLC's
 is, with the binary's size and time for the jar's.
 
-`crates/everystate` is everystate 0.4.1 (upstream commit `875466d`, MIT), and its README
-lists the local changes. It builds with the workspace, and spock links none of it: it is a
-program the oracle runs, as TLC is.
+everystate is invoked as an external program, as TLC is; spock links none of it.
 
 ### Ownership
 
@@ -331,9 +329,6 @@ owns what the report says: its `spock_engine::Report`.
   more than a few states.
 - **TLC is slow.** One worker makes large models slow to check. The cache answers each
   model once, ports stay small, and everystate answers the models TLC can't.
-- **everystate is 31,000 lines of vendored Rust** that the workspace builds and nobody here
-  maintains. Its answers are only a stand-in for TLC's, and checked against TLC's
-  everywhere both run.
 - **Temporal violations are compared only by kind.**
 
 ## Rationale and alternatives
@@ -344,8 +339,8 @@ owns what the report says: its `spock_engine::Report`.
   users run, and it ties the oracle to spock's internals.
 - **Translate TLA+ to spock automatically.** That was `spock import`, which went with TLA+
   support. Hand ports are spock as people write it.
-- **everystate from crates.io, or from a checkout.** Vendoring pins the checker the answers
-  come from, builds it with the oracle, and lets the repo patch it.
+- **Vendoring everystate.** `crates/everystate` was vendored briefly and removed by Leo's
+  decision (2026-12-01) so the workspace stays small and `Cargo.lock` stays clean.
 - **everystate alone.** It's faster, but TLC is what TLA+ users trust, and the parity rule
   is with TLC.
 

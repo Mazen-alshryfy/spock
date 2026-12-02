@@ -5,14 +5,15 @@
 //! ```text
 //! spock_oracle --examples <tlaplus/Examples checkout> [--pairs specs/pairs.json]
 //!     [--spock target/release/spock] [--tlc tla2tools.jar] [--java java]
-//!     [--class-path DIR_OR_JAR]... [--everystate target/release/everystate] [--no-everystate]
+//!     [--class-path DIR_OR_JAR]... [--everystate PATH] [--no-everystate]
 //!     [--workers N] [--filter TEXT] [--tlc-only] [--no-cache]
 //! spock_oracle --baseline <another spock> [--pairs ..] [--spock ..] [--workers N] [--filter ..]
 //! ```
 //!
-//! everystate, vendored in `crates/everystate`, is a second TLA+ checker. Its answer is shown
-//! beside TLC's, and held to TLC's by the same rule. Where TLC gives no answer, because it
-//! failed or because the pair says it takes too long, spock is held to everystate's instead.
+//! everystate is a second TLA+ checker, invoked as an external binary (`--everystate` or on
+//! `PATH`). Its answer is shown beside TLC's, and held to TLC's by the same rule. Where TLC
+//! gives no answer, because it failed or because the pair says it takes too long, spock is
+//! held to everystate's instead.
 //!
 //! With `--baseline`, it checks spock against another build of spock instead of TLC, on every
 //! pair's model, so that a change shows it changes no answer before it merges.
@@ -136,9 +137,9 @@ struct Cli {
     /// modules' jar and tlapm's library, under ~/.cache/spock/tlc-deps].
     #[arg(long, value_name = "PATH")]
     class_path: Vec<PathBuf>,
-    /// everystate's binary, which `cargo gc build --release -p everystate` builds.
-    #[arg(long, value_name = "EVERYSTATE", default_value = "target/release/everystate")]
-    everystate: PathBuf,
+    /// everystate's binary [default: `everystate` on PATH].
+    #[arg(long, value_name = "EVERYSTATE")]
+    everystate: Option<PathBuf>,
     /// Run TLC alone, without everystate.
     #[arg(long, conflicts_with = "everystate")]
     no_everystate: bool,
@@ -349,16 +350,22 @@ fn options(cli: Cli) -> Result<Options, String> {
     let tlc = tlc::Tlc { jar, java: cli.java.unwrap_or_else(find_java), class_path };
     let everystate = if cli.no_everystate {
         None
-    } else {
-        let binary = absolute(cli.everystate)?;
+    } else if let Some(path) = cli.everystate {
+        let binary = absolute(path)?;
         if !binary.exists() {
             return Err(format!(
-                "--everystate names everystate's binary, and {} is missing: \
-                 cargo gc build --release -p everystate",
+                "--everystate names everystate's binary, and {} is missing",
                 binary.display()
             ));
         }
         Some(Everystate { binary })
+    } else if let Some(binary) = find_on_path("everystate") {
+        Some(Everystate { binary })
+    } else {
+        return Err("--everystate names everystate's binary, and `everystate` isn't on PATH \
+             (install it from https://github.com/mattzcarey/everystate, pass --everystate PATH, \
+             or pass --no-everystate)"
+            .into());
     };
     let cache = (!cli.no_cache).then(|| PathBuf::from("target/spock-oracle"));
     let against = Against::Tla { examples, tlc, everystate, cache, only: cli.tlc_only };
@@ -416,6 +423,12 @@ fn find_java() -> PathBuf {
     }
     let brew = Path::new("/opt/homebrew/opt/openjdk/bin/java");
     if brew.exists() { brew.to_path_buf() } else { PathBuf::from("java") }
+}
+
+/// Searches `PATH` for an executable named `name`.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths).map(|dir| dir.join(name)).find(|p| p.is_file())
 }
 
 fn run_spock(spock: &Path, workers: usize, pair: &Pair) -> Answer {

@@ -1,4 +1,4 @@
-//! Running everystate, the TLA+ model checker in `crates/everystate`, and reading its answer.
+//! Running everystate, an external TLA+ model checker, and reading its answer.
 
 use std::path::{Path, PathBuf};
 

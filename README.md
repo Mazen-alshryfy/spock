@@ -243,5 +243,4 @@ the model, `hidden = [State::lose];`, and any number of them may come between tw
 
 MIT, in [`LICENSE`](LICENSE). The specs in [`specs/`](specs/) are ports of
 [tlaplus/Examples](https://github.com/tlaplus/Examples), MIT-licensed by the TLA+ project and
-its contributors. [`crates/everystate`](crates/everystate/) is Matt Carey's everystate, MIT,
-with its own [`LICENSE`](crates/everystate/LICENSE).
+its contributors.
