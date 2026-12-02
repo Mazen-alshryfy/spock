@@ -201,7 +201,6 @@ pub(crate) struct Env<'a, 'c, 's> {
 /// What the check evaluates, and how it searches.
 pub(crate) struct Plan {
     parts: Vec<Part>,
-    fair: Vec<FairInstance>,
     /// The predicates of a state, and of a step, each with what to say if it fails.
     states: Vec<(Pred, String)>,
     steps: Vec<(Pred, String)>,
@@ -214,15 +213,21 @@ pub(crate) struct Plan {
 struct Part {
     name: String,
     automaton: Automaton,
+    /// Model fairness plus any fairness conjuncts extracted from the negated property.
+    fair: Vec<FairInstance>,
 }
 
 /// A fairness, for one combination of its binders, by its predicates.
+#[derive(Clone)]
 struct FairInstance {
     strong: bool,
-    /// The state predicate: the action has a step that changes the state.
+    /// The state predicate; holds when the action is enabled if `enabled_positive`, or when
+    /// disabled if `!enabled_positive`.
     enabled: u32,
+    enabled_positive: bool,
     /// The step predicate: the step is such a step of the action.
     taken: u32,
+    taken_positive: bool,
 }
 
 /// Builds a [`Plan`]: the predicates found so far, and which property they are for.
@@ -265,7 +270,13 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
         for args in all {
             let enabled = planner.atom(f.enabled, false, &args).pred;
             let taken = planner.atom(f.taken, true, &args).pred;
-            fair.push(FairInstance { strong: f.strong, enabled, taken });
+            fair.push(FairInstance {
+                strong: f.strong,
+                enabled,
+                enabled_positive: true,
+                taken,
+                taken_positive: true,
+            });
         }
     }
     let mut parts = Vec::new();
@@ -280,14 +291,17 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
         }
         for (part, mut args) in instances {
             let negated = negate(part, &mut args, true, env, &mut planner).map_err(context)?;
-            let automaton = Automaton::new(&negated);
-            parts.push(Part { name: property.name.clone(), automaton });
+            let (body, extracted) = extract_fairness(negated);
+            let mut part_fair = fair.clone();
+            part_fair.extend(extracted);
+            let automaton = Automaton::new(&body);
+            parts.push(Part { name: property.name.clone(), automaton, fair: part_fair });
         }
     }
     let Planner { states, steps, formula_states, formula_steps, .. } = planner;
     let (formula_states, formula_steps) =
         (formula_states.into_iter().collect(), formula_steps.into_iter().collect());
-    Ok(Plan { parts, fair, states, steps, formula_states, formula_steps })
+    Ok(Plan { parts, states, steps, formula_states, formula_steps })
 }
 
 /// The elements of the set `domain` gives with `args`.
@@ -503,6 +517,78 @@ struct Automaton {
     accepting: Vec<Vec<bool>>,
 }
 
+/// Splits top-level `weakly_fair` / `strongly_fair` conjuncts out of a negated property so
+/// they are checked on SCCs directly instead of expanding `2^k` tableau states.
+fn extract_fairness(formula: Ltl) -> (Ltl, Vec<FairInstance>) {
+    let mut extracted = Vec::new();
+    let mut rest = Vec::new();
+    let items = match formula {
+        Ltl::And(ps) => ps,
+        other => vec![other],
+    };
+    for item in items {
+        if let Some(fair) = as_fair_instance(&item) {
+            extracted.push(fair);
+        } else {
+            rest.push(item);
+        }
+    }
+    (and(rest), extracted)
+}
+
+/// Recognizes the NNF of `weakly_fair(a)` (`always(eventually(L_s)) || always(eventually(L_t))`)
+/// and `strongly_fair(a)` (`eventually(always(L_s)) || always(eventually(L_t))`), where `L_s` is
+/// a state literal (representing "disabled") and `L_t` is a non-stutter step literal ("taken").
+fn as_fair_instance(formula: &Ltl) -> Option<FairInstance> {
+    let Ltl::Or(ps) = formula else { return None };
+    let [a, b] = ps.as_slice() else { return None };
+    let as_taken = |f: &Ltl| -> Option<(u32, bool)> {
+        let Ltl::Always(inner) = f else { return None };
+        let Ltl::Eventually(lit) = inner.as_ref() else { return None };
+        match lit.as_ref() {
+            Ltl::Lit { atom, positive, stutter: Some(false) } if atom.step => {
+                Some((atom.pred, *positive))
+            }
+            _ => None,
+        }
+    };
+    let as_disabled = |f: &Ltl| -> Option<(bool, u32, bool)> {
+        match f {
+            Ltl::Always(inner) => {
+                let Ltl::Eventually(lit) = inner.as_ref() else { return None };
+                match lit.as_ref() {
+                    // `L_s` holds when disabled, so enabled is `!L_s` (`enabled_positive = !positive`).
+                    Ltl::Lit { atom, positive, stutter: None } if !atom.step => {
+                        Some((false, atom.pred, !*positive))
+                    }
+                    _ => None,
+                }
+            }
+            Ltl::Eventually(inner) => {
+                let Ltl::Always(lit) = inner.as_ref() else { return None };
+                match lit.as_ref() {
+                    Ltl::Lit { atom, positive, stutter: None } if !atom.step => {
+                        Some((true, atom.pred, !*positive))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    if let (Some((strong, enabled, enabled_positive)), Some((taken, taken_positive))) =
+        (as_disabled(a), as_taken(b))
+    {
+        return Some(FairInstance { strong, enabled, enabled_positive, taken, taken_positive });
+    }
+    if let (Some((taken, taken_positive)), Some((strong, enabled, enabled_positive))) =
+        (as_taken(a), as_disabled(b))
+    {
+        return Some(FairInstance { strong, enabled, enabled_positive, taken, taken_positive });
+    }
+    None
+}
+
 impl Automaton {
     /// The automaton of the behaviors that satisfy `formula`, by the tableau construction
     /// (Gerth, Peled, Vardi and Wolper, 1995).
@@ -517,15 +603,16 @@ impl Automaton {
             next: BTreeSet::new(),
         }];
         let mut nodes: Vec<Pending> = Vec::new();
+        let mut index: HashMap<(BTreeSet<u32>, BTreeSet<u32>), u32> = HashMap::new();
         while let Some(mut node) = work.pop() {
             let Some(&f) = node.new.iter().next() else {
-                if let Some(same) =
-                    nodes.iter_mut().find(|n| n.old == node.old && n.next == node.next)
-                {
-                    same.incoming.extend(node.incoming);
+                let key = (node.old.clone(), node.next.clone());
+                if let Some(&same) = index.get(&key) {
+                    nodes[same as usize].incoming.extend(node.incoming);
                 } else {
                     let k = nodes.len() as u32;
                     let next = node.next.clone();
+                    index.insert(key, k);
                     nodes.push(node);
                     work.push(Pending {
                         incoming: BTreeSet::from([k]),
@@ -931,7 +1018,7 @@ impl<'v> PartSearch<'v> {
     /// Searches the product for part `k` of `plan`: what needs no fairness.
     pub fn new(plan: &'v Plan, k: usize, values: &'v Values<'v>, initial: &[u32]) -> Self {
         let part = &plan.parts[k];
-        let mut product = Product::new(values, &part.automaton, &plan.fair);
+        let mut product = Product::new(values, &part.automaton, &part.fair);
         let roots = product.roots(initial);
         let candidates = product.candidates(&roots);
         PartSearch { name: &part.name, product, roots, candidates }
@@ -1194,6 +1281,7 @@ impl<'v> Product<'v> {
             let taken = edges.iter().find(|(n, _, e)| {
                 *e != STUTTER
                     && values.holds(Atom { step: true, pred: instance.taken }, self.state(*n), *e)
+                        == instance.taken_positive
             });
             if let Some(&(n, m, _)) = taken {
                 witnesses.push(Witness::Edge(n, m));
@@ -1201,6 +1289,7 @@ impl<'v> Product<'v> {
             }
             let enabled = |n: &u32| {
                 values.holds(Atom { step: false, pred: instance.enabled }, self.state(*n), STUTTER)
+                    == instance.enabled_positive
             };
             if !component.iter().any(enabled) {
                 continue;

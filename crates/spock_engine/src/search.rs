@@ -19,7 +19,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc, Barrier, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -45,7 +45,8 @@ use crate::{
 };
 
 /// Bits of a position for the successor's index; the rest are the parent's.
-const SUCC_BITS: u32 = 24;
+const SUCC_BITS: u32 = 32;
+const SUCC_MASK: u64 = (1u64 << SUCC_BITS) - 1;
 /// Frontier states a worker claims at once.
 const CLAIM: usize = 32;
 
@@ -86,7 +87,7 @@ struct Level {
     /// The frontier index of the first problem found yet: later states don't matter.
     cut: AtomicUsize,
     /// Each frontier state's successors.
-    counts: Vec<AtomicU32>,
+    counts: Vec<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -589,7 +590,7 @@ impl Search<'_, '_> {
         if let Some(max) = self.options.max_distinct
             && self.distinct as u64 > max
         {
-            let message = format!("stopped after {max} distinct states");
+            let message = format!("stopped after {} distinct states (limit {max})", self.distinct);
             return Some((Outcome::Error { message, span: None, trace: Vec::new() }, 1));
         }
         None
@@ -668,7 +669,7 @@ impl Search<'_, '_> {
                 watermarks: (0..arenas).map(|w| shared.seen.arena_len(w)).collect(),
                 claim: AtomicUsize::new(0),
                 cut: AtomicUsize::new(usize::MAX),
-                counts: (0..frontier.len()).map(|_| AtomicU32::new(0)).collect(),
+                counts: (0..frontier.len()).map(|_| AtomicU64::new(0)).collect(),
                 frontier: frontier.clone(),
             });
             *shared.task.lock().expect("the task") = Task::Level(level.clone());
@@ -693,8 +694,7 @@ impl Search<'_, '_> {
                 .flat_map(|f| f.new.iter().map(|id| (shared.seen.mark(*id), *id)))
                 .collect();
             new.sort_unstable();
-            self.generated +=
-                level.counts.iter().map(|c| u64::from(c.load(Ordering::Relaxed))).sum::<u64>();
+            self.generated += level.counts.iter().map(|c| c.load(Ordering::Relaxed)).sum::<u64>();
             self.distinct += new.len();
             if !new.is_empty() {
                 depth += 1;
@@ -703,7 +703,8 @@ impl Search<'_, '_> {
             if let Some(max) = self.options.max_distinct
                 && self.distinct as u64 > max
             {
-                let message = format!("stopped after {max} distinct states");
+                let message =
+                    format!("stopped after {} distinct states (limit {max})", self.distinct);
                 return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
             }
             self.progress(depth);
@@ -916,7 +917,7 @@ impl Search<'_, '_> {
     /// trace step.
     fn step_at(&mut self, frontier: &[StateId], pos: u64, fields: Vec<Value>) -> State {
         let parent = frontier[(pos >> SUCC_BITS) as usize];
-        self.step_of(parent, pos & ((1 << SUCC_BITS) - 1), fields)
+        self.step_of(parent, pos & SUCC_MASK, fields)
     }
 
     /// The states from an initial state to `id`, a state of level `level`, each with the
@@ -958,7 +959,7 @@ impl Search<'_, '_> {
         marks.sort_unstable();
         let before = |pos: u64| -> u64 {
             let parent = (pos >> SUCC_BITS) as usize;
-            level.counts[..parent].iter().map(|c| u64::from(c.load(Ordering::Relaxed))).sum()
+            level.counts[..parent].iter().map(|c| c.load(Ordering::Relaxed)).sum()
         };
         let depth = self.frontiers.len() - 1;
         let parent_of = |pos: u64| level.frontier[(pos >> SUCC_BITS) as usize];
@@ -968,7 +969,7 @@ impl Search<'_, '_> {
             && event.is_none_or(|(pos, _)| mark <= *pos)
         {
             self.distinct += marks.partition_point(|m| *m <= mark);
-            self.generated += before(mark) + (mark & ((1 << SUCC_BITS) - 1)) + 1;
+            self.generated += before(mark) + (mark & SUCC_MASK) + 1;
             let mut trace = self.trace(depth, parent_of(mark));
             // SAFETY: the id came from this set.
             let words = &as_words(unsafe { seen.get(id) })[..self.shared.compiled.vars];
@@ -981,7 +982,7 @@ impl Search<'_, '_> {
             return Some((outcome, true));
         }
         let (pos, problem) = event.expect("an event");
-        let index = pos & ((1 << SUCC_BITS) - 1);
+        let index = pos & SUCC_MASK;
         let found_before = match problem {
             Problem::StepProperty(..) => marks.partition_point(|m| *m <= *pos),
             // A state outside its types counts as found, as a new state that breaks an
@@ -1405,12 +1406,16 @@ fn expand_level<'s>(
             // SAFETY: frontier ids came from this set.
             let cur = &as_words(unsafe { seen.get(level.frontier[p]) })[..vars];
             let mut look = Look { shared, level, p, cur, writer, checks, keys, found };
-            let mut k = 0u32;
+            let mut k = 0u64;
             let mut stop = None;
             let result = walk.run(heap, &compiled.next, cur, &mut |heap, succ, emitted| {
-                let at = k;
+                let Ok(at) = u32::try_from(k) else {
+                    return Err(Error::new(format!(
+                        "a state produced more than {} successors",
+                        u32::MAX
+                    )));
+                };
                 k += 1;
-                assert!(at < 1 << SUCC_BITS, "a state with more than 2^24 successors");
                 if let Some(overflow) = emitted.overflow {
                     // The successors before it come first.
                     stop = look.flush(heap, batch);
@@ -1448,9 +1453,9 @@ fn expand_level<'s>(
             let stop = match (stop, result) {
                 (Some(stop), _) => Some(stop),
                 // The successors found before the error come first.
-                (None, Err(err)) => look
-                    .flush(heap, batch)
-                    .or(Some(Stop { event: Some((k, successor_error(err))) })),
+                (None, Err(err)) => look.flush(heap, batch).or(Some(Stop {
+                    event: Some((k.min(u64::from(u32::MAX)) as u32, successor_error(err))),
+                })),
                 (None, Ok(_)) => look.flush(heap, batch).or_else(|| {
                     if k != 0 || !compiled.deadlock {
                         return None;

@@ -372,3 +372,33 @@ fn a_strongly_fair_action_may_wait_on_a_loop_where_it_is_never_enabled() {
         (vec![0, 1], Some(0))
     );
 }
+
+#[test]
+fn many_fairness_conjuncts_inside_a_property_avoid_tableau_blowup() {
+    let spec = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action a0(self) -> State { require self.x == 0; Self { x: 1 } }
+    action a1(self) -> State { require self.x == 1; Self { x: 2 } }
+    action a2(self) -> State { require self.x == 2; Self { x: 0 } }
+    action a3(self) -> State { require self.x == 0; Self { x: 1 } }
+    action a4(self) -> State { require self.x == 1; Self { x: 2 } }
+    action a5(self) -> State { require self.x == 2; Self { x: 0 } }
+    action a6(self) -> State { require self.x == 0; Self { x: 1 } }
+    action next(self) -> State {
+        any { self.a0(), self.a1(), self.a2(), self.a3(), self.a4(), self.a5(), self.a6() }
+    }
+    fn p() -> Temporal {
+        (weakly_fair(State::a0) && weakly_fair(State::a1) && weakly_fair(State::a2)
+            && weakly_fair(State::a3) && weakly_fair(State::a4) && weakly_fair(State::a5)
+            && strongly_fair(State::a6))
+            ==> eventually(always(|s: State| s.x == 0))
+    }
+}
+model m { init = State::init; next = State::next; deadlock = false; properties = [State::p]; }
+"#;
+    let report = check_both(&load(spec, "m"));
+    assert!(matches!(report.outcome, Outcome::TemporalViolated { .. }));
+    assert_eq!(report.distinct, 3);
+}
