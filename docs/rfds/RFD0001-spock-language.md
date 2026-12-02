@@ -384,6 +384,10 @@ changes, so the model can check fewer states than it should, unnoticed, as in TL
 message. When spock checks a trace of the system against the model, any number of their
 steps may come between two lines (RFD0008). Checking the model ignores them.
 
+A model may start from another in the same file with `..base;` first:
+`model bug { ..fixed; const CHECK = false; }` keeps `fixed`'s types, constants and
+settings, and replaces any it sets itself.
+
 `spock check spec.spock --model name` checks one model; a file with one model needs no
 `--model`. `--workers N` sets how many cores the engine uses (all of them by default), and
 `--max-distinct N` stops it with an error after `N` distinct states. `--json` prints the
@@ -440,7 +444,7 @@ step        = expr                                (* a state, or an action call 
             | "any" binders step_block
             | "if" expr step_block "else" ( step_block | if_step )
             | "match" expr "{" { pattern "=>" step_or_block "," } "}" ;
-model       = "model" IDENT "{" { model_item } "}" ;
+model       = "model" IDENT "{" [ ".." IDENT ";" ] { model_item } "}" ;
 model_item  = "type" IDENT "=" "{" IDENT { "," IDENT } "}" ";"
             | "const" IDENT "=" expr ";"
             | IDENT "=" expr ";" ;

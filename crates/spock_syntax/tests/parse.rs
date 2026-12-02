@@ -279,4 +279,21 @@ fn errors_say_what_to_write() {
         error("fn f(o: Option<Int>) -> Int { match o { Some(v) => { v; }, None => 0 } }"),
         "only `let` and `require` end with `;`: a block ends with its value"
     );
+    assert_eq!(
+        error("model bug extends fixed { const X = 1; }"),
+        "write `..base;` first inside the model: `model bug { ..base; .. }`"
+    );
+    assert_eq!(
+        error("model bug { const X = 1; ..fixed; }"),
+        "`..base;` comes first: `model bug { ..base; .. }`"
+    );
+}
+
+#[test]
+fn a_model_may_start_from_another() {
+    let file = parse("model bug { ..fixed; const X = false; }").expect("parses");
+    let [Item::Model(m)] = file.items.as_slice() else { panic!("{:?}", file.items) };
+    assert_eq!(m.name.text, "bug");
+    assert_eq!(m.base.as_ref().map(|b| b.text.as_str()), Some("fixed"));
+    assert_eq!(m.entries.len(), 1);
 }

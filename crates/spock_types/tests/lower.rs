@@ -790,3 +790,102 @@ model m {{ type Node = {{a}}; init = State::init; next = State::next; }}"
         "Counted needs a type here, such as a field's or a parameter's: it's counter::Phase::Counted"
     );
 }
+
+#[test]
+fn a_model_inherits_and_overrides_another() {
+    let source = "type Proc;
+const FIX: Bool;
+const N: Int;
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State {
+        require self.x < N;
+        Self { ..self, x: self.x + if FIX { 1 } else { 2 } }
+    }
+    fn small(self) -> Bool { self.x <= N }
+    fn tiny(self) -> Bool { self.x < N }
+}
+spec main {
+    init = State::init;
+    next = State::next;
+}
+model fixed {
+    type Proc = {a, b};
+    const FIX = true;
+    const N = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::small];
+    deadlock = false;
+}
+model bug {
+    ..fixed;
+    const FIX = false;
+}
+model tiny_bug {
+    ..bug;
+    type Proc = {a, b, c};
+    const N = 3;
+    invariants = [State::tiny];
+    deadlock = true;
+}
+model via_spec {
+    ..fixed;
+    spec = main;
+}";
+    let bug = load("m.spock", source, Some("bug")).expect("bug lowers");
+    assert_eq!(bug.model.name, "bug");
+    assert!(!bug.model.deadlock);
+    assert_eq!(bug.model.invariants.len(), 1);
+    assert_eq!(bug.fns[bug.model.invariants[0].index()].name, "State::small");
+    let fix_c = bug.consts.iter().find(|c| c.name == "FIX").expect("FIX");
+    assert!(matches!(fix_c.value.kind, spock_ir::ExprKind::Bool(false)));
+    let n_c = bug.consts.iter().find(|c| c.name == "N").expect("N");
+    assert!(matches!(n_c.value.kind, spock_ir::ExprKind::Int(2)));
+
+    let tiny = load("m.spock", source, Some("tiny_bug")).expect("tiny_bug lowers");
+    assert!(tiny.model.deadlock);
+    assert_eq!(tiny.fns[tiny.model.invariants[0].index()].name, "State::tiny");
+    let proc = tiny.types.iter().find(|t| t.name == "Proc").expect("Proc");
+    assert!(matches!(&proc.kind, spock_ir::TypeDefKind::Atoms(a) if a.len() == 3));
+    let fix_c = tiny.consts.iter().find(|c| c.name == "FIX").expect("FIX");
+    assert!(matches!(fix_c.value.kind, spock_ir::ExprKind::Bool(false)));
+
+    let via = load("m.spock", source, Some("via_spec")).expect("via_spec lowers");
+    assert_eq!(via.actions[via.model.init.index()].name, "State::init");
+
+    // Errors: missing base, cycle, duplicate in the same model.
+    let missing = load(
+        "m.spock",
+        "struct State { x: Int }
+impl State { action init() -> State { State { x: 0 } } action next(self) -> State { self } }
+model a { ..nope; }",
+        Some("a"),
+    )
+    .unwrap_err();
+    assert_eq!(missing.message, "there's no model named nope");
+
+    let cycle = load(
+        "m.spock",
+        "struct State { x: Int }
+impl State { action init() -> State { State { x: 0 } } action next(self) -> State { self } }
+model a { ..b; }
+model b { ..a; }",
+        Some("a"),
+    )
+    .unwrap_err();
+    assert_eq!(cycle.message, "models can't inherit in a cycle: a -> b -> a");
+
+    let dup = load(
+        "m.spock",
+        "const N: Int;
+struct State { x: Int }
+impl State { action init() -> State { State { x: 0 } } action next(self) -> State { self } }
+model a { const N = 1; init = State::init; next = State::next; }
+model b { ..a; const N = 2; const N = 3; }",
+        Some("b"),
+    )
+    .unwrap_err();
+    assert_eq!(dup.message, "the model gives N twice");
+}

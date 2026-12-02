@@ -187,10 +187,11 @@ pub struct Param {
     pub span: Span,
 }
 
-/// `model name { .. }`.
+/// `model name { .. }` or `model name { ..base; .. }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelItem {
     pub name: Ident,
+    pub base: Option<Ident>,
     pub entries: Vec<ModelEntry>,
     pub span: Span,
 }

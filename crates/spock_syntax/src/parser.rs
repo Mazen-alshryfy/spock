@@ -473,11 +473,32 @@ impl Parser {
     fn model_item(&mut self) -> Result<ModelItem> {
         let start = self.expect_kw(Keyword::Model)?;
         let name = self.ident("the model's name")?;
+        if matches!(self.peek(), Tok::Ident(s) if s == "extends") {
+            return Err(Diagnostic::new(
+                self.span(),
+                format!(
+                    "write `..base;` first inside the model: `model {} {{ ..base; .. }}`",
+                    name.text
+                ),
+            ));
+        }
         self.expect(Punct::LBrace)?;
+        let base = if self.eat(Punct::DotDot) {
+            let base = self.ident("the model to start from")?;
+            self.expect(Punct::Semi)?;
+            Some(base)
+        } else {
+            None
+        };
         let mut entries = Vec::new();
         while !self.eat(Punct::RBrace) {
             let entry_start = self.span();
-            let entry = if self.eat_kw(Keyword::Type) {
+            let entry = if self.at(Punct::DotDot) {
+                return Err(Diagnostic::new(
+                    self.span(),
+                    format!("`..base;` comes first: `model {} {{ ..base; .. }}`", name.text),
+                ));
+            } else if self.eat_kw(Keyword::Type) {
                 let ty = self.ident("an abstract type")?;
                 self.expect(Punct::Eq)?;
                 self.expect(Punct::LBrace)?;
@@ -512,7 +533,7 @@ impl Parser {
             };
             entries.push(entry);
         }
-        Ok(ModelItem { name, entries, span: start.to(self.prev_span()) })
+        Ok(ModelItem { name, base, entries, span: start.to(self.prev_span()) })
     }
 
     // Types.

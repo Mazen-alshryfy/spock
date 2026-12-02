@@ -70,7 +70,7 @@ fn lower_files(
     model: Option<&str>,
 ) -> Result<ir::Program, Vec<Diagnostic>> {
     let one = |d: Diagnostic| vec![d];
-    let model = choose_model(file, model).map_err(one)?;
+    let model = resolve_model(file, model).map_err(one)?;
     let sources = crate::files::read_used(file, path).map_err(one)?;
     let units = units(file, path, &sources).map_err(one)?;
     let mut files: Vec<String> = Vec::new();
@@ -182,8 +182,16 @@ fn units<'a>(
     Ok(units)
 }
 
-/// The model named, or the file's only one.
-fn choose_model<'a>(file: &'a ast::File, model: Option<&str>) -> R<&'a ast::ModelItem> {
+/// The model being lowered, with any `..base;` entries merged from its ancestors.
+struct ResolvedModel<'a> {
+    name: &'a ast::Ident,
+    span: Span,
+    entries: Vec<&'a ast::ModelEntry>,
+}
+
+/// The model named, or the file's only one, with any `..base;` chain resolved so a child's
+/// entries override its base's.
+fn resolve_model<'a>(file: &'a ast::File, model: Option<&str>) -> R<ResolvedModel<'a>> {
     let models: Vec<&ast::ModelItem> = file
         .items
         .iter()
@@ -192,7 +200,113 @@ fn choose_model<'a>(file: &'a ast::File, model: Option<&str>) -> R<&'a ast::Mode
             _ => None,
         })
         .collect();
-    match (model, models.as_slice()) {
+    let mut names = HashSet::new();
+    for m in &models {
+        if !names.insert(m.name.text.as_str()) {
+            return err(m.name.span, format!("model {} is declared twice", m.name.text));
+        }
+    }
+    let target = choose_model(&models, model)?;
+    // Walk `..base;` links from child to root, stopping on a cycle.
+    let mut chain = vec![target];
+    let mut cur = target;
+    while let Some(base) = &cur.base {
+        let Some(&parent) = models.iter().find(|m| m.name.text == base.text) else {
+            return err(base.span, format!("there's no model named {}", base.text));
+        };
+        if chain.iter().any(|m| m.name.text == parent.name.text) {
+            let names: Vec<&str> = chain
+                .iter()
+                .map(|m| m.name.text.as_str())
+                .chain(std::iter::once(parent.name.text.as_str()))
+                .collect();
+            return err(
+                base.span,
+                format!("models can't inherit in a cycle: {}", names.join(" -> ")),
+            );
+        }
+        chain.push(parent);
+        cur = parent;
+    }
+    chain.reverse();
+    let mut entries: Vec<&'a ast::ModelEntry> = Vec::new();
+    let mut slots: HashMap<ModelKey<'a>, usize> = HashMap::new();
+    for item in chain {
+        let mut own = HashSet::new();
+        for entry in &item.entries {
+            let key = ModelKey::of(entry);
+            if !own.insert(key) {
+                return Err(duplicate_model_entry(entry));
+            }
+        }
+        // A child's `spec = ..;` replaces any inherited `init`, `next` and `fairness`.
+        if own.contains(&ModelKey::Spec) {
+            for k in ["init", "next", "fairness"] {
+                if !own.contains(&ModelKey::Set(k))
+                    && let Some(pos) = slots.remove(&ModelKey::Set(k))
+                {
+                    entries.remove(pos);
+                    for v in slots.values_mut() {
+                        if *v > pos {
+                            *v -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        for entry in &item.entries {
+            let key = ModelKey::of(entry);
+            if let Some(&pos) = slots.get(&key) {
+                entries[pos] = entry;
+            } else {
+                slots.insert(key, entries.len());
+                entries.push(entry);
+            }
+        }
+    }
+    Ok(ResolvedModel { name: &target.name, span: target.span, entries })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ModelKey<'a> {
+    Atoms(&'a str),
+    Const(&'a str),
+    Set(&'a str),
+    Spec,
+    Refines,
+}
+
+impl<'a> ModelKey<'a> {
+    fn of(entry: &'a ast::ModelEntry) -> Self {
+        match entry {
+            ast::ModelEntry::Atoms { ty, .. } => Self::Atoms(&ty.text),
+            ast::ModelEntry::Const { name, .. } => Self::Const(&name.text),
+            ast::ModelEntry::Set { key, .. } => Self::Set(&key.text),
+            ast::ModelEntry::Spec { .. } => Self::Spec,
+            ast::ModelEntry::Refines { .. } => Self::Refines,
+        }
+    }
+}
+
+fn duplicate_model_entry(entry: &ast::ModelEntry) -> Diagnostic {
+    match entry {
+        ast::ModelEntry::Atoms { ty, .. } => {
+            Diagnostic::new(ty.span, format!("the model gives {} atoms twice", ty.text))
+        }
+        ast::ModelEntry::Const { name, .. } => {
+            Diagnostic::new(name.span, format!("the model gives {} twice", name.text))
+        }
+        ast::ModelEntry::Set { key, .. } => {
+            Diagnostic::new(key.span, format!("{} is set twice", key.text))
+        }
+        ast::ModelEntry::Spec { span, .. } => Diagnostic::new(*span, "spec is set twice"),
+        ast::ModelEntry::Refines { span, .. } => Diagnostic::new(*span, "refines is set twice"),
+    }
+}
+
+/// The model named, or the file's only one.
+fn choose_model<'a>(models: &[&'a ast::ModelItem], model: Option<&str>) -> R<&'a ast::ModelItem> {
+    match (model, models) {
         (Some(name), _) => match models.iter().find(|m| m.name.text == name) {
             Some(m) => Ok(*m),
             None => {
@@ -251,7 +365,7 @@ struct Lowerer<'a> {
     units: Vec<Unit<'a>>,
     /// The unit being lowered, whose names unqualified names mean.
     cur: usize,
-    model: &'a ast::ModelItem,
+    model: ResolvedModel<'a>,
     program: ir::Program,
     /// Every unit's specs, by qualified name, with their units.
     specs: HashMap<String, (&'a ast::SpecItem, usize)>,
@@ -512,9 +626,8 @@ impl<'a> Lowerer<'a> {
     }
 
     fn declare_types(&mut self) -> R<()> {
-        let model = self.model;
         let mut atoms_given: HashMap<&'a str, &'a ast::ModelEntry> = HashMap::new();
-        for entry in &model.entries {
+        for &entry in &self.model.entries {
             if let ast::ModelEntry::Atoms { ty, .. } = entry
                 && atoms_given.insert(&ty.text, entry).is_some()
             {
@@ -1002,10 +1115,10 @@ impl<'a> Lowerer<'a> {
     // Constants.
 
     fn declare_consts(&mut self) -> R<()> {
-        let model = self.model;
+        let model_name = self.model.name;
         let main_items: Vec<&'a ast::ConstItem> = const_items(self.units[0].file).collect();
-        let mut given: HashMap<&str, &'a Expr> = HashMap::new();
-        for entry in &model.entries {
+        let mut given: HashMap<&'a str, &'a Expr> = HashMap::new();
+        for &entry in &self.model.entries {
             if let ast::ModelEntry::Const { name, value, .. } = entry {
                 let Some(item) = main_items.iter().find(|c| c.name.text == name.text) else {
                     return err(name.span, format!("there's no constant {}", name.text));
@@ -1041,10 +1154,10 @@ impl<'a> Lowerer<'a> {
                             (None, Some(v)) => (*v, unit, true),
                             (None, None) => {
                                 return err(
-                                    model.name.span,
+                                    model_name.span,
                                     format!(
                                         "model {} needs a value for {}: `const {} = ..;`",
-                                        model.name.text, item.name.text, item.name.text
+                                        model_name.text, item.name.text, item.name.text
                                     ),
                                 );
                             }
@@ -3311,11 +3424,12 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_model(&mut self) -> R<()> {
-        let model = self.model;
-        let mut settings: HashMap<&str, &Expr> = HashMap::new();
+        let model_name = self.model.name;
+        let model_span = self.model.span;
+        let mut settings: HashMap<&'a str, &'a Expr> = HashMap::new();
         let mut spec = None;
-        let mut refinements: &[ast::Refinement] = &[];
-        for entry in &model.entries {
+        let mut refinements: &'a [ast::Refinement] = &[];
+        for &entry in &self.model.entries {
             match entry {
                 ast::ModelEntry::Set { key, value, .. } => {
                     if !SETTINGS.contains(&key.text.as_str()) {
@@ -3347,9 +3461,9 @@ impl<'a> Lowerer<'a> {
             }
         }
         let mut m = ir::Model {
-            name: model.name.text.clone(),
+            name: model_name.text.clone(),
             deadlock: true,
-            span: self.sp(model.span),
+            span: self.sp(model_span),
             ..ir::Model::default()
         };
         // The behaviors: the model's own, or its spec's.
@@ -3380,7 +3494,7 @@ impl<'a> Lowerer<'a> {
                 self.in_unit(*unit, |this| this.behavior(settings, "spec", &spec.name))?
             }
             None if no_states => self.no_states(&settings, refinements)?,
-            None => self.behavior(&settings, "model", &model.name)?,
+            None => self.behavior(&settings, "model", model_name)?,
         };
         m.init = init;
         m.next = next;
