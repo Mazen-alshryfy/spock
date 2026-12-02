@@ -156,6 +156,26 @@ jobs:
           fi
           node npm/scripts/stage.mjs --main --out dist/npm "${VERSION_ARGS[@]}"
 
+      - name: Build, test, and stage vitest-spock npm package
+        run: |
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          fi
+          (
+            cd npm/vitest-spock
+            npm install --no-audit --no-fund
+            npm test
+          )
+          mkdir -p dist/npm/vitest-spock
+          cp -R npm/vitest-spock/dist npm/vitest-spock/README.md LICENSE dist/npm/vitest-spock/
+          VERSION="$VERSION" node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("npm/vitest-spock/package.json", "utf8"));
+            if (process.env.VERSION) pkg.version = process.env.VERSION;
+            fs.writeFileSync("dist/npm/vitest-spock/package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+
       - name: Upload combined npm bundle
         uses: actions/upload-artifact@v4
         with:
@@ -186,3 +206,4 @@ jobs:
             fi
           done
           (cd dist/npm/spock-cli && npm publish --access public --provenance)
+          (cd dist/npm/vitest-spock && npm publish --access public --provenance)
