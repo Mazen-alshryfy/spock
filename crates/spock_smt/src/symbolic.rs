@@ -10,7 +10,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use spock_ir::{Program, Span};
+use spock_ir::{Program, Span, TypeDefKind};
 
 use crate::{
     decode::{DecodedState, decode_int, decode_state_with_card},
@@ -1242,4 +1242,277 @@ fn decode_trace(
         }
     }
     Ok(trace)
+}
+
+/// Options for [`triage_cti_reachability`] and [`triage_failure_ctis`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageOptions {
+    pub solver: Solver,
+    /// Maximum number of steps from `init` to search for a CTI's pre-state.
+    pub max_depth: usize,
+    /// Per-depth solver timeout.
+    pub timeout: Duration,
+}
+
+impl Default for TriageOptions {
+    fn default() -> Self {
+        TriageOptions { solver: Solver::Z3, max_depth: 6, timeout: Duration::from_secs(2) }
+    }
+}
+
+/// Result of checking whether a CTI's `pre` state is reachable from `init` within a bounded
+/// number of steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CtiReachability {
+    /// The CTI pre-state is genuinely reachable from `init` in `witness.len() - 1` steps:
+    /// this indicates a real protocol violation rather than a merely weak inductive invariant.
+    Reachable { witness: Vec<DecodedState> },
+    /// No valid behavior of length `<= depth` reaches the CTI pre-state: the pre-state may be
+    /// unreachable, suggesting `inductive` needs strengthening.
+    Unreachable { depth: usize },
+}
+
+/// Checks whether a CTI pre-state `pre` is reachable from `init` within `options.max_depth`
+/// steps of `program`.
+///
+/// For models with abstract (`declare-sort`) types, instantiates each abstract sort to the
+/// smallest finite cardinality covering every atom index appearing in `pre` (at least 1,
+/// capped at 8). Returns `None` if encoding fails or depth 0 times out / returns `unknown`.
+pub fn triage_cti_reachability(
+    program: &Program,
+    pre: &DecodedState,
+    options: &TriageOptions,
+) -> Option<CtiReachability> {
+    let enc = encode_for(program, options.solver).ok()?;
+    if enc.init_branches.is_empty() {
+        return Some(CtiReachability::Unreachable { depth: options.max_depth });
+    }
+    let TypeDefKind::Struct(state_fields) = &program.types[program.state.index()].kind else {
+        return None;
+    };
+    if pre.fields.len() != state_fields.len() {
+        return None;
+    }
+
+    // For abstract models, instantiate abstract sorts to the smallest cardinality containing
+    // every atom index that occurs in `pre`.
+    let abstract_card = if enc.abstract_sorts.is_empty() {
+        None
+    } else {
+        let mut max_atom: Option<u32> = None;
+        for val in &pre.fields {
+            collect_max_abstract_atom(val, &enc.abstract_sorts, &mut max_atom);
+        }
+        let card = max_atom.map_or(1, |m| (m as usize) + 1);
+        if card > 8 {
+            return None;
+        }
+        Some(card)
+    };
+
+    let mut target_field_smts = Vec::with_capacity(state_fields.len());
+    for (field, val) in state_fields.iter().zip(&pre.fields) {
+        target_field_smts.push(encode_value_smt(&enc, field.ty, val)?);
+    }
+
+    let mut session = Session::start(options.solver, options.timeout, false).ok()?;
+    let mut base_script = match abstract_card {
+        Some(card) => enc.instantiate_abstract(&enc.preamble, card),
+        None => enc.preamble.clone(),
+    };
+    for (_, smt) in &enc.assumptions {
+        writeln!(base_script, "(assert {smt})").unwrap();
+    }
+
+    let state_ty_idx =
+        enc.program.tys.iter().position(|t| *t == spock_ir::Type::Def(enc.program.state))?;
+
+    let (init_skolems, _) = append_step(&enc, &mut base_script, &enc.init_branches, None, 0);
+    if enc.state_typeok {
+        writeln!(base_script, "(assert (typeok_{state_ty_idx} s_0))").unwrap();
+    }
+    let mut step_branch_args: Vec<StepBranchArgs> = vec![init_skolems];
+
+    let mut last_unsat_depth: Option<usize> = None;
+    for d in 0..=options.max_depth {
+        if d > 0 {
+            if enc.next_branches.is_empty() {
+                return Some(CtiReachability::Unreachable { depth: options.max_depth });
+            }
+            let prev = format!("s_{}", d - 1);
+            let (skolems, _) =
+                append_step(&enc, &mut base_script, &enc.next_branches, Some(&prev), d);
+            if enc.state_typeok {
+                writeln!(base_script, "(assert (typeok_{state_ty_idx} s_{d}))").unwrap();
+            }
+            append_step_constraints(&enc, &mut base_script, d);
+            step_branch_args.push(skolems);
+        }
+
+        let mut eq_clauses = Vec::with_capacity(target_field_smts.len());
+        for (fi, val_smt) in target_field_smts.iter().enumerate() {
+            eq_clauses.push(format!("(= (T_{}_f{fi} s_{d}) {val_smt})", program.state.0));
+        }
+        let target_assert = format!("(assert {})\n", smt_and(&eq_clauses));
+
+        let check = session
+            .reset()
+            .and_then(|()| session.send(&base_script))
+            .and_then(|()| session.send(&target_assert))
+            .and_then(|()| session.check_sat());
+        match check {
+            Ok(CheckSat::Sat) => {
+                let witness =
+                    decode_trace(&enc, &mut session, d, &step_branch_args, abstract_card).ok()?;
+                return Some(CtiReachability::Reachable { witness });
+            }
+            Ok(CheckSat::Unsat) => {
+                last_unsat_depth = Some(d);
+            }
+            Ok(CheckSat::Unknown(_)) | Err(_) => {
+                return last_unsat_depth.map(|depth| CtiReachability::Unreachable { depth });
+            }
+        }
+    }
+
+    Some(CtiReachability::Unreachable { depth: options.max_depth })
+}
+
+/// Runs [`triage_cti_reachability`] on every failure in `report` that carries a decoded `pre`
+/// state, returning one `Option<CtiReachability>` per failure in order.
+pub fn triage_failure_ctis(
+    program: &Program,
+    report: &crate::prove::ProveReport,
+    options: &TriageOptions,
+) -> Vec<Option<CtiReachability>> {
+    let crate::prove::ProveOutcome::Failed { failures } = &report.outcome else {
+        return Vec::new();
+    };
+    failures
+        .iter()
+        .map(|f| f.cti.pre.as_ref().and_then(|pre| triage_cti_reachability(program, pre, options)))
+        .collect()
+}
+
+fn collect_max_abstract_atom(
+    val: &spock_ir::Value,
+    abstract_sorts: &[usize],
+    max_atom: &mut Option<u32>,
+) {
+    use spock_ir::Value;
+    match val {
+        Value::Bool(_) | Value::Int(_) => {}
+        Value::Atom(tid, idx) => {
+            if abstract_sorts.contains(&tid.index()) {
+                *max_atom = Some(max_atom.map_or(*idx, |cur| cur.max(*idx)));
+            }
+        }
+        Value::Struct(_, fields)
+        | Value::Ctor(_, _, fields)
+        | Value::Tuple(fields)
+        | Value::Set(fields)
+        | Value::Seq(fields) => {
+            for f in fields {
+                collect_max_abstract_atom(f, abstract_sorts, max_atom);
+            }
+        }
+        Value::Map(entries) => {
+            for (k, v) in entries {
+                collect_max_abstract_atom(k, abstract_sorts, max_atom);
+                collect_max_abstract_atom(v, abstract_sorts, max_atom);
+            }
+        }
+    }
+}
+
+fn encode_value_smt(enc: &Encoded<'_>, ty: spock_ir::Ty, val: &spock_ir::Value) -> Option<String> {
+    use spock_ir::{Type, TypeDefKind, Value};
+    match (val, &enc.program.tys[ty.index()]) {
+        (Value::Bool(b), Type::Bool) => Some(if *b { "true" } else { "false" }.to_owned()),
+        (Value::Int(n), Type::Int | Type::Range { .. }) => Some(crate::encode::smt_int(*n)),
+        (Value::Atom(tid, idx), Type::Def(expected)) if tid == expected => {
+            Some(format!("T_{}_a{idx}", tid.0))
+        }
+        (Value::Struct(tid, vals), Type::Def(expected)) if tid == expected => {
+            let TypeDefKind::Struct(fields) = &enc.program.types[tid.index()].kind else {
+                return None;
+            };
+            if vals.len() != fields.len() {
+                return None;
+            }
+            if fields.is_empty() {
+                return Some(format!("mk_T_{}", tid.0));
+            }
+            let mut parts = Vec::with_capacity(fields.len());
+            for (f, v) in fields.iter().zip(vals) {
+                parts.push(encode_value_smt(enc, f.ty, v)?);
+            }
+            Some(format!("(mk_T_{} {})", tid.0, parts.join(" ")))
+        }
+        (Value::Ctor(tid, ci, vals), Type::Def(expected)) if tid == expected => {
+            let TypeDefKind::Variant(ctors) = &enc.program.types[tid.index()].kind else {
+                return None;
+            };
+            let ctor = ctors.get(*ci as usize)?;
+            if vals.len() != ctor.fields.len() {
+                return None;
+            }
+            if ctor.fields.is_empty() {
+                return Some(format!("T_{}_c{ci}", tid.0));
+            }
+            let mut parts = Vec::with_capacity(ctor.fields.len());
+            for (f, v) in ctor.fields.iter().zip(vals) {
+                parts.push(encode_value_smt(enc, f.ty, v)?);
+            }
+            Some(format!("(T_{}_c{ci} {})", tid.0, parts.join(" ")))
+        }
+        (Value::Tuple(vals), Type::Tuple(elem_tys)) if vals.len() == elem_tys.len() => {
+            let ct = enc.canonical_tys[ty.index()].0;
+            if vals.is_empty() {
+                return Some(format!("mk_Tup_{ct}"));
+            }
+            let mut parts = Vec::with_capacity(vals.len());
+            for (&ety, v) in elem_tys.iter().zip(vals) {
+                parts.push(encode_value_smt(enc, ety, v)?);
+            }
+            Some(format!("(mk_Tup_{ct} {})", parts.join(" ")))
+        }
+        (Value::Set(items), Type::Set(elem_ty)) => {
+            let sort = enc.sort(ty);
+            let mut acc = format!("((as const {sort}) false)");
+            for item in items {
+                let s = encode_value_smt(enc, *elem_ty, item)?;
+                acc = format!("(store {acc} {s} true)");
+            }
+            Some(acc)
+        }
+        (Value::Map(entries), Type::Map(kty, vty)) => {
+            let sort = enc.sort(ty);
+            let cv = enc.canonical_tys[vty.index()].0;
+            let mut acc = format!("((as const {sort}) OptNone_{cv})");
+            for (k, v) in entries {
+                let ks = encode_value_smt(enc, *kty, k)?;
+                let vs = encode_value_smt(enc, *vty, v)?;
+                acc = format!("(store {acc} {ks} (OptSome_{cv} {vs}))");
+            }
+            Some(acc)
+        }
+        (Value::Seq(items), Type::Seq(elem_ty)) => {
+            let elem_sort = enc.sort(*elem_ty);
+            if items.is_empty() {
+                return Some(format!("(as seq.empty (Seq {elem_sort}))"));
+            }
+            let mut units = Vec::with_capacity(items.len());
+            for item in items {
+                let s = encode_value_smt(enc, *elem_ty, item)?;
+                units.push(format!("(seq.unit {s})"));
+            }
+            if units.len() == 1 {
+                Some(units.pop().unwrap())
+            } else {
+                Some(format!("(seq.++ {})", units.join(" ")))
+            }
+        }
+        _ => None,
+    }
 }

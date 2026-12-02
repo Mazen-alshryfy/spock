@@ -2631,3 +2631,90 @@ model m { init = State::init; next = State::next; deadlock = false; invariants =
     };
     assert!(!message.contains("Lean"), "P3 refusal must not mention Lean export: {message}");
 }
+
+#[test]
+fn cti_reachability_triage_distinguishes_real_bugs_from_weak_invariants() {
+    use spock_smt::{CtiReachability, TriageOptions, triage_cti_reachability, triage_failure_ctis};
+
+    // 1. Real protocol bug (abstract model): tcommit missing `not_committed()` on abort,
+    //    with `committed_implies_can_commit` ruling out unreachable `(Working, Committed)` pre-states.
+    //    Now every CTI pre-state (`Prepared`, `Committed`) IS genuinely reachable from `init`!
+    let buggy_tcommit = r#"
+type RM;
+type RMState = | Working | Prepared | Committed | Aborted
+struct State { rm_state: Map<RM, RMState> }
+impl State {
+    action init() -> State { State { rm_state: { rm -> Working for rm: RM } } }
+    fn can_commit(self) -> Bool {
+        all rm: RM { self.rm_state[rm] == Prepared || self.rm_state[rm] == Committed }
+    }
+    action prepare(self, rm: RM) -> State {
+        require self.rm_state[rm] == Working;
+        Self { ..self, rm_state: self.rm_state.update(rm, Prepared) }
+    }
+    action decide(self, rm: RM) -> State {
+        any {
+            { require self.rm_state[rm] == Prepared && self.can_commit();
+              Self { ..self, rm_state: self.rm_state.update(rm, Committed) } },
+            { require self.rm_state[rm] in {Working, Prepared};
+              Self { ..self, rm_state: self.rm_state.update(rm, Aborted) } },
+        }
+    }
+    action next(self) -> State { any rm: RM { any { self.prepare(rm), self.decide(rm) } } }
+    fn consistent(self) -> Bool {
+        all r1: RM, r2: RM { !(self.rm_state[r1] == Aborted && self.rm_state[r2] == Committed) }
+    }
+    fn committed_implies_can_commit(self) -> Bool {
+        all r: RM { self.rm_state[r] == Committed ==> self.can_commit() }
+    }
+}
+model unbounded {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::consistent];
+    inductive = [State::consistent, State::committed_implies_can_commit];
+}
+"#;
+    let bug_prog = load_inline_abstract(buggy_tcommit, Some("unbounded"));
+    let bug_report = prove(&bug_prog, &ProveOptions { no_cache: true, ..Default::default() });
+    let ProveOutcome::Failed { failures } = &bug_report.outcome else {
+        panic!("buggy tcommit must fail prove: {bug_report:#?}");
+    };
+    let triaged = triage_failure_ctis(&bug_prog, &bug_report, &TriageOptions::default());
+    assert_eq!(triaged.len(), failures.len());
+    let Some(CtiReachability::Reachable { witness }) = &triaged[0] else {
+        panic!("buggy tcommit CTI pre-state must be classified Reachable: {triaged:#?}");
+    };
+    let pre = failures[0].cti.pre.as_ref().expect("pre-state decoded");
+    assert_eq!(
+        witness.last().unwrap().fields,
+        pre.fields,
+        "witness trace must end at the exact CTI pre-state"
+    );
+
+    // 2. Safe spec with a non-inductive invariant: `x >= 0 && y == 2 * x` always holds on
+    //    reachable states, so `y >= 0` is true everywhere, yet not inductive without `x >= 0`
+    //    or `y == 2 * x`. Its CTI pre-state (`x < 0`) is UNREACHABLE!
+    let weak_inv = r#"
+struct State { x: Int, y: Int }
+impl State {
+    action init() -> State { State { x: 0, y: 0 } }
+    action step(self) -> State { Self { x: self.x + 1, y: self.y + self.x } }
+    fn nonneg_y(self) -> Bool { self.y >= 0 }
+}
+model m { init = State::init; next = State::step; deadlock = false; invariants = [State::nonneg_y]; }
+"#;
+    let weak_prog = load_inline(weak_inv, Some("m"));
+    let weak_report = prove(&weak_prog, &ProveOptions { no_cache: true, ..Default::default() });
+    let ProveOutcome::Failed { failures: weak_fails } = &weak_report.outcome else {
+        panic!("weak invariant must fail prove with CTI: {weak_report:#?}");
+    };
+    let weak_pre = weak_fails[0].cti.pre.as_ref().expect("pre-state decoded");
+    let weak_triage = triage_cti_reachability(&weak_prog, weak_pre, &TriageOptions::default());
+    assert_eq!(
+        weak_triage,
+        Some(CtiReachability::Unreachable { depth: 6 }),
+        "unreachable CTI pre-state must be classified Unreachable: {weak_triage:#?}"
+    );
+}

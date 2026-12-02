@@ -23,4 +23,7 @@ pub use prove::{
     Cti, Failure, ObligationKind, ProveOptions, ProveOutcome, ProveReport, UnknownObligation, prove,
 };
 pub use solver::Solver;
-pub use symbolic::{SymbolicOptions, SymbolicOutcome, SymbolicReport, check_symbolic};
+pub use symbolic::{
+    CtiReachability, SymbolicOptions, SymbolicOutcome, SymbolicReport, TriageOptions,
+    check_symbolic, triage_cti_reachability, triage_failure_ctis,
+};

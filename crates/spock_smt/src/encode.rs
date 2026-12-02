@@ -180,6 +180,20 @@ pub struct Encoded<'p> {
 }
 
 impl Encoded<'_> {
+    pub(crate) fn sort(&self, ty: spock_ir::Ty) -> String {
+        match &self.program.tys[ty.index()] {
+            spock_ir::Type::Bool => "Bool".to_owned(),
+            spock_ir::Type::Int | spock_ir::Type::Range { .. } => "Int".to_owned(),
+            spock_ir::Type::Def(id) => format!("T_{}", id.0),
+            spock_ir::Type::Tuple(_) => format!("Tup_{}", self.canonical_tys[ty.index()].0),
+            spock_ir::Type::Set(elem) => format!("(Array {} Bool)", self.sort(*elem)),
+            spock_ir::Type::Map(k, v) => {
+                format!("(Array {} Opt_{})", self.sort(*k), self.canonical_tys[v.index()].0)
+            }
+            spock_ir::Type::Seq(elem) => format!("(Seq {})", self.sort(*elem)),
+        }
+    }
+
     /// Emits `var == next` for a `State` transition, using direct per-field equalities when
     /// available (no `mk_T_...` constructor term at all) to avoid Z3 5.4.1's wrong-`unsat` bug
     /// on disjunctive constructor equalities over arrays of abstract sorts.
