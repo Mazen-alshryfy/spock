@@ -1,0 +1,11 @@
+// --symbolic reports a spurious type violation at the initial state: the subsets fast path
+// lets `corr` hold integers outside Node, and `.len()` only counts Node's integers.
+type Node = 1..=4;
+const NODES: Set<Node> = { n for n: Node };
+struct State { corr: Set<Node> }
+impl State {
+    action init() -> State { any corr in NODES.subsets() { require corr.len() == 3; State { corr } } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { true }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; }

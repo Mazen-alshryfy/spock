@@ -1,0 +1,9 @@
+// `choose` with no witness is an evaluation error in spock check. The SMT encoding returns the
+// last candidate instead, so prove and --symbolic accept specs that check rejects.
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: choose v: 0..=3 { v > 5 } } }
+    action next(self) -> State { self }
+    fn three(self) -> Bool { self.x == 3 }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::three]; }

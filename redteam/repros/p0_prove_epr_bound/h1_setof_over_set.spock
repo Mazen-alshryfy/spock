@@ -1,0 +1,33 @@
+// A has an r-successor, which is neither A nor B. That takes three nodes, but the EPR
+// bound counts only the constants A and B.
+type Node;
+const A: Node;
+const B: Node;
+struct State { r: Set<(Node, Node)> }
+impl State {
+    action init() -> State {
+        any y: Node { require y != A && y != B; State { r: {(A, y)} } }
+    }
+    action del(self) -> State { Self { r: {} } }
+    fn irreflexive(self) -> Bool { all p in self.r { p.0 != p.1 } }
+    fn a_has_successor(self) -> Bool { A in { p.0 for p in self.r } }
+    fn nothing_into_b(self) -> Bool { all p in self.r { p.1 != B } }
+}
+fn distinct() -> Bool { A != B }
+model three {
+    type Node = {n1, n2, n3};
+    const A = n1;
+    const B = n2;
+    assumptions = [distinct];
+    init = State::init;
+    next = State::del;
+    deadlock = false;
+    invariants = [State::irreflexive, State::a_has_successor, State::nothing_into_b];
+}
+model every {
+    assumptions = [distinct];
+    init = State::init;
+    next = State::del;
+    deadlock = false;
+    invariants = [State::irreflexive, State::a_has_successor, State::nothing_into_b];
+}

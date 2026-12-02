@@ -1,0 +1,19 @@
+use leader { type Node = Node; }
+type Node;
+const LAST: Node;
+struct State { elected: Option<Node> }
+impl State {
+    action init() -> State { State { elected: None } }
+    // The implementation elects the last node instead.
+    action elect(self) -> State { require self.elected == None; Self { elected: Some(LAST) } }
+    action next(self) -> State { self.elect() }
+    fn as_leader(self) -> leader::State { leader::State { leader: self.elected } }
+}
+model m {
+    type Node = {n1, n2};
+    const LAST = n2;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    refines = [leader::main via State::as_leader];
+}

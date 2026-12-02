@@ -1,0 +1,16 @@
+type Node;
+struct State { s: Set<Node>, b: Bool, r: Set<(Node, Node)>, m: Map<Node, Bool>, o: Option<Node> }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, b: true, r: {}, m: { n -> false for n: Node }, o: None } }
+    action a0(self) -> State { any v1: Node { require all v2 in self.r { v2.0 != v2.1 }; Self { ..self, s: self.s - {v1}, m: self.m.update(v1, (self.o == None || v1 != v1)) } } }
+    action a1(self) -> State { any v3: Node { any v4: Node { require ({ v5 for v5 in {v3} if self.o == None } == self.s); Self { ..self, s: {v4}, b: self.m[v3] } } } }
+    action a2(self) -> State { require ((self.s == self.s) ==> true); Self { ..self, s: { v6 for v6 in { v7.0 for v7 in self.r } if any v8 in self.r { !((v8.1, v8.0) in self.r) } } } }
+    action next(self) -> State { any { self.a0(), self.a1(), self.a2() } }
+    fn inv0(self) -> Bool { all v9 in { v10 for v10 in self.s if (self.s <= (self.s - self.s)) } { true } }
+    fn inv1(self) -> Bool { ({ v12 for v12: Node if self.m[v12] } != { n for n: Node }) }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::inv0, State::inv1]; }
+model size1 { type Node = {n1}; init = State::init; next = State::next; deadlock = false; invariants = [State::inv0, State::inv1]; }
+model size2 { type Node = {n1, n2}; init = State::init; next = State::next; deadlock = false; invariants = [State::inv0, State::inv1]; }
+model size3 { type Node = {n1, n2, n3}; init = State::init; next = State::next; deadlock = false; invariants = [State::inv0, State::inv1]; }
+model size4 { type Node = {n1, n2, n3, n4}; init = State::init; next = State::next; deadlock = false; invariants = [State::inv0, State::inv1]; }

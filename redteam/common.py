@@ -1,0 +1,65 @@
+"""Shared helpers for the red-team tools: find the spock binary, isolate the cache, run
+spock with a timeout and parse its JSON, and pick an output directory.
+
+Every tool takes --spock BIN (default: $SPOCK, else <repo>/target/release/spock) and
+--out DIR (default: <repo>/target/redteam/<tool>). Each run gets its own SPOCK_CACHE_DIR
+unless you set one, so fuzzing never reads or fills your cache."""
+import argparse, json, os, shutil, subprocess, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+def repo_root():
+    d = HERE
+    while d != os.path.dirname(d):
+        if os.path.isdir(os.path.join(d, "crates")) and os.path.exists(os.path.join(d, "Cargo.toml")):
+            return d
+        d = os.path.dirname(d)
+    return None
+
+def default_spock():
+    if os.environ.get("SPOCK"):
+        return os.environ["SPOCK"]
+    root = repo_root()
+    return os.path.join(root, "target", "release", "spock") if root else "spock"
+
+def out_dir(tool, given=None):
+    root = repo_root() or tempfile.gettempdir()
+    d = given or os.path.join(root, "target", "redteam", tool)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def isolate_cache():
+    if "SPOCK_CACHE_DIR" not in os.environ:
+        os.environ["SPOCK_CACHE_DIR"] = tempfile.mkdtemp(prefix="spock-redteam-cache-")
+
+def existing_binary(path):
+    found = path if os.path.sep in path else shutil.which(path)
+    if not found or not os.access(found, os.X_OK):
+        raise argparse.ArgumentTypeError(
+            f"no spock binary at {path}: build one with `cargo gc build --release -p spock-cli`, "
+            "or pass --spock / set $SPOCK")
+    return os.path.abspath(found)
+
+def add_common_args(ap, tool):
+    ap.add_argument("--spock", default=default_spock(), type=existing_binary,
+                    help="spock binary (default: $SPOCK or target/release/spock)")
+    ap.add_argument("--out", default=None, help=f"output directory (default: target/redteam/{tool})")
+
+def run(cmd, timeout, env=None):
+    """Runs cmd; returns (exit code or 'timeout', stdout, stderr)."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return "timeout", "", ""
+
+def run_json(cmd, timeout, env=None):
+    """Runs a spock command with --json; returns (parsed dict or None, exit code, stderr)."""
+    code, out, err = run(cmd, timeout, env)
+    try:
+        return json.loads(out), code, err
+    except ValueError:
+        return None, code, err
+
+def panicked(stderr):
+    return "panicked" in stderr or "RUST_BACKTRACE" in stderr

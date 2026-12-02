@@ -1,0 +1,12 @@
+// Same root cause through temporal properties: a safety part whose predicate reads no field.
+// Expected: both models violate their property (exit 13 / 12). Actual: ok.
+const FLAG: Bool = false;
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { require self.x < 3; Self { ..self, x: self.x + 1 } }
+    fn always_flag() -> Temporal { always(|s: State| FLAG) }
+    fn starts_flag() -> Temporal { |s: State| FLAG }
+}
+model a { init = State::init; next = State::next; deadlock = false; properties = [State::always_flag]; }
+model b { init = State::init; next = State::next; deadlock = false; properties = [State::starts_flag]; }

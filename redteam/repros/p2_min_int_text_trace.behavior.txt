@@ -1,0 +1,25 @@
+  1  State::init
+       owner = None
+       kv = {}
+       msgs = {Nop}
+       log = []
+       nest = {a -> {}, b -> {}}
+       cnt = {a -> 0, b -> 0}
+       neg = {-1 -> -2}
+  2  State::go(a, a)
+       owner = Some(a)
+       kv = {(a, a) -> -5}
+       msgs = {Req { from: a, to: None }, Ack(a, -1), Nop}
+       log = [(a, true)]
+       nest[a] = {0 -> {a}}
+       cnt[a] = 1
+       neg = {-9223372036854775808 -> 0, -1 -> -2}
+  3  State::go(a, a)
+       msgs = {Req { from: a, to: None }, Req { from: a, to: Some(a) }, Ack(a, -1), Nop}
+       log = [(a, true), (a, true)]
+       nest[a] = {0 -> {a}, 1 -> {a}}
+       cnt[a] = 2
+  4  State::go(a, a)
+       log = [(a, true), (a, true), (a, true)]
+       nest[a] = {0 -> {a}, 1 -> {a}, 2 -> {a}}
+       cnt[a] = 3

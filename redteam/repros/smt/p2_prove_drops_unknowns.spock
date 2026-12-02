@@ -1,0 +1,10 @@
+// One invariant fails at once, the other times out: prove must count one unknown.
+struct State { q: Seq<Int>, s: Set<Int>, x: Int }
+impl State {
+    action init() -> State { State { q: [5, 5, 4], s: {1}, x: 0 } }
+    action next(self) -> State { self }
+    fn wrong(self) -> Bool { self.x == 1 }
+    fn hard(self) -> Bool { !((self.q.elements() != ((0..0) - (if (false ==> true) { ((0..0) - self.s) } else { self.q.elements() }))) == true) }
+}
+model both { init = State::init; next = State::next; deadlock = false; invariants = [State::wrong, State::hard]; }
+model hard { init = State::init; next = State::next; deadlock = false; invariants = [State::hard]; }

@@ -1,0 +1,19 @@
+// P0 spock prove: each model here is violated in its initial state (spock check exit 12), yet
+// spock prove says "proved" (exit 0). encode.rs enumerates a range type's integers for set/map
+// len, ==, <=, min/max and subsets, but the SMT sort is Int and expressions hold other values.
+// Intermediate values outside a range type: the engine keeps them, so these invariants are false.
+struct State { s: Set<0..=3>, m: Map<0..=3, Int> }
+impl State {
+    action init() -> State { State { s: {0}, m: {0 -> 0} } }
+    action next(self) -> State { self }
+    fn len_union(self) -> Bool { (self.s | {7}).len() == self.s.len() }
+    fn eq_union(self) -> Bool { (self.s | {7}) == self.s }
+    fn len_update(self) -> Bool { self.m.update(9, 1).len() == self.m.len() }
+    fn max_union(self) -> Bool { (self.s | {7}).max() <= 3 }
+    fn sub_union(self) -> Bool { (self.s | {7}) <= {0, 1, 2, 3} }
+}
+model len_union { init = State::init; next = State::next; invariants = [State::len_union]; }
+model eq_union { ..len_union; invariants = [State::eq_union]; }
+model len_update { ..len_union; invariants = [State::len_update]; }
+model max_union { ..len_union; invariants = [State::max_union]; }
+model sub_union { ..len_union; invariants = [State::sub_union]; }

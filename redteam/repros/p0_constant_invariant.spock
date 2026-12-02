@@ -1,0 +1,14 @@
+// P0: an invariant or constraint that reads no state field is never evaluated.
+// Expected: model inv -> invariant State::never violated in the initial state (exit 12);
+//           model con -> only the initial state explored (1 distinct state).
+// Actual:   inv -> ok, 4 distinct states; con -> ok, 4 distinct states.
+const CHECK: Bool = true;
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { require self.x < 3; Self { ..self, x: self.x + 1 } }
+    fn never(self) -> Bool { !CHECK }
+    fn pruned(self) -> Bool { 1 == 2 }
+}
+model inv { init = State::init; next = State::next; invariants = [State::never]; deadlock = false; }
+model con { init = State::init; next = State::next; constraints = [State::pruned]; deadlock = false; }

@@ -1,0 +1,14 @@
+use counter {}
+struct State { y: 0..=2, go: Bool }
+impl State {
+    action init() -> State { State { y: 0, go: false } }
+    action inc(self) -> State { require self.go && self.y < 2; Self { ..self, y: self.y + 1 } }
+    action toggle(self) -> State { Self { ..self, go: !self.go } }
+    action next(self) -> State { any { self.inc(), self.toggle() } }
+    fn as_counter(self) -> counter::State { counter::State { x: self.y } }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    refines = [counter::main via State::as_counter];
+}

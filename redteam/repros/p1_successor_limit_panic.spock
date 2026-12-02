@@ -1,0 +1,8 @@
+// P1: a state with more than 2^24 successors trips an assert in the engine (search.rs:1412),
+// reported as "the engine failed". Most successors are duplicates (3 distinct).
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: -1 } }
+    action next(self) -> State { require self.x == -1; any v in 0..16777300 { Self { x: v % 3 } } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }

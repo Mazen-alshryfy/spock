@@ -1,0 +1,14 @@
+// "Not every node has voted" fails once every node votes: at size N, after N votes.
+// spock check finds that at sizes 1 and 2; spock check --symbolic on the abstract
+// model must too, at depths 1 and 2.
+type Node;
+struct State { voted: Set<Node> }
+impl State {
+    action init() -> State { State { voted: {} } }
+    action vote(self) -> State { any n: Node { require !(n in self.voted); Self { voted: self.voted | {n} } } }
+    action next(self) -> State { self.vote() }
+    fn not_all(self) -> Bool { self.voted != { n for n: Node } }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::not_all]; }
+model one { type Node = {n1}; init = State::init; next = State::next; deadlock = false; invariants = [State::not_all]; }
+model two { type Node = {n1, n2}; init = State::init; next = State::next; deadlock = false; invariants = [State::not_all]; }

@@ -1,0 +1,10 @@
+// `act` needs more than 10 elements in `self.s | {7}`, which holds at most 5: it is never
+// enabled, so the invariant `can_act` fails at the initial state.
+struct State { s: Set<0..=3>, n: 0..=1 }
+impl State {
+    action init() -> State { State { s: {0}, n: 0 } }
+    action act(self) -> State { require (self.s | {7}).len() > 10; Self { ..self, n: 1 } }
+    action next(self) -> State { any { self.act(), Self { ..self, n: 1 - self.n } } }
+    fn can_act(self) -> Bool { enabled(self.act()) }
+}
+model m { init = State::init; next = State::next; invariants = [State::can_act]; }

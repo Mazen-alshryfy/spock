@@ -1,0 +1,9 @@
+// P2: the initial-state counterexample prints s = {} and m = {} (the real initial state has
+// s = {0..5}, m = {0 -> 0, ..}): decode.rs returns an empty set/map for arrays z3 gives as lambdas.
+struct State { s: Set<Int>, m: Map<Int, Int>, n: Int }
+impl State {
+    action init() -> State { State { s: 0..=5, m: { k -> k * 2 for k in 0..=3 }, n: 0 } }
+    action next(self) -> State { require self.n < 1; Self { ..self, s: { x + 1 for x in self.s }, n: 1 } }
+    fn never(self) -> Bool { self.n == 1 }
+}
+model m { init = State::init; next = State::next; invariants = [State::never]; deadlock = false; }

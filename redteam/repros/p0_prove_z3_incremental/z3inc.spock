@@ -1,0 +1,13 @@
+// `spock prove --model every` says proved; `spock check --model one` finds the initial state
+// violating State::two. With --dump-smt (fresh solver sessions) prove fails, as it should.
+type Node;
+const A: Node;
+struct State { s: Set<Node>, o: Option<Node> }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, o: Some(A) } }
+    action next(self) -> State { self }
+    // Some member isn't the whole set: false when there is a single node.
+    fn two(self) -> Bool { any v in self.s { self.s != {v} } }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::two]; }
+model one { type Node = {n1}; const A = n1; init = State::init; next = State::next; deadlock = false; invariants = [State::two]; }

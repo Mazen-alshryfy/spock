@@ -1,0 +1,13 @@
+// Same shape as a consensus spec: a node decides once it has heard from all nodes.
+type Node;
+struct State { heard: Set<Node>, decided: Bool }
+impl State {
+    action init() -> State { State { heard: {}, decided: false } }
+    action hear(self) -> State { any n: Node { Self { ..self, heard: self.heard | {n} } } }
+    action decide(self) -> State { require self.heard == { n for n: Node }; Self { ..self, decided: true } }
+    action next(self) -> State { any { self.hear(), self.decide() } }
+    fn undecided(self) -> Bool { !self.decided }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::undecided]; }
+model one { type Node = {n1}; init = State::init; next = State::next; deadlock = false; invariants = [State::undecided]; }
+model two { type Node = {n1, n2}; init = State::init; next = State::next; deadlock = false; invariants = [State::undecided]; }

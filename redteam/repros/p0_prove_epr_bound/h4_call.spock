@@ -1,0 +1,20 @@
+// The for-all-exists hides in a call: `covers` quantifies over its argument's members.
+type Node;
+struct State { r: Set<(Node, Node)>, on: Bool }
+fn covers(s: Set<Node>) -> Bool { all n: Node { n in s } }
+impl State {
+    action init() -> State {
+        any x: Node { any y: Node { any z: Node {
+            require x != y && y != z && x != z;
+            State { r: {(x, y), (y, z), (z, x)}, on: false }
+        } } }
+    }
+    action turn_on(self) -> State {
+        require covers({ x for x: Node if any y: Node { (x, y) in self.r } });
+        require all p in self.r { p.0 != p.1 && !((p.1, p.0) in self.r) };
+        Self { ..self, on: true }
+    }
+    fn off(self) -> Bool { !self.on }
+}
+model three { type Node = {n1, n2, n3}; init = State::init; next = State::turn_on; deadlock = false; invariants = [State::off]; }
+model every { init = State::init; next = State::turn_on; deadlock = false; invariants = [State::off]; }

@@ -1,0 +1,10 @@
+// P3: `lo..hi` with hi = i64::MIN is an "integer overflow" error instead of the empty set
+// (it is lowered to lo..=hi-1).
+const MINI: Int = -9223372036854775807 - 1;
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: MINI } }
+    action next(self) -> State { self }
+    fn empty(self) -> Bool { (0..self.x).len() == 0 }
+}
+model m { init = State::init; next = State::next; invariants = [State::empty]; }

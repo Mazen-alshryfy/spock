@@ -1,0 +1,7 @@
+struct State { s: Set<Int> }
+impl State {
+    action init() -> State { State { s: {1} } }
+    action next(self) -> State { self }
+    fn nonempty(self) -> Bool { !self.s.is_empty() }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::nonempty]; }

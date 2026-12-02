@@ -1,0 +1,11 @@
+struct State { x: 0..=2 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action inc(self) -> State { require self.x < 2; Self { x: self.x + 1 } }
+    action next(self) -> State { self.inc() }
+}
+spec main {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::inc)];
+}

@@ -1,0 +1,15 @@
+struct State { s: Set<0..=3>, n: 0..=1 }
+impl State {
+    action init() -> State { State { s: {0}, n: 0 } }
+    action act_max(self) -> State { require (self.s | {7}).max() > 10; Self { ..self, n: 1 } }
+    action act_min(self) -> State { require (self.s | {7}).min() > 3; Self { ..self, n: 1 } }
+    action act_map(self) -> State { require (self.m2()).len() > 10; Self { ..self, n: 1 } }
+    fn m2(self) -> Map<0..=3, Bool> { { k -> true for k in self.s | {7} } }
+    action next(self) -> State { any { self.act_max(), self.act_min(), Self { ..self, n: 1 - self.n } } }
+    fn can_max(self) -> Bool { enabled(self.act_max()) }
+    fn can_min(self) -> Bool { enabled(self.act_min()) }
+    fn can_map(self) -> Bool { enabled(self.act_map()) }
+}
+model max { init = State::init; next = State::next; invariants = [State::can_max]; }
+model min { init = State::init; next = State::next; invariants = [State::can_min]; }
+model map { init = State::init; next = State::next; invariants = [State::can_map]; }

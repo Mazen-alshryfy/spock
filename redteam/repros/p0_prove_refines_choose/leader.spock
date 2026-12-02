@@ -1,0 +1,12 @@
+type Node;
+struct State { leader: Option<Node> }
+impl State {
+    action init() -> State { State { leader: None } }
+    // The abstract spec elects the least node.
+    action elect(self) -> State {
+        require self.leader == None;
+        Self { leader: Some(choose n: Node { true }) }
+    }
+    action next(self) -> State { self.elect() }
+}
+spec main { init = State::init; next = State::next; fairness = []; }

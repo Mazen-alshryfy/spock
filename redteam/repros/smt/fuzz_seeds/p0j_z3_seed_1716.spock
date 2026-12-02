@@ -1,0 +1,15 @@
+type Node;
+const A: Node;
+struct State { s: Set<Node>, b: Bool, r: Set<(Node, Node)>, m: Map<Node, Bool> }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, b: false, r: {(A, A)}, m: { n -> true for n: Node } } }
+    action a0(self) -> State { any v1: Node { require ((A in self.s) && (self.s <= {A})); Self { ..self, r: self.r - {(A, v1)}, s: {v1} } } }
+    action a1(self) -> State { require self.m[A]; Self { ..self, m: self.m.update(A, true) } }
+    action next(self) -> State { any { self.a0(), self.a1() } }
+    fn inv0(self) -> Bool { (A, A) in self.r }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::inv0]; }
+model size1 { type Node = {n1}; const A = n1; init = State::init; next = State::next; deadlock = false; invariants = [State::inv0]; }
+model size2 { type Node = {n1, n2}; const A = n1; init = State::init; next = State::next; deadlock = false; invariants = [State::inv0]; }
+model size3 { type Node = {n1, n2, n3}; const A = n1; init = State::init; next = State::next; deadlock = false; invariants = [State::inv0]; }
+model size4 { type Node = {n1, n2, n3, n4}; const A = n1; init = State::init; next = State::next; deadlock = false; invariants = [State::inv0]; }

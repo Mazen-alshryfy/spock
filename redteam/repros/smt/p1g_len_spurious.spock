@@ -1,0 +1,15 @@
+// `act` needs more than 10 elements in `self.s | {7}`, which has at most 5, so it never runs:
+// n stays 0. The SMT encoding bounds that `.len()` only from below, so it lets `act` run.
+struct State { s: Set<0..=3>, n: 0..=1 }
+impl State {
+    action init() -> State { State { s: {0}, n: 0 } }
+    action act(self) -> State { require (self.s | {7}).len() > 10; Self { ..self, n: 1 } }
+    action grow(self) -> State { any v: 0..=3 { Self { ..self, s: self.s | {v} } } }
+    action next(self) -> State { any { self.act(), self.grow() } }
+    fn zero(self) -> Bool { self.n == 0 }
+    fn small(self) -> Bool { (self.s | {7}).len() <= 5 }
+    fn never_act(self) -> Bool { !enabled(self.act()) }
+}
+model zero { init = State::init; next = State::next; deadlock = false; invariants = [State::zero]; }
+model small { init = State::init; next = State::next; deadlock = false; invariants = [State::small]; }
+model never_act { init = State::init; next = State::next; deadlock = false; invariants = [State::never_act]; }

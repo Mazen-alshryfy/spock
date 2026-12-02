@@ -1,0 +1,11 @@
+struct State { s: Set<Int> }
+impl State {
+    action init() -> State { State { s: {1, 2, 3} } }
+    action next(self) -> State { self }
+    fn in_quant(self) -> Bool { all x in self.s { (choose y in self.s { y >= x }) >= x } }
+    fn in_let(self) -> Bool { let k = 2; (choose y in self.s { y >= k }) >= k }
+    fn in_set(self) -> Bool { { (choose y in self.s { y >= x }) for x in self.s } == self.s }
+}
+model q { init = State::init; next = State::next; invariants = [State::in_quant]; }
+model l { init = State::init; next = State::next; invariants = [State::in_let]; }
+model c { init = State::init; next = State::next; invariants = [State::in_set]; }

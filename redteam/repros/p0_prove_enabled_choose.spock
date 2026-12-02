@@ -1,0 +1,20 @@
+type Node;
+const FIRST: Node;
+struct State { s: Set<Node>, flag: Bool }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, flag: false } }
+    action act(self) -> State {
+        let n = choose x in self.s { true };
+        require n != FIRST;
+        Self { ..self, flag: true }
+    }
+    action next(self) -> State { any { self.act(), Self { ..self, flag: !self.flag } } }
+    fn can_act(self) -> Bool { enabled(self.act()) }
+}
+model m {
+    type Node = {n1, n2};
+    const FIRST = n1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::can_act];
+}

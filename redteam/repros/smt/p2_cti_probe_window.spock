@@ -1,0 +1,8 @@
+struct State { s: Set<Int>, m: Map<Int, Int>, n: Int }
+impl State {
+    action init() -> State { State { s: { x for x in -3..=200 }, m: { k -> k * 2 for k in 150..=152 }, n: 0 } }
+    action next(self) -> State { self }
+    // False at init: 150 is in s. The counterexample must show it.
+    fn no150(self) -> Bool { !(150 in self.s) }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::no150]; }

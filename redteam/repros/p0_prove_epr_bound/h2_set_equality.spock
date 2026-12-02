@@ -1,0 +1,35 @@
+// `turn_on` needs r to be total, irreflexive and free of 2-cycles: a 3-cycle at least. The
+// totality is a set equality hiding a for-all-exists, which the EPR bound doesn't see.
+type Node;
+struct State { r: Set<(Node, Node)>, on: Bool }
+impl State {
+    action init() -> State {
+        any x: Node { any y: Node { any z: Node {
+            require x != y && y != z && x != z;
+            State { r: {(x, y), (y, z), (z, x)}, on: false }
+        } } }
+    }
+    action turn_on(self) -> State {
+        require self.total() && self.irreflexive() && self.asymmetric();
+        Self { ..self, on: true }
+    }
+    fn total(self) -> Bool {
+        { x for x: Node if any y: Node { (x, y) in self.r } } == { n for n: Node }
+    }
+    fn irreflexive(self) -> Bool { all p in self.r { p.0 != p.1 } }
+    fn asymmetric(self) -> Bool { all p in self.r { !((p.1, p.0) in self.r) } }
+    fn off(self) -> Bool { !self.on }
+}
+model three {
+    type Node = {n1, n2, n3};
+    init = State::init;
+    next = State::turn_on;
+    deadlock = false;
+    invariants = [State::off];
+}
+model every {
+    init = State::init;
+    next = State::turn_on;
+    deadlock = false;
+    invariants = [State::off];
+}

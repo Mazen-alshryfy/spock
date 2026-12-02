@@ -1,0 +1,25 @@
+type Proc;
+type Msg = | Req { from: Proc, to: Option<Proc> } | Ack(Proc, Int) | Nop
+struct State {
+    owner: Option<Proc>,
+    kv: Map<(Proc, Proc), Int>,
+    msgs: Set<Msg>,
+    log: Seq<(Proc, Bool)>,
+    nest: Map<Proc, Map<Int, Set<Proc>>>,
+    cnt: Map<Proc, 0..=3>,
+    neg: Map<Int, Int>,
+}
+impl State {
+    action init() -> State {
+        State { owner: None, kv: {}, msgs: {Nop}, log: [], nest: { p -> {} for p: Proc }, cnt: { p -> 0 for p: Proc }, neg: {-1 -> -2} }
+    }
+    action go(self, p: Proc, q: Proc) -> State {
+        require self.log.len() < 3;
+        Self { owner: Some(p), kv: self.kv.update((p, q), -5), msgs: self.msgs | {Req { from: p, to: self.owner }, Ack(q, -1)},
+               log: self.log.push((q, p == q)), nest: self.nest.update(p, self.nest[p].update(self.log.len(), {q})),
+               cnt: self.cnt.update(q, (self.cnt[q] + 1) % 4), neg: self.neg.update(-9223372036854775807 - 1, 0) }
+    }
+    action next(self) -> State { any p: Proc, q: Proc { self.go(p, q) } }
+    fn short(self) -> Bool { self.log.len() < 3 }
+}
+model m { type Proc = {a, b}; init = State::init; next = State::next; invariants = [State::short]; deadlock = false; }

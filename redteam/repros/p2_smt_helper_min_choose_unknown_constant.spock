@@ -1,0 +1,13 @@
+// P2: a helper fn using min/max/choose fails with "unknown constant __arg_N": call_fn wraps the
+// body in (let ((__arg_N ..)) ..) but the skolem axioms referencing __arg_N are asserted outside it.
+fn least(s: Set<Int>) -> Int { s.min() }
+fn pick(s: Set<Int>) -> Int { choose v in s { v > 0 } }
+struct State { s: Set<Int> }
+impl State {
+    action init() -> State { State { s: {1, 2} } }
+    action next(self) -> State { self }
+    fn a(self) -> Bool { least(self.s) >= 1 }
+    fn b(self) -> Bool { pick(self.s) >= 1 }
+}
+model a { init = State::init; next = State::next; invariants = [State::a]; }
+model b { ..a; invariants = [State::b]; }

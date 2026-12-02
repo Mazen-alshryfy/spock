@@ -1,0 +1,19 @@
+struct State { n: 0..=1 }
+impl State {
+    action init() -> State { State { n: 0 } }
+    action next(self) -> State { Self { n: 1 - self.n } }
+    // RFD0001: shorter sets first, so {2} comes before {0, 1}.
+    fn a(self) -> Bool { (choose s: Set<0..=2> { 2 in s || (0 in s && 1 in s) }) == {2} }
+    fn a_neg(self) -> Bool { (choose s: Set<0..=2> { 2 in s || (0 in s && 1 in s) }) == {0, 1} }
+    // Same length: element by element, so {0, 2} comes before {1, 2}.
+    fn b(self) -> Bool { (choose s: Set<0..=2> { s.len() == 2 && 2 in s }) == {0, 2} }
+    // Maps: shorter first.
+    fn c(self) -> Bool { (choose m: Map<0..=1, Bool> { m.len() >= 1 }) == { 0 -> false } }
+    // Options of sets.
+    fn d(self) -> Bool { (choose o: Option<Set<0..=1>> { o != None }) == Some({}) }
+}
+model a { init = State::init; next = State::next; invariants = [State::a]; }
+model a_neg { init = State::init; next = State::next; invariants = [State::a_neg]; }
+model b { init = State::init; next = State::next; invariants = [State::b]; }
+model c { init = State::init; next = State::next; invariants = [State::c]; }
+model d { init = State::init; next = State::next; invariants = [State::d]; }

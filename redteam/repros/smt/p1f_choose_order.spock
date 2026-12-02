@@ -1,0 +1,33 @@
+type V = | A | B { x: 0..=1 } | C(Bool)
+struct P { a: 0..=1, b: Bool }
+struct State { n: 0..=1 }
+impl State {
+    action init() -> State { State { n: 0 } }
+    action next(self) -> State { Self { n: 1 - self.n } }
+    fn t1(self) -> Bool { (choose p: (Bool, 0..=2) { p.1 >= 1 }) == (false, 1) }
+    fn t1x(self) -> Bool { (choose p: (Bool, 0..=2) { p.1 >= 1 }) == (true, 1) }
+    fn t2(self) -> Bool { (choose v: V { v != V::A }) == V::B { x: 0 } }
+    fn t2x(self) -> Bool { (choose v: V { v != V::A }) == V::C(false) }
+    fn t3(self) -> Bool { (choose p: P { p.b }) == P { a: 0, b: true } }
+    fn t3x(self) -> Bool { (choose p: P { p.b }) == P { a: 1, b: true } }
+    fn t4(self) -> Bool { (choose o: Option<0..=2> { o != None }) == Some(0) }
+    fn t4x(self) -> Bool { (choose o: Option<0..=2> { o != None }) == Some(2) }
+    fn t5(self) -> Bool { (choose x in {(true, 0), (false, 2)} { true }) == (false, 2) }
+    fn t5x(self) -> Bool { (choose x in {(true, 0), (false, 2)} { true }) == (true, 0) }
+    fn t6(self) -> Bool { (choose v: V { v != V::A && v != V::B { x: 0 } && v != V::B { x: 1 } }) == V::C(false) }
+    fn t7(self) -> Bool { (choose b: Bool { true }) == false }
+    fn t8(self) -> Bool { (choose x in {self.n + 5, 3, 9} { x > 2 }) == 3 }
+}
+model t1 { init = State::init; next = State::next; invariants = [State::t1]; }
+model t1x { init = State::init; next = State::next; invariants = [State::t1x]; }
+model t2 { init = State::init; next = State::next; invariants = [State::t2]; }
+model t2x { init = State::init; next = State::next; invariants = [State::t2x]; }
+model t3 { init = State::init; next = State::next; invariants = [State::t3]; }
+model t3x { init = State::init; next = State::next; invariants = [State::t3x]; }
+model t4 { init = State::init; next = State::next; invariants = [State::t4]; }
+model t4x { init = State::init; next = State::next; invariants = [State::t4x]; }
+model t5 { init = State::init; next = State::next; invariants = [State::t5]; }
+model t5x { init = State::init; next = State::next; invariants = [State::t5x]; }
+model t6 { init = State::init; next = State::next; invariants = [State::t6]; }
+model t7 { init = State::init; next = State::next; invariants = [State::t7]; }
+model t8 { init = State::init; next = State::next; invariants = [State::t8]; }

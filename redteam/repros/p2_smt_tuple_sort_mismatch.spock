@@ -1,0 +1,11 @@
+// P2: a state with a tuple field can't be proved: "unknown constant mk_T_1 (Tup_6)". Sorts are
+// named per Ty id (Tup_<ty>, Opt_<ty>), so `(true, 0)` : (Bool, Int) and the field's
+// (Bool, 0..=1) are different SMT sorts. Same root cause in the corpus: alternating_bit,
+// paxos, prisoner, simple, simple_regular, slush (--symbolic fails with sort errors).
+struct State { t: (Bool, 0..=1) }
+impl State {
+    action init() -> State { State { t: (true, 0) } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { true }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; }

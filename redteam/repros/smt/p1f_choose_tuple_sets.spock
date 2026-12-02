@@ -1,0 +1,22 @@
+struct State { s: Set<(0..=1, Bool)>, t: Set<Option<0..=2>>, n: 0..=1 }
+impl State {
+    action init() -> State { State { s: {(1, false), (0, true)}, t: {Some(2), None}, n: 0 } }
+    action next(self) -> State { Self { ..self, n: 1 - self.n } }
+    // True: the least element by RFD0001 order is (0, true).
+    fn least_s(self) -> Bool { (choose x in self.s { true }) == (0, true) }
+    // True: None comes first.
+    fn least_t(self) -> Bool { (choose x in self.t { true }) == None }
+    // False: (5, true) isn't in s.
+    fn added_s(self) -> Bool { (self.s | {(5, true)}) == self.s }
+    // True: four elements fit, five don't.
+    fn len_s(self) -> Bool { (self.s | {(5, true)}).len() == 3 }
+    // False: the set has 2 elements.
+    fn len_s1(self) -> Bool { self.s.len() == 1 }
+    fn sub_s(self) -> Bool { !((self.s | {(5, true)}) <= self.s) }
+}
+model least_s { init = State::init; next = State::next; invariants = [State::least_s]; }
+model least_t { init = State::init; next = State::next; invariants = [State::least_t]; }
+model added_s { init = State::init; next = State::next; invariants = [State::added_s]; }
+model len_s { init = State::init; next = State::next; invariants = [State::len_s]; }
+model len_s1 { init = State::init; next = State::next; invariants = [State::len_s1]; }
+model sub_s { init = State::init; next = State::next; invariants = [State::sub_s]; }

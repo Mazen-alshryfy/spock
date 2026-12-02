@@ -1,0 +1,19 @@
+// P0 spock prove / --symbolic: properties the encoder can't express are silently dropped and the
+// model is reported proved/ok: live (eventually), either (always || always), never_two
+// (!eventually), implies (p ==> always q). spock check finds each violated (exit 13).
+// Model dl deadlocks (check exit 11); prove and --symbolic --depth 6 say proved/ok.
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { require self.x < 3; Self { x: self.x + 1 } }
+    fn ok(self) -> Bool { self.x >= 0 }
+    fn reaches_99() -> Temporal { eventually(|s: State| s.x == 99) }
+    fn either() -> Temporal { always(|s: State| s.x < 2) || always(|s: State| s.x > 5) }
+    fn never_two() -> Temporal { !eventually(|s: State| s.x == 2) }
+    fn implies() -> Temporal { State::ok ==> always(|s: State| s.x < 2) }
+}
+model live { init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; properties = [State::reaches_99]; }
+model either { ..live; properties = [State::either]; }
+model never_two { ..live; properties = [State::never_two]; }
+model implies { ..live; properties = [State::implies]; }
+model dl { init = State::init; next = State::next; invariants = [State::ok]; }

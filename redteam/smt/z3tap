@@ -1,0 +1,20 @@
+#!/bin/sh
+# z3tap: a z3 that logs every session. Put this directory first on PATH and spock's
+# solver sessions are written to $Z3TAP_DIR/<id>.smt2 (input) and <id>.out (answers),
+# then piped to the real z3: $Z3TAP_REAL, or the next z3 on PATH after this one.
+here=$(cd "$(dirname "$0")" && pwd)
+real=${Z3TAP_REAL:-}
+if [ -z "$real" ]; then
+  IFS=:
+  for d in $PATH; do
+    [ "$(cd "$d" 2>/dev/null && pwd)" = "$here" ] && continue
+    if [ -x "$d/z3" ]; then real="$d/z3"; break; fi
+  done
+  unset IFS
+fi
+[ -n "$real" ] || { echo "z3tap: no real z3 on PATH" >&2; exit 127; }
+dir=${Z3TAP_DIR:-/tmp/z3tap}
+mkdir -p "$dir"
+log=$(mktemp "$dir/session-XXXXXX")
+tee "$log.smt2" | "$real" "$@" | tee "$log.out"
+rm -f "$log"

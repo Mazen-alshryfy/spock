@@ -1,0 +1,8 @@
+// `choose` answers the least element: (false, 2) before (true, 0). --symbolic picks any.
+struct State { last: (Bool, Int) }
+impl State {
+    action init() -> State { State { last: choose x in {(true, 0), (false, 2)} { true } } }
+    action next(self) -> State { self }
+    fn least(self) -> Bool { self.last == (false, 2) }
+}
+model m { init = State::init; next = State::next; invariants = [State::least]; }

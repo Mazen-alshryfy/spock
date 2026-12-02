@@ -1,0 +1,18 @@
+type Node;
+struct State { x: 0..=4, seen: Set<Node> }
+impl State {
+    action init() -> State { State { x: 0, seen: {} } }
+    action step(self) -> State { any n: Node { require self.x < 4; Self { x: self.x + 1, seen: self.seen | {n} } } }
+    action next(self) -> State { self.step() }
+    fn ok(self) -> Bool { true }
+}
+fn combo() -> Temporal { always(|s: State| s.x <= 4) && !eventually(|s: State| s.x == 3) }
+fn per_node() -> Temporal { all n: Node { !eventually(|s: State| n in s.seen && s.x == 2) } }
+fn nested() -> Temporal { !(eventually(|s: State| s.x == 3)) }
+fn double_neg() -> Temporal { !(!eventually(|s: State| s.x == 3)) }
+fn not_always() -> Temporal { !always(|s: State| s.x < 3) }
+model combo { type Node = {n1, n2}; init = State::init; next = State::next; deadlock = false; properties = [combo]; }
+model per_node { type Node = {n1, n2}; init = State::init; next = State::next; deadlock = false; properties = [per_node]; }
+model nested { type Node = {n1, n2}; init = State::init; next = State::next; deadlock = false; properties = [nested]; }
+model double_neg { type Node = {n1, n2}; init = State::init; next = State::next; deadlock = false; properties = [double_neg]; }
+model not_always { type Node = {n1, n2}; init = State::init; next = State::next; deadlock = false; properties = [not_always]; }

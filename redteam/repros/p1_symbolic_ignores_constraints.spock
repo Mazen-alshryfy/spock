@@ -1,0 +1,13 @@
+// P1 --symbolic ignores constraints: model c6 is ok in spock check, but
+// spock check --symbolic --depth 8 --model c6 reports State::lt6 violated (exit 12).
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { Self { x: self.x + 1 } }
+    fn lt5(self) -> Bool { self.x < 5 }
+    fn lt6(self) -> Bool { self.x < 6 }
+    fn small_step(self, next: State) -> Bool { next.x < 5 }
+}
+model c5 { init = State::init; next = State::next; constraints = [State::lt5]; invariants = [State::lt5]; }
+model c6 { ..c5; invariants = [State::lt6]; }
+model sc5 { init = State::init; next = State::next; step_constraints = [State::small_step]; invariants = [State::lt5]; }

@@ -1,0 +1,8 @@
+struct State { x: 0..=9 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { require self.x < 9; Self { x: self.x + 1 } }
+    action next(self) -> State { self.step() }
+    fn tiny(self) -> Bool { self.x <= 3 }
+}
+model lemma_only { init = State::init; next = State::next; deadlock = false; inductive = [State::tiny]; }

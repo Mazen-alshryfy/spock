@@ -1,0 +1,10 @@
+// The implementation adds any value: its third value breaks the refinement.
+use bag { }
+struct State { s: Set<0..=3> }
+impl State {
+    action init() -> State { State { s: {} } }
+    action add(self) -> State { any v: 0..=3 { Self { s: self.s | {v} } } }
+    action next(self) -> State { self.add() }
+    fn as_bag(self) -> bag::State { bag::State { s: self.s } }
+}
+model m { init = State::init; next = State::next; deadlock = false; refines = [bag::main via State::as_bag]; }

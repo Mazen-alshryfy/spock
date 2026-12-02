@@ -1,0 +1,15 @@
+type Node;
+const FIRST: Node;
+struct State { s: Set<Node>, last: Option<Node> }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, last: None } }
+    action pick(self) -> State { Self { ..self, last: Some(choose x in self.s { true }) } }
+    fn picks_least(self) -> Bool { self.last == None || self.last == Some(FIRST) }
+}
+model m {
+    type Node = {n1, n2};
+    const FIRST = n1;
+    init = State::init;
+    next = State::pick;
+    invariants = [State::picks_least];
+}

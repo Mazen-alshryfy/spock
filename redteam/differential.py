@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Differential oracle: spock check (explicit, the ground truth) against spock prove and
+spock check --symbolic, on every model of every spec given (files or directories).
+
+Rules, per model (a model whose check needs atoms, `type T;` with no `type T = {..}`, is
+"abstract": its ground truth is the check of its sibling models named one/two/three/four
+or size1..size9 in the same file):
+  P0 PROVED-BUT-VIOLATED   check finds invariant/step-property N violated, prove says proved
+                           and doesn't list N as unchecked.
+  P0 SYMBOLIC-MISSES       check finds N violated in d steps, --symbolic --depth d says ok
+                           and doesn't list N as unchecked.
+  P1 SYMBOLIC-SPURIOUS     check explores every state (ok, not cut off), --symbolic reports a
+                           violation within that depth.
+  P1 PANIC                 any run panics.
+  P2 PROVED-BUT-ERRONEOUS  check fails evaluating the spec (overflow, division by zero, no
+                           `choose` witness, ...), prove says proved or --symbolic says ok.
+  P2 TRACE-ERROR           X.behavior.txt next to X.spock: spock trace errors or panics.
+  P2 SYMBOLIC-TRACE-INVALID  a --symbolic counterexample doesn't replay through spock trace
+                           (on the model itself, or for an abstract model on a sibling of
+                           the same size under some renaming of the decoded atoms).
+Prove failing on a true invariant is incompleteness and is only tallied.
+
+usage: differential.py [--spock BIN] [--jobs 2] [--out DIR] [--only SUBSTR] SPEC_OR_DIR...
+exit 1 if any rule fires."""
+import argparse, concurrent.futures as cf, itertools, json, os, re, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import add_common_args, isolate_cache, out_dir, panicked, run, run_json
+
+SIZE = re.compile(r"^(one|two|three|four|five|size\d+)$")
+EVAL_ERRORS = ("overflow", "division by zero", "no element", "not in the map", "out of range",
+               "index", "no value", "empty")
+
+def models_of(spec):
+    return re.findall(r"^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)", open(spec).read(), re.M)
+
+def specs_in(paths):
+    out = []
+    for p in paths:
+        if os.path.isdir(p):
+            for d, _, fs in os.walk(p):
+                out += sorted(os.path.join(d, f) for f in fs if f.endswith(".spock"))
+        else:
+            out.append(p)
+    return out
+
+
+def atoms_of(spec, model):
+    """Atom names of the first `type T = {..}` binding in `model`'s declaration line."""
+    m = re.search(rf"^\s*model\s+{model}\s*\{{[^\n]*?type\s+\w+\s*=\s*\{{([^}}]*)\}}", open(spec).read(), re.M)
+    return [a.strip() for a in m.group(1).split(",")] if m else None
+
+def replays(S, spec, model, trace, kind, name, timeout, rename=None):
+    def ren(v):
+        if rename and isinstance(v, str):
+            return rename.get(v, v)
+        if isinstance(v, list):
+            return [ren(x) for x in v]
+        if isinstance(v, dict):
+            return {ren(k): ren(x) for k, x in v.items()}
+        return v
+    fd, path = tempfile.mkstemp(suffix=".jsonl")
+    with os.fdopen(fd, "w") as f:
+        for st in trace:
+            f.write(json.dumps({"action": st.get("action"), "args": ren(st.get("args", [])),
+                                "state": ren(st.get("state"))}) + "\n")
+    d, code, err = run_json([S, "trace", spec, path, "--model", model, "--json"], timeout)
+    os.remove(path)
+    got = (d or {}).get("outcome", {})
+    return got.get("kind") == kind and got.get("name") == name
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("paths", nargs="+")
+    add_common_args(ap, "differential")
+    ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--max-distinct", default="300000")
+    ap.add_argument("--timeout", type=int, default=120, help="seconds per spock run")
+    ap.add_argument("--solver-timeout", default="10")
+    ap.add_argument("--max-depth", type=int, default=12, help="deepest --symbolic run")
+    ap.add_argument("--only", default="", help="only models whose 'spec:model' contains this")
+    a = ap.parse_args()
+    isolate_cache()
+    out = out_dir("differential", a.out)
+    S = a.spock
+
+    def check(spec, model):
+        d, code, err = run_json([S, "check", spec, "--model", model, "--json", "--no-cache",
+                                 "--max-distinct", a.max_distinct, "--workers", "2"], a.timeout)
+        if d is None:
+            return {"kind": "timeout" if code == "timeout" else "crash", "panic": panicked(err),
+                    "message": err[-200:]}
+        o = d["outcome"]
+        msg = o.get("message", "")
+        return {"kind": o["kind"], "name": o.get("name"), "message": msg[:200],
+                "steps": max(len(d.get("trace") or []) - 1, 0), "depth": d.get("depth"),
+                "complete": o["kind"] == "ok" and d.get("distinct", 0) < int(a.max_distinct),
+                "abstract": o["kind"] == "error" and "needs atoms" in msg, "panic": panicked(err)}
+
+    def one(spec, model, truth):
+        flags = []
+        ex = truth[model]
+        if ex.get("panic"):
+            flags.append("P1 PANIC in check")
+        witnesses = {m: t for m, t in truth.items() if SIZE.match(m) and not t["abstract"]} \
+            if ex["abstract"] else {model: ex}
+        viol = {m: t for m, t in witnesses.items() if t["kind"] in ("invariant", "step_property")}
+        r = {"spec": spec, "model": model, "check": ex, "witnesses": sorted(witnesses)}
+        d, code, err = run_json([S, "prove", spec, "--model", model, "--json", "--timeout",
+                                 a.solver_timeout, "--workers", "2"], a.timeout)
+        pk = d["outcome"]["kind"] if d else ("timeout" if code == "timeout" else "crash")
+        unchecked = (d or {}).get("unchecked", [])
+        r["prove"] = {"kind": pk, "unchecked": unchecked}
+        if panicked(err):
+            flags.append("P1 PANIC in prove")
+        names = {t["name"] for t in viol.values()}
+        if pk == "proved" and names - set(unchecked):
+            flags.append(f"P0 PROVED-BUT-VIOLATED {sorted(names - set(unchecked))}")
+        erroneous = ex["kind"] == "error" and not ex["abstract"] and \
+            any(w in ex["message"] for w in EVAL_ERRORS)
+        if pk == "proved" and erroneous:
+            flags.append(f"P2 PROVED-BUT-ERRONEOUS ({ex['message'][:80]})")
+        if viol:
+            depth = min(t["steps"] for t in viol.values())
+        elif ex["kind"] == "ok" or erroneous:
+            depth = min(max((ex.get("depth") or 1) - 1, 0), a.max_depth)
+        else:
+            depth = None
+        if depth is not None and depth <= a.max_depth:
+            d, code, err = run_json([S, "check", spec, "--model", model, "--json", "--symbolic",
+                                     "--depth", str(depth), "--timeout", a.solver_timeout], a.timeout)
+            sk = d["outcome"]["kind"] if d else ("timeout" if code == "timeout" else "crash")
+            sunchecked = (d or {}).get("unchecked", [])
+            r["symbolic"] = {"depth": depth, "kind": sk, "name": (d or {}).get("outcome", {}).get("name")}
+            if panicked(err):
+                flags.append("P1 PANIC in --symbolic")
+            shallow = {t["name"] for t in viol.values() if t["steps"] == depth}
+            if sk == "ok" and shallow - set(sunchecked):
+                flags.append(f"P0 SYMBOLIC-MISSES {sorted(shallow - set(sunchecked))} at depth {depth}")
+            if sk == "ok" and erroneous:
+                flags.append(f"P2 SYMBOLIC-OK-BUT-ERRONEOUS ({ex['message'][:80]})")
+            if ex["kind"] == "ok" and ex["complete"] and sk in ("invariant", "step_property"):
+                flags.append(f"P1 SYMBOLIC-SPURIOUS {r['symbolic']['name']} at depth {depth}")
+            trace = (d or {}).get("trace") or []
+            if sk in ("invariant", "step_property") and trace:
+                name = r["symbolic"]["name"]
+                if not ex["abstract"]:
+                    ok = replays(S, spec, model, trace, sk, name, a.timeout)
+                else:
+                    decoded = sorted(set(re.findall(r'"(n\d+)"', json.dumps(trace))))
+                    ok = False
+                    for sib in sorted(witnesses):
+                        names = atoms_of(spec, sib)
+                        if not names or len(names) < len(decoded) or len(names) > 4:
+                            continue
+                        for perm in itertools.permutations(names, len(decoded)):
+                            if replays(S, spec, sib, trace, sk, name, a.timeout, dict(zip(decoded, perm))):
+                                ok = True
+                                break
+                        if ok:
+                            break
+                if not ok:
+                    flags.append(f"P2 SYMBOLIC-TRACE-INVALID {name}: spock trace rejects the counterexample")
+        r["flags"] = flags
+        return r
+
+    jobs = []
+    for spec in specs_in(a.paths):
+        ms = [m for m in models_of(spec) if a.only in f"{spec}:{m}"]
+        if ms:
+            jobs.append((spec, ms))
+    bad = 0
+    tally = {}
+    with open(os.path.join(out, "results.jsonl"), "w") as log, cf.ThreadPoolExecutor(a.jobs) as pool:
+        def spec_job(spec, ms):
+            truth = {m: check(spec, m) for m in models_of(spec)}
+            res = [one(spec, m, truth) for m in ms]
+            beh = spec[:-len(".spock")] + ".behavior.txt"
+            if os.path.exists(beh):
+                code, _, err = run([S, "trace", spec, beh], a.timeout)
+                if code in (150, "timeout") or panicked(err):
+                    res.append({"spec": spec, "model": "-", "flags": [f"P2 TRACE-ERROR exit {code}: {err[-120:]}"]})
+            return res
+        for res in pool.map(lambda j: spec_job(*j), jobs):
+            for r in res:
+                log.write(json.dumps(r) + "\n"); log.flush()
+                if "check" in r:
+                    k = (r["check"]["kind"] + ("(abstract)" if r["check"].get("abstract") else ""),
+                         r["prove"]["kind"], r.get("symbolic", {}).get("kind", "-"))
+                    tally[k] = tally.get(k, 0) + 1
+                for f in r["flags"]:
+                    bad += 1
+                    print(f"{f}: {r['spec']} --model {r['model']}", flush=True)
+    print("check / prove / symbolic: count")
+    for k, n in sorted(tally.items(), key=lambda kv: -kv[1]):
+        print(f"  {' / '.join(k)}: {n}")
+    print(f"{bad} finding(s); details in {out}/results.jsonl")
+    sys.exit(1 if bad else 0)
+
+if __name__ == "__main__":
+    main()

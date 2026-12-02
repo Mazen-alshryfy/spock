@@ -1,0 +1,17 @@
+// A State-typed `let` isn't a reachable state: its fields may be out of range.
+struct State { s: Set<0..=3> }
+impl State {
+    action init() -> State { State { s: {0} } }
+    action next(self) -> State { self }
+    fn same_len(self) -> Bool { let t = Self { s: self.s | {7} }; t.s.len() == self.s.len() }
+    fn same_set(self) -> Bool { let t = Self { s: self.s | {7} }; t.s == self.s }
+    fn small_max(self) -> Bool { let t = Self { s: self.s | {7} }; t.s.max() <= 3 }
+}
+fn count(t: State) -> Int { t.s.len() }
+impl State {
+    fn via_helper(self) -> Bool { count(Self { s: self.s | {7} }) == self.s.len() }
+}
+model len { init = State::init; next = State::next; invariants = [State::same_len]; }
+model eq { init = State::init; next = State::next; invariants = [State::same_set]; }
+model max { init = State::init; next = State::next; invariants = [State::small_max]; }
+model helper { init = State::init; next = State::next; invariants = [State::via_helper]; }

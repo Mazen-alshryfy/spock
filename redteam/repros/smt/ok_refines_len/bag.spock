@@ -1,0 +1,8 @@
+// The abstract spec adds a value only while that leaves at most two values.
+struct State { s: Set<0..=3> }
+impl State {
+    action init() -> State { State { s: {} } }
+    action add(self) -> State { any v: 0..=3 { require (self.s | {v}).len() <= 2; Self { s: self.s | {v} } } }
+    action next(self) -> State { self.add() }
+}
+spec main { init = State::init; next = State::next; fairness = []; }

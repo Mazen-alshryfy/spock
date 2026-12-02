@@ -1,0 +1,19 @@
+struct State { x: Int }
+impl State {
+    action init() -> State { any v in 0..=1 { State { x: v } } }
+    action next(self) -> State { Self { x: self.x + 1 } }
+    fn le1(self) -> Bool { self.x <= 1 }
+    fn ne2(self) -> Bool { self.x != 2 }
+    fn ne3(self) -> Bool { self.x != 3 }
+    fn ne0(self) -> Bool { self.x != 0 }
+    fn small_step(self, next: State) -> Bool { next.x <= 2 }
+}
+// A successor outside the constraint that violates an invariant.
+model out_viol { init = State::init; next = State::next; constraints = [State::le1]; invariants = [State::ne2]; }
+// Two steps past the constraint.
+model beyond { init = State::init; next = State::next; constraints = [State::le1]; invariants = [State::ne3]; }
+// An initial state outside a constraint: init x = 0 or 1, constraint x != 0.
+model init_out { init = State::init; next = State::next; constraints = [State::ne0]; invariants = [State::ne3]; }
+// A step constraint: steps to x > 2 aren't taken.
+model step_c { init = State::init; next = State::next; step_constraints = [State::small_step]; invariants = [State::ne3]; }
+model step_c2 { init = State::init; next = State::next; step_constraints = [State::small_step]; invariants = [State::ne2]; }
