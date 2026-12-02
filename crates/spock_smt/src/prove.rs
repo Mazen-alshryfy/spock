@@ -154,6 +154,9 @@ struct VcTask {
     label: String,
     action: Option<ActionId>,
     target: String,
+    /// Optional stronger (short-circuit-free) query tried first for speed; if `Unsat`, `body` is
+    /// guaranteed `Unsat` without invoking nested short-circuit quantifiers.
+    fast_body: Option<String>,
     /// Assertions and declarations specific to this obligation (after `preamble` + assumptions).
     body: String,
     /// Whether `s_cur` is declared (pre-state) and `s_next` is declared (post-state).
@@ -613,6 +616,15 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
     let typeok_call = |var: &str| format!("(typeok_{state_ty} {var})");
     let ind_reads: Vec<Option<u64>> =
         enc.inductive.iter().map(|ind| read_fields(ind, state_def_id, num_fields)).collect();
+    let proved_field_indices: rustc_hash::FxHashSet<u32> = enc
+        .total_map_candidates
+        .iter()
+        .filter(|(_, _, fn_name)| proved_dom_fns.contains(fn_name))
+        .map(|(fi, _, _)| *fi as u32)
+        .collect();
+    let ev_proved_total = |ev: &crate::encode::EvalCheck| {
+        ev.map_field.is_some_and(|fi| proved_field_indices.contains(&fi))
+    };
 
     // Pre-state assumptions for consecution and implication: `TypeOK(s_cur) /\ doms(s_cur) /\ Ind(s_cur)`.
     let mut pre_block = String::new();
@@ -631,7 +643,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             writeln!(pre_block, "(assert {ax})").unwrap();
         }
         for ev in &ind.eval_checks {
-            if !ev.uncertain_order {
+            if !ev.uncertain_order && !ev_proved_total(ev) {
                 writeln!(pre_block, "(assert {})", ev.smt).unwrap();
             }
         }
@@ -659,8 +671,10 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 .map(|ev| crate::encode::EvalCheck {
                     reason: ev.reason.clone(),
                     smt: rename(&ev.smt),
+                    simple_smt: ev.simple_smt.as_deref().map(rename),
                     span: ev.span,
                     uncertain_order: ev.uncertain_order,
+                    map_field: ev.map_field,
                 })
                 .collect();
             for sk in &pred.skolems {
@@ -671,6 +685,9 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 }
                 for ev in &mut eval_checks {
                     ev.smt = replace_ident(&ev.smt, &sk.name, &new);
+                    if let Some(s) = &mut ev.simple_smt {
+                        *s = replace_ident(s, &sk.name, &new);
+                    }
                 }
             }
             (skolems, axioms, smt, eval_checks)
@@ -690,6 +707,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 label: format!("{branch_name} satisfies choose witness"),
                 action: Some(b.action),
                 target: "choose witness".to_owned(),
+                fast_body: None,
                 body,
                 has_pre: false,
                 has_post: true,
@@ -707,6 +725,12 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 writeln!(eval_prefix, "(assert {ax})").unwrap();
             }
             for ev in &b.eval_checks {
+                if ev_proved_total(ev) {
+                    statically_proved += 1;
+                    continue;
+                }
+                let fast_body =
+                    ev.simple_smt.as_ref().map(|s| format!("{eval_prefix}(assert (not {s}))\n"));
                 let mut body = eval_prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
@@ -714,6 +738,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     label: format!("{branch_name} evaluation well-defined: {}", ev.reason),
                     action: Some(b.action),
                     target: ev.reason.clone(),
+                    fast_body,
                     body,
                     has_pre: false,
                     has_post: false,
@@ -731,6 +756,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 label: format!("{branch_name} satisfies State types"),
                 action: Some(b.action),
                 target: "State types".to_owned(),
+                fast_body: None,
                 body,
                 has_pre: false,
                 has_post: true,
@@ -748,6 +774,12 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 writeln!(prefix, "(assert {a})").unwrap();
             }
             for ev in &post_evals {
+                if ev_proved_total(ev) {
+                    statically_proved += 1;
+                    continue;
+                }
+                let fast_body =
+                    ev.simple_smt.as_ref().map(|s| format!("{prefix}(assert (not {s}))\n"));
                 let mut body = prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
@@ -758,6 +790,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     ),
                     action: Some(b.action),
                     target: ind.name.clone(),
+                    fast_body,
                     body,
                     has_pre: false,
                     has_post: true,
@@ -772,6 +805,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 label: format!("{branch_name} establishes {}", ind.name),
                 action: Some(b.action),
                 target: ind.name.clone(),
+                fast_body: None,
                 body,
                 has_pre: false,
                 has_post: true,
@@ -789,6 +823,12 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 writeln!(prefix, "(assert {a})").unwrap();
             }
             for ev in &post_evals {
+                if ev_proved_total(ev) {
+                    statically_proved += 1;
+                    continue;
+                }
+                let fast_body =
+                    ev.simple_smt.as_ref().map(|s| format!("{prefix}(assert (not {s}))\n"));
                 let mut body = prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
@@ -799,6 +839,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     ),
                     action: Some(b.action),
                     target: prop.name.clone(),
+                    fast_body,
                     body,
                     has_pre: false,
                     has_post: true,
@@ -813,6 +854,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 label: format!("{branch_name} satisfies {}", prop.name),
                 action: Some(b.action),
                 target: prop.name.clone(),
+                fast_body: None,
                 body,
                 has_pre: false,
                 has_post: true,
@@ -839,6 +881,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 label: format!("{act_name} satisfies choose witness"),
                 action: Some(b.action),
                 target: "choose witness".to_owned(),
+                fast_body: None,
                 body,
                 has_pre: true,
                 has_post: true,
@@ -856,6 +899,12 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 writeln!(eval_prefix, "(assert {ax})").unwrap();
             }
             for ev in &b.eval_checks {
+                if ev_proved_total(ev) {
+                    statically_proved += 1;
+                    continue;
+                }
+                let fast_body =
+                    ev.simple_smt.as_ref().map(|s| format!("{eval_prefix}(assert (not {s}))\n"));
                 let mut body = eval_prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
@@ -863,6 +912,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     label: format!("{act_name} evaluation well-defined: {}", ev.reason),
                     action: Some(b.action),
                     target: ev.reason.clone(),
+                    fast_body,
                     body,
                     has_pre: true,
                     has_post: false,
@@ -887,6 +937,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                         label: format!("{act_name} preserves State types"),
                         action: Some(b.action),
                         target: "State types".to_owned(),
+                        fast_body: None,
                         body,
                         has_pre: true,
                         has_post: true,
@@ -904,6 +955,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     label: format!("{act_name} preserves State types"),
                     action: Some(b.action),
                     target: "State types".to_owned(),
+                    fast_body: None,
                     body,
                     has_pre: true,
                     has_post: true,
@@ -926,6 +978,12 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 writeln!(prefix, "(assert {a})").unwrap();
             }
             for ev in &post_evals {
+                if ev_proved_total(ev) {
+                    statically_proved += 1;
+                    continue;
+                }
+                let fast_body =
+                    ev.simple_smt.as_ref().map(|s| format!("{prefix}(assert (not {s}))\n"));
                 let mut body = prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
@@ -936,6 +994,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     ),
                     action: Some(b.action),
                     target: ind.name.clone(),
+                    fast_body,
                     body,
                     has_pre: true,
                     has_post: true,
@@ -950,6 +1009,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 label: format!("{act_name} preserves {}", ind.name),
                 action: Some(b.action),
                 target: ind.name.clone(),
+                fast_body: None,
                 body,
                 has_pre: true,
                 has_post: true,
@@ -977,6 +1037,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 label: format!("{act_name} satisfies {}", sp.name),
                 action: Some(b.action),
                 target: sp.name.clone(),
+                fast_body: None,
                 body,
                 has_pre: true,
                 has_post: true,
@@ -1018,6 +1079,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             label: format!("inductive implies {}", inv.name),
             action: None,
             target: inv.name.clone(),
+            fast_body: None,
             body,
             has_pre: true,
             has_post: false,
@@ -1057,6 +1119,11 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             writeln!(prefix, "(assert {a})").unwrap();
         }
         for ev in &inv.eval_checks {
+            if ev_proved_total(ev) {
+                statically_proved += 1;
+                continue;
+            }
+            let fast_body = ev.simple_smt.as_ref().map(|s| format!("{prefix}(assert (not {s}))\n"));
             let mut body = prefix.clone();
             writeln!(body, "(assert (not {}))", ev.smt).unwrap();
             tasks.push(VcTask {
@@ -1064,6 +1131,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 label: format!("{} evaluation well-defined: {}", inv.name, ev.reason),
                 action: None,
                 target: inv.name.clone(),
+                fast_body,
                 body,
                 has_pre: true,
                 has_post: false,
@@ -1087,6 +1155,12 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             }
             writeln!(prefix, "(assert (not (= s_cur s_next)))").unwrap();
             for ev in &sp.eval_checks {
+                if ev_proved_total(ev) {
+                    statically_proved += 1;
+                    continue;
+                }
+                let fast_body =
+                    ev.simple_smt.as_ref().map(|s| format!("{prefix}(assert (not {s}))\n"));
                 let mut body = prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
@@ -1097,6 +1171,80 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     ),
                     action: Some(b.action),
                     target: sp.name.clone(),
+                    fast_body,
+                    body,
+                    has_pre: true,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                    uncertain_order: ev.uncertain_order,
+                });
+            }
+        }
+    }
+    for c in &enc.constraints {
+        if c.eval_checks.is_empty() {
+            continue;
+        }
+        let mut prefix = pre_block.clone();
+        for sk in &c.skolems {
+            sk.declare(&mut prefix);
+        }
+        for a in &c.axioms {
+            writeln!(prefix, "(assert {a})").unwrap();
+        }
+        for ev in &c.eval_checks {
+            if ev_proved_total(ev) {
+                statically_proved += 1;
+                continue;
+            }
+            let fast_body = ev.simple_smt.as_ref().map(|s| format!("{prefix}(assert (not {s}))\n"));
+            let mut body = prefix.clone();
+            writeln!(body, "(assert (not {}))", ev.smt).unwrap();
+            tasks.push(VcTask {
+                kind: ObligationKind::SafetyInvariant,
+                label: format!("{} evaluation well-defined: {}", c.name, ev.reason),
+                action: None,
+                target: c.name.clone(),
+                fast_body,
+                body,
+                has_pre: true,
+                has_post: false,
+                step_args: Vec::new(),
+                uncertain_order: ev.uncertain_order,
+            });
+        }
+    }
+    for sc in &enc.step_constraints {
+        if sc.eval_checks.is_empty() {
+            continue;
+        }
+        for b in &enc.next_branches {
+            let act_name = &enc.program.actions[b.action.index()].name;
+            let mut prefix = format!("{pre_block}{}", branch_smt(enc, b, true));
+            for sk in &sc.skolems {
+                sk.declare(&mut prefix);
+            }
+            for a in &sc.axioms {
+                writeln!(prefix, "(assert {a})").unwrap();
+            }
+            for ev in &sc.eval_checks {
+                if ev_proved_total(ev) {
+                    statically_proved += 1;
+                    continue;
+                }
+                let fast_body =
+                    ev.simple_smt.as_ref().map(|s| format!("{prefix}(assert (not {s}))\n"));
+                let mut body = prefix.clone();
+                writeln!(body, "(assert (not {}))", ev.smt).unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::StepProperty,
+                    label: format!(
+                        "{act_name} / {} evaluation well-defined: {}",
+                        sc.name, ev.reason
+                    ),
+                    action: Some(b.action),
+                    target: sc.name.clone(),
+                    fast_body,
                     body,
                     has_pre: true,
                     has_post: true,
@@ -1218,6 +1366,30 @@ fn run_task_fresh(
         Ok(s) => s,
         Err(e) => return VcResult::Error(e),
     };
+    if let Some(fast_body) = &task.fast_body {
+        let sat = session
+            .send(&enc.preamble)
+            .and_then(|()| session.send(assumptions))
+            .and_then(|()| session.send(fast_body))
+            .and_then(|()| session.check_sat());
+        if let Ok((CheckSat::Unsat, _)) = crosscheck_abstract_unsat(
+            enc,
+            &mut session,
+            assumptions,
+            fast_body,
+            sat,
+            options,
+            task.has_pre || task.has_post,
+        ) {
+            return VcResult::Proved;
+        }
+        if session.reset().is_err() {
+            session = match Session::start(options.solver, options.timeout, options.dump_smt) {
+                Ok(s) => s,
+                Err(e) => return VcResult::Error(e),
+            };
+        }
+    }
     let sat = session
         .send(&enc.preamble)
         .and_then(|()| session.send(assumptions))
@@ -1252,6 +1424,25 @@ fn run_task_pooled(
         }
     }
     let session = slot.as_mut().expect("session initialized");
+    if let Some(fast_body) = &task.fast_body {
+        let fast_query = session
+            .reset()
+            .and_then(|()| session.send(&enc.preamble))
+            .and_then(|()| session.send(assumptions))
+            .and_then(|()| session.send(fast_body))
+            .and_then(|()| session.check_sat());
+        if let Ok((CheckSat::Unsat, _)) = crosscheck_abstract_unsat(
+            enc,
+            session,
+            assumptions,
+            fast_body,
+            fast_query,
+            options,
+            task.has_pre || task.has_post,
+        ) {
+            return VcResult::Proved;
+        }
+    }
     let query = session
         .reset()
         .and_then(|()| session.send(&enc.preamble))

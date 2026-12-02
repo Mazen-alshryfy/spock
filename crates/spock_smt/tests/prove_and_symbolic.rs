@@ -2054,3 +2054,70 @@ model dep_kind { init = State::init; next = State::stay; deadlock = false; invar
         SymbolicOutcome::Ok
     );
 }
+
+#[test]
+fn audit14_p2_n_and_p3_map_keys_constraints_assumptions_and_order() {
+    // 1. P2-N: all 6 models of redteam/repros/smt/p2n_unchecked_eval_errors.spock.
+    let p2n = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../redteam/repros/smt/p2n_unchecked_eval_errors.spock"),
+    )
+    .expect("read p2n_unchecked_eval_errors.spock");
+    for m in ["key_eq", "key_or_true", "key_act", "key_plain", "cons_err", "assume_err"] {
+        let p = load_inline(&p2n, Some(m));
+        let pr = prove(&p, &ProveOptions::default());
+        assert!(
+            !matches!(pr.outcome, ProveOutcome::Proved),
+            "{m}: prove must not prove erroneous spec: {pr:#?}"
+        );
+        let sym = check_symbolic(&p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        assert!(
+            matches!(sym.outcome, SymbolicOutcome::Error { .. }),
+            "{m}: symbolic must catch runtime error at depth 2: {sym:#?}"
+        );
+    }
+
+    // 2. P2-N + EPR soundness: an EPR-shaped partial map missing a key must not falsely prove.
+    let epr_partial = r#"
+type Node;
+struct State { m: Map<Node, Bool> }
+impl State {
+    action init() -> State { State { m: {} } }
+    action stay(self) -> State { self }
+    fn bad(self) -> Bool { all n: Node { self.m[n] == self.m[n] } }
+}
+model m { type Node = {n1, n2}; init = State::init; next = State::stay; deadlock = false; invariants = [State::bad]; }
+"#;
+    let ep = load_inline(epr_partial, Some("m"));
+    assert!(
+        matches!(prove(&ep, &ProveOptions::default()).outcome, ProveOutcome::Failed { .. }),
+        "EPR must not falsely prove partial map indexing"
+    );
+
+    // 3. P3 #2: decoded sets of sets sort shorter collections first (RFD0001 order).
+    let set_order = r#"
+struct State { ss: Set<Set<Int>> }
+impl State {
+    action init() -> State { State { ss: {{0, 1}, {1}} } }
+    action stay(self) -> State { self }
+    fn fail(self) -> Bool { false }
+}
+model m { init = State::init; next = State::stay; deadlock = false; invariants = [State::fail]; }
+"#;
+    let so = load_inline(set_order, Some("m"));
+    let sym = check_symbolic(&so, &SymbolicOptions { depth: 0, ..SymbolicOptions::default() });
+    let SymbolicOutcome::InvariantViolated { trace, .. } = sym.outcome else {
+        panic!("expected violation");
+    };
+    let spock_ir::Value::Set(outer) = &trace[0].fields[0] else {
+        panic!("expected Set<Set<Int>>");
+    };
+    assert_eq!(
+        outer,
+        &[
+            spock_ir::Value::Set(vec![spock_ir::Value::Int(1)]),
+            spock_ir::Value::Set(vec![spock_ir::Value::Int(0), spock_ir::Value::Int(1)]),
+        ],
+        "shorter sets must sort before longer sets"
+    );
+}

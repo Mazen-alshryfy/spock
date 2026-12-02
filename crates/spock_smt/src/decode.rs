@@ -885,18 +885,19 @@ fn cmp_value(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Ctor(t1, c1, f1), Value::Ctor(t2, c2, f2)) => {
             (t1, c1).cmp(&(t2, c2)).then_with(|| cmp_slice(f1, f2))
         }
-        (Value::Tuple(x), Value::Tuple(y))
-        | (Value::Set(x), Value::Set(y))
-        | (Value::Seq(x), Value::Seq(y)) => cmp_slice(x, y),
-        (Value::Map(x), Value::Map(y)) => {
+        (Value::Tuple(x), Value::Tuple(y)) => cmp_slice(x, y),
+        (Value::Set(x), Value::Set(y)) | (Value::Seq(x), Value::Seq(y)) => {
+            x.len().cmp(&y.len()).then_with(|| cmp_slice(x, y))
+        }
+        (Value::Map(x), Value::Map(y)) => x.len().cmp(&y.len()).then_with(|| {
             for ((k1, v1), (k2, v2)) in x.iter().zip(y.iter()) {
                 let ord = cmp_value(k1, k2).then_with(|| cmp_value(v1, v2));
                 if ord != Ordering::Equal {
                     return ord;
                 }
             }
-            x.len().cmp(&y.len())
-        }
+            Ordering::Equal
+        }),
         _ => rank(a).cmp(&rank(b)),
     }
 }

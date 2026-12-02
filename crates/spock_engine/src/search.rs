@@ -534,8 +534,8 @@ fn assumptions<'s>(compiled: &Compiled, heap: &mut Heap<'s>) -> Option<Outcome> 
                 return Some(Outcome::AssumptionViolated { name: assumption.name.clone() });
             }
             Err(err) => {
-                let (message, span) = (err.message, err.span);
-                return Some(Outcome::Error { message, span, trace: Vec::new() });
+                let message = format!("evaluating {}: {}", assumption.name, err.message);
+                return Some(Outcome::Error { message, span: err.span, trace: Vec::new() });
             }
         }
     }

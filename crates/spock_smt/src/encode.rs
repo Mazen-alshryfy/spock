@@ -54,12 +54,18 @@ impl Skolem {
 pub struct EvalCheck {
     pub reason: String,
     pub smt: String,
+    /// Optional stronger (quantifier-short-circuit-free) form `forall x in D. wd(x)`. If `Unsat`
+    /// under negation, `smt` holds immediately without invoking nested short-circuit quantifiers.
+    pub simple_smt: Option<String>,
     /// Source span of the partial operation expression, when available.
     pub span: Option<Span>,
     /// True when this check sits inside an `any`/`all`/`choose` whose binder type has no SMT
     /// iteration order matching `spock_engine` (e.g. `Set<Set<T>>` or abstract sort). A counter-
     /// example degrades to `Unknown` ("evaluation order") instead of a definite evaluation error.
     pub uncertain_order: bool,
+    /// When this check is map-key presence on a `State` map field (`self.<fi>[k]`), records `fi`
+    /// so `prove` can discharge it statically whenever `dom_f<fi>` is proved inductively total.
+    pub map_field: Option<u32>,
 }
 
 /// One symbolic transition branch of an action (a leaf of `Step::Any` / `Step::If` / `Step::Match`).
@@ -401,11 +407,37 @@ impl<'p> Encoder<'p> {
             let smt = ctx.expr(&f.body)?;
             let skolems = ctx.skolems;
             let axioms = ctx.axioms;
+            let eval_checks = ctx.eval_checks;
+            let choose_defined = ctx.choose_defined;
             for sk in &skolems {
                 sk.declare(&mut self.preamble);
             }
             for ax in axioms {
                 writeln!(self.preamble, "(assert {ax})").unwrap();
+            }
+            let preamble_end = self.preamble.len();
+            for ev in eval_checks {
+                self.const_checks.push(ConstCheck {
+                    name: f.name.clone(),
+                    message: format!("evaluating {}: {}", f.name, ev.reason),
+                    smt: ev.smt,
+                    span: ev.span.unwrap_or(f.span),
+                    preamble_end,
+                    uncertain_order: ev.uncertain_order,
+                });
+            }
+            for smt_cd in choose_defined {
+                self.const_checks.push(ConstCheck {
+                    name: f.name.clone(),
+                    message: format!(
+                        "evaluating {}: choose found no element for which its condition holds",
+                        f.name
+                    ),
+                    smt: smt_cd,
+                    span: f.span,
+                    preamble_end,
+                    uncertain_order: false,
+                });
             }
             assumptions.push((f.name.clone(), smt));
         }
@@ -2175,11 +2207,15 @@ fn guard_eval_checks(prior_guards: &[String], checks: Vec<EvalCheck>, out: &mut 
     let g = smt_and(prior_guards);
     for ev in checks {
         let smt = if g == "true" { ev.smt } else { format!("(=> {g} {})", ev.smt) };
+        let simple_smt =
+            ev.simple_smt.map(|s| if g == "true" { s } else { format!("(=> {g} {s})") });
         out.push(EvalCheck {
             reason: ev.reason,
             smt,
+            simple_smt,
             span: ev.span,
             uncertain_order: ev.uncertain_order,
+            map_field: ev.map_field,
         });
     }
 }
@@ -2203,6 +2239,7 @@ enum ScopeFrame {
     Bound(String, String),
     Let(String, String),
     Guard(String),
+    ShortCircuitGuard(String),
 }
 
 struct ExprCtx<'a, 'p> {
@@ -2299,7 +2336,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 ScopeFrame::Bound(v, sort) => {
                     ax = format!("(forall (({v} {sort})) {ax})");
                 }
-                ScopeFrame::Guard(_) => {}
+                ScopeFrame::Guard(_) | ScopeFrame::ShortCircuitGuard(_) => {}
             }
         }
         self.axioms.push(ax);
@@ -2307,7 +2344,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
 
     /// Closes `cond` over any enclosing short-circuiting guards (`if`, `match`, `&&`, `||`, `==>`)
     /// and `let`/`forall` scopes.
-    fn close_in_scope(&self, mut cond: String) -> String {
+    fn close_in_scope(&self, cond: String) -> String {
+        self.close_in_scope_opts(cond, true)
+    }
+
+    fn close_in_scope_opts(&self, mut cond: String, include_sc: bool) -> String {
         for frame in self.scope.iter().rev() {
             match frame {
                 ScopeFrame::Let(v, init) => {
@@ -2319,9 +2360,52 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 ScopeFrame::Guard(g) => {
                     cond = format!("(=> {g} {cond})");
                 }
+                ScopeFrame::ShortCircuitGuard(g) => {
+                    if include_sc {
+                        cond = format!("(=> {g} {cond})");
+                    }
+                }
             }
         }
         cond
+    }
+
+    /// Returns true if `expr` denotes the pre-state or post-state parameter (`s_cur`/`s_next`),
+    /// walking through `let`-bound helper parameters (`__arg_N`).
+    fn expr_is_state_param(&self, expr: &Expr) -> bool {
+        let ExprKind::Local(lid) = &expr.kind else {
+            return false;
+        };
+        let Some(mut cur) = self.env.get(lid).map(String::as_str) else {
+            return false;
+        };
+        for _ in 0..8 {
+            if cur == "s_cur" || cur == "s_next" {
+                return true;
+            }
+            match self.scope.iter().rev().find_map(|f| match f {
+                ScopeFrame::Let(v, init) if v == cur => Some(init.as_str()),
+                _ => None,
+            }) {
+                Some(next) => cur = next,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Returns `Some(fi)` if `base` is `self.<fi>` on the `State` parameter `s_cur` or `s_next`.
+    fn state_map_field(&self, base: &Expr) -> Option<u32> {
+        let ExprKind::Field(s, fi) = &base.kind else {
+            return None;
+        };
+        if matches!(self.enc.p.tys[s.ty.index()], Type::Def(tid) if tid == self.enc.p.state)
+            && self.expr_is_state_param(s)
+        {
+            Some(*fi)
+        } else {
+            None
+        }
     }
 
     /// Records a `choose` witness-existence obligation, guarded by enclosing short-circuiting
@@ -2335,13 +2419,22 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     /// `MIN / -1`, `MIN % -1`, duplicate map keys, slice/index/update bounds, empty
     /// `head`/`tail`/`min`/`max`, map key presence).
     fn emit_eval_check(&mut self, reason: &str, cond: String) {
+        self.emit_eval_check_with_field(reason, cond, None);
+    }
+
+    fn emit_eval_check_with_field(&mut self, reason: &str, cond: String, map_field: Option<u32>) {
         if self.eval_mode != EvalCheckMode::None {
-            let closed = self.close_in_scope(cond);
+            let has_sc = self.scope.iter().any(|f| matches!(f, ScopeFrame::ShortCircuitGuard(_)));
+            let simple_smt = (has_sc || self.in_unordered_short_circuit)
+                .then(|| self.close_in_scope_opts(cond.clone(), false));
+            let closed = self.close_in_scope_opts(cond, true);
             self.eval_checks.push(EvalCheck {
                 reason: reason.to_owned(),
                 smt: closed,
+                simple_smt,
                 span: self.cur_span,
                 uncertain_order: self.in_unordered_short_circuit,
+                map_field,
             });
         }
     }
@@ -2350,12 +2443,17 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     /// concrete constant definitions.
     fn emit_int_overflow_check(&mut self, cond: String) {
         if self.eval_mode == EvalCheckMode::ConstConcrete {
-            let closed = self.close_in_scope(cond);
+            let has_sc = self.scope.iter().any(|f| matches!(f, ScopeFrame::ShortCircuitGuard(_)));
+            let simple_smt = (has_sc || self.in_unordered_short_circuit)
+                .then(|| self.close_in_scope_opts(cond.clone(), false));
+            let closed = self.close_in_scope_opts(cond, true);
             self.eval_checks.push(EvalCheck {
                 reason: "integer overflow".to_owned(),
                 smt: closed,
+                simple_smt,
                 span: self.cur_span,
                 uncertain_order: self.in_unordered_short_circuit,
+                map_field: None,
             });
         }
     }
@@ -2488,7 +2586,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         if let Some(sc_guard) =
             self.quant_short_circuit_guard(true, &binders, &bnames, &btys, body)?
         {
-            self.scope.push(ScopeFrame::Guard(sc_guard));
+            self.scope.push(ScopeFrame::ShortCircuitGuard(sc_guard));
         } else {
             self.in_unordered_short_circuit = true;
         }
@@ -2662,15 +2760,12 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 match &self.enc.p.tys[base.ty.index()] {
                     Type::Map(_, v) => {
                         let cv = self.enc.canon(*v).0;
-                        if matches!(
-                            self.eval_mode,
-                            EvalCheckMode::ConstAbstract | EvalCheckMode::ConstConcrete
-                        ) {
-                            self.emit_eval_check(
-                                "the key isn't in the map",
-                                format!("((_ is OptSome_{cv}) (select {b} {k}))"),
-                            );
-                        }
+                        let mf = self.state_map_field(base);
+                        self.emit_eval_check_with_field(
+                            "the key isn't in the map",
+                            format!("((_ is OptSome_{cv}) (select {b} {k}))"),
+                            mf,
+                        );
                         Ok(format!("(opt_val_{cv} (select {b} {k}))"))
                     }
                     Type::Seq(_) => {
@@ -3129,7 +3224,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     if let Some(short_circuit_guard) =
                         self.quant_short_circuit_guard(*exists, binders, &bnames, &btys, body)?
                     {
-                        self.scope.push(ScopeFrame::Guard(short_circuit_guard));
+                        self.scope.push(ScopeFrame::ShortCircuitGuard(short_circuit_guard));
                     } else {
                         self.in_unordered_short_circuit = true;
                     }
@@ -4031,6 +4126,12 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 match &self.enc.p.tys[cur_ty.index()] {
                     Type::Map(_, vt) => {
                         let cv = self.enc.canon(*vt).0;
+                        if !rest.is_empty() {
+                            self.emit_eval_check(
+                                "the key isn't in the map",
+                                format!("((_ is OptSome_{cv}) (select {cur} {k}))"),
+                            );
+                        }
                         let bname = self.enc.fresh("u");
                         let kname = self.enc.fresh("uk");
                         let old = format!("(opt_val_{cv} (select {bname} {kname}))");
@@ -5010,7 +5111,7 @@ fn expr_uses_unbound_const(p: &Program, e: &Expr) -> bool {
 }
 
 fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
-    let check_map_idx = matches!(mode, EvalCheckMode::ConstAbstract | EvalCheckMode::ConstConcrete);
+    let check_map_idx = mode != EvalCheckMode::None;
     let check_int_ov = mode == EvalCheckMode::ConstConcrete;
     fn go(
         p: &Program,

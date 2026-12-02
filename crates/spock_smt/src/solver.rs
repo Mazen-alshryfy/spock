@@ -231,9 +231,11 @@ impl Drop for WatchdogGuard {
 /// forcefully kills a solver process that ignores soft timeouts.
 const HARD_TIMEOUT_GRACE: Duration = Duration::from_millis(500);
 
-/// Extra seconds added to Z3's process-wide `-T:<secs>` hard cap above the per-query timeout so
-/// even an uncatchable `SIGKILL` of `spock` cannot leave a runaway `z3` running indefinitely.
-const Z3_PROCESS_TIMEOUT_GRACE_SECS: u64 = 2;
+/// Minimum extra seconds added to Z3's process-wide `-T:<secs>` hard cap above the per-query
+/// timeout. The cap is `max(timeout * 4, timeout + 10s)` so respawns stay rare while every query
+/// still receives its full `--timeout` budget before `reset()` proactively respawns Z3.
+const Z3_PROCESS_TIMEOUT_MIN_GRACE_SECS: u64 = 10;
+const Z3_PROCESS_TIMEOUT_MULTIPLIER: u64 = 4;
 
 /// Upper bound on per-query timeouts so Z3's `u32` millisecond `:timeout` parameter and
 /// `Instant::checked_add` never overflow on huge `--timeout` values.
@@ -284,7 +286,9 @@ impl Session {
     fn z3_hard_secs(timeout: Duration) -> u64 {
         let ceil_secs =
             timeout.as_secs().saturating_add(u64::from(timeout.subsec_nanos() > 0)).max(1);
-        ceil_secs.saturating_add(Z3_PROCESS_TIMEOUT_GRACE_SECS)
+        let mul = ceil_secs.saturating_mul(Z3_PROCESS_TIMEOUT_MULTIPLIER);
+        let plus = ceil_secs.saturating_add(Z3_PROCESS_TIMEOUT_MIN_GRACE_SECS);
+        mul.max(plus).min(u64::from(u32::MAX))
     }
 
     fn spawn_child(
@@ -356,12 +360,16 @@ impl Session {
     }
 
     /// Resets the warm solver process back to a clean non-incremental state (no `(push)`/`(pop)`),
-    /// re-applying timeout and model options. Proactively respawns Z3 before its `-T` process cap
-    /// can affect a later query in a long multi-VC proof.
+    /// re-applying timeout and model options. Proactively respawns Z3 whenever the remaining `-T`
+    /// process budget could be less than a full query timeout + grace.
     pub fn reset(&mut self) -> Result<(), String> {
         if self.solver == Solver::Z3 {
-            let refresh_after = Duration::from_secs(Self::z3_hard_secs(self.timeout)) / 2;
-            if self.spawned_at.elapsed() >= refresh_after {
+            let cap = Duration::from_secs(Self::z3_hard_secs(self.timeout));
+            let needed = self
+                .timeout
+                .saturating_add(HARD_TIMEOUT_GRACE)
+                .saturating_add(Duration::from_secs(1));
+            if self.spawned_at.elapsed().saturating_add(needed) >= cap {
                 return self.respawn();
             }
         }

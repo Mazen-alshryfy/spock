@@ -280,7 +280,26 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
         }
     }
 
-    // Enforce state constraints on `s_0` before exploring successors (matches `spock_engine`).
+    // Check evaluation well-definedness of state constraints on `s_0`, then enforce them before
+    // exploring successors (matches `spock_engine`).
+    match check_constraints_eval_checks(
+        &enc,
+        options.solver,
+        &mut session,
+        &base_script,
+        0,
+        &step_branch_args,
+    ) {
+        Ok(None) => {}
+        Ok(Some(outcome)) => return finish(0, outcome, &session),
+        Err(message) => {
+            return finish(
+                0,
+                SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                &session,
+            );
+        }
+    }
     append_state_constraints(&enc, &mut base_script, 0);
 
     // Verify `next` branch partial operations on `s_0` (matches `spock check` expanding `s_0`).
@@ -356,7 +375,26 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
             }
         }
 
-        // Enforce state & step constraints on `(s_{d-1}, s_d)` before exploring depth `d + 1`.
+        // Check evaluation well-definedness of state & step constraints on `(s_{d-1}, s_d)`, then
+        // enforce them before exploring depth `d + 1`.
+        match check_constraints_eval_checks(
+            &enc,
+            options.solver,
+            &mut session,
+            &base_script,
+            d,
+            &step_branch_args,
+        ) {
+            Ok(None) => {}
+            Ok(Some(outcome)) => return finish(d, outcome, &session),
+            Err(message) => {
+                return finish(
+                    d,
+                    SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                    &session,
+                );
+            }
+        }
         append_state_constraints(&enc, &mut base_script, d);
         append_step_constraints(&enc, &mut base_script, d);
 
@@ -492,6 +530,205 @@ fn append_state_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
         }
         writeln!(script, "(assert {smt})").unwrap();
     }
+}
+
+fn check_constraints_eval_checks(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    base_script: &str,
+    d: usize,
+    step_branch_args: &[StepBranchArgs],
+) -> Result<Option<SymbolicOutcome>, String> {
+    let s_d = format!("s_{d}");
+    for (ci, c) in enc.constraints.iter().enumerate() {
+        if c.eval_checks.is_empty() && c.choose_defined.is_empty() {
+            continue;
+        }
+        let mut prefix = String::new();
+        for sk in &c.skolems {
+            let sk_d = format!("{}_ce{d}_{ci}", sk.name);
+            sk.declare_as(&sk_d, &mut prefix);
+        }
+        for ax in &c.axioms {
+            let mut a = replace_ident(ax, "s_cur", &s_d);
+            for sk in &c.skolems {
+                a = replace_ident(&a, &sk.name, &format!("{}_ce{d}_{ci}", sk.name));
+            }
+            writeln!(prefix, "(assert {a})").unwrap();
+        }
+        let pred_span = enc.program.fns.iter().find(|f| f.name == c.name).map(|f| f.span);
+        if !c.choose_defined.is_empty() {
+            let defs: Vec<String> = c
+                .choose_defined
+                .iter()
+                .map(|cd| {
+                    let mut r = replace_ident(cd, "s_cur", &s_d);
+                    for sk in &c.skolems {
+                        r = replace_ident(&r, &sk.name, &format!("{}_ce{d}_{ci}", sk.name));
+                    }
+                    r
+                })
+                .collect();
+            let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
+            match run_query(enc, solver, session, base_script, &def_cmd, true)? {
+                (CheckSat::Unsat, _) => {}
+                (CheckSat::Sat, card) => {
+                    let trace =
+                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                    return Ok(Some(SymbolicOutcome::Error {
+                        message: format!(
+                            "in constraint {}: choose found no element for which its condition holds",
+                            c.name
+                        ),
+                        span: pred_span,
+                        trace,
+                    }));
+                }
+                (CheckSat::Unknown(reason), _) => {
+                    return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+                }
+            }
+        }
+        for ev in &c.eval_checks {
+            if let Some(simple) = &ev.simple_smt {
+                let mut sr = replace_ident(simple, "s_cur", &s_d);
+                for sk in &c.skolems {
+                    sr = replace_ident(&sr, &sk.name, &format!("{}_ce{d}_{ci}", sk.name));
+                }
+                let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
+                if let Ok((CheckSat::Unsat, _)) =
+                    run_query(enc, solver, session, base_script, &fast_cmd, false)
+                {
+                    continue;
+                }
+            }
+            let mut r = replace_ident(&ev.smt, "s_cur", &s_d);
+            for sk in &c.skolems {
+                r = replace_ident(&r, &sk.name, &format!("{}_ce{d}_{ci}", sk.name));
+            }
+            let ev_cmd = format!("{prefix}(assert (not {r}))\n");
+            match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
+                (CheckSat::Unsat, _) => {}
+                (CheckSat::Sat, card) => {
+                    if ev.uncertain_order {
+                        return Ok(Some(SymbolicOutcome::Unknown {
+                            depth: d,
+                            reason: format!("evaluation order: {}", ev.reason),
+                        }));
+                    }
+                    let trace =
+                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                    return Ok(Some(SymbolicOutcome::Error {
+                        message: format!("in constraint {}: {}", c.name, ev.reason),
+                        span: ev.span.or(pred_span),
+                        trace,
+                    }));
+                }
+                (CheckSat::Unknown(r), _) => {
+                    return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason: r }));
+                }
+            }
+        }
+    }
+    if d >= 1 {
+        let s_prev = format!("s_{}", d - 1);
+        for (ci, sc) in enc.step_constraints.iter().enumerate() {
+            if sc.eval_checks.is_empty() && sc.choose_defined.is_empty() {
+                continue;
+            }
+            let mut prefix = String::new();
+            for sk in &sc.skolems {
+                let sk_d = format!("{}_sce{d}_{ci}", sk.name);
+                sk.declare_as(&sk_d, &mut prefix);
+            }
+            for ax in &sc.axioms {
+                let mut a = replace_ident(ax, "s_cur", &s_prev);
+                a = replace_ident(&a, "s_next", &s_d);
+                for sk in &sc.skolems {
+                    a = replace_ident(&a, &sk.name, &format!("{}_sce{d}_{ci}", sk.name));
+                }
+                writeln!(prefix, "(assert {a})").unwrap();
+            }
+            let pred_span = enc.program.fns.iter().find(|f| f.name == sc.name).map(|f| f.span);
+            if !sc.choose_defined.is_empty() {
+                let defs: Vec<String> = sc
+                    .choose_defined
+                    .iter()
+                    .map(|cd| {
+                        let mut r = replace_ident(cd, "s_cur", &s_prev);
+                        r = replace_ident(&r, "s_next", &s_d);
+                        for sk in &sc.skolems {
+                            r = replace_ident(&r, &sk.name, &format!("{}_sce{d}_{ci}", sk.name));
+                        }
+                        r
+                    })
+                    .collect();
+                let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
+                match run_query(enc, solver, session, base_script, &def_cmd, true)? {
+                    (CheckSat::Unsat, _) => {}
+                    (CheckSat::Sat, card) => {
+                        let trace = decode_trace(enc, session, d, step_branch_args, card)
+                            .unwrap_or_default();
+                        return Ok(Some(SymbolicOutcome::Error {
+                            message: format!(
+                                "in step constraint {}: choose found no element for which its condition holds",
+                                sc.name
+                            ),
+                            span: pred_span,
+                            trace,
+                        }));
+                    }
+                    (CheckSat::Unknown(reason), _) => {
+                        return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+                    }
+                }
+            }
+            for ev in &sc.eval_checks {
+                if let Some(simple) = &ev.simple_smt {
+                    let mut sr = replace_ident(simple, "s_cur", &s_prev);
+                    sr = replace_ident(&sr, "s_next", &s_d);
+                    for sk in &sc.skolems {
+                        sr = replace_ident(&sr, &sk.name, &format!("{}_sce{d}_{ci}", sk.name));
+                    }
+                    let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
+                    if let Ok((CheckSat::Unsat, _)) =
+                        run_query(enc, solver, session, base_script, &fast_cmd, false)
+                    {
+                        continue;
+                    }
+                }
+                let mut r = replace_ident(&ev.smt, "s_cur", &s_prev);
+                r = replace_ident(&r, "s_next", &s_d);
+                for sk in &sc.skolems {
+                    r = replace_ident(&r, &sk.name, &format!("{}_sce{d}_{ci}", sk.name));
+                }
+                let ev_cmd = format!("{prefix}(assert (not {r}))\n");
+                match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
+                    (CheckSat::Unsat, _) => {}
+                    (CheckSat::Sat, card) => {
+                        if ev.uncertain_order {
+                            return Ok(Some(SymbolicOutcome::Unknown {
+                                depth: d,
+                                reason: format!("evaluation order: {}", ev.reason),
+                            }));
+                        }
+                        let trace = decode_trace(enc, session, d, step_branch_args, card)
+                            .unwrap_or_default();
+                        return Ok(Some(SymbolicOutcome::Error {
+                            message: format!("in step constraint {}: {}", sc.name, ev.reason),
+                            span: ev.span.or(pred_span),
+                            trace,
+                        }));
+                    }
+                    (CheckSat::Unknown(r), _) => {
+                        return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason: r }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn append_step_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
@@ -645,6 +882,14 @@ fn check_branches_eval_checks(
             writeln!(prefix, "(assert {})", rename_all(ax.clone())).unwrap();
         }
         for ev in &b.eval_checks {
+            if let Some(simple) = &ev.simple_smt {
+                let fast_cmd = format!("{prefix}(assert (not {}))\n", rename_all(simple.clone()));
+                if let Ok((CheckSat::Unsat, _)) =
+                    run_query(enc, solver, session, base_script, &fast_cmd, false)
+                {
+                    continue;
+                }
+            }
             let cmd = format!("{prefix}(assert (not {}))\n", rename_all(ev.smt.clone()));
             let need_model = !ev.uncertain_order && state_var.is_some();
             match run_query(enc, solver, session, base_script, &cmd, need_model)? {
@@ -764,6 +1009,19 @@ fn check_depth(
             }
             writeln!(cmd, "(assert (not (= {s_prev} {s_d})))").unwrap();
             for ev in &sp.eval_checks {
+                if let Some(simple) = &ev.simple_smt {
+                    let mut sc = replace_ident(simple, "s_cur", &s_prev);
+                    sc = replace_ident(&sc, "s_next", &s_d);
+                    for sk in &sp.skolems {
+                        sc = replace_ident(&sc, &sk.name, &format!("{}_sp{d}", sk.name));
+                    }
+                    let fast_cmd = format!("{cmd}(assert (not {sc}))\n");
+                    if let Ok((CheckSat::Unsat, _)) =
+                        run_query(enc, solver, session, base_script, &fast_cmd, false)
+                    {
+                        continue;
+                    }
+                }
                 let mut c = replace_ident(&ev.smt, "s_cur", &s_prev);
                 c = replace_ident(&c, "s_next", &s_d);
                 for sk in &sp.skolems {
@@ -877,6 +1135,18 @@ fn check_state_pred(
         }
     }
     for ev in &pred.eval_checks {
+        if let Some(simple) = &ev.simple_smt {
+            let mut sr = replace_ident(simple, "s_cur", &s_d);
+            for sk in &pred.skolems {
+                sr = replace_ident(&sr, &sk.name, &format!("{}_p{d}", sk.name));
+            }
+            let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
+            if let Ok((CheckSat::Unsat, _)) =
+                run_query(enc, solver, session, base_script, &fast_cmd, false)
+            {
+                continue;
+            }
+        }
         let mut r = replace_ident(&ev.smt, "s_cur", &s_d);
         for sk in &pred.skolems {
             r = replace_ident(&r, &sk.name, &format!("{}_p{d}", sk.name));

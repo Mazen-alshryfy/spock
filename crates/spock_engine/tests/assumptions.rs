@@ -107,7 +107,7 @@ fn an_assumption_that_fails_is_an_error_where_it_fails() {
     let Outcome::Error { message, span: Some(span), trace } = &report.outcome else {
         panic!("expected an error with a span, got {:?}", report.outcome);
     };
-    assert_eq!(message, "division by zero");
+    assert_eq!(message, "evaluating halves: division by zero");
     assert_eq!(&SPEC[span.lo as usize..span.hi as usize], "N / (N - 2)");
     assert!(trace.is_empty());
     assert_eq!((report.distinct, report.generated, report.depth), (0, 0, 0));

@@ -207,7 +207,10 @@ fn run(program: &Program, trace: &Trace, options: &Options, started: Instant) ->
                 let message = format!("the assumption {} doesn't hold", assumption.name);
                 return error(message, None, None);
             }
-            Err(err) => return error(err.message, err.span, None),
+            Err(err) => {
+                let message = format!("evaluating {}: {}", assumption.name, err.message);
+                return error(message, err.span, None);
+            }
         }
     }
     let mut lines = Vec::with_capacity(trace.events.len());

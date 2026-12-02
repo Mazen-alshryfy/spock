@@ -110,6 +110,11 @@ pub(crate) fn try_prove(program: &Program, check_vacuity: bool) -> EprStatus {
     else {
         return EprStatus::Fallback;
     };
+    // EPR map indexing treats every map lookup as total (no key-presence well-definedness check).
+    // Only stay in EPR when every map index in the program targets a proved-total `State` field.
+    if !all_map_indices_proved_total(program, &proved_total_indices) {
+        return EprStatus::Fallback;
+    }
 
     let mut obligations = 0usize;
 
@@ -228,6 +233,134 @@ fn expr_has_index(e: &Expr) -> bool {
     }
 }
 
+/// Returns true when every map index (`m[k]` or nested `m[k]...` update) in the program only
+/// indexes `State` fields whose index is in `proved_total_indices`.
+fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize]) -> bool {
+    fn is_proved_state_field(program: &Program, m: &Expr, proved: &[usize]) -> bool {
+        matches!(
+            &m.kind,
+            ExprKind::Field(base, fi)
+                if matches!(program.tys[base.ty.index()], Type::Def(tid) if tid == program.state)
+                    && proved.contains(&(*fi as usize))
+        )
+    }
+    fn expr_ok(program: &Program, e: &Expr, proved: &[usize]) -> bool {
+        match &e.kind {
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Atom(..)
+            | ExprKind::Const(_)
+            | ExprKind::Local(_) => true,
+            ExprKind::Field(b, _) | ExprKind::Component(b, _) | ExprKind::Unary(_, b) => {
+                expr_ok(program, b, proved)
+            }
+            ExprKind::Index(m, k) => {
+                let map_ok = !matches!(program.tys[m.ty.index()], Type::Map(_, _))
+                    || is_proved_state_field(program, m, proved);
+                map_ok && expr_ok(program, m, proved) && expr_ok(program, k, proved)
+            }
+            ExprKind::Binary(_, a, b) => expr_ok(program, a, proved) && expr_ok(program, b, proved),
+            ExprKind::Builtin(_, xs)
+            | ExprKind::Call(_, xs)
+            | ExprKind::Struct(_, xs)
+            | ExprKind::Ctor(_, _, xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Set(xs)
+            | ExprKind::Seq(xs) => xs.iter().all(|x| expr_ok(program, x, proved)),
+            ExprKind::Map(pairs) => pairs
+                .iter()
+                .all(|(k, v)| expr_ok(program, k, proved) && expr_ok(program, v, proved)),
+            ExprKind::If { cond, then, otherwise } => {
+                expr_ok(program, cond, proved)
+                    && expr_ok(program, then, proved)
+                    && expr_ok(program, otherwise, proved)
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                expr_ok(program, scrutinee, proved)
+                    && arms.iter().all(|(_, body)| expr_ok(program, body, proved))
+            }
+            ExprKind::Update { base, updates } => {
+                expr_ok(program, base, proved)
+                    && updates.iter().all(|(path, v)| {
+                        expr_ok(program, v, proved)
+                            && path.iter().enumerate().all(|(pi, step)| match step {
+                                PathStep::Index(k) => {
+                                    let nested_map_ok = pi + 1 == path.len()
+                                        || match path.first() {
+                                            Some(PathStep::Field(fi))
+                                                if pi == 1
+                                                    && matches!(
+                                                        program.tys[base.ty.index()],
+                                                        Type::Def(tid) if tid == program.state
+                                                    ) =>
+                                            {
+                                                proved.contains(&(*fi as usize))
+                                            }
+                                            _ => false,
+                                        };
+                                    nested_map_ok && expr_ok(program, k, proved)
+                                }
+                                PathStep::Field(_) | PathStep::Component(_) => true,
+                            })
+                    })
+            }
+            ExprKind::Let { value, body, .. } => {
+                expr_ok(program, value, proved) && expr_ok(program, body, proved)
+            }
+            ExprKind::Quant { binders, body, .. } => {
+                binders
+                    .iter()
+                    .all(|(_, d)| !matches!(d, Domain::Set(s) if !expr_ok(program, s, proved)))
+                    && expr_ok(program, body, proved)
+            }
+            ExprKind::Choose { domain, body, .. } => {
+                !matches!(domain.as_ref(), Domain::Set(s) if !expr_ok(program, s, proved))
+                    && expr_ok(program, body, proved)
+            }
+            ExprKind::SetOf { binders, filter, value } => {
+                binders
+                    .iter()
+                    .all(|(_, d)| !matches!(d, Domain::Set(s) if !expr_ok(program, s, proved)))
+                    && filter.as_ref().is_none_or(|f| expr_ok(program, f, proved))
+                    && expr_ok(program, value, proved)
+            }
+            ExprKind::MapOf { domain, value, .. } => {
+                !matches!(domain.as_ref(), Domain::Set(s) if !expr_ok(program, s, proved))
+                    && expr_ok(program, value, proved)
+            }
+            ExprKind::Enabled(..) => false,
+        }
+    }
+    fn step_ok(program: &Program, step: &Step, proved: &[usize]) -> bool {
+        match step {
+            Step::Stop => true,
+            Step::Yield(e) => expr_ok(program, e, proved),
+            Step::Let { value, then, .. } => {
+                expr_ok(program, value, proved) && step_ok(program, then, proved)
+            }
+            Step::OneOf { domain, then, .. } => {
+                !matches!(domain, Domain::Set(s) if !expr_ok(program, s, proved))
+                    && step_ok(program, then, proved)
+            }
+            Step::Any(steps) => steps.iter().all(|s| step_ok(program, s, proved)),
+            Step::If { cond, then, otherwise } => {
+                expr_ok(program, cond, proved)
+                    && step_ok(program, then, proved)
+                    && step_ok(program, otherwise, proved)
+            }
+            Step::Match { scrutinee, arms } => {
+                expr_ok(program, scrutinee, proved)
+                    && arms.iter().all(|(_, s)| step_ok(program, s, proved))
+            }
+            Step::Bind { args, then, .. } => {
+                args.iter().all(|a| expr_ok(program, a, proved)) && step_ok(program, then, proved)
+            }
+        }
+    }
+    program.fns.iter().all(|f| expr_ok(program, &f.body, proved_total_indices))
+        && program.actions.iter().all(|a| step_ok(program, &a.body, proved_total_indices))
+}
+
 /// Checks whether the program's types and functions stay inside the EPR fragment.
 fn program_in_epr(program: &Program, inductive: &[(&str, FnId, &Expr)]) -> bool {
     // Reject recursive functions.
@@ -253,7 +386,8 @@ fn program_in_epr(program: &Program, inductive: &[(&str, FnId, &Expr)]) -> bool 
         }
     }
     for &aid in &program.model.assumptions {
-        if !expr_in_epr(program, &program.fns[aid.index()].body) {
+        let body = &program.fns[aid.index()].body;
+        if !expr_in_epr(program, body) || expr_has_index(body) {
             return false;
         }
     }
