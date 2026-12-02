@@ -21,7 +21,7 @@
 \setlength{\headheight}{19pt}
 \fancyhf{}
 \fancyhead[L]{\footnotesize\textsc{Typed Temporal Logic of Actions}}
-\fancyhead[R]{\footnotesize\textsc{Formal Foundations (Mechanized in Lean 4)}}
+\fancyhead[R]{\footnotesize\textsc{L. Ostera}}
 \fancyfoot[C]{\footnotesize\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
 \renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height \headrulewidth\hfill}}
@@ -75,6 +75,7 @@
 \newcommand{\leanid}[1]{\texttt{\scriptsize #1}}
 
 \begin{document}
+\thispagestyle{plain}
 
 \twocolumn[{%
 \begin{@twocolumnfalse}
@@ -82,8 +83,7 @@
   {\LARGE\bfseries Typed Temporal Logic of Actions\par}
   \vspace{0.85em}
   {\large Leandro Ostera}\\[0.25em]
-  {\small Cloudflare \quad$\cdot$\quad \texttt{leandro@ostera.io}}\\[0.2em]
-  {\small \url{https://spock.leostera.dev} \quad$\cdot$\quad Lean 4 Mechanization: \texttt{formal/TypedTLA/}}\\[0.35em]
+  {\small Cloudflare \quad$\cdot$\quad \texttt{leandro@ostera.io}}\\[0.3em]
   {\small December 2026}
 \end{center}
 
@@ -107,9 +107,9 @@ Unlike classical untyped \tla{} over Zermelo--Fraenkel set theory, \ttla{} equip
 
 Lamport's Temporal Logic of Actions (\tla{})~\cite{lamport1994tla,lamport2002specifying} established an enduring foundation for specifying and verifying concurrent and distributed systems: a system is a state-transition formula $I \wedge \Box[R]_v \wedge F$, stuttering invariance enables hierarchical refinement, and safety and liveness live inside one logic.
 
-Classical \tla{}, however, is built upon untyped Zermelo--Fraenkel set theory (ZFC). That choice creates three theoretical tensions whenever one attempts to unify multiple verification modalities---finite-state exploration, automatic first-order inductive proving, symbolic bounded model checking, and runtime trace validation---over a single specification:
+Classical \tla{}, however, is deliberately built upon untyped Zermelo--Fraenkel set theory (ZFC)~\cite{lamport1999typed}. That choice creates three theoretical tensions whenever one attempts to unify multiple verification modalities---finite-state exploration, automatic first-order inductive proving, symbolic bounded model checking, and runtime trace validation---over a single specification:
 \begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
-  \item \textbf{Implicit domain invariants:} In untyped \tla{}, structural typing ($\typeok$) is an author-maintained convention rather than part of the language's semantics. Translating untyped specifications into many-sorted SMT logics requires external type inference or annotations~\cite{konnov2019apalache}.
+  \item \textbf{Implicit domain invariants:} In untyped \tla{}, structural typing ($\typeok$) is an author-maintained convention rather than part of the language's semantics. Translating untyped specifications into many-sorted SMT logics requires external type synthesis or annotations~\cite{merz2018tlaps,konnov2019apalache}.
   \item \textbf{Underspecified partial operations and Hilbert choice:} In untyped classical logic, an out-of-domain function application $f[x]$ (where $x \notin \dom(f)$) or an unsatisfiable $\textsc{choose}\; x.\; P(x)$ still denotes an arbitrary value. An explicit model checker raises a runtime error, whereas a naive SMT encoding treats the value as unconstrained---opening a soundness chasm where a prover can certify a specification that crashes during execution.
   \item \textbf{Semantic divergence across backends:} Without a single formal operational semantics governing short-circuiting, partial operations, deterministic choice, and stuttering observations, finite-state checking, inductive proving, and trace conformance can silently verify different mathematical objects.
 \end{enumerate}
@@ -620,8 +620,11 @@ $\cho$ witness & Arbitrary fixed $\varepsilon$-choice & Canonical $\min_{\prec_\
 \label{tab:tla-diff}
 \end{table}
 
-\paragraph{\textsc{TLC}, \textsc{TLAPS}, Apalache, and Quint.}
-Whereas \textsc{TLC}~\cite{yu1999tlc} explores finite untyped models and \textsc{TLAPS}~\cite{cousineau2012tlaps} operates in an untyped proof system, Apalache~\cite{konnov2019apalache} introduced symbolic SMT checking with Snowcat types and Quint~\cite{quint2023} provides a statically typed modern syntax lowered to Apalache. \ttla{} contributes a unified, Lean-mechanized semantics explicitly bridging partial operational errors ($\wdop$-INV), total-map/interval static discharge, EPR decidability, and frontier trace refinement.
+\paragraph{Typing \tla{}, \textsc{TLAPS}, Apalache, and Quint.}
+The trade-offs of typing \tla{} were famously analyzed by Lamport and Paulson~\cite{lamport1999typed}. Subsequent systems introduced static or synthesized types for \tla{}: Merz and Vanzetto~\cite{merz2018tlaps} developed type synthesis and many-sorted FOL translation inside \textsc{TLAPS}~\cite{cousineau2012tlaps}; Apalache~\cite{konnov2019apalache} introduced symbolic SMT model checking with the Snowcat type system; and Quint~\cite{quint2023} provides a statically typed surface syntax lowered to Apalache. \ttla{} builds directly on this lineage---not as the first typed reformulation of \tla{}, but by unifying and mechanizing in Lean~4 a single semantics that ties explicit-state checking, partial operational errors ($\wdop$-INV), total-map/interval static discharge, EPR decidability, and frontier trace refinement to one transition system.
+
+\paragraph{Well-definedness obligations (Event-B and PVS).}
+Generating syntactic well-definedness obligations for partial operators has deep roots in formal specification: Event-B~\cite{abrial2010eventb} generates \textsc{WD} proof obligations to discharge partial function applications and division, and PVS~\cite{rushby1998pvs} generates Type-Correctness Conditions (TCCs) for predicate subtypes and partial operations. \ttla{}'s $\wdop$-INV calculus adapts this discipline specifically to short-circuiting \ttla{} expressions, eager set comprehensions (Remark~\ref{rem:comp}), partial deterministic $\cho$, and two-stage SMT premise strengthening (Theorem~\ref{thm:twostage}), with a mechanized adequacy proof directly against the operational semantics (Lemma~\ref{lem:wd-adequacy}).
 
 \paragraph{Ivy, Alloy, and Code-Level Verifiers.}
 Ivy~\cite{padon2016ivy} pioneered protocol verification inside the decidable EPR fragment; \ttla{} retains an EPR fragment (Proposition~\ref{prop:epr}) while supporting full linear arithmetic, sequences, and finite sets. Alloy~\cite{jackson2012alloy} targets bounded relational scopes via SAT. Code-level verifiers---CBMC~\cite{clarke2004cbmc}, Kani~\cite{vanhattum2022kani}, and Verus~\cite{lattuada2023verus}---verify memory safety and functional properties directly on C/Rust code; \ttla{} operates one abstraction layer higher at the distributed-protocol level while connecting back to implementations via stuttering trace refinement (Section~\ref{sec:trace}).
