@@ -65,6 +65,44 @@ fn temporal_is_smt_safety(t: &Temporal) -> bool {
     }
 }
 
+fn write_failure(out: &mut String, sources: &Sources, f: &Failure) {
+    let program = sources.program;
+    let target = f.target.split_once('#').map_or(f.target.as_str(), |(base, _)| base);
+    let span = match f.kind {
+        ObligationKind::Vacuity => None,
+        _ => sources.function(target),
+    };
+    *out += &sources.error(failure_headline(f), span);
+    match (&f.cti.pre, &f.cti.post) {
+        (Some(pre), Some(post)) => {
+            *out += "counterexample to induction:\n";
+            *out += &show::cti(program, &as_state(pre), Some(&as_state(post)));
+        }
+        (Some(pre), None) => {
+            *out += "counterexample state:\n";
+            *out += &show::cti(program, &as_state(pre), None);
+        }
+        (None, Some(post)) => {
+            let one = [as_state(post)];
+            *out += "counterexample initial state:\n";
+            *out += &show::trace(program, &one);
+        }
+        (None, None) => {}
+    }
+    if let Some(smt) = &f.smt {
+        let _ = writeln!(out, "--- smt-lib2 ---\n{smt}");
+    }
+}
+
+fn write_unknowns(out: &mut String, unknowns: &[spock_smt::UnknownObligation]) {
+    for u in unknowns {
+        let _ = writeln!(out, "warning: solver returned unknown for {}: {}", u.label, u.reason);
+        if let Some(smt) = &u.smt {
+            let _ = writeln!(out, "--- smt-lib2 ---\n{smt}");
+        }
+    }
+}
+
 /// The report of an inductive proof, as `spock prove` prints it.
 pub fn prove(sources: &Sources, report: &ProveReport) -> String {
     let program = sources.program;
@@ -74,41 +112,13 @@ pub fn prove(sources: &Sources, report: &ProveReport) -> String {
         ProveOutcome::Proved => {}
         ProveOutcome::Failed { failures } => {
             for f in failures {
-                let target = f.target.split_once('#').map_or(f.target.as_str(), |(base, _)| base);
-                let span = match f.kind {
-                    ObligationKind::Vacuity => None,
-                    _ => sources.function(target),
-                };
-                out += &sources.error(failure_headline(f), span);
-                match (&f.cti.pre, &f.cti.post) {
-                    (Some(pre), Some(post)) => {
-                        out += "counterexample to induction:\n";
-                        out += &show::cti(program, &as_state(pre), Some(&as_state(post)));
-                    }
-                    (Some(pre), None) => {
-                        out += "counterexample state:\n";
-                        out += &show::cti(program, &as_state(pre), None);
-                    }
-                    (None, Some(post)) => {
-                        let one = [as_state(post)];
-                        out += "counterexample initial state:\n";
-                        out += &show::trace(program, &one);
-                    }
-                    (None, None) => {}
-                }
-                if let Some(smt) = &f.smt {
-                    let _ = writeln!(out, "--- smt-lib2 ---\n{smt}");
-                }
+                write_failure(&mut out, sources, f);
             }
+            write_unknowns(&mut out, &report.unknowns);
         }
         ProveOutcome::Unknown { unknowns } => {
-            for u in unknowns {
-                let _ =
-                    writeln!(out, "warning: solver returned unknown for {}: {}", u.label, u.reason);
-                if let Some(smt) = &u.smt {
-                    let _ = writeln!(out, "--- smt-lib2 ---\n{smt}");
-                }
-            }
+            let list = if report.unknowns.is_empty() { unknowns } else { &report.unknowns };
+            write_unknowns(&mut out, list);
         }
         ProveOutcome::Error { message, span } => {
             out += &sources.error(message.clone(), *span);
@@ -125,6 +135,13 @@ pub fn prove(sources: &Sources, report: &ProveReport) -> String {
                 out,
                 "{model}: proved {}/{} obligations in {elapsed} 🖖",
                 report.proved, report.obligations
+            );
+        }
+        ProveOutcome::Failed { .. } if report.unknown > 0 => {
+            let _ = writeln!(
+                out,
+                "{model}: failed ({}/{} proved, {} failed, {} unknown in {elapsed})",
+                report.proved, report.obligations, report.failed, report.unknown
             );
         }
         ProveOutcome::Failed { .. } => {
@@ -176,7 +193,7 @@ pub fn symbolic(sources: &Sources, report: &SymbolicReport) -> String {
                 + &behavior("a shortest behavior whose last step violates it", trace)
         }
         SymbolicOutcome::Unknown { depth, reason } => {
-            sources.error(format!("solver returned unknown at depth {depth}: {reason}"), None)
+            format!("warning: solver returned unknown at depth {depth}: {reason}\n")
         }
         SymbolicOutcome::Error { message, span } => sources.error(message.clone(), *span),
     };
@@ -205,4 +222,78 @@ pub fn symbolic(sources: &Sources, report: &SymbolicReport) -> String {
         out += &q;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use spock_ir::{Model, Program};
+    use spock_smt::{Cti, UnknownObligation};
+
+    use super::*;
+
+    fn empty_program() -> Program {
+        Program {
+            model: Model { name: "m".into(), deadlock: false, ..Model::default() },
+            ..Program::default()
+        }
+    }
+
+    #[test]
+    fn failed_proof_still_reports_unknown_obligations() {
+        let program = empty_program();
+        let sources = Sources { spec: "t.spock", source: "", program: &program, color: false };
+        let report = ProveReport {
+            obligations: 3,
+            proved: 1,
+            failed: 1,
+            unknown: 1,
+            unknowns: vec![UnknownObligation {
+                kind: ObligationKind::StepInductive,
+                label: "State::b preserves State::inv".into(),
+                reason: "timeout".into(),
+                smt: None,
+            }],
+            proved_total_maps: Vec::new(),
+            elapsed: Duration::from_millis(10),
+            outcome: ProveOutcome::Failed {
+                failures: vec![Failure {
+                    kind: ObligationKind::StepInductive,
+                    label: "State::a preserves State::inv".into(),
+                    action: None,
+                    target: "State::inv".into(),
+                    cti: Cti { pre: None, post: None },
+                    smt: None,
+                }],
+            },
+        };
+        let rendered = prove(&sources, &report);
+        assert!(rendered.contains("State::a doesn't preserve State::inv"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "warning: solver returned unknown for State::b preserves State::inv: timeout"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("m: failed (1/3 proved, 1 failed, 1 unknown in"), "{rendered}");
+    }
+
+    #[test]
+    fn symbolic_unknown_prints_warning_not_error() {
+        let program = empty_program();
+        let sources = Sources { spec: "t.spock", source: "", program: &program, color: false };
+        let report = SymbolicReport {
+            depth_checked: 3,
+            elapsed: Duration::from_millis(20),
+            outcome: SymbolicOutcome::Unknown { depth: 3, reason: "timeout".into() },
+            smt: None,
+        };
+        let rendered = symbolic(&sources, &report);
+        assert!(
+            rendered.contains("warning: solver returned unknown at depth 3: timeout"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("error: solver returned unknown"), "{rendered}");
+    }
 }

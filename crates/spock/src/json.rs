@@ -333,8 +333,17 @@ pub fn prove_report(
     report: &ProveReport,
     location: Option<Location>,
 ) -> String {
+    fn map_unknowns(us: &[UnknownObligation]) -> Vec<JsonUnknown<'_>> {
+        us.iter()
+            .map(|u| JsonUnknown {
+                kind: obligation_kind(u.kind),
+                label: &u.label,
+                reason: &u.reason,
+            })
+            .collect()
+    }
     let mut failures = Vec::new();
-    let mut unknowns = Vec::new();
+    let mut unknowns = map_unknowns(&report.unknowns);
     let outcome = match &report.outcome {
         ProveOutcome::Proved => ProveKind::Proved,
         ProveOutcome::Failed { failures: fs } => {
@@ -356,14 +365,9 @@ pub fn prove_report(
             ProveKind::Failed
         }
         ProveOutcome::Unknown { unknowns: us } => {
-            unknowns = us
-                .iter()
-                .map(|u: &UnknownObligation| JsonUnknown {
-                    kind: obligation_kind(u.kind),
-                    label: &u.label,
-                    reason: &u.reason,
-                })
-                .collect();
+            if unknowns.is_empty() {
+                unknowns = map_unknowns(us);
+            }
             ProveKind::Unknown
         }
         ProveOutcome::Error { message, .. } => ProveKind::Error { message, location },
