@@ -102,7 +102,7 @@ export function landing(): string {
         <p class="copy-toast" role="status" hidden></p>
       </div>
     </div>
-    <p class="small">Typed TLA · Cranelift JIT · EPR + Z3/cvc5 · Rust &amp; Vitest trace conformance · <a href="/paper.pdf">White paper (PDF)</a> · v0.8.0</p>
+    <p class="small">Typed TLA · Cranelift JIT · EPR + Z3/cvc5 · Rust &amp; Vitest trace conformance · <a href="/typed-tla.pdf">Typed TLA paper</a> · <a href="/paper.pdf">Systems paper</a> · v0.8.0</p>
   </div>
 </header>
 <main>
@@ -156,7 +156,7 @@ ${capabilityTable()}
 </main>
 <footer>
   <p>made with &lt;3 by <a href="https://github.com/leostera">@leostera</a> at <a href="https://cloudflare.com">@cloudflare</a></p>
-  <p class="links"><a href="/paper.pdf">Paper (PDF)</a> · <a href="https://github.com/leostera/spock">GitHub</a> · <a href="https://crates.io/crates/spock-cli">crates.io</a> · <a href="https://www.npmjs.com/package/spock-cli">npm</a> · <a href="/llms.txt">llms.txt</a></p>
+  <p class="links"><a href="/typed-tla.pdf">Typed TLA (PDF)</a> · <a href="/paper.pdf">Systems paper (PDF)</a> · <a href="https://github.com/leostera/spock">GitHub</a> · <a href="https://crates.io/crates/spock-cli">crates.io</a> · <a href="https://www.npmjs.com/package/spock-cli">npm</a> · <a href="/llms.txt">llms.txt</a></p>
 </footer>
 </div>
 </body>
