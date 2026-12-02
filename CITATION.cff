@@ -1,0 +1,44 @@
+cff-version: 1.2.0
+title: "Spock: Statically Typed Temporal Logic of Actions"
+message: "If you use Spock, Typed TLA, or the Lean 4 mechanization in research, talks, benchmarks, or derivative tools, please cite the relevant paper below."
+type: software
+authors:
+  - family-names: Ostera
+    given-names: Leandro
+    email: leandro@ostera.io
+    affiliation: Cloudflare
+repository-code: "https://github.com/leostera/spock"
+url: "https://spock.leostera.dev"
+license: MIT
+version: "0.8.0"
+date-released: "2026-12-02"
+keywords:
+  - formal-verification
+  - model-checking
+  - tla
+  - temporal-logic
+  - smt
+  - lean4
+  - rust
+preferred-citation:
+  type: report
+  title: "Spock: Statically Typed Temporal Logic of Actions with Native Compilation, Automatic Proofs, and Trace Conformance"
+  authors:
+    - family-names: Ostera
+      given-names: Leandro
+      email: leandro@ostera.io
+      affiliation: Cloudflare
+  year: 2026
+  month: 12
+  url: "https://spock.leostera.dev/paper.pdf"
+references:
+  - type: report
+    title: "Typed Temporal Logic of Actions"
+    authors:
+      - family-names: Ostera
+        given-names: Leandro
+        email: leandro@ostera.io
+        affiliation: Cloudflare
+    year: 2026
+    month: 12
+    url: "https://spock.leostera.dev/typed-tla.pdf"
