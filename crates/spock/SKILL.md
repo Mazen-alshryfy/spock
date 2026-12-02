@@ -411,7 +411,7 @@ initial, hidden and logged state or step along the trace (exiting 12 or 13 on a 
   another step can come between the change and its line.
 - A behavior that `spock check` prints is a trace too.
 
-In a Rust test, with `spock_trace = "0.5"` and `serde_json = "1"`:
+In a Rust test, with `spock_trace = "0.6"` and `serde_json = "1"`:
 
 ```rust
 use serde_json::json;
