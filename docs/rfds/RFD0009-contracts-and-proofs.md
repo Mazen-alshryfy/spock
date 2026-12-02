@@ -337,6 +337,7 @@ nonlinear integer arithmetic, no `.len()` on unbounded sets, no recursive functi
 | Code | Meaning |
 |---|---|
 | 0 | All obligations proved (`unsat`) |
+| 10 | Model assumptions are false or contradictory (vacuous proof) |
 | 12 | An invariant, inductive step, or contract failed (`sat` with concrete CTI) |
 | 13 | A step property or refinement safety obligation failed (`sat` with concrete CTI) |
 | 15 | One or more obligations returned `unknown` or timed out (none failed) |
