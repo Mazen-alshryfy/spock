@@ -1,10 +1,12 @@
 export {
+  autoVerifyConsole,
   captureConsole,
   createOtelSpanProcessor,
   defaultRecordMapper,
   fromWorkersTail,
 } from "./adapters.js";
 export type {
+  AutoVerifyConsoleOptions,
   ConsoleCapture,
   ConsoleCaptureOptions,
   LogRecord,

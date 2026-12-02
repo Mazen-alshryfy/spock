@@ -5,6 +5,7 @@ import { beforeAll, describe, expect, test } from "vitest";
 import { createSpockHandler, spockServiceBinding } from "../dist/cloudflare/binding.js";
 import { createTraceSink, emitSpock } from "../dist/cloudflare/emitter.js";
 import {
+  autoVerifyConsole,
   captureConsole,
   checkTrace,
   createCoverageTracker,
@@ -21,6 +22,7 @@ import {
   runSpockCheck,
   runSpockProve,
   setupNodeSpock,
+  spock,
 } from "../dist/node/index.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../..");
@@ -308,5 +310,38 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
       requireActions: ["incr"],
       requireFields: ["x", "done"],
     });
+
+    // 4. Vite/Vitest plugin config wires zero-boilerplate env vars cleanly.
+    const cfg = spock({
+      rootDir: REPO_ROOT,
+      spec: COUNTER_SPEC,
+      model: "two",
+      captureConsole: true,
+      requireActions: ["incr"],
+      requireFields: ["x", "done"],
+      maxStutters: 0,
+    }).config() as { test: { env: Record<string, string>; setupFiles: string[] } };
+    expect(cfg.test.env["VITEST_SPOCK_CAPTURE_CONSOLE"]).toBe("1");
+    expect(cfg.test.env["VITEST_SPOCK_SPEC"]).toBe(COUNTER_SPEC);
+    expect(cfg.test.env["VITEST_SPOCK_REQUIRE_ACTIONS"]).toBe("incr");
+    expect(cfg.test.setupFiles).toContain("vitest-spock/node/setup");
+  });
+});
+
+describe("autoVerifyConsole zero-boilerplate suite hook", () => {
+  setupNodeSpock({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+  autoVerifyConsole({
+    spec: COUNTER_SPEC,
+    model: "two",
+    requireActions: ["incr"],
+    requireFields: ["x", "done"],
+    maxStutters: 0,
+    requireAnyTrace: true,
+    passthrough: false,
+  });
+
+  test("existing app code using only console.log gets verified automatically in afterEach", () => {
+    console.log({ event: "init", x: 0, done: [] });
+    console.info({ action: "incr", arg: "a", x: 1 });
   });
 });
