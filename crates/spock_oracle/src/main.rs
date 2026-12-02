@@ -30,6 +30,7 @@
 mod answer;
 mod everystate;
 mod parity;
+mod smt;
 mod tla;
 mod tlc;
 
@@ -95,6 +96,7 @@ struct Options {
     spock: PathBuf,
     workers: usize,
     filter: Option<String>,
+    smt: Option<smt::SmtConfig>,
     against: Against,
 }
 
@@ -155,12 +157,34 @@ struct Cli {
     /// Run TLC and everystate again, rather than read what they printed before.
     #[arg(long)]
     no_cache: bool,
+    /// Directory for TLC and everystate caches [default: target/spock-oracle].
+    #[arg(long, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+    /// Also cross-check `spock prove` and `spock check --symbolic` against TLC / everystate.
+    #[arg(long)]
+    smt: bool,
+    /// Cross-check ONLY `spock prove` and `spock check --symbolic` against TLC / everystate
+    /// (skips explicit `spock check`).
+    #[arg(long)]
+    smt_only: bool,
+    /// SMT solver for `--smt` / `--smt-only` (`z3` or `cvc5`).
+    #[arg(long, value_name = "SOLVER", default_value = "z3")]
+    smt_solver: String,
+    /// Bounded symbolic depth for `--smt` / `--smt-only`.
+    #[arg(long, value_name = "N", default_value_t = 6)]
+    smt_depth: usize,
+    /// Per-query solver timeout in seconds for `--smt` / `--smt-only`.
+    #[arg(long, value_name = "SECS", default_value_t = 10)]
+    smt_timeout: u64,
+    /// Per-command wall-clock timeout in seconds for `--smt` / `--smt-only`.
+    #[arg(long, value_name = "SECS", default_value_t = 20)]
+    smt_wall_timeout: u64,
     /// Check spock against another build of spock instead of TLC, on each pair's model once,
     /// so that a change shows it changes no answer.
     #[arg(
         long,
         value_name = "SPOCK",
-        conflicts_with_all = ["examples", "tlc", "java", "class_path", "everystate", "no_everystate", "tlc_only"]
+        conflicts_with_all = ["examples", "tlc", "java", "class_path", "everystate", "no_everystate", "tlc_only", "smt", "smt_only"]
     )]
     baseline: Option<PathBuf>,
 }
@@ -222,6 +246,9 @@ fn against_tla(
     let mut everystate_runs = everystate_cache.as_deref().map(tla::Cache::load).unwrap_or_default();
     let mut tally = [0usize; 4];
     let (mut stood_in, mut disagreed) = (0, 0);
+    let mut prove_tally = [0usize; 3]; // [pass, fail, skip]
+    let mut sym_tally = [0usize; 3]; // [pass, fail, skip]
+    let smt_only = options.smt.as_ref().is_some_and(|s| s.only);
     for pair in selected {
         let label = format!("{} {}", pair.spock, pair.model);
         let model = tla::Model {
@@ -253,54 +280,113 @@ fn against_tla(
             }
             answer
         });
-        let spock = run_spock(&options.spock, options.workers, pair);
         let reference = parity::reference(&tlc, everystate.as_ref());
-        let checked = Named { checker: "spock", answer: &spock };
-        let verdict = parity::compare(checked, reference, &pair.unported);
-        let (index, word) = match verdict {
-            Verdict::Pass(_) => (0, "PASS"),
-            Verdict::Partial(_) => (1, "PART"),
-            Verdict::Fail(_) => (2, "FAIL"),
-            Verdict::Skip(_) => (3, "SKIP"),
-        };
-        tally[index] += 1;
-        let by = if reference.checker == "TLC" {
-            ""
-        } else {
-            stood_in += 1;
-            "; held to everystate's answer, as TLC gave none"
-        };
-        println!("{word} {label}: {}{by}", verdict.why());
-        println!("       spock:      {}", spock.describe());
-        println!("       TLC:        {}{how}", tlc.describe());
-        if let Some(everystate) = &everystate {
-            println!("       everystate: {}{how}", everystate.describe());
-            let everystate = Named { checker: "everystate", answer: everystate };
-            let tlc = Named { checker: "TLC", answer: &tlc };
-            if let Verdict::Fail(why) = parity::compare(everystate, tlc, &[]) {
-                disagreed += 1;
-                println!("       everystate disagrees with TLC: {why}");
+        if !smt_only {
+            let spock = run_spock(&options.spock, options.workers, pair);
+            let checked = Named { checker: "spock", answer: &spock };
+            let verdict = parity::compare(checked, reference, &pair.unported);
+            let (index, word) = match verdict {
+                Verdict::Pass(_) => (0, "PASS"),
+                Verdict::Partial(_) => (1, "PART"),
+                Verdict::Fail(_) => (2, "FAIL"),
+                Verdict::Skip(_) => (3, "SKIP"),
+            };
+            tally[index] += 1;
+            let by = if reference.checker == "TLC" {
+                ""
+            } else {
+                stood_in += 1;
+                "; held to everystate's answer, as TLC gave none"
+            };
+            println!("{word} {label}: {}{by}", verdict.why());
+            println!("       spock:      {}", spock.describe());
+            println!("       TLC:        {}{how}", tlc.describe());
+            if let Some(everystate) = &everystate {
+                println!("       everystate: {}{how}", everystate.describe());
+                let everystate = Named { checker: "everystate", answer: everystate };
+                let tlc = Named { checker: "TLC", answer: &tlc };
+                if let Verdict::Fail(why) = parity::compare(everystate, tlc, &[]) {
+                    disagreed += 1;
+                    println!("       everystate disagrees with TLC: {why}");
+                }
             }
+        }
+        if let Some(smt_cfg) = &options.smt {
+            let prove_out = smt::run_prove(&options.spock, options.workers, smt_cfg, pair);
+            let pv = smt::compare_prove(&prove_out, reference, &pair.unported);
+            let (pi, pw) = match pv {
+                Verdict::Pass(_) | Verdict::Partial(_) => (0, "PASS"),
+                Verdict::Fail(_) => (1, "FAIL"),
+                Verdict::Skip(_) => (2, "SKIP"),
+            };
+            prove_tally[pi] += 1;
+            println!("PRV  {pw} {label}: {}", pv.why());
+            if pi == 1 {
+                println!("       prove:      {}", prove_out.describe());
+                println!("       {}: {}", reference.checker, reference.answer.describe());
+            }
+
+            // For buggy models within `smt_depth`, check at the exact depth TLC found;
+            // for safe models, check up to `smt_depth`.
+            let sym_depth = match reference.answer.kind {
+                answer::Kind::Assumption => 0,
+                answer::Kind::Invariant | answer::Kind::StepProperty => reference
+                    .answer
+                    .trace
+                    .map(|l| (l.saturating_sub(1) as usize).min(smt_cfg.depth))
+                    .unwrap_or(smt_cfg.depth),
+                _ => smt_cfg.depth,
+            };
+            let sym_out = smt::run_symbolic(&options.spock, smt_cfg, sym_depth, pair);
+            let sv = smt::compare_symbolic(&sym_out, reference, sym_depth, &pair.unported);
+            let (si, sw) = match sv {
+                Verdict::Pass(_) | Verdict::Partial(_) => (0, "PASS"),
+                Verdict::Fail(_) => (1, "FAIL"),
+                Verdict::Skip(_) => (2, "SKIP"),
+            };
+            sym_tally[si] += 1;
+            println!("SYM  {sw} {label}: {}", sv.why());
+            if si == 1 {
+                println!("       symbolic:   {}", sym_out.describe());
+                println!("       {}: {}", reference.checker, reference.answer.describe());
+            }
+            let _ = std::io::Write::flush(&mut std::io::stdout());
         }
     }
     if !only {
-        let mut summary = format!(
-            "{} pairs: {} pass, {} partial, {} fail, {} skipped",
-            selected.len(),
-            tally[0],
-            tally[1],
-            tally[2],
-            tally[3]
-        );
-        if checkers.everystate.is_some() {
-            summary.push_str(&format!(
-                "; {stood_in} held to everystate, as TLC gave no answer; everystate disagrees \
-                 with TLC on {disagreed}"
-            ));
+        if !smt_only {
+            let mut summary = format!(
+                "{} pairs: {} pass, {} partial, {} fail, {} skipped",
+                selected.len(),
+                tally[0],
+                tally[1],
+                tally[2],
+                tally[3]
+            );
+            if checkers.everystate.is_some() {
+                summary.push_str(&format!(
+                    "; {stood_in} held to everystate, as TLC gave no answer; everystate disagrees \
+                     with TLC on {disagreed}"
+                ));
+            }
+            println!("{summary}");
         }
-        println!("{summary}");
+        if options.smt.is_some() {
+            println!(
+                "SMT prove:    {} pass, {} fail, {} skipped",
+                prove_tally[0], prove_tally[1], prove_tally[2]
+            );
+            println!(
+                "SMT symbolic: {} pass, {} fail, {} skipped",
+                sym_tally[0], sym_tally[1], sym_tally[2]
+            );
+        }
     }
-    if tally[2] > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if tally[2] > 0 || prove_tally[1] > 0 || sym_tally[1] > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// Checks each model of the pairs, once, with spock and the baseline.
@@ -333,9 +419,16 @@ fn against_baseline(options: &Options, selected: &[&Pair], baseline: &Path) -> E
 fn options(cli: Cli) -> Result<Options, String> {
     let Cli { pairs, spock, filter, .. } = cli;
     let workers = cli.workers as usize;
+    let smt = (cli.smt || cli.smt_only).then_some(smt::SmtConfig {
+        solver: cli.smt_solver,
+        depth: cli.smt_depth,
+        timeout: cli.smt_timeout,
+        wall_timeout: cli.smt_wall_timeout,
+        only: cli.smt_only,
+    });
     if let Some(baseline) = cli.baseline {
         let against = Against::Baseline(baseline);
-        return Ok(Options { pairs, spock, workers, filter, against });
+        return Ok(Options { pairs, spock, workers, filter, smt: None, against });
     }
     let examples = cli.examples.ok_or("--examples names a checkout of tlaplus/Examples")?;
     let jar = cli.tlc.or_else(|| home(TLC_JAR)).ok_or(format!(
@@ -367,9 +460,10 @@ fn options(cli: Cli) -> Result<Options, String> {
              or pass --no-everystate)"
             .into());
     };
-    let cache = (!cli.no_cache).then(|| PathBuf::from("target/spock-oracle"));
+    let cache = (!cli.no_cache)
+        .then(|| cli.cache_dir.unwrap_or_else(|| PathBuf::from("target/spock-oracle")));
     let against = Against::Tla { examples, tlc, everystate, cache, only: cli.tlc_only };
-    Ok(Options { pairs, spock, workers, filter, against })
+    Ok(Options { pairs, spock, workers, filter, smt, against })
 }
 
 /// TLC's default jar, relative to the home directory: the rolling build that tlaplus/Examples'
