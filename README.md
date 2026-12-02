@@ -264,6 +264,38 @@ events, checking them in-process or writing `<test>.jsonl` files via `SPOCK_TRAC
 - `spock skill` prints a skill that teaches coding agents to write, check and trace specs.
   Install it with `mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.md`.
 
+## Papers & citation
+
+Two companion papers document the language, formal semantics, and implementation:
+
+- **Spock (systems & tutorial):**
+  [*Spock: Statically Typed Temporal Logic of Actions with Native Compilation, Automatic Proofs, and Trace Conformance*](https://spock.leostera.dev/paper.pdf)
+  ([source](paper/spock.tex))
+- **Typed TLA (formal foundations):**
+  [*Typed Temporal Logic of Actions*](https://spock.leostera.dev/typed-tla.pdf)
+  ([source](paper/typed-tla.tex), mechanized in pure Lean 4 under
+  [`formal/TypedTLA/`](formal/TypedTLA/))
+
+If you use Spock, Typed TLA, or the Lean 4 mechanization in research, talks, benchmarks, or
+derivative tools, please cite the relevant paper (also available via GitHub's **Cite this
+repository** button in [`CITATION.cff`](CITATION.cff)):
+
+```bibtex
+@misc{ostera2026spock,
+  author       = {Leandro Ostera},
+  title        = {Spock: Statically Typed Temporal Logic of Actions with Native Compilation, Automatic Proofs, and Trace Conformance},
+  howpublished = {Technical Report, \url{https://spock.leostera.dev/paper.pdf}},
+  year         = {2026}
+}
+
+@misc{ostera2026typedtla,
+  author       = {Leandro Ostera},
+  title        = {Typed Temporal Logic of Actions},
+  howpublished = {Technical Report, \url{https://spock.leostera.dev/typed-tla.pdf}},
+  year         = {2026}
+}
+```
+
 ## License
 
 MIT, in [`LICENSE`](LICENSE). The specs in [`specs/`](specs/) are ports of
