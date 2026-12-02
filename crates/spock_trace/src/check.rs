@@ -13,12 +13,172 @@ use spock_engine::{
     Outcome as CheckOutcome,
     trace::{Options, Outcome},
 };
+use spock_ir::{ActionId, Program, Seen, Step, TypeDefKind};
 use spock_report::{Sources, TraceFile};
 
 use crate::{AsTrace, Trace};
 
 /// What a rejection calls an in-memory trace, which has no file.
 const TRACE: &str = "the trace";
+
+/// Coverage requirements checked against a single [`Matched`] trace, a [`DirReport`], or an
+/// accumulated [`CoverageSuite`].
+///
+/// Prevents trivial or incomplete test suites from passing trace conformance without exercising
+/// the specification's actions or observing its state fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Require every leaf action reachable from the model's `next` action to be exercised.
+    pub all_actions: bool,
+    /// Specific action names that must be exercised (matches either `"State::foo"` or `"foo"`).
+    pub actions: Vec<String>,
+    /// Require every field declared on the spec's `State` struct to be observed at least once.
+    pub all_fields: bool,
+    /// Specific `State` field names that must be observed at least once.
+    pub fields: Vec<String>,
+    /// Optional upper bound on pure-stutter observations (events after `init` that matched
+    /// without firing any action).
+    pub max_stutters: Option<usize>,
+}
+
+impl Coverage {
+    /// Creates an empty coverage requirement (passes any conforming trace).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requires every leaf action reachable from the model's `next` action to be exercised.
+    pub fn require_all_actions(mut self) -> Self {
+        self.all_actions = true;
+        self
+    }
+
+    /// Requires each named action (short `"incr"` or qualified `"State::incr"`) to be exercised.
+    pub fn require_actions<I, S>(mut self, actions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.actions.extend(actions.into_iter().map(Into::into));
+        self
+    }
+
+    /// Requires every field on the spec's `State` struct to be observed at least once.
+    pub fn require_all_fields(mut self) -> Self {
+        self.all_fields = true;
+        self
+    }
+
+    /// Requires each named `State` field to be observed at least once.
+    pub fn require_fields<I, S>(mut self, fields: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.fields.extend(fields.into_iter().map(Into::into));
+        self
+    }
+
+    /// Fails if more than `limit` matched non-initial observations were pure stutters.
+    pub fn max_stutters(mut self, limit: usize) -> Self {
+        self.max_stutters = Some(limit);
+        self
+    }
+}
+
+/// Failure returned when conforming trace(s) do not satisfy a [`Coverage`] gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageError {
+    pub missing_actions: Vec<String>,
+    pub missing_fields: Vec<String>,
+    pub stutters: usize,
+    pub max_stutters: Option<usize>,
+    message: String,
+}
+
+impl fmt::Display for CoverageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CoverageError {}
+
+/// Accumulates action coverage, field observations, and stutter counts across multiple
+/// [`Matched`] traces (for example, across an entire `cargo test` module).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoverageSuite {
+    pub traces: usize,
+    pub lines: usize,
+    pub stutters: usize,
+    pub actions: BTreeSet<String>,
+    pub leaf_actions: Vec<String>,
+    pub observed_fields: BTreeSet<String>,
+    pub spec_fields: Vec<String>,
+}
+
+impl CoverageSuite {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a [`Matched`] trace into this suite's aggregate coverage.
+    pub fn record(&mut self, matched: &Matched) {
+        self.traces += 1;
+        self.lines += matched.lines;
+        self.stutters += matched.stutters;
+        self.actions.extend(matched.actions.iter().cloned());
+        if self.leaf_actions.is_empty() {
+            self.leaf_actions = matched.leaf_actions.clone();
+        }
+        self.observed_fields.extend(matched.observed_fields.iter().cloned());
+        if self.spec_fields.is_empty() {
+            self.spec_fields = matched.spec_fields.clone();
+        }
+    }
+
+    /// Leaf actions declared by the spec that have not yet been exercised.
+    pub fn missing_actions(&self) -> Vec<String> {
+        missing_from(&self.leaf_actions, &self.actions)
+    }
+
+    /// `State` fields declared by the spec that have not yet been observed.
+    pub fn missing_fields(&self) -> Vec<String> {
+        missing_from(&self.spec_fields, &self.observed_fields)
+    }
+
+    /// `(exercised_leaf_actions, total_leaf_actions)`.
+    pub fn action_coverage(&self) -> (usize, usize) {
+        let covered = self.leaf_actions.iter().filter(|a| self.actions.contains(*a)).count();
+        (covered, self.leaf_actions.len())
+    }
+
+    /// `(observed_state_fields, total_state_fields)`.
+    pub fn field_coverage(&self) -> (usize, usize) {
+        let covered = self.spec_fields.iter().filter(|f| self.observed_fields.contains(*f)).count();
+        (covered, self.spec_fields.len())
+    }
+
+    /// Verifies this suite satisfies `req`.
+    pub fn check_coverage(&self, req: &Coverage) -> Result<(), CoverageError> {
+        evaluate_coverage(
+            &self.actions,
+            &self.leaf_actions,
+            &self.observed_fields,
+            &self.spec_fields,
+            self.stutters,
+            req,
+        )
+    }
+
+    /// Asserts this suite satisfies `req`, panicking with a clear coverage report on failure.
+    #[track_caller]
+    pub fn assert_coverage(&self, req: &Coverage) {
+        if let Err(err) = self.check_coverage(req) {
+            panic!("spock trace coverage failed:\n{err}");
+        }
+    }
+}
 
 /// A trace that a behavior of the model matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,10 +188,63 @@ pub struct Matched {
     /// The most states the run could have been in at one line: 1 when every line pins the
     /// state down, more when the trace leaves the state open.
     pub most: usize,
+    /// Number of matched non-initial observations that advanced purely by stuttering.
+    pub stutters: usize,
     /// Distinct spec action names exercised by the matched behavior.
     pub actions: BTreeSet<String>,
     /// All action names declared in the spec, in declaration order.
     pub spec_actions: Vec<String>,
+    /// Leaf actions reachable from the model's `next` action (excluding `init` and pure
+    /// dispatcher wrappers), in declaration order.
+    pub leaf_actions: Vec<String>,
+    /// Distinct `State` field names explicitly observed by at least one event in the trace.
+    pub observed_fields: BTreeSet<String>,
+    /// All `State` field names declared in the spec, in declaration order.
+    pub spec_fields: Vec<String>,
+}
+
+impl Matched {
+    /// Leaf actions declared by the spec that were not exercised in this trace.
+    pub fn missing_actions(&self) -> Vec<String> {
+        missing_from(&self.leaf_actions, &self.actions)
+    }
+
+    /// `State` fields declared by the spec that were never observed in this trace.
+    pub fn missing_fields(&self) -> Vec<String> {
+        missing_from(&self.spec_fields, &self.observed_fields)
+    }
+
+    /// `(exercised_leaf_actions, total_leaf_actions)`.
+    pub fn action_coverage(&self) -> (usize, usize) {
+        let covered = self.leaf_actions.iter().filter(|a| self.actions.contains(*a)).count();
+        (covered, self.leaf_actions.len())
+    }
+
+    /// `(observed_state_fields, total_state_fields)`.
+    pub fn field_coverage(&self) -> (usize, usize) {
+        let covered = self.spec_fields.iter().filter(|f| self.observed_fields.contains(*f)).count();
+        (covered, self.spec_fields.len())
+    }
+
+    /// Verifies that this trace satisfies the given [`Coverage`] requirements.
+    pub fn check_coverage(&self, req: &Coverage) -> Result<(), CoverageError> {
+        evaluate_coverage(
+            &self.actions,
+            &self.leaf_actions,
+            &self.observed_fields,
+            &self.spec_fields,
+            self.stutters,
+            req,
+        )
+    }
+
+    /// Asserts that this trace satisfies `req`, panicking at the caller on failure.
+    #[track_caller]
+    pub fn assert_coverage(&self, req: &Coverage) {
+        if let Err(err) = self.check_coverage(req) {
+            panic!("spock trace coverage failed:\n{err}");
+        }
+    }
 }
 
 /// Summary returned by [`check_dir`] when every `.jsonl` trace in a directory conforms.
@@ -43,10 +256,62 @@ pub struct DirReport {
     pub lines: usize,
     /// Maximum candidate states across all files.
     pub most: usize,
+    /// Total pure-stutter observations across all files.
+    pub stutters: usize,
     /// Union of spec actions exercised across all trace files.
     pub actions: BTreeSet<String>,
     /// All action names declared in the spec, in declaration order.
     pub spec_actions: Vec<String>,
+    /// Leaf actions reachable from the model's `next` action, in declaration order.
+    pub leaf_actions: Vec<String>,
+    /// Union of `State` fields observed across all trace files.
+    pub observed_fields: BTreeSet<String>,
+    /// All `State` field names declared in the spec, in declaration order.
+    pub spec_fields: Vec<String>,
+}
+
+impl DirReport {
+    /// Leaf actions declared by the spec not exercised by any trace in this directory.
+    pub fn missing_actions(&self) -> Vec<String> {
+        missing_from(&self.leaf_actions, &self.actions)
+    }
+
+    /// `State` fields declared by the spec never observed by any trace in this directory.
+    pub fn missing_fields(&self) -> Vec<String> {
+        missing_from(&self.spec_fields, &self.observed_fields)
+    }
+
+    /// `(exercised_leaf_actions, total_leaf_actions)`.
+    pub fn action_coverage(&self) -> (usize, usize) {
+        let covered = self.leaf_actions.iter().filter(|a| self.actions.contains(*a)).count();
+        (covered, self.leaf_actions.len())
+    }
+
+    /// `(observed_state_fields, total_state_fields)`.
+    pub fn field_coverage(&self) -> (usize, usize) {
+        let covered = self.spec_fields.iter().filter(|f| self.observed_fields.contains(*f)).count();
+        (covered, self.spec_fields.len())
+    }
+
+    /// Verifies that the traces in this directory satisfy `req`.
+    pub fn check_coverage(&self, req: &Coverage) -> Result<(), CoverageError> {
+        evaluate_coverage(
+            &self.actions,
+            &self.leaf_actions,
+            &self.observed_fields,
+            &self.spec_fields,
+            self.stutters,
+            req,
+        )
+    }
+
+    /// Asserts that the traces in this directory satisfy `req`, panicking at the caller on failure.
+    #[track_caller]
+    pub fn assert_coverage(&self, req: &Coverage) {
+        if let Err(err) = self.check_coverage(req) {
+            panic!("spock trace coverage failed:\n{err}");
+        }
+    }
 }
 
 /// Why a trace doesn't check: no behavior of the model matches it, or the spec or the trace
@@ -266,11 +531,15 @@ pub fn check_dir(
         Rejected::error(spock_report::diagnostics(&errors, &path_str, &source, false))
     })?;
     let spec_actions: Vec<String> = program.actions.iter().map(|a| a.name.clone()).collect();
+    let leaf_actions = leaf_spec_actions(&program);
+    let spec_fields = state_field_names(&program);
 
     let sources = Sources { spec: &path_str, source: &source, program: &program, color: false };
     let mut total_lines = 0usize;
     let mut max_most = 0usize;
+    let mut total_stutters = 0usize;
     let mut all_actions = BTreeSet::new();
+    let mut all_fields = BTreeSet::new();
     for file_path in &files {
         let label = file_path.display().to_string();
         let text = std::fs::read_to_string(file_path)
@@ -278,15 +547,21 @@ pub fn check_dir(
         let matched = check_loaded(&sources, &label, &text)?;
         total_lines += matched.lines;
         max_most = max_most.max(matched.most);
+        total_stutters += matched.stutters;
         all_actions.extend(matched.actions);
+        all_fields.extend(matched.observed_fields);
     }
 
     Ok(DirReport {
         files: files.len(),
         lines: total_lines,
         most: max_most,
+        stutters: total_stutters,
         actions: all_actions,
         spec_actions,
+        leaf_actions,
+        observed_fields: all_fields,
+        spec_fields,
     })
 }
 
@@ -381,17 +656,27 @@ fn check_loaded(sources: &Sources<'_>, trace_label: &str, text: &str) -> Result<
     let line = match &report.outcome {
         Outcome::Matches { behavior } => {
             let mut actions = BTreeSet::new();
-            for step in behavior {
+            let mut stutters = 0usize;
+            for (idx, step) in behavior.iter().enumerate() {
                 if let Some(action_id) = step.state.action {
                     actions.insert(program.actions[action_id.index()].name.clone());
+                } else if idx > 0 && step.event.is_some() {
+                    stutters += 1;
                 }
             }
             let spec_actions = program.actions.iter().map(|a| a.name.clone()).collect();
+            let leaf_actions = leaf_spec_actions(program);
+            let spec_fields = state_field_names(program);
+            let observed_fields = collect_observed_fields(&read, &spec_fields);
             return Ok(Matched {
                 lines: read.events.len(),
                 most: report.most,
+                stutters,
                 actions,
                 spec_actions,
+                leaf_actions,
+                observed_fields,
+                spec_fields,
             });
         }
         Outcome::InvariantViolated { at, .. }
@@ -400,4 +685,174 @@ fn check_loaded(sources: &Sources<'_>, trace_label: &str, text: &str) -> Result<
         Outcome::Error { at, .. } => at.map(|at| file.line(at)),
     };
     Err(Rejected { line, message: spock_report::trace(sources, &file, &report) })
+}
+
+fn state_field_names(program: &Program) -> Vec<String> {
+    match &program.types[program.state.index()].kind {
+        TypeDefKind::Struct(fields) => fields.iter().map(|f| f.name.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn collect_observed_fields(trace: &spock_ir::Trace, spec_fields: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for ev in &trace.events {
+        match &ev.state {
+            Seen::Is(_) => {
+                out.extend(spec_fields.iter().cloned());
+            }
+            Seen::Fields(fields) => {
+                for (i, seen) in fields.iter().enumerate() {
+                    if !matches!(seen, Seen::Unknown)
+                        && let Some(name) = spec_fields.get(i)
+                    {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Collects leaf actions reachable from `program.model.next` in declaration order.
+/// When `next` delegates to sub-actions via `Step::Bind`, only the leaf actions are returned;
+/// when `next` yields directly without delegating, `next` itself is returned.
+fn leaf_spec_actions(program: &Program) -> Vec<String> {
+    fn walk_binds(step: &Step, out: &mut Vec<ActionId>) {
+        match step {
+            Step::Yield(_) | Step::Stop => {}
+            Step::Let { then, .. } | Step::OneOf { then, .. } => walk_binds(then, out),
+            Step::Any(branches) => {
+                for b in branches {
+                    walk_binds(b, out);
+                }
+            }
+            Step::If { then, otherwise, .. } => {
+                walk_binds(then, out);
+                walk_binds(otherwise, out);
+            }
+            Step::Match { arms, .. } => {
+                for (_, arm) in arms {
+                    walk_binds(arm, out);
+                }
+            }
+            Step::Bind { action, then, .. } => {
+                out.push(*action);
+                walk_binds(then, out);
+            }
+        }
+    }
+
+    fn collect_leaves(
+        program: &Program,
+        id: ActionId,
+        visiting: &mut BTreeSet<u32>,
+        leaves: &mut BTreeSet<u32>,
+    ) {
+        if !visiting.insert(id.0) {
+            return;
+        }
+        let mut children = Vec::new();
+        walk_binds(&program.actions[id.index()].body, &mut children);
+        if children.is_empty() {
+            leaves.insert(id.0);
+        } else {
+            for child in children {
+                collect_leaves(program, child, visiting, leaves);
+            }
+        }
+        visiting.remove(&id.0);
+    }
+
+    let mut visiting = BTreeSet::new();
+    let mut leaves = BTreeSet::new();
+    collect_leaves(program, program.model.next, &mut visiting, &mut leaves);
+    leaves.into_iter().map(|id| program.actions[id as usize].name.clone()).collect()
+}
+
+fn missing_from(expected: &[String], observed: &BTreeSet<String>) -> Vec<String> {
+    expected.iter().filter(|item| !observed.contains(*item)).cloned().collect()
+}
+
+fn action_matches(observed: &BTreeSet<String>, req: &str) -> bool {
+    if observed.contains(req) {
+        return true;
+    }
+    let suffix = format!("::{req}");
+    observed.iter().any(|name| name.ends_with(&suffix))
+}
+
+fn evaluate_coverage(
+    actions: &BTreeSet<String>,
+    leaf_actions: &[String],
+    observed_fields: &BTreeSet<String>,
+    spec_fields: &[String],
+    stutters: usize,
+    req: &Coverage,
+) -> Result<(), CoverageError> {
+    let mut missing_actions = Vec::new();
+    if req.all_actions {
+        for a in leaf_actions {
+            if !actions.contains(a) && !missing_actions.contains(a) {
+                missing_actions.push(a.clone());
+            }
+        }
+    }
+    for wanted in &req.actions {
+        if !action_matches(actions, wanted) && !missing_actions.contains(wanted) {
+            missing_actions.push(wanted.clone());
+        }
+    }
+
+    let mut missing_fields = Vec::new();
+    if req.all_fields {
+        for f in spec_fields {
+            if !observed_fields.contains(f) && !missing_fields.contains(f) {
+                missing_fields.push(f.clone());
+            }
+        }
+    }
+    for wanted in &req.fields {
+        if !observed_fields.contains(wanted) && !missing_fields.contains(wanted) {
+            missing_fields.push(wanted.clone());
+        }
+    }
+
+    let too_many_stutters = req.max_stutters.is_some_and(|max| stutters > max);
+    if missing_actions.is_empty() && missing_fields.is_empty() && !too_many_stutters {
+        return Ok(());
+    }
+
+    let mut parts = Vec::new();
+    if !missing_actions.is_empty() {
+        let covered = leaf_actions.iter().filter(|a| actions.contains(*a)).count();
+        parts.push(format!(
+            "actions covered {covered}/{}: missing {}",
+            leaf_actions.len(),
+            missing_actions.join(", ")
+        ));
+    }
+    if !missing_fields.is_empty() {
+        let covered = spec_fields.iter().filter(|f| observed_fields.contains(*f)).count();
+        parts.push(format!(
+            "state fields observed {covered}/{}: never observed {}",
+            spec_fields.len(),
+            missing_fields.join(", ")
+        ));
+    }
+    if let Some(max) = req.max_stutters
+        && stutters > max
+    {
+        parts.push(format!("stutters {stutters} exceeded max_stutters({max})"));
+    }
+
+    Err(CoverageError {
+        missing_actions,
+        missing_fields,
+        stutters,
+        max_stutters: req.max_stutters,
+        message: parts.join("\n"),
+    })
 }

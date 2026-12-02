@@ -47,8 +47,8 @@ pub use event::{CapturedRecord, CapturedSpan, Level, TargetFilter, TraceEvent};
 mod check;
 #[cfg(feature = "check")]
 pub use check::{
-    DirReport, Matched, Rejected, Spec, assert_conforms, assert_diverges, assert_model_ok, check,
-    check_dir, check_file, check_model, check_str,
+    Coverage, CoverageError, CoverageSuite, DirReport, Matched, Rejected, Spec, assert_conforms,
+    assert_diverges, assert_model_ok, check, check_dir, check_file, check_model, check_str,
 };
 
 #[cfg(feature = "tracing")]

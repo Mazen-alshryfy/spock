@@ -1,3 +1,8 @@
+export {
+  createCoverageTracker,
+  evaluateCoverage,
+  extractTraceCoverage,
+} from "./coverage.js";
 export { formatConformanceFailure } from "./format.js";
 export {
   checkTrace,
@@ -15,6 +20,10 @@ export {
 } from "./trace.js";
 export type {
   ConformOptions,
+  CoverageRequirement,
+  CoverageResult,
+  CoverageSnapshot,
+  CoverageTracker,
   MatchedStep,
   MissingBinaryPolicy,
   SpockLocation,

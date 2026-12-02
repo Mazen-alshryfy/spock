@@ -6,6 +6,7 @@ import { createSpockHandler, spockServiceBinding } from "../dist/cloudflare/bind
 import { createTraceSink, emitSpock } from "../dist/cloudflare/emitter.js";
 import {
   checkTrace,
+  createCoverageTracker,
   createTrace,
   formatConformanceFailure,
   registerSpockMatchers,
@@ -198,5 +199,54 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
     await expect(createTrace({ x: 0 }).step("incr", ["a"], { x: 1 })).toConformTo(COUNTER_SPEC, {
       model: "two",
     });
+  });
+
+  test("coverage gates enforce required actions, observed fields, maxStutters, and suite aggregation", async () => {
+    setupNodeSpock({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+    const tcommit = "specs/tcommit.spock";
+
+    // Trivial stutter trace conforms, but fails action/field/stutter gates
+    const trivial = createTrace({ x: 0 }).saw({ x: 0 });
+    await expect(trivial).toConformTo(COUNTER_SPEC, { model: "two" });
+    await expect(
+      expect(trivial).toConformTo(COUNTER_SPEC, {
+        model: "two",
+        requireActions: ["incr"],
+        requireFields: ["x", "done"],
+        maxStutters: 0,
+      }),
+    ).rejects.toThrow(/missing required actions: incr[\s\S]*never observed required state fields: done[\s\S]*stutters 1/);
+
+    // Complete trace passes single-trace gates (including path field key `rm_state[r1]`)
+    const tracker = createCoverageTracker();
+    const tPrepare = createTrace({ rm_state: { r1: "Working", r2: "Working", r3: "Working" } }).step(
+      "prepare",
+      ["r1"],
+      { "rm_state[r1]": "Prepared" },
+    );
+    await expect(tPrepare).toConformTo(tcommit, {
+      model: "three_rms",
+      requireActions: ["prepare"],
+      requireFields: ["rm_state"],
+      maxStutters: 0,
+      coverage: tracker,
+    });
+    expect(tracker.check({ requireActions: ["prepare", "decide"] }).ok).toBe(false);
+
+    const tAbort = createTrace({ rm_state: { r1: "Working", r2: "Working", r3: "Working" } }).step(
+      "decide",
+      ["r1"],
+      { "rm_state[r1]": "Aborted" },
+    );
+    await expect(tAbort).toConformTo(tcommit, {
+      model: "three_rms",
+      coverage: tracker,
+    });
+    tracker.assertCoverage({
+      requireActions: ["State::prepare", "decide"],
+      requireFields: ["rm_state"],
+      maxStutters: 0,
+    });
+    expect(tracker.snapshot().traces).toBe(2);
   });
 });

@@ -1,4 +1,5 @@
 import { expect } from "vitest";
+import { evaluateCoverage, extractTraceCoverage } from "./coverage.js";
 import { formatConformanceFailure } from "./format.js";
 import { isSpockSession, normalizeTraceInput } from "./trace.js";
 import type {
@@ -77,6 +78,35 @@ export async function toConformTo(
       pass: !isNot,
       message: () => formatConformanceFailure(report, observedLines, isNot),
     };
+  }
+
+  if (report.outcome.kind === "matches") {
+    options?.coverage?.record(report, observedLines);
+    const hasCoverageGate =
+      options?.requireActions !== undefined ||
+      options?.requireFields !== undefined ||
+      options?.maxStutters !== undefined;
+    if (hasCoverageGate) {
+      const snap = extractTraceCoverage(report, observedLines);
+      const cov = evaluateCoverage(snap, {
+        requireActions: options?.requireActions,
+        requireFields: options?.requireFields,
+        maxStutters: options?.maxStutters,
+      });
+      if (!cov.ok) {
+        return {
+          pass: false,
+          message: () =>
+            `Trace conformed to ${report.spec} (${report.model ?? "default"}), but failed coverage gate:\n${cov.message}`,
+          actual: snap,
+          expected: {
+            requireActions: options?.requireActions,
+            requireFields: options?.requireFields,
+            maxStutters: options?.maxStutters,
+          },
+        };
+      }
+    }
   }
 
   const pass = report.outcome.kind === "matches";

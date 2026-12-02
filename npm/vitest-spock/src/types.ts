@@ -88,6 +88,43 @@ export type TraceReport = Readonly<{
 /** Policy when the `spock` CLI binary cannot be located on the host. */
 export type MissingBinaryPolicy = "fail" | "skip";
 
+/** Coverage requirements enforced against one trace or a suite tracker. */
+export type CoverageRequirement = Readonly<{
+  /** Action names that must be exercised (matches `"State::foo"` or short `"foo"`). */
+  requireActions?: readonly string[] | undefined;
+  /** Top-level `State` fields that must be observed at least once. */
+  requireFields?: readonly string[] | undefined;
+  /** Maximum allowed pure-stutter observations after `init`. */
+  maxStutters?: number | undefined;
+}>;
+
+/** Snapshot of exercised actions, observed state fields, and stutter count. */
+export type CoverageSnapshot = Readonly<{
+  traces: number;
+  lines: number;
+  stutters: number;
+  actions: readonly string[];
+  fields: readonly string[];
+}>;
+
+/** Result of evaluating a [`CoverageRequirement`]. */
+export type CoverageResult = Readonly<{
+  ok: boolean;
+  missingActions: readonly string[];
+  missingFields: readonly string[];
+  stutters: number;
+  message: string;
+}>;
+
+/** Accumulates trace coverage across multiple tests in a suite. */
+export interface CoverageTracker {
+  record(report: TraceReport, observedLines: readonly TraceLine[]): void;
+  snapshot(): CoverageSnapshot;
+  check(req: CoverageRequirement): CoverageResult;
+  assertCoverage(req: CoverageRequirement): void;
+  reset(): void;
+}
+
 /** Options passed to `toConformTo` or `checkTrace`. */
 export type ConformOptions = Readonly<{
   /** Model name declared in the `.spock` file (`--model`). */
@@ -98,6 +135,14 @@ export type ConformOptions = Readonly<{
   onMissingBinary?: MissingBinaryPolicy | undefined;
   /** Clear a live `SpockSession` buffer after validating. Defaults to `false`. */
   clear?: boolean | undefined;
+  /** Require each named action (short or `State::` qualified) to fire in this trace. */
+  requireActions?: readonly string[] | undefined;
+  /** Require each named top-level `State` field to be observed in this trace. */
+  requireFields?: readonly string[] | undefined;
+  /** Fail if more than this many non-initial observations matched purely by stuttering. */
+  maxStutters?: number | undefined;
+  /** Optional suite-level tracker to record this conforming trace's coverage into. */
+  coverage?: CoverageTracker | undefined;
 }>;
 
 /** Fluent trace builder for tests. */

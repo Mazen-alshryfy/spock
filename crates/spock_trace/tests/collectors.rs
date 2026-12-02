@@ -291,3 +291,72 @@ fn raii_expect_guards_validate_on_drop_and_skip_double_panic() {
     let msg = payload.downcast_ref::<&str>().copied().unwrap_or_default();
     assert_eq!(msg, "original assertion failure");
 }
+
+#[test]
+fn coverage_gate_catches_missing_actions_fields_and_stutters() {
+    use spock_trace::{Coverage, CoverageSuite, Spec};
+
+    // 1. counter.spock: leaf action is `State::incr`, fields are `x` and `done`.
+    const COUNTER: Spec<'static> = Spec::new("crates/spock_trace/tests/counter.spock", Some("two"));
+
+    // Trivial trace: init + stutter (no action fired, `done` never observed).
+    let trivial = Trace::new();
+    trivial.init(json!({ "x": 0 }));
+    trivial.saw(json!({ "x": 0 }));
+    let m_trivial = COUNTER.assert_conforms(&trivial);
+    assert_eq!(m_trivial.leaf_actions, vec!["State::incr"]);
+    assert_eq!(m_trivial.spec_fields, vec!["x", "done"]);
+    assert_eq!(m_trivial.action_coverage(), (0, 1));
+    assert_eq!(m_trivial.field_coverage(), (1, 2));
+    assert_eq!(m_trivial.stutters, 1);
+
+    let err = m_trivial
+        .check_coverage(&Coverage::new().require_all_actions().require_all_fields().max_stutters(0))
+        .unwrap_err();
+    assert_eq!(err.missing_actions, vec!["State::incr"]);
+    assert_eq!(err.missing_fields, vec!["done"]);
+    assert_eq!(err.stutters, 1);
+    assert!(err.to_string().contains("State::incr"), "{err}");
+    assert!(err.to_string().contains("done"), "{err}");
+    assert!(err.to_string().contains("stutters 1"), "{err}");
+
+    // Complete trace satisfies every gate (including short action name `"incr"`).
+    let full = Trace::new();
+    full.init(json!({ "x": 0, "done": [] }));
+    full.step("incr", ["a"], json!({ "x": 1 }));
+    let m_full = COUNTER.assert_conforms(&full);
+    assert_eq!(m_full.stutters, 0);
+    m_full.assert_coverage(
+        &Coverage::new()
+            .require_all_actions()
+            .require_actions(["incr"])
+            .require_all_fields()
+            .max_stutters(0),
+    );
+
+    // 2. tcommit.spock: two leaf actions (`State::prepare`, `State::decide`).
+    //    Accumulate across two separate test runs using CoverageSuite.
+    const TCOMMIT: Spec<'static> = Spec::new("specs/tcommit.spock", Some("three_rms"));
+    let t_prepare = Trace::new();
+    t_prepare.init(json!({ "rm_state": { "r1": "Working", "r2": "Working", "r3": "Working" } }));
+    t_prepare.step("prepare", ["r1"], json!({ "rm_state[r1]": "Prepared" }));
+    let m1 = TCOMMIT.assert_conforms(&t_prepare);
+    assert_eq!(m1.leaf_actions, vec!["State::prepare", "State::decide"]);
+    assert_eq!(m1.missing_actions(), vec!["State::decide"]);
+
+    let t_abort = Trace::new();
+    t_abort.init(json!({ "rm_state": { "r1": "Working", "r2": "Working", "r3": "Working" } }));
+    t_abort.step("decide", ["r1"], json!({ "rm_state[r1]": "Aborted" }));
+    let m2 = TCOMMIT.assert_conforms(&t_abort);
+    assert_eq!(m2.missing_actions(), vec!["State::prepare"]);
+
+    let mut suite = CoverageSuite::new();
+    suite.record(&m1);
+    assert!(suite.check_coverage(&Coverage::new().require_all_actions()).is_err());
+    suite.record(&m2);
+    assert_eq!(suite.action_coverage(), (2, 2));
+    assert_eq!(suite.field_coverage(), (1, 1));
+    suite.assert_coverage(
+        &Coverage::new().require_all_actions().require_all_fields().max_stutters(0),
+    );
+}

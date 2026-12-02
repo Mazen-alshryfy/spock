@@ -1020,6 +1020,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spock_engine",
+ "spock_ir",
  "spock_report",
  "spock_types",
  "tempfile",
