@@ -1,4 +1,4 @@
-import { autoVerifyConsole } from "../adapters.js";
+import { autoVerifyConsole } from "../auto.js";
 import { registerSpockMatchers, registerSpockTransport } from "../matcher.js";
 import { createNodeTransport, type NodeRunnerOptions } from "./runner.js";
 

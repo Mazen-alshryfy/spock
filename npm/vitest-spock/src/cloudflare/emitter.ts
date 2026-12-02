@@ -1,3 +1,10 @@
+import {
+  defaultRecordMapper,
+  fromWorkersTail,
+  type LogRecord,
+  type RecordMapper,
+  type WorkersTailItem,
+} from "../adapters.js";
 import type { TraceArgs, TraceLine, TraceState } from "../types.js";
 
 /** Default Cloudflare service binding name used by `vitest-spock/cloudflare`. */
@@ -117,6 +124,57 @@ export function createTraceSink(
     },
     emit(line) {
       return send(line);
+    },
+  };
+}
+
+/** Options for [`forwardWorkersTail`] and [`createSpockTailHandler`]. */
+export type SpockTailHandlerOptions = Readonly<{
+  /** Host trace session name (`startSpockSession(session)`). Defaults to `"default"`. */
+  session?: string | undefined;
+  /** Service binding name (`spockServiceBinding(...)`). Defaults to `"SPOCK_TRACE"`. */
+  binding?: string | undefined;
+  /** Custom mapper from structured log records to `TraceLine`s. Defaults to `defaultRecordMapper`. */
+  mapper?: RecordMapper<LogRecord> | undefined;
+}>;
+
+/**
+ * Extract structured trace lines from Cloudflare Workers `TailItem[]` logs and forward them
+ * to the host `SPOCK_TRACE` session. No-op in production when `env[binding]` is absent.
+ */
+export async function forwardWorkersTail(
+  events: readonly WorkersTailItem[],
+  env: Readonly<Record<string, unknown>> | undefined,
+  options?: SpockTailHandlerOptions | undefined,
+): Promise<number> {
+  const binding = options?.binding ?? DEFAULT_SPOCK_BINDING;
+  const fetcher = getFetcher(env, binding);
+  if (fetcher === undefined) return 0;
+
+  const session = options?.session ?? "default";
+  const lines = fromWorkersTail(events, options?.mapper ?? defaultRecordMapper).lines();
+  for (const line of lines) {
+    await emitSpock(env, session, line, binding);
+  }
+  return lines.length;
+}
+
+/**
+ * One-line Cloudflare Tail Worker module (`export default createSpockTailHandler(...)`) that
+ * automatically streams existing `console.log({ ... })` Workers Logs from any auxiliary
+ * Worker or Durable Object into a `vitest-spock` host session with zero manual instrumentation.
+ */
+export function createSpockTailHandler(
+  options?: SpockTailHandlerOptions | undefined,
+): {
+  tail(events: readonly WorkersTailItem[], env?: Readonly<Record<string, unknown>>): Promise<void>;
+} {
+  return {
+    async tail(
+      events: readonly WorkersTailItem[],
+      env?: Readonly<Record<string, unknown>>,
+    ): Promise<void> {
+      await forwardWorkersTail(events, env, options);
     },
   };
 }

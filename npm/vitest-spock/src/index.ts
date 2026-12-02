@@ -1,12 +1,10 @@
 export {
-  autoVerifyConsole,
   captureConsole,
   createOtelSpanProcessor,
   defaultRecordMapper,
   fromWorkersTail,
 } from "./adapters.js";
 export type {
-  AutoVerifyConsoleOptions,
   ConsoleCapture,
   ConsoleCaptureOptions,
   LogRecord,
@@ -19,6 +17,8 @@ export type {
   WorkersTailItem,
   WorkersTailLog,
 } from "./adapters.js";
+export { autoVerifyConsole } from "./auto.js";
+export type { AutoVerifyConsoleOptions } from "./auto.js";
 export {
   createCoverageTracker,
   evaluateCoverage,

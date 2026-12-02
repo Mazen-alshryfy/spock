@@ -3,7 +3,11 @@ import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { beforeAll, describe, expect, test } from "vitest";
 import { createSpockHandler, spockServiceBinding } from "../dist/cloudflare/binding.js";
-import { createTraceSink, emitSpock } from "../dist/cloudflare/emitter.js";
+import {
+  createSpockTailHandler,
+  createTraceSink,
+  emitSpock,
+} from "../dist/cloudflare/emitter.js";
 import {
   autoVerifyConsole,
   captureConsole,
@@ -315,7 +319,42 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
       requireFields: ["x", "done"],
     });
 
-    // 4. Vite/Vitest plugin config wires zero-boilerplate env vars cleanly.
+    // 4. One-line Cloudflare Tail Worker bridge (`createSpockTailHandler`) streaming
+    //    auxiliary Worker/DO console logs straight into the host SPOCK_TRACE bridge.
+    const handler = createSpockHandler({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+    const mockBinding = {
+      fetch(url: string, init?: { method?: string; body?: string }) {
+        return handler({
+          url,
+          method: init?.method ?? "POST",
+          text: async () => init?.body ?? "{}",
+        });
+      },
+    };
+    const tailWorker = createSpockTailHandler({ session: "tail-bridge" });
+    await tailWorker.tail(
+      [
+        {
+          logs: [
+            { level: "log", message: ["unrelated request log"] },
+            { level: "log", message: [{ event: "init", x: 0, done: [] }] },
+            { level: "info", message: [{ action: "incr", arg: "a", x: 1 }] },
+          ],
+        },
+      ],
+      { SPOCK_TRACE: mockBinding },
+    );
+    const checkRes = await mockBinding.fetch("https://spock.internal/session/check", {
+      method: "POST",
+      body: JSON.stringify({ session: "tail-bridge", spec: COUNTER_SPEC, model: "two", clear: true }),
+    });
+    expect(checkRes.status).toBe(200);
+    const tailReport = JSON.parse(await checkRes.text()) as TraceReport;
+    expect(tailReport.outcome.kind).toBe("matches");
+    expect(tailReport.coverage?.missing_actions).toEqual([]);
+    expect(tailReport.coverage?.missing_fields).toEqual([]);
+
+    // 5. Vite/Vitest plugin config wires zero-boilerplate env vars cleanly.
     const cfg = spock({
       rootDir: REPO_ROOT,
       spec: COUNTER_SPEC,
