@@ -1008,6 +1008,38 @@ fn check_depth(
                 writeln!(cmd, "(assert {a})").unwrap();
             }
             writeln!(cmd, "(assert (not (= {s_prev} {s_d})))").unwrap();
+            if !sp.choose_defined.is_empty() {
+                let mut ch_terms = Vec::with_capacity(sp.choose_defined.len());
+                for ch in &sp.choose_defined {
+                    let mut c = replace_ident(ch, "s_cur", &s_prev);
+                    c = replace_ident(&c, "s_next", &s_d);
+                    for sk in &sp.skolems {
+                        c = replace_ident(&c, &sk.name, &format!("{}_sp{d}", sk.name));
+                    }
+                    ch_terms.push(c);
+                }
+                let ch_cmd = format!("{cmd}(assert (not {}))\n", crate::encode::smt_and(&ch_terms));
+                match run_query(enc, solver, session, base_script, &ch_cmd, true)? {
+                    (CheckSat::Unsat, _) => {}
+                    (CheckSat::Sat, card) => {
+                        let span =
+                            enc.program.fns.iter().find(|f| f.name == sp.name).map(|f| f.span);
+                        let trace = decode_trace(enc, session, d, step_branch_args, card)
+                            .unwrap_or_default();
+                        return Ok(Some(SymbolicOutcome::Error {
+                            message: format!(
+                                "in step property {}: choose found no element for which its condition holds",
+                                sp.name
+                            ),
+                            span,
+                            trace,
+                        }));
+                    }
+                    (CheckSat::Unknown(r), _) => {
+                        return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason: r }));
+                    }
+                }
+            }
             for ev in &sp.eval_checks {
                 if let Some(simple) = &ev.simple_smt {
                     let mut sc = replace_ident(simple, "s_cur", &s_prev);

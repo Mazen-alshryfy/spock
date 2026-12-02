@@ -2405,3 +2405,58 @@ model cons { init = State::init; next = State::stay; deadlock = false; invariant
         "prove --timeout 0 must mean no limit, not 1 ms timeout: {pr:#?}"
     );
 }
+
+#[test]
+fn audit15_part6_p1_p_filtered_comp_binders_and_p2_u_symbolic_step_choose() {
+    // 1. P1-P: binders ranging over filtered comprehensions with evaluation checks in the
+    //    filter must push `ScopeFrame::Bound` before calling `in_domain` (never emit free
+    //    `__q_N` / `__mk_N` / `__el_N` constants).
+    let p1p = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../redteam/repros/smt/p1p_filtered_comprehension_free_binder.spock"),
+    )
+    .expect("read p1p_filtered_comprehension_free_binder.spock");
+    for m in [
+        "g_div",
+        "g_key",
+        "node_key",
+        "no_outer_filter",
+        "plain_filter",
+        "q_all_div",
+        "q_any_div",
+        "q_all_key",
+        "q_map_div",
+        "act_all",
+    ] {
+        let p = load_inline(&p1p, Some(m));
+        let pr = prove(&p, &ProveOptions::default());
+        assert!(
+            !matches!(pr.outcome, ProveOutcome::Error { .. }),
+            "P1-P {m}: prove must not emit free-binder solver error: {pr:#?}"
+        );
+        let sym = check_symbolic(&p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        assert!(
+            matches!(sym.outcome, SymbolicOutcome::Ok),
+            "P1-P {m}: symbolic must succeed cleanly: {sym:#?}"
+        );
+    }
+
+    // 2. P2-U: `--symbolic` must check `choose` witnesses in step properties and refinement.
+    let p2u = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../redteam/repros/smt/p2u_symbolic_ignores_choose_witness_in_step_properties.spock",
+    ))
+    .expect("read p2u_symbolic_ignores_choose_witness_in_step_properties.spock");
+    for m in ["sp_choose", "sp_choose_self", "sp_choose_type", "ref_late", "sp_div"] {
+        let p = load_inline(&p2u, Some(m));
+        let sym = check_symbolic(&p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        assert!(
+            matches!(sym.outcome, SymbolicOutcome::Error { .. }),
+            "P2-U {m}: symbolic must catch missing choose witness / eval error in step property: {sym:#?}"
+        );
+    }
+    {
+        let p = load_inline(&p2u, Some("sp_ok"));
+        let sym = check_symbolic(&p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        assert!(matches!(sym.outcome, SymbolicOutcome::Ok), "P2-U sp_ok must pass: {sym:#?}");
+    }
+}

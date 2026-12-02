@@ -321,6 +321,17 @@ post-state fields):
 - The decoded `State` values reuse `spock_report` so CTIs print in the exact same style as
   `spock check` counterexamples.
 
+#### Integer semantics (`Int`)
+
+Following TLA+ (where TLC uses 32-bit integers while TLAPS and Apalache reason over
+mathematical integers), `spock prove` and `spock check --symbolic` interpret `Int` in states,
+actions, and predicates as unbounded mathematical integers (SMT-LIB2 `Int`). Unbounded
+counters, watermarks, and logical clocks (`clock' = clock + 1`) therefore do not fail
+induction with spurious `i64::MAX` overflow counterexamples, while explicit-state
+`spock check` still enforces 64-bit signed overflow per RFD0001. Concrete `const`
+definitions still check 64-bit overflow, and division/remainder by zero remain
+well-definedness checks everywhere.
+
 #### Decidability and `unknown` diagnostics
 
 Following Ivy [S4, S5], `spock_smt` checks whether each VC lies in the decidable

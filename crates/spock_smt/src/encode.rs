@@ -1502,8 +1502,8 @@ impl<'p> Encoder<'p> {
             let bty = locals[lid.index()].ty;
             let bsort = ctx.enc.sort(bty);
             let dom_tok = ctx.domain_binds_typeok(lid, dom);
-            let cond = ctx.in_domain(&bname, bty, dom)?;
             ctx.scope.push(ScopeFrame::Bound(bname.clone(), bsort.clone()));
+            let cond = ctx.in_domain(&bname, bty, dom)?;
             if cond != "true" {
                 dom_conds.push(cond.clone());
                 ctx.scope.push(ScopeFrame::Guard(cond));
@@ -1671,7 +1671,9 @@ impl<'p> Encoder<'p> {
                 let vsort = self.sort(lty);
                 let mut ctx = ExprCtx::with_typeok(self, locals, env.clone(), &st.typeok_locals);
                 let dom_typeok = ctx.domain_binds_typeok(*local, domain);
+                ctx.scope.push(ScopeFrame::Bound(vname.clone(), vsort.clone()));
                 let cond = ctx.in_domain(&vname, lty, domain)?;
+                ctx.scope.pop();
                 let mut next_st = st.clone();
                 next_st.skolems.extend(ctx.skolems);
                 next_st.axioms.extend(ctx.axioms);
@@ -2567,41 +2569,59 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         let mut y_dom_conds = Vec::new();
         let mut lt_parts = Vec::with_capacity(binders.len());
         let mut eq_prefix = Vec::with_capacity(binders.len());
-        for (i, ((_, dom), (&bty, bname))) in
-            binders.iter().zip(btys.iter().zip(bnames.iter())).enumerate()
-        {
-            let y = self.enc.fresh("qs");
-            let Some(lt) = self.enc.smt_value_lt(bty, &y, bname) else {
-                return Ok(None);
-            };
-            let ysort = self.enc.sort(bty);
-            let saved_mode = self.eval_mode;
-            self.eval_mode = EvalCheckMode::None;
-            let yd = self.in_domain(&y, bty, dom)?;
-            self.eval_mode = saved_mode;
-            if yd != "true" {
-                y_dom_conds.push(yd);
-            }
-            let mut disj_term = eq_prefix.clone();
-            disj_term.push(lt);
-            lt_parts.push(smt_and(&disj_term));
-            if i + 1 < binders.len() {
-                eq_prefix.push(format!("(= {y} {bname})"));
-            }
-            y_decls.push(format!("({y} {ysort})"));
-            y_names.push(y);
-        }
-        let lex_lt = smt_or(&lt_parts);
         let saved_mode = self.eval_mode;
         let saved_choose_len = self.choose_defined.len();
         let saved_skolem_len = self.skolems.len();
         let saved_axiom_len = self.axioms.len();
-        self.eval_mode = EvalCheckMode::None;
-        let mut saved_env = Vec::with_capacity(binders.len());
         let scope_len = self.scope.len();
-        for ((lid, _), (y, &bty)) in binders.iter().zip(y_names.iter().zip(btys.iter())) {
-            let ysort = self.enc.sort(bty);
-            self.scope.push(ScopeFrame::Bound(y.clone(), ysort));
+        self.eval_mode = EvalCheckMode::None;
+        let dom_res = (|| -> Result<bool, EncodeError> {
+            for (i, ((_, dom), (&bty, bname))) in
+                binders.iter().zip(btys.iter().zip(bnames.iter())).enumerate()
+            {
+                let y = self.enc.fresh("qs");
+                let Some(lt) = self.enc.smt_value_lt(bty, &y, bname) else {
+                    return Ok(false);
+                };
+                let ysort = self.enc.sort(bty);
+                self.scope.push(ScopeFrame::Bound(y.clone(), ysort.clone()));
+                let yd = self.in_domain(&y, bty, dom)?;
+                if yd != "true" {
+                    y_dom_conds.push(yd);
+                }
+                let mut disj_term = eq_prefix.clone();
+                disj_term.push(lt);
+                lt_parts.push(smt_and(&disj_term));
+                if i + 1 < binders.len() {
+                    eq_prefix.push(format!("(= {y} {bname})"));
+                }
+                y_decls.push(format!("({y} {ysort})"));
+                y_names.push(y);
+            }
+            Ok(true)
+        })();
+        let dom_ok = match dom_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.scope.truncate(scope_len);
+                self.eval_mode = saved_mode;
+                self.choose_defined.truncate(saved_choose_len);
+                self.skolems.truncate(saved_skolem_len);
+                self.axioms.truncate(saved_axiom_len);
+                return Err(err);
+            }
+        };
+        if !dom_ok {
+            self.scope.truncate(scope_len);
+            self.eval_mode = saved_mode;
+            self.choose_defined.truncate(saved_choose_len);
+            self.skolems.truncate(saved_skolem_len);
+            self.axioms.truncate(saved_axiom_len);
+            return Ok(None);
+        }
+        let lex_lt = smt_or(&lt_parts);
+        let mut saved_env = Vec::with_capacity(binders.len());
+        for ((lid, _), y) in binders.iter().zip(y_names.iter()) {
             saved_env.push((*lid, self.env.insert(*lid, y.clone())));
         }
         let body_y_res = self.expr(body);
@@ -2654,12 +2674,19 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         let q = self.enc.fresh("chq");
         let qsort = self.enc.sort(lty);
         let dom_tok = self.domain_binds_typeok(local, domain);
-        let saved_mode = self.eval_mode;
-        self.eval_mode = EvalCheckMode::None;
-        let in_d = self.in_domain(&q, lty, domain)?;
-        self.eval_mode = saved_mode;
         let scope_len = self.scope.len();
         self.scope.push(ScopeFrame::Bound(q.clone(), qsort));
+        let saved_mode = self.eval_mode;
+        self.eval_mode = EvalCheckMode::None;
+        let in_d = self.in_domain(&q, lty, domain);
+        self.eval_mode = saved_mode;
+        let in_d = match in_d {
+            Ok(v) => v,
+            Err(err) => {
+                self.scope.truncate(scope_len);
+                return Err(err);
+            }
+        };
         if in_d != "true" {
             self.scope.push(ScopeFrame::Guard(in_d));
         }
@@ -3329,14 +3356,21 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     let bty = self.locals[lid.index()].ty;
                     let bsort = self.enc.sort(bty);
                     let dom_tok = self.domain_binds_typeok(*lid, dom);
-                    let c = self.in_domain(&bname, bty, dom)?;
+                    self.scope.push(ScopeFrame::Bound(bname.clone(), bsort.clone()));
+                    let c = self.in_domain(&bname, bty, dom);
+                    let c = match c {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.scope.truncate(scope_len);
+                            return Err(err);
+                        }
+                    };
                     if c != "true" {
                         conds.push(c.clone());
                     }
                     decls.push(format!("({bname} {bsort})"));
                     bnames.push(bname.clone());
                     btys.push(bty);
-                    self.scope.push(ScopeFrame::Bound(bname.clone(), bsort));
                     if c != "true" {
                         self.scope.push(ScopeFrame::Guard(c));
                     }
@@ -3564,35 +3598,21 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 self.has_unbounded_choose = true;
                 let csort = self.enc.sort(lty);
                 let cterm = self.emit_skolem("choose", csort.clone());
-                let in_dom = self.in_domain(&cterm, lty, domain)?;
-                let saved_mode = self.eval_mode;
-                self.eval_mode = EvalCheckMode::None;
-                let prev = self.env.insert(*local, cterm.clone());
-                let pred = self.expr(body);
-                match prev {
-                    Some(old) => {
-                        self.env.insert(*local, old);
-                    }
-                    None => {
-                        self.env.remove(local);
-                    }
-                }
-                let pred = match pred {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.eval_mode = saved_mode;
-                        return Err(e);
-                    }
-                };
                 let witness = self.enc.fresh("w");
-                let in_w = match self.in_domain(&witness, lty, domain) {
+                self.scope.push(ScopeFrame::Bound(witness.clone(), csort.clone()));
+                // Emit domain evaluation checks quantified over all `witness` in `domain`,
+                // then silence `eval_mode` for `cterm`, `other`, and the existential/axiom body
+                // (whose body eval checks are emitted separately with least-element guards).
+                let in_w = self.in_domain(&witness, lty, domain);
+                let in_w = match in_w {
                     Ok(v) => v,
                     Err(e) => {
-                        self.eval_mode = saved_mode;
+                        self.scope.pop();
                         return Err(e);
                     }
                 };
-                self.scope.push(ScopeFrame::Bound(witness.clone(), csort.clone()));
+                let saved_mode = self.eval_mode;
+                self.eval_mode = EvalCheckMode::None;
                 let prev = self.env.insert(*local, witness.clone());
                 let pred_w = self.expr(body);
                 match prev {
@@ -3611,18 +3631,43 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         return Err(e);
                     }
                 };
-                let exists_cond =
-                    if in_w == "true" { pred_w } else { format!("(and {in_w} {pred_w})") };
-                let holds = if in_dom == "true" { pred } else { format!("(and {in_dom} {pred})") };
-                let other = self.enc.fresh("o");
-                let in_o = match self.in_domain(&other, lty, domain) {
+                let in_dom = match self.in_domain(&cterm, lty, domain) {
                     Ok(v) => v,
                     Err(e) => {
                         self.eval_mode = saved_mode;
                         return Err(e);
                     }
                 };
+                let prev = self.env.insert(*local, cterm.clone());
+                let pred = self.expr(body);
+                match prev {
+                    Some(old) => {
+                        self.env.insert(*local, old);
+                    }
+                    None => {
+                        self.env.remove(local);
+                    }
+                }
+                let pred = match pred {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.eval_mode = saved_mode;
+                        return Err(e);
+                    }
+                };
+                let exists_cond =
+                    if in_w == "true" { pred_w } else { format!("(and {in_w} {pred_w})") };
+                let holds = if in_dom == "true" { pred } else { format!("(and {in_dom} {pred})") };
+                let other = self.enc.fresh("o");
                 self.scope.push(ScopeFrame::Bound(other.clone(), csort.clone()));
+                let in_o = match self.in_domain(&other, lty, domain) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.scope.pop();
+                        self.eval_mode = saved_mode;
+                        return Err(e);
+                    }
+                };
                 let prev = self.env.insert(*local, other.clone());
                 let pred_o = self.expr(body);
                 match prev {
@@ -3740,9 +3785,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 }
                 let ksort = self.enc.sort(kt);
                 let kvar = self.enc.fresh("mk");
-                let in_dom = self.in_domain(&kvar, kt, domain)?;
                 let scope_len = self.scope.len();
                 self.scope.push(ScopeFrame::Bound(kvar.clone(), ksort.clone()));
+                let in_dom = match self.in_domain(&kvar, kt, domain) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.scope.truncate(scope_len);
+                        return Err(err);
+                    }
+                };
                 if in_dom != "true" {
                     self.scope.push(ScopeFrame::Guard(in_dom.clone()));
                 }
@@ -3847,7 +3898,18 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         {
             let bty = self.locals[lid.index()].ty;
             let dom_tok = self.domain_binds_typeok(*lid, dom);
-            let c = self.in_domain(el_smt, bty, dom)?;
+            let scope_len = self.scope.len();
+            if bind_el {
+                let bsort = self.enc.sort(bty);
+                self.scope.push(ScopeFrame::Bound(el_smt.to_owned(), bsort));
+            }
+            let c = match self.in_domain(el_smt, bty, dom) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.scope.truncate(scope_len);
+                    return Err(err);
+                }
+            };
             let mut conds = Vec::new();
             if c != "true" {
                 conds.push(c.clone());
@@ -3859,16 +3921,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 } else {
                     self.typeok_locals.remove(lid)
                 };
-                let scope_len = self.scope.len();
-                if bind_el {
-                    let bsort = self.enc.sort(bty);
-                    self.scope.push(ScopeFrame::Bound(el_smt.to_owned(), bsort));
-                }
                 if c != "true" {
                     self.scope.push(ScopeFrame::Guard(c));
                 }
                 let fres = self.expr(f);
-                self.scope.truncate(scope_len);
                 if had_tok {
                     self.typeok_locals.insert(*lid);
                 } else {
@@ -3882,7 +3938,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         self.env.remove(lid);
                     }
                 }
+                self.scope.truncate(scope_len);
                 conds.push(fres?);
+            } else {
+                self.scope.truncate(scope_len);
             }
             return Ok(smt_and(&conds));
         }
@@ -3959,9 +4018,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             let bname = self.enc.fresh("sb");
             let bty = self.locals[lid.index()].ty;
             let bsort = self.enc.sort(bty);
-            let c = self.in_domain(&bname, bty, dom)?;
+            self.scope.push(ScopeFrame::Bound(bname.clone(), bsort.clone()));
+            let c = match self.in_domain(&bname, bty, dom) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.scope.truncate(scope_len);
+                    return Err(err);
+                }
+            };
             decls.push(format!("({bname} {bsort})"));
-            self.scope.push(ScopeFrame::Bound(bname.clone(), bsort));
             if c != "true" {
                 conds.push(c.clone());
                 self.scope.push(ScopeFrame::Guard(c));
@@ -4725,9 +4790,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 } else {
                     let ksort = self.enc.sort(kt);
                     let kvar = self.enc.fresh("mk");
-                    let in_dom = self.in_domain(&kvar, kt, domain)?;
                     let scope_len = self.scope.len();
                     self.scope.push(ScopeFrame::Bound(kvar.clone(), ksort));
+                    let in_dom = match self.in_domain(&kvar, kt, domain) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.scope.truncate(scope_len);
+                            return Err(err);
+                        }
+                    };
                     if in_dom != "true" {
                         self.scope.push(ScopeFrame::Guard(in_dom));
                     }
