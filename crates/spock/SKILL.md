@@ -374,6 +374,7 @@ A model picks the values to check with and what must hold. A file may have sever
 | 13 | a step property or temporal property is violated |
 | 14 | `spock trace`: no behavior matches the trace |
 | 15 | `spock prove` / `--symbolic`: solver returned `unknown` or timed out |
+| 16 | `spock trace`: trace conformed to the model, but failed a coverage gate |
 | 150 | an error in the spec or the trace, or while checking |
 | 2 | the command line is wrong |
 
@@ -432,6 +433,12 @@ initial, hidden and logged state or step along the trace (exiting 12 or 13 on a 
   another step can come between the change and its line.
 - A behavior that `spock check` prints is a trace too. Pass `-` as the trace path
   (`spock trace jobs.spock - --model finishes --json`) to read a trace from stdin.
+- Enforce trace coverage with `--require-all-actions`, `--require-actions a,b`,
+  `--require-all-fields`, `--require-fields f,g`, and `--max-stutters N` (exit 16 on a
+  coverage failure; `--json` always includes `"coverage"`).
+- On a failed `spock prove`, spock automatically triages CTI pre-states up to
+  `--triage-depth N` (default 6; 0 disables) to tell you whether a pre-state is reachable
+  (real bug, with witness trace) or unreachable within N steps (strengthen `inductive`).
 
 In a Rust test, with `spock_trace = "0.8"` and `serde_json = "1"`:
 

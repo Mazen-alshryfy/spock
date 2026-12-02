@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use spock_engine::State;
 use spock_ir::{Program, Temporal};
 use spock_smt::{
-    DecodedState, Failure, ObligationKind, ProveOutcome, ProveReport, SymbolicOutcome,
-    SymbolicReport,
+    CtiReachability, DecodedState, Failure, ObligationKind, ProveOutcome, ProveReport,
+    SymbolicOutcome, SymbolicReport,
 };
 
 use crate::{Sources, quote, show, states};
@@ -103,16 +103,47 @@ fn write_unknowns(out: &mut String, unknowns: &[spock_smt::UnknownObligation]) {
     }
 }
 
+fn write_triage(out: &mut String, program: &Program, reachability: &CtiReachability) {
+    match reachability {
+        CtiReachability::Reachable { witness } => {
+            let steps = witness.len().saturating_sub(1);
+            let unit = if steps == 1 { "step" } else { "steps" };
+            let _ = writeln!(out, "triage: pre-state is reachable in {steps} {unit} (real bug):");
+            let states: Vec<State> = witness.iter().map(as_state).collect();
+            *out += &show::trace(program, &states);
+        }
+        CtiReachability::Unreachable { depth } => {
+            let unit = if *depth == 1 { "step" } else { "steps" };
+            let _ = writeln!(
+                out,
+                "triage: pre-state is unreachable within {depth} {unit} (strengthen `inductive`)"
+            );
+        }
+    }
+}
+
 /// The report of an inductive proof, as `spock prove` prints it.
 pub fn prove(sources: &Sources, report: &ProveReport) -> String {
+    prove_with_triage(sources, report, &[])
+}
+
+/// The report of an inductive proof with optional per-failure CTI reachability triage.
+pub fn prove_with_triage(
+    sources: &Sources,
+    report: &ProveReport,
+    triage: &[Option<CtiReachability>],
+) -> String {
     let program = sources.program;
     let model = &program.model.name;
     let mut out = String::new();
     match &report.outcome {
         ProveOutcome::Proved => {}
         ProveOutcome::Failed { failures } => {
-            for f in failures {
+            for (i, f) in failures.iter().enumerate() {
                 write_failure(&mut out, sources, f);
+                if let Some(Some(reach)) = triage.get(i) {
+                    write_triage(&mut out, program, reach);
+                }
             }
             write_unknowns(&mut out, &report.unknowns);
         }

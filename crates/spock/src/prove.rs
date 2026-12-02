@@ -5,7 +5,8 @@ use std::{path::PathBuf, process::ExitCode, time::Duration};
 use spock_ir::Program;
 use spock_report::Sources;
 use spock_smt::{
-    ProveOptions, ProveOutcome, Solver, SymbolicOptions, SymbolicOutcome, check_symbolic, prove,
+    ProveOptions, ProveOutcome, Solver, SymbolicOptions, SymbolicOutcome, TriageOptions,
+    check_symbolic, prove, triage_failure_ctis,
 };
 
 use crate::{SPEC_ERROR, in_color, json, load_abstract, span_location};
@@ -55,6 +56,9 @@ pub struct ProveArgs {
     /// Store proof cache entries in DIR instead of the default cache location.
     #[arg(long, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
+    /// Bounded reachability depth for triaging CTIs (0 disables triage).
+    #[arg(long, value_name = "N", default_value_t = 6)]
+    pub triage_depth: usize,
     /// Print the proof report as JSON.
     #[arg(long)]
     pub json: bool,
@@ -84,6 +88,16 @@ pub fn run(args: ProveArgs) -> ExitCode {
         cache_dir: args.cache_dir,
     };
     let report = prove(&program, &options);
+    let triage = if args.triage_depth > 0 && matches!(report.outcome, ProveOutcome::Failed { .. }) {
+        let opts = TriageOptions {
+            solver: args.solver.into(),
+            max_depth: args.triage_depth,
+            timeout: Duration::from_secs(args.timeout.clamp(1, 2)),
+        };
+        triage_failure_ctis(&program, &report, &opts)
+    } else {
+        Vec::new()
+    };
     let color = in_color(&std::io::stdout());
     let sources = Sources { spec, source: &source, program: &program, color };
     if args.json {
@@ -91,9 +105,9 @@ pub fn run(args: ProveArgs) -> ExitCode {
             ProveOutcome::Error { span: Some(span), .. } => span_location(&sources, *span),
             _ => None,
         };
-        println!("{}", json::prove_report(spec, &program, &report, location));
+        println!("{}", json::prove_report(spec, &program, &report, &triage, location));
     } else {
-        print!("{}", spock_report::prove(&sources, &report));
+        print!("{}", spock_report::prove_with_triage(&sources, &report, &triage));
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
 }

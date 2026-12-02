@@ -10,9 +10,21 @@ use spock_engine::{
 use spock_ir::{Field, Program, TypeDefKind, positional};
 use spock_report::show;
 use spock_smt::{
-    DecodedState, Failure, ObligationKind, ProveOutcome, ProveReport, SymbolicOutcome,
-    SymbolicReport, UnknownObligation,
+    CtiReachability, DecodedState, Failure, ObligationKind, ProveOutcome, ProveReport,
+    SymbolicOutcome, SymbolicReport, UnknownObligation,
 };
+
+/// Action, field, and stutter coverage observed on a conforming trace.
+#[derive(Debug, Clone, Serialize)]
+pub struct TraceCoverage {
+    pub actions: Vec<String>,
+    pub leaf_actions: Vec<String>,
+    pub missing_actions: Vec<String>,
+    pub observed_fields: Vec<String>,
+    pub spec_fields: Vec<String>,
+    pub missing_fields: Vec<String>,
+    pub stutters: usize,
+}
 
 /// Where an error is: a file, and a 1-based line and column.
 #[derive(Serialize)]
@@ -270,6 +282,15 @@ struct JsonFailure<'a> {
     pre: Option<OwnedStep<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     post: Option<OwnedStep<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reachability: Option<JsonReachability<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum JsonReachability<'a> {
+    Reachable { steps: usize, witness: Vec<OwnedStep<'a>> },
+    Unreachable { depth: usize },
 }
 
 #[derive(Serialize)]
@@ -332,6 +353,7 @@ pub fn prove_report(
     spec: &str,
     program: &Program,
     report: &ProveReport,
+    triage: &[Option<CtiReachability>],
     location: Option<Location>,
 ) -> String {
     fn map_unknowns(us: &[UnknownObligation]) -> Vec<JsonUnknown<'_>> {
@@ -350,17 +372,37 @@ pub fn prove_report(
         ProveOutcome::Failed { failures: fs } => {
             failures = fs
                 .iter()
-                .map(|f: &Failure| JsonFailure {
-                    kind: obligation_kind(f.kind),
-                    label: &f.label,
-                    action: f.action.map(|id| program.actions[id.index()].name.as_str()),
-                    target: &f.target,
-                    pre: f.cti.pre.as_ref().map(|s| OwnedStep { program, state: decoded_state(s) }),
-                    post: f
-                        .cti
-                        .post
-                        .as_ref()
-                        .map(|s| OwnedStep { program, state: decoded_state(s) }),
+                .enumerate()
+                .map(|(i, f): (usize, &Failure)| {
+                    let reachability = triage.get(i).and_then(Option::as_ref).map(|r| match r {
+                        CtiReachability::Reachable { witness } => JsonReachability::Reachable {
+                            steps: witness.len().saturating_sub(1),
+                            witness: witness
+                                .iter()
+                                .map(|s| OwnedStep { program, state: decoded_state(s) })
+                                .collect(),
+                        },
+                        CtiReachability::Unreachable { depth } => {
+                            JsonReachability::Unreachable { depth: *depth }
+                        }
+                    });
+                    JsonFailure {
+                        kind: obligation_kind(f.kind),
+                        label: &f.label,
+                        action: f.action.map(|id| program.actions[id.index()].name.as_str()),
+                        target: &f.target,
+                        pre: f
+                            .cti
+                            .pre
+                            .as_ref()
+                            .map(|s| OwnedStep { program, state: decoded_state(s) }),
+                        post: f
+                            .cti
+                            .post
+                            .as_ref()
+                            .map(|s| OwnedStep { program, state: decoded_state(s) }),
+                        reachability,
+                    }
                 })
                 .collect();
             ProveKind::Failed
@@ -512,12 +554,17 @@ struct TraceJson<'a> {
     seconds: f64,
     /// A behavior that matches the trace, or the states `matched` of it.
     behavior: Vec<MatchedStep<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<&'a TraceCoverage>,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum TraceKind<'a> {
     Matches,
+    Coverage {
+        errors: &'a [String],
+    },
     Invariant {
         name: &'a str,
         line: u32,
@@ -540,6 +587,7 @@ enum TraceKind<'a> {
 }
 
 /// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's states.
+#[allow(clippy::too_many_arguments)]
 pub fn trace_report(
     spec: &str,
     path: &str,
@@ -547,9 +595,14 @@ pub fn trace_report(
     lines: &[u32],
     report: &trace::Report,
     location: Option<Location>,
+    coverage: Option<&TraceCoverage>,
+    coverage_errors: &[String],
 ) -> String {
     let line = |event: usize| lines[event];
     let (outcome, behavior) = match &report.outcome {
+        trace::Outcome::Matches { behavior } if !coverage_errors.is_empty() => {
+            (TraceKind::Coverage { errors: coverage_errors }, behavior)
+        }
         trace::Outcome::Matches { behavior } => (TraceKind::Matches, behavior),
         trace::Outcome::InvariantViolated { name, at, behavior } => {
             (TraceKind::Invariant { name, line: line(*at) }, behavior)
@@ -580,6 +633,7 @@ pub fn trace_report(
             .iter()
             .map(|matched| MatchedStep { program, line: matched.event.map(line), matched })
             .collect(),
+        coverage,
     };
     to_string(&json)
 }
@@ -604,6 +658,7 @@ pub fn trace_error(
         generated: 0,
         seconds: 0.0,
         behavior: Vec::new(),
+        coverage: None,
     };
     to_string(&json)
 }

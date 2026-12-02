@@ -370,3 +370,84 @@ model m {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn prove_triages_reachable_and_unreachable_ctis() {
+    if !has_z3() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+
+    // Unreachable CTI: y is always 0, so x_nonneg holds on all reachable states, but isn't
+    // inductive without `y >= 0`.
+    let weak = write_spec(
+        &dir,
+        "weak.spock",
+        r#"
+struct State { x: Int, y: Int }
+impl State {
+    action init() -> State { State { x: 0, y: 0 } }
+    action step(self) -> State { Self { ..self, x: self.y } }
+    fn x_nonneg(self) -> Bool { self.x >= 0 }
+}
+model m {
+    init = State::init;
+    next = State::step;
+    invariants = [State::x_nonneg];
+    deadlock = false;
+}
+"#,
+    );
+    let out = spock().args(["prove", &weak]).output().unwrap();
+    assert_eq!(out.status.code(), Some(12));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("triage: pre-state is unreachable within 6 steps (strengthen `inductive`)"),
+        "stdout:\n{stdout}"
+    );
+    let out_json = spock().args(["prove", &weak, "--json"]).output().unwrap();
+    assert_eq!(out_json.status.code(), Some(12));
+    let v: Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(v["failures"][0]["reachability"]["kind"], "unreachable");
+    assert_eq!(v["failures"][0]["reachability"]["depth"], 6);
+
+    // `--triage-depth 0` skips triage cleanly.
+    let out_no_triage =
+        spock().args(["prove", &weak, "--triage-depth", "0", "--json"]).output().unwrap();
+    assert_eq!(out_no_triage.status.code(), Some(12));
+    let v_off: Value = serde_json::from_slice(&out_no_triage.stdout).unwrap();
+    assert!(v_off["failures"][0].get("reachability").is_none());
+
+    // Reachable CTI: real protocol bug reached in 1 step (`x = 0 -> 1`, then `step` yields `2`).
+    let bug = write_spec(
+        &dir,
+        "bug.spock",
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { Self { ..self, x: self.x + 1 } }
+    fn small(self) -> Bool { self.x < 2 }
+}
+model m {
+    init = State::init;
+    next = State::step;
+    invariants = [State::small];
+    deadlock = false;
+}
+"#,
+    );
+    let out = spock().args(["prove", &bug]).output().unwrap();
+    assert_eq!(out.status.code(), Some(12));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("triage: pre-state is reachable in 1 step (real bug):"),
+        "stdout:\n{stdout}"
+    );
+    let out_json = spock().args(["prove", &bug, "--json"]).output().unwrap();
+    assert_eq!(out_json.status.code(), Some(12));
+    let v: Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(v["failures"][0]["reachability"]["kind"], "reachable");
+    assert_eq!(v["failures"][0]["reachability"]["steps"], 1);
+    assert_eq!(v["failures"][0]["reachability"]["witness"].as_array().unwrap().len(), 2);
+}

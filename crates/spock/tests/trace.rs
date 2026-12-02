@@ -402,3 +402,84 @@ fn trace_reads_from_stdin_with_dash() {
     assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(v["trace"], "<stdin>");
 }
+
+#[test]
+fn trace_coverage_gates_and_json_report() {
+    let d = dir(&[
+        (
+            "partial.jsonl",
+            "{\"action\":\"State::init\",\"state\":{\"got\":[]}}\n\
+             {\"action\":\"State::send\",\"args\":[1],\"state\":{\"got\":[]}}\n\
+             {\"action\":\"State::recv\",\"args\":[1],\"state\":{\"got\":[1]}}\n",
+        ),
+        (
+            "stutter.jsonl",
+            "{\"action\":\"State::init\",\"state\":{\"inbox\":[],\"got\":[]}}\n\
+             {\"state\":{\"inbox\":[],\"got\":[]}}\n",
+        ),
+    ]);
+
+    // Plain JSON trace reports coverage summary while still exiting 0.
+    let (code, v) =
+        json(d.path(), &["trace", "channel.spock", "partial.jsonl", "--model", "lossy"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["outcome"]["kind"], "matches");
+    assert_eq!(v["coverage"]["missing_actions"], serde_json::json!(["State::lose"]));
+    assert_eq!(v["coverage"]["missing_fields"], serde_json::json!(["inbox"]));
+    assert_eq!(v["coverage"]["stutters"], 0);
+
+    // `--require-all-actions` fails with exit 16 when `State::lose` was never exercised.
+    let run = spock(
+        d.path(),
+        &["trace", "channel.spock", "partial.jsonl", "--model", "lossy", "--require-all-actions"],
+    );
+    assert_eq!(run.code, 16, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("trace coverage failed"), "{}", run.stdout);
+    assert!(run.stdout.contains("State::lose"), "{}", run.stdout);
+
+    let (code, v) = json(
+        d.path(),
+        &["trace", "channel.spock", "partial.jsonl", "--model", "lossy", "--require-all-actions"],
+    );
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["outcome"]["kind"], "coverage");
+
+    // `--require-actions send,recv` and `--require-fields got` pass cleanly.
+    let run = spock(
+        d.path(),
+        &[
+            "trace",
+            "channel.spock",
+            "partial.jsonl",
+            "--model",
+            "lossy",
+            "--require-actions",
+            "send,recv",
+            "--require-fields",
+            "got",
+        ],
+    );
+    assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+
+    // `--require-all-fields` fails with exit 16 when `inbox` was never observed.
+    let run = spock(
+        d.path(),
+        &["trace", "channel.spock", "partial.jsonl", "--model", "lossy", "--require-all-fields"],
+    );
+    assert_eq!(run.code, 16, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("never observed inbox"), "{}", run.stdout);
+
+    // `--max-stutters` catches pure-stutter observations.
+    let run = spock(
+        d.path(),
+        &["trace", "channel.spock", "stutter.jsonl", "--model", "lossy", "--max-stutters", "0"],
+    );
+    assert_eq!(run.code, 16, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("stutters 1 exceeded --max-stutters 0"), "{}", run.stdout);
+
+    let run = spock(
+        d.path(),
+        &["trace", "channel.spock", "stutter.jsonl", "--model", "lossy", "--max-stutters", "1"],
+    );
+    assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+}
