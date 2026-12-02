@@ -162,10 +162,11 @@ jobs:
           if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
           fi
+          SPOCK_BIN_ABS="$PWD/dist/npm/spock-linux-x64/bin/spock"
           (
             cd npm/vitest-spock
-            npm install --no-audit --no-fund
-            npm test
+            npm install --no-audit --no-fund --legacy-peer-deps
+            SPOCK_BIN="$SPOCK_BIN_ABS" npm test
           )
           mkdir -p dist/npm/vitest-spock
           cp -R npm/vitest-spock/dist npm/vitest-spock/README.md LICENSE dist/npm/vitest-spock/
