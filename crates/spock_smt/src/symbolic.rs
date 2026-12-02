@@ -108,6 +108,30 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
 
     let mut base_script = enc.preamble.clone();
 
+    // Verify every bound constant is inside its declared type before checking assumptions or steps
+    // (exit 150 on violation, matching `spock_engine::types::TypeChecks::constants`).
+    if !enc.const_typeoks.is_empty() {
+        match crate::prove::check_const_typeoks(&enc, options.solver, &mut session) {
+            Ok(crate::prove::ConstTypeOkResult::AllOk) => {}
+            Ok(crate::prove::ConstTypeOkResult::OutsideType { name, span }) => {
+                return finish(
+                    0,
+                    SymbolicOutcome::Error {
+                        message: format!("the constant {name} is outside its type"),
+                        span: Some(span),
+                    },
+                    &session,
+                );
+            }
+            Ok(crate::prove::ConstTypeOkResult::Unknown { reason, .. }) => {
+                return finish(0, SymbolicOutcome::Unknown { depth: 0, reason }, &session);
+            }
+            Err(message) => {
+                return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
+            }
+        }
+    }
+
     // Handle model assumptions first:
     // - For abstract models (unbound types or constants), assumptions are hypotheses (RFD0009):
     //   assert them and reject only if contradictory (unsatisfiable).

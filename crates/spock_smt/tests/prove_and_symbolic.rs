@@ -1513,3 +1513,63 @@ model range_narrow_max { init = State::init; next = State::next; deadlock = fals
         );
     }
 }
+
+#[test]
+fn audit10_p2_i_constant_outside_type_refused() {
+    let spec = r#"
+const N: 0..=2;
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.x == 0 }
+}
+model outside { const N = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model inside { const N = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+"#;
+    let out_prog = load_inline(spec, Some("outside"));
+    let pr = prove(&out_prog, &ProveOptions::default());
+    assert!(
+        matches!(&pr.outcome, ProveOutcome::Error { message, .. } if message.contains("outside its type")),
+        "prove must reject out-of-range constant with exit 150: {pr:#?}"
+    );
+    assert_eq!(pr.outcome.exit_code(), 150);
+    let sym =
+        check_symbolic(&out_prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() });
+    assert!(
+        matches!(&sym.outcome, SymbolicOutcome::Error { message, .. } if message.contains("outside its type")),
+        "symbolic must reject out-of-range constant with exit 150: {sym:#?}"
+    );
+
+    let in_prog = load_inline(spec, Some("inside"));
+    assert_eq!(prove(&in_prog, &ProveOptions::default()).outcome, ProveOutcome::Proved);
+    assert_eq!(
+        check_symbolic(&in_prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() })
+            .outcome,
+        SymbolicOutcome::Ok
+    );
+
+    // Derived set constant outside its range, even with a subsequent `choose` constant.
+    let derived = r#"
+const C: Set<0..=2> = {5};
+const D: Int = choose x in C { true };
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { C.max() <= 2 && D <= 2 }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+"#;
+    let d_prog = load_inline(derived, Some("m"));
+    let pr = prove(&d_prog, &ProveOptions::default());
+    assert!(
+        matches!(&pr.outcome, ProveOutcome::Error { message, .. } if message.contains("outside its type")),
+        "prove must reject derived out-of-range constant: {pr:#?}"
+    );
+    let sym = check_symbolic(&d_prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() });
+    assert!(
+        matches!(&sym.outcome, SymbolicOutcome::Error { message, .. } if message.contains("outside its type")),
+        "symbolic must reject derived out-of-range constant: {sym:#?}"
+    );
+}

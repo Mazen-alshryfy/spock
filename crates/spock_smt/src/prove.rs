@@ -201,6 +201,73 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
         }
     };
 
+    // 0.5. Verify every bound constant is inside its declared type (exit 150 on violation,
+    //      matching `spock_engine::types::TypeChecks::constants`).
+    if !enc.const_typeoks.is_empty() {
+        match Session::start(options.solver, options.timeout, options.dump_smt) {
+            Ok(mut session) => match check_const_typeoks(&enc, options.solver, &mut session) {
+                Ok(ConstTypeOkResult::AllOk) => {}
+                Ok(ConstTypeOkResult::OutsideType { name, span }) => {
+                    return ProveReport {
+                        obligations: 0,
+                        proved: 0,
+                        failed: 0,
+                        unknown: 0,
+                        unknowns: Vec::new(),
+                        proved_total_maps: Vec::new(),
+                        elapsed: started.elapsed(),
+                        outcome: ProveOutcome::Error {
+                            message: format!("the constant {name} is outside its type"),
+                            span: Some(span),
+                        },
+                    };
+                }
+                Ok(ConstTypeOkResult::Unknown { name, reason }) => {
+                    let u = UnknownObligation {
+                        kind: ObligationKind::InitType,
+                        label: format!("constant `{name}` type check"),
+                        reason,
+                        smt: None,
+                    };
+                    return ProveReport {
+                        obligations: 1,
+                        proved: 0,
+                        failed: 0,
+                        unknown: 1,
+                        unknowns: vec![u.clone()],
+                        proved_total_maps: Vec::new(),
+                        elapsed: started.elapsed(),
+                        outcome: ProveOutcome::Unknown { unknowns: vec![u] },
+                    };
+                }
+                Err(message) => {
+                    return ProveReport {
+                        obligations: 0,
+                        proved: 0,
+                        failed: 0,
+                        unknown: 0,
+                        unknowns: Vec::new(),
+                        proved_total_maps: Vec::new(),
+                        elapsed: started.elapsed(),
+                        outcome: ProveOutcome::Error { message, span: None },
+                    };
+                }
+            },
+            Err(message) => {
+                return ProveReport {
+                    obligations: 0,
+                    proved: 0,
+                    failed: 0,
+                    unknown: 0,
+                    unknowns: Vec::new(),
+                    proved_total_maps: Vec::new(),
+                    elapsed: started.elapsed(),
+                    outcome: ProveOutcome::Error { message, span: None },
+                };
+            }
+        }
+    }
+
     // 1. Optional vacuity check on assumptions.
     if options.check_vacuity && !enc.assumptions.is_empty() {
         match check_assumptions_sat(&enc, options) {
@@ -1078,6 +1145,101 @@ fn crosscheck_abstract_unsat(
         )),
         Some(_) => sat.map(|s| (s, None)),
     }
+}
+
+pub(crate) enum ConstTypeOkResult {
+    AllOk,
+    OutsideType { name: String, span: Span },
+    Unknown { name: String, reason: String },
+}
+
+/// Checks that every bound constant in `enc.const_typeoks` satisfies its declared type (`typeok`).
+/// Each constant is checked in declaration order against the preamble prefix ending right after
+/// its own definition so no later constant can mask an earlier violation.
+pub(crate) fn check_const_typeoks(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+) -> Result<ConstTypeOkResult, String> {
+    let run = |session: &mut Session, preamble: &str, body: &str| -> Result<CheckSat, String> {
+        session.reset()?;
+        session.send(preamble)?;
+        session.send(body)?;
+        let sat = session.check_sat()?;
+        if !matches!(sat, CheckSat::Unsat) || enc.abstract_sorts.is_empty() || solver != Solver::Z3
+        {
+            return Ok(sat);
+        }
+        let bound = enc.abstract_crosscheck_bound(&format!("{preamble}\n{body}"));
+        let limit = match bound {
+            Some(b) => b.min(MAX_ABSTRACT_CROSSCHECK_CARD),
+            None => UNBOUNDED_SMALL_CHECK_CARD,
+        };
+        let mut saw_unknown: Option<String> = None;
+        for card in 1..=limit {
+            let inst = enc.instantiate_abstract(preamble, card);
+            session.reset()?;
+            session.send(&inst)?;
+            session.send(body)?;
+            match session.check_sat()? {
+                CheckSat::Sat => return Ok(CheckSat::Sat),
+                CheckSat::Unsat => {}
+                CheckSat::Unknown(r) => {
+                    if saw_unknown.is_none() {
+                        saw_unknown = Some(format!("abstract cross-check (size {card}): {r}"));
+                    }
+                }
+            }
+        }
+        if let Some(reason) = saw_unknown {
+            return Ok(CheckSat::Unknown(reason));
+        }
+        match bound {
+            Some(b) if b > MAX_ABSTRACT_CROSSCHECK_CARD => Ok(CheckSat::Unknown(format!(
+                "Z3 unsat on abstract sort exceeds finite cross-check bound ({b} > {MAX_ABSTRACT_CROSSCHECK_CARD})"
+            ))),
+            None => Ok(CheckSat::Unknown(
+                "Z3 unsat on abstract sort has no finite cross-check bound".to_owned(),
+            )),
+            Some(_) => Ok(CheckSat::Unsat),
+        }
+    };
+
+    for ct in &enc.const_typeoks {
+        let prefix = &enc.preamble[..ct.preamble_end];
+        let body = format!("(assert (not {}))\n", ct.smt);
+        match run(session, prefix, &body)? {
+            CheckSat::Unsat => {}
+            CheckSat::Sat => {
+                if enc.has_abstract_model() && !enc.assumptions.is_empty() {
+                    let mut with_assumptions = enc.preamble.clone();
+                    for (_, a) in &enc.assumptions {
+                        writeln!(with_assumptions, "(assert {a})").unwrap();
+                    }
+                    match run(session, &with_assumptions, &body)? {
+                        CheckSat::Unsat => continue,
+                        CheckSat::Sat => {
+                            return Ok(ConstTypeOkResult::OutsideType {
+                                name: ct.name.clone(),
+                                span: ct.span,
+                            });
+                        }
+                        CheckSat::Unknown(reason) => {
+                            return Ok(ConstTypeOkResult::Unknown {
+                                name: ct.name.clone(),
+                                reason,
+                            });
+                        }
+                    }
+                }
+                return Ok(ConstTypeOkResult::OutsideType { name: ct.name.clone(), span: ct.span });
+            }
+            CheckSat::Unknown(reason) => {
+                return Ok(ConstTypeOkResult::Unknown { name: ct.name.clone(), reason });
+            }
+        }
+    }
+    Ok(ConstTypeOkResult::AllOk)
 }
 
 fn finish_task(

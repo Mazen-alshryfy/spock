@@ -90,6 +90,18 @@ pub struct NamedPred {
     pub choose_defined: Vec<String>,
 }
 
+/// A bound constant whose declared type has range constraints that must be verified before
+/// assumptions or proofs run.
+#[derive(Debug, Clone)]
+pub struct ConstTypeOk {
+    pub name: String,
+    pub smt: String,
+    pub span: Span,
+    /// Byte length of `Encoded::preamble` immediately after this constant's definition, before any
+    /// subsequent constants are asserted (so a later constant cannot poison this check).
+    pub preamble_end: usize,
+}
+
 /// A compiled SMT-LIB2 representation of a `Program`, ready for `prove` or `check_symbolic`.
 pub struct Encoded<'p> {
     pub program: &'p Program,
@@ -99,6 +111,8 @@ pub struct Encoded<'p> {
     pub state_sort: String,
     /// Constant integer values known statically (used for small finite `.len()`).
     pub const_ints: FxHashMap<ConstId, i64>,
+    /// Bound constants whose declared types have range constraints to verify.
+    pub const_typeoks: Vec<ConstTypeOk>,
     /// Assumptions as SMT Bool formulas: `(name, smt)`.
     pub assumptions: Vec<(String, String)>,
     /// `TypeOK` formula on a state variable `s` (`typeok_state s`).
@@ -226,6 +240,7 @@ struct Encoder<'p> {
     tuple_tys: FxHashSet<Ty>,
     needs_typeok: FxHashMap<Ty, bool>,
     fn_defined: FxHashSet<FnId>,
+    const_typeoks: Vec<ConstTypeOk>,
     fresh_id: u32,
 }
 
@@ -291,6 +306,7 @@ impl<'p> Encoder<'p> {
             tuple_tys: FxHashSet::default(),
             needs_typeok: FxHashMap::default(),
             fn_defined: FxHashSet::default(),
+            const_typeoks: Vec::new(),
             fresh_id: 0,
         }
     }
@@ -443,6 +459,7 @@ impl<'p> Encoder<'p> {
             preamble: self.preamble,
             state_sort,
             const_ints: self.const_ints,
+            const_typeoks: self.const_typeoks,
             assumptions,
             state_typeok,
             state_field_typeoks,
@@ -781,6 +798,14 @@ impl<'p> Encoder<'p> {
                     writeln!(self.preamble, "(assert {ax})").unwrap();
                 }
                 writeln!(self.preamble, "(assert (= c_{i} {val}))").unwrap();
+                if self.ty_needs_typeok(c.ty) {
+                    self.const_typeoks.push(ConstTypeOk {
+                        name: c.name.clone(),
+                        smt: format!("(typeok_{} c_{i})", c.ty.0),
+                        span: c.span,
+                        preamble_end: self.preamble.len(),
+                    });
+                }
             } else if self.ty_needs_typeok(c.ty) {
                 writeln!(self.preamble, "(assert (typeok_{} c_{i}))", c.ty.0).unwrap();
             }
