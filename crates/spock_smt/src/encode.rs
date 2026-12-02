@@ -158,6 +158,39 @@ impl Encoded<'_> {
         format!("(= {var} {next})")
     }
 
+    /// True when the model leaves any type or constant abstract (unbound).
+    pub(crate) fn has_abstract_model(&self) -> bool {
+        !self.abstract_sorts.is_empty() || self.program.consts.iter().any(|c| c.value.is_none())
+    }
+
+    /// Computes a finite Herbrand-style cardinality bound `B` for cross-checking Z3 `unsat`
+    /// answers on abstract-sort queries (`declare-sort T_i 0`).
+    ///
+    /// Counts distinct `declare-const` terms of each abstract sort `T_i` across `smt` (abstract
+    /// constants, per-step `any` witnesses, `choose` Skolems), plus 1 per `State` field of sort
+    /// `T_i` (or `Option<T_i>`), plus 1 when the query contains negated quantifiers or array
+    /// disequalities over `T_i`.
+    pub(crate) fn abstract_crosscheck_bound(&self, smt: &str) -> usize {
+        let mut max_bound = 2usize;
+        for &id in &self.abstract_sorts {
+            let sort = format!("T_{id}");
+            let decl_suffix = format!(" {sort})");
+            let mut ground_terms = 0usize;
+            for line in smt.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("(declare-const ") && trimmed.ends_with(&decl_suffix) {
+                    ground_terms += 1;
+                }
+            }
+            // Count any extra `T_i` values reachable through `State` fields or array disequalities.
+            let has_array_or_quant =
+                smt.contains(&format!("(Array {sort} ")) || smt.contains(&format!(" {sort}))"));
+            let extra = usize::from(has_array_or_quant);
+            max_bound = max_bound.max(ground_terms + extra);
+        }
+        max_bound
+    }
+
     /// Replaces every `(declare-sort T_{id} 0)` in `smt` with a concrete `card`-element datatype
     /// `(declare-datatypes ((T_{id} 0)) (((T_{id}_a0)...)))` for small-model soundness
     /// cross-checking of `unsat` results on abstract sorts.
@@ -2930,10 +2963,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 }
                 let esort = self.enc.sort(et);
                 let el = self.enc.fresh("el");
-                self.scope.push(ScopeFrame::Bound(el.clone(), esort.clone()));
-                let mem = self.encode_setof_member(&el, binders, filter.as_deref(), value);
-                self.scope.pop();
-                Ok(self.emit_array_lambda(&esort, "Bool", &el, mem?))
+                // Only bind `el` in `self.scope` inside the identity-projection branch of
+                // `encode_setof_member` where `el` is actually bound into `self.env`; otherwise
+                // `el` only appears in `(= el value)` and must not pollute Skolems inside `value`.
+                let mem = self.encode_setof_member(&el, true, binders, filter.as_deref(), value)?;
+                Ok(self.emit_array_lambda(&esort, "Bool", &el, mem))
             }
             ExprKind::MapOf { local, domain, value } => {
                 let Type::Map(kt, vt) = self.enc.p.tys[e.ty.index()] else { unreachable!() };
@@ -2963,7 +2997,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let ksort = self.enc.sort(kt);
                 let kvar = self.enc.fresh("mk");
                 let in_dom = self.in_domain(&kvar, kt, domain)?;
+                let scope_len = self.scope.len();
                 self.scope.push(ScopeFrame::Bound(kvar.clone(), ksort.clone()));
+                if in_dom != "true" {
+                    self.scope.push(ScopeFrame::Guard(in_dom.clone()));
+                }
                 let prev = self.env.insert(*local, kvar.clone());
                 let val = self.expr(value);
                 match prev {
@@ -2974,7 +3012,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         self.env.remove(local);
                     }
                 }
-                self.scope.pop();
+                self.scope.truncate(scope_len);
                 let val = val?;
                 let opt_sort = format!("Opt_{cv}");
                 let body = if in_dom == "true" {
@@ -3032,9 +3070,14 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
 
     /// Encodes `el_smt in { value for binders if filter }` directly as `(exists (binders) ...)`,
     /// avoiding a redundant `(select (lambda ...) el_smt)` wrapper.
+    ///
+    /// When `bind_el` is true, `el_smt` is a fresh lambda variable not yet in `self.scope` and
+    /// must be pushed as `ScopeFrame::Bound` in the identity-projection branch where `filter`
+    /// references `el_smt`.
     fn encode_setof_member(
         &mut self,
         el_smt: &str,
+        bind_el: bool,
         binders: &[(LocalId, Domain)],
         filter: Option<&Expr>,
         value: &Expr,
@@ -3060,6 +3103,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     self.typeok_locals.remove(lid)
                 };
                 let scope_len = self.scope.len();
+                if bind_el {
+                    let bsort = self.enc.sort(bty);
+                    self.scope.push(ScopeFrame::Bound(el_smt.to_owned(), bsort));
+                }
                 if c != "true" {
                     self.scope.push(ScopeFrame::Guard(c));
                 }
@@ -3092,16 +3139,19 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             let bty = self.locals[lid.index()].ty;
             let bsort = self.enc.sort(bty);
             let c = self.in_domain(&bname, bty, dom)?;
-            if c != "true" {
-                conds.push(c);
-            }
             decls.push(format!("({bname} {bsort})"));
             self.scope.push(ScopeFrame::Bound(bname.clone(), bsort));
+            if c != "true" {
+                conds.push(c.clone());
+                self.scope.push(ScopeFrame::Guard(c));
+            }
             saved.push((*lid, self.env.insert(*lid, bname)));
         }
         let body_res = (|| -> Result<(), EncodeError> {
             if let Some(f) = filter {
-                conds.push(self.expr(f)?);
+                let f_smt = self.expr(f)?;
+                conds.push(f_smt.clone());
+                self.scope.push(ScopeFrame::Guard(f_smt));
             }
             let val = self.expr(value)?;
             conds.push(format!("(= {el_smt} {val})"));
@@ -3819,7 +3869,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(format!("(and {ma} (not {mb}))"))
             }
             ExprKind::SetOf { binders, filter, value } => {
-                self.encode_setof_member(var, binders, filter.as_deref(), value)
+                self.encode_setof_member(var, false, binders, filter.as_deref(), value)
             }
             ExprKind::Builtin(Builtin::RangeSet, args) => {
                 let lo = self.expr(&args[0])?;

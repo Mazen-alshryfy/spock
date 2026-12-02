@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use spock_ir::{Program, Span};
 
 use crate::{
-    decode::{DecodedState, decode_int, decode_state},
+    decode::{DecodedState, decode_int, decode_state_with_card},
     encode::{Branch, Encoded, NamedPred, encode_for, smt_and, smt_or},
     prove::replace_ident,
     solver::{CheckSat, Session, Solver},
@@ -108,30 +108,55 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
 
     let mut base_script = enc.preamble.clone();
 
-    // Check each assumption first (non-incremental `(reset)` query per check).
-    for (name, smt) in &enc.assumptions {
-        match run_query(
-            &enc,
-            options.solver,
-            &mut session,
-            &base_script,
-            &format!("(assert (not {smt}))\n"),
-        ) {
-            Ok(CheckSat::Unsat) => {
-                writeln!(base_script, "(assert {smt})").unwrap();
+    // Handle model assumptions first:
+    // - For abstract models (unbound types or constants), assumptions are hypotheses (RFD0009):
+    //   assert them and reject only if contradictory (unsatisfiable).
+    // - For concrete bound models, check validity by refuting `(not A)`.
+    if enc.has_abstract_model() {
+        for (name, smt) in &enc.assumptions {
+            writeln!(base_script, "(assert {smt})").unwrap();
+            match run_query(&enc, options.solver, &mut session, &base_script, "") {
+                Ok((CheckSat::Sat, _)) => {}
+                Ok((CheckSat::Unsat, _)) => {
+                    return finish(
+                        0,
+                        SymbolicOutcome::AssumptionViolated { name: name.clone() },
+                        &session,
+                    );
+                }
+                Ok((CheckSat::Unknown(reason), _)) => {
+                    return finish(0, SymbolicOutcome::Unknown { depth: 0, reason }, &session);
+                }
+                Err(message) => {
+                    return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
+                }
             }
-            Ok(CheckSat::Sat) => {
-                return finish(
-                    0,
-                    SymbolicOutcome::AssumptionViolated { name: name.clone() },
-                    &session,
-                );
-            }
-            Ok(CheckSat::Unknown(reason)) => {
-                return finish(0, SymbolicOutcome::Unknown { depth: 0, reason }, &session);
-            }
-            Err(message) => {
-                return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
+        }
+    } else {
+        for (name, smt) in &enc.assumptions {
+            match run_query(
+                &enc,
+                options.solver,
+                &mut session,
+                &base_script,
+                &format!("(assert (not {smt}))\n"),
+            ) {
+                Ok((CheckSat::Unsat, _)) => {
+                    writeln!(base_script, "(assert {smt})").unwrap();
+                }
+                Ok((CheckSat::Sat, _)) => {
+                    return finish(
+                        0,
+                        SymbolicOutcome::AssumptionViolated { name: name.clone() },
+                        &session,
+                    );
+                }
+                Ok((CheckSat::Unknown(reason), _)) => {
+                    return finish(0, SymbolicOutcome::Unknown { depth: 0, reason }, &session);
+                }
+                Err(message) => {
+                    return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
+                }
             }
         }
     }
@@ -231,31 +256,53 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
     finish(options.depth, SymbolicOutcome::Ok, &session)
 }
 
+const MAX_ABSTRACT_CROSSCHECK_CARD: usize = 8;
+
 fn run_query(
     enc: &Encoded<'_>,
     solver: Solver,
     session: &mut Session,
     base_script: &str,
     extra: &str,
-) -> Result<CheckSat, String> {
+) -> Result<(CheckSat, Option<usize>), String> {
     session.reset()?;
     session.send(base_script)?;
     session.send(extra)?;
     let sat = session.check_sat()?;
     if sat == CheckSat::Unsat && !enc.abstract_sorts.is_empty() && solver == Solver::Z3 {
         // Defense-in-depth against Z3 wrong-`unsat` bugs on `declare-sort` + arrays: check
-        // finite cardinalities 1..=2. Any `Sat` model is a real counterexample of that size.
-        for card in [1usize, 2usize] {
+        // finite cardinalities up to the Herbrand-style term bound `B` (capped at 8).
+        let bound = enc.abstract_crosscheck_bound(&format!("{base_script}\n{extra}"));
+        let limit = bound.min(MAX_ABSTRACT_CROSSCHECK_CARD);
+        let mut saw_unknown: Option<String> = None;
+        for card in 1..=limit {
             let inst_base = enc.instantiate_abstract(base_script, card);
             session.reset()?;
             session.send(&inst_base)?;
             session.send(extra)?;
-            if session.check_sat()? == CheckSat::Sat {
-                return Ok(CheckSat::Sat);
+            match session.check_sat()? {
+                CheckSat::Sat => return Ok((CheckSat::Sat, Some(card))),
+                CheckSat::Unsat => {}
+                CheckSat::Unknown(r) => {
+                    if saw_unknown.is_none() {
+                        saw_unknown = Some(format!("abstract cross-check (size {card}): {r}"));
+                    }
+                }
             }
         }
+        if let Some(reason) = saw_unknown {
+            return Ok((CheckSat::Unknown(reason), None));
+        }
+        if bound > MAX_ABSTRACT_CROSSCHECK_CARD {
+            return Ok((
+                CheckSat::Unknown(format!(
+                    "Z3 unsat on abstract sort exceeds finite cross-check bound ({bound} > {MAX_ABSTRACT_CROSSCHECK_CARD})"
+                )),
+                None,
+            ));
+        }
     }
-    Ok(sat)
+    Ok((sat, None))
 }
 
 fn append_state_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
@@ -379,12 +426,12 @@ fn check_branch_choose_defined(
     }
     let extra = format!("(assert (not {}))\n", smt_and(choose_defs));
     match run_query(enc, solver, session, base_script, &extra)? {
-        CheckSat::Unsat => Ok(None),
-        CheckSat::Sat => Ok(Some(SymbolicOutcome::Error {
+        (CheckSat::Unsat, _) => Ok(None),
+        (CheckSat::Sat, _) => Ok(Some(SymbolicOutcome::Error {
             message: "choose found no element".to_owned(),
             span: None,
         })),
-        CheckSat::Unknown(reason) => Ok(Some(SymbolicOutcome::Unknown { depth: d, reason })),
+        (CheckSat::Unknown(reason), _) => Ok(Some(SymbolicOutcome::Unknown { depth: d, reason })),
     }
 }
 
@@ -410,15 +457,15 @@ fn check_depth(
             base_script,
             &format!("(assert (not (typeok_{state_ty} {s_d})))\n"),
         )? {
-            CheckSat::Unsat => {}
-            CheckSat::Sat => {
-                let trace = decode_trace(enc, session, d, step_branch_args)?;
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                let trace = decode_trace(enc, session, d, step_branch_args, card)?;
                 return Ok(Some(SymbolicOutcome::InvariantViolated {
                     name: "State types".to_owned(),
                     trace,
                 }));
             }
-            CheckSat::Unknown(reason) => {
+            (CheckSat::Unknown(reason), _) => {
                 return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
             }
         }
@@ -474,15 +521,15 @@ fn check_depth(
             writeln!(cmd, "(assert (not (= {s_prev} {s_d})))").unwrap();
             writeln!(cmd, "(assert (not {smt}))").unwrap();
             match run_query(enc, solver, session, base_script, &cmd)? {
-                CheckSat::Unsat => {}
-                CheckSat::Sat => {
-                    let trace = decode_trace(enc, session, d, step_branch_args)?;
+                (CheckSat::Unsat, _) => {}
+                (CheckSat::Sat, card) => {
+                    let trace = decode_trace(enc, session, d, step_branch_args, card)?;
                     return Ok(Some(SymbolicOutcome::PropertyViolated {
                         name: sp.name.clone(),
                         trace,
                     }));
                 }
-                CheckSat::Unknown(reason) => {
+                (CheckSat::Unknown(reason), _) => {
                     return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
                 }
             }
@@ -532,23 +579,23 @@ fn check_state_pred(
             .collect();
         let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
         match run_query(enc, solver, session, base_script, &def_cmd)? {
-            CheckSat::Unsat => {}
-            CheckSat::Sat => {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, _) => {
                 return Ok(Some(SymbolicOutcome::Error {
                     message: "choose found no element".to_owned(),
                     span: None,
                 }));
             }
-            CheckSat::Unknown(reason) => {
+            (CheckSat::Unknown(reason), _) => {
                 return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
             }
         }
     }
     let cmd = format!("{prefix}(assert (not {smt}))\n");
     match run_query(enc, solver, session, base_script, &cmd)? {
-        CheckSat::Unsat => Ok(None),
-        CheckSat::Sat => {
-            let trace = decode_trace(enc, session, d, step_branch_args)?;
+        (CheckSat::Unsat, _) => Ok(None),
+        (CheckSat::Sat, card) => {
+            let trace = decode_trace(enc, session, d, step_branch_args, card)?;
             let outcome = if as_property {
                 SymbolicOutcome::PropertyViolated { name: pred.name.clone(), trace }
             } else {
@@ -556,7 +603,7 @@ fn check_state_pred(
             };
             Ok(Some(outcome))
         }
-        CheckSat::Unknown(reason) => Ok(Some(SymbolicOutcome::Unknown { depth: d, reason })),
+        (CheckSat::Unknown(reason), _) => Ok(Some(SymbolicOutcome::Unknown { depth: d, reason })),
     }
 }
 
@@ -565,17 +612,18 @@ fn decode_trace(
     session: &mut Session,
     d: usize,
     step_branch_args: &[StepBranchArgs],
+    abstract_card: Option<usize>,
 ) -> Result<Vec<DecodedState>, String> {
     let mut trace = Vec::with_capacity(d + 1);
     for (step, branch_args) in step_branch_args.iter().enumerate().take(d + 1) {
         let s_var = format!("s_{step}");
         if step == 0 {
-            trace.push(decode_state(enc, session, &s_var, None, &[])?);
+            trace.push(decode_state_with_card(enc, session, &s_var, None, &[], abstract_card)?);
         } else {
             let bi = decode_int(session, &format!("act_{step}"))? as usize;
             let action = enc.next_branches.get(bi).map(|b| b.action);
             let args = branch_args.get(bi).map(Vec::as_slice).unwrap_or(&[]);
-            trace.push(decode_state(enc, session, &s_var, action, args)?);
+            trace.push(decode_state_with_card(enc, session, &s_var, action, args, abstract_card)?);
         }
     }
     Ok(trace)

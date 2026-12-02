@@ -1055,3 +1055,191 @@ model t { init = State::init; next = State::next; deadlock = false; invariants =
         SymbolicOutcome::Ok
     );
 }
+
+#[test]
+fn audit7_p0_k_abstract_crosscheck_catches_size_three_violation() {
+    let spec = r#"
+type Node;
+const A: Node;
+const B: Node;
+const C: Node;
+struct State { heard: Set<Node>, decided: Bool }
+impl State {
+    action init() -> State { State { heard: {}, decided: false } }
+    action hear(self) -> State {
+        any n: Node {
+            require !(n in self.heard);
+            Self { ..self, heard: self.heard | {n} }
+        }
+    }
+    action decide(self) -> State {
+        require self.heard == { n for n: Node };
+        Self { ..self, decided: true }
+    }
+    action next(self) -> State { any { self.hear(), self.decide() } }
+    fn safe(self) -> Bool { !(self.decided && A != B && B != C && A != C) }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::safe]; }
+"#;
+    let prog = load_inline_abstract(spec, Some("every"));
+    let sym = check_symbolic(&prog, &SymbolicOptions { depth: 4, ..SymbolicOptions::default() });
+    let SymbolicOutcome::InvariantViolated { name, trace } = sym.outcome else {
+        panic!("expected State::safe violation at depth 4, got {sym:#?}");
+    };
+    assert_eq!(name, "State::safe");
+    assert_eq!(trace.len(), 5);
+    let pr = prove(&prog, &ProveOptions::default());
+    assert!(matches!(pr.outcome, ProveOutcome::Failed { .. }), "prove must fail: {pr:#?}");
+}
+
+#[test]
+fn audit7_p1_i_symbolic_assumptions_on_abstract_models_are_hypotheses() {
+    let spec = r#"
+type Node;
+const A: Node;
+const B: Node;
+const C: Node;
+fn distinct() -> Bool { A != B && B != C && A != C }
+fn impossible() -> Bool { A != A }
+struct State { heard: Set<Node>, decided: Bool }
+impl State {
+    action init() -> State { State { heard: {}, decided: false } }
+    action hear(self) -> State {
+        any n: Node {
+            require !(n in self.heard);
+            Self { ..self, heard: self.heard | {n} }
+        }
+    }
+    action decide(self) -> State {
+        require self.heard == { n for n: Node };
+        Self { ..self, decided: true }
+    }
+    action next(self) -> State { any { self.hear(), self.decide() } }
+    fn undecided(self) -> Bool { !self.decided }
+}
+model every { assumptions = [distinct]; init = State::init; next = State::next; deadlock = false; invariants = [State::undecided]; }
+model vacuous { assumptions = [impossible]; init = State::init; next = State::next; deadlock = false; invariants = [State::undecided]; }
+"#;
+    let prog = load_inline_abstract(spec, Some("every"));
+    let sym = check_symbolic(&prog, &SymbolicOptions { depth: 4, ..SymbolicOptions::default() });
+    assert!(
+        matches!(sym.outcome, SymbolicOutcome::InvariantViolated { ref name, .. } if name == "State::undecided"),
+        "expected State::undecided violation (not AssumptionViolated), got {sym:#?}"
+    );
+    let vac = load_inline_abstract(spec, Some("vacuous"));
+    let sym_vac = check_symbolic(&vac, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() });
+    assert!(
+        matches!(sym_vac.outcome, SymbolicOutcome::AssumptionViolated { ref name } if name == "impossible"),
+        "contradictory abstract assumption must still fail as AssumptionViolated, got {sym_vac:#?}"
+    );
+}
+
+#[test]
+fn audit7_p1_j_choose_under_comprehension_binders_and_filters() {
+    let spec = r#"
+struct State { s: Set<Int>, big: Set<Int> }
+impl State {
+    action init() -> State { State { s: {1, 2, 3}, big: {1, 2, 3, 10} } }
+    action next(self) -> State { self }
+    fn set_ok(self) -> Bool {
+        { (choose y in self.s { y >= x }) for x in self.s } == self.s
+    }
+    fn map_ok(self) -> Bool {
+        let m = { x -> (choose y in self.s { y >= x }) for x in self.s };
+        all x in self.s { m[x] == x }
+    }
+    fn filter_ok(self) -> Bool {
+        { (choose y in self.s { y == x }) for x in self.big if x in self.s } == self.s
+    }
+}
+model set { init = State::init; next = State::next; deadlock = false; invariants = [State::set_ok]; }
+model map { init = State::init; next = State::next; deadlock = false; invariants = [State::map_ok]; }
+model filter { init = State::init; next = State::next; deadlock = false; invariants = [State::filter_ok]; }
+"#;
+    for model in ["set", "map", "filter"] {
+        let prog = load_inline(spec, Some(model));
+        let sym =
+            check_symbolic(&prog, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        assert_eq!(sym.outcome, SymbolicOutcome::Ok, "model {model}: {sym:#?}");
+    }
+}
+
+#[test]
+fn audit7_p2_h_and_cti_probe_window_decode_universal_and_wide_sets() {
+    // 1. Universal abstract set `{ n for n: Node }` must not decode as `{}`.
+    let univ = r#"
+type Node;
+struct State { s: Set<Node>, m: Map<Node, Bool> }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, m: { n -> true for n: Node } } }
+    action next(self) -> State { self }
+    fn nothing(self) -> Bool { self.s == {} }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::nothing]; }
+"#;
+    let prog = load_inline_abstract(univ, Some("every"));
+    let sym = check_symbolic(&prog, &SymbolicOptions { depth: 0, ..SymbolicOptions::default() });
+    let SymbolicOutcome::InvariantViolated { trace, .. } = sym.outcome else {
+        panic!("expected violation, got {sym:#?}");
+    };
+    let spock_ir::Value::Set(ref elems) = trace[0].fields[0] else {
+        panic!("expected Set, got {:?}", trace[0].fields[0]);
+    };
+    assert!(!elems.is_empty(), "universal Set<Node> must not decode as empty: {:?}", trace[0]);
+    let spock_ir::Value::Map(ref pairs) = trace[0].fields[1] else {
+        panic!("expected Map, got {:?}", trace[0].fields[1]);
+    };
+    assert!(
+        !pairs.is_empty(),
+        "universal Map<Node, Bool> must not decode as empty: {:?}",
+        trace[0]
+    );
+
+    // 2. Wide integer interval `-3..=200` must decode all 204 elements without gaps.
+    let wide = r#"
+struct State { s: Set<Int> }
+impl State {
+    action init() -> State { State { s: -3..=200 } }
+    action next(self) -> State { self }
+    fn no150(self) -> Bool { !(150 in self.s) }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::no150]; }
+"#;
+    let prog_w = load_inline(wide, Some("m"));
+    let sym_w =
+        check_symbolic(&prog_w, &SymbolicOptions { depth: 0, ..SymbolicOptions::default() });
+    let SymbolicOutcome::InvariantViolated { trace: tw, .. } = sym_w.outcome else {
+        panic!("expected violation, got {sym_w:#?}");
+    };
+    let spock_ir::Value::Set(ref wide_elems) = tw[0].fields[0] else {
+        panic!("expected Set, got {:?}", tw[0].fields[0]);
+    };
+    assert_eq!(wide_elems.len(), 204, "expected all 204 ints in -3..=200");
+}
+
+#[test]
+fn audit7_p2_prove_preserves_unknown_count_and_list_on_failure() {
+    let spec = r#"
+struct State { x: Int, y: Int, z: Int }
+impl State {
+    action init() -> State { State { x: 1, y: 1, z: 1 } }
+    action next(self) -> State { Self { x: self.x + 1, y: self.y + 2, z: self.z + 1 } }
+    fn small(self) -> Bool { self.x <= 20 }
+    fn wrong(self) -> Bool { self.x == 1 }
+    fn fermat(self) -> Bool {
+        self.x * self.x * self.x + self.y * self.y * self.y != self.z * self.z * self.z
+            || self.x * self.y * self.z == 0
+    }
+}
+model both { init = State::init; next = State::next; deadlock = false; constraints = [State::small]; invariants = [State::wrong, State::fermat]; }
+"#;
+    let prog = load_inline(spec, Some("both"));
+    let report = prove(
+        &prog,
+        &ProveOptions { timeout: std::time::Duration::from_secs(1), ..ProveOptions::default() },
+    );
+    assert!(matches!(report.outcome, ProveOutcome::Failed { .. }), "expected Failed: {report:#?}");
+    assert!(report.failed >= 1, "expected failed >= 1: {report:#?}");
+    assert!(report.unknown >= 1, "expected unknown >= 1 alongside failure: {report:#?}");
+    assert_eq!(report.unknown, report.unknowns.len());
+}

@@ -13,13 +13,16 @@ pub struct DecodedState {
     pub fields: Vec<Value>,
 }
 
-/// Decodes a `State` SMT expression from a `Sat` solver `session`.
-pub fn decode_state(
+/// Decodes a `State` SMT expression from a `Sat` solver `session`, optionally knowing that
+/// every abstract `declare-sort` was instantiated to a finite `card`-element datatype
+/// (`T_{id}_a0 .. T_{id}_a{card-1}`).
+pub(crate) fn decode_state_with_card(
     enc: &Encoded<'_>,
     session: &mut Session,
     state_expr: &str,
     action: Option<ActionId>,
     args: &[(String, Ty, String)],
+    abstract_card: Option<usize>,
 ) -> Result<DecodedState, String> {
     let TypeDefKind::Struct(fields) = &enc.program.types[enc.program.state.index()].kind else {
         return Err("state type is not a struct".to_owned());
@@ -31,19 +34,69 @@ pub fn decode_state(
     for (_, _, expr) in args {
         queries.push(expr.clone());
     }
+    // When decoding an un-instantiated abstract-sort model, also query abstract-typed model
+    // constants so we have genuine in-scope SMT terms (`c_0`, ...) for every known atom.
+    let const_query_start = queries.len();
+    let mut const_query_tids = Vec::new();
+    if abstract_card.is_none() && !enc.abstract_sorts.is_empty() {
+        for (ci, c) in enc.program.consts.iter().enumerate() {
+            if let Type::Def(tid) = enc.program.tys[c.ty.index()]
+                && enc.abstract_sorts.contains(&tid.index())
+            {
+                queries.push(format!("c_{ci}"));
+                const_query_tids.push(tid);
+            }
+        }
+    }
     let sexps = session.get_values(&queries)?;
-    let mut dec = Decoder { enc, session, abstract_atoms: FxHashMap::default() };
+    let expanded: Vec<Sexp> = sexps.iter().map(|s| expand_lets(s, &FxHashMap::default())).collect();
+    let mut seen_abstract_ids: FxHashMap<TypeId, Vec<u32>> = FxHashMap::default();
+    let mut seen_abstract_terms: FxHashMap<TypeId, Vec<(String, u32)>> = FxHashMap::default();
+    if abstract_card.is_none() && !enc.abstract_sorts.is_empty() {
+        for s in &expanded {
+            collect_abstract_atoms(s, &enc.abstract_sorts, &mut seen_abstract_ids);
+        }
+        for ((q, s), tid) in queries[const_query_start..]
+            .iter()
+            .zip(expanded[const_query_start..].iter())
+            .zip(const_query_tids)
+        {
+            if let Some(atom) = s.as_atom()
+                && let Some(idx) = parse_abstract_atom_idx(tid, atom)
+            {
+                let entry = seen_abstract_terms.entry(tid).or_default();
+                if !entry.iter().any(|(_, existing)| *existing == idx) {
+                    entry.push((q.clone(), idx));
+                }
+            }
+        }
+        for list in seen_abstract_ids.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        for list in seen_abstract_terms.values_mut() {
+            list.sort_by_key(|(_, idx)| *idx);
+        }
+    }
+    let mut dec = Decoder {
+        enc,
+        session,
+        abstract_atoms: FxHashMap::default(),
+        abstract_card,
+        seen_abstract_ids,
+        seen_abstract_terms,
+    };
     let mut decoded_fields = Vec::with_capacity(fields.len());
-    for ((field, sexp), q) in fields.iter().zip(sexps.iter()).zip(queries.iter()) {
-        let sexp = expand_lets(sexp, &FxHashMap::default());
-        decoded_fields.push(dec.value(&sexp, field.ty, Some(q))?);
+    for ((field, sexp), q) in fields.iter().zip(expanded.iter()).zip(queries.iter()) {
+        decoded_fields.push(dec.value(sexp, field.ty, Some(q))?);
     }
     let mut decoded_args = Vec::with_capacity(args.len());
-    for (((_, ty, _), sexp), q) in
-        args.iter().zip(sexps[fields.len()..].iter()).zip(queries[fields.len()..].iter())
+    for (((_, ty, _), sexp), q) in args
+        .iter()
+        .zip(expanded[fields.len()..const_query_start].iter())
+        .zip(queries[fields.len()..const_query_start].iter())
     {
-        let sexp = expand_lets(sexp, &FxHashMap::default());
-        decoded_args.push(dec.value(&sexp, *ty, Some(q))?);
+        decoded_args.push(dec.value(sexp, *ty, Some(q))?);
     }
     Ok(DecodedState { action, args: decoded_args, fields: decoded_fields })
 }
@@ -58,6 +111,9 @@ struct Decoder<'a, 'p> {
     enc: &'a Encoded<'p>,
     session: &'a mut Session,
     abstract_atoms: FxHashMap<(TypeId, String), u32>,
+    abstract_card: Option<usize>,
+    seen_abstract_ids: FxHashMap<TypeId, Vec<u32>>,
+    seen_abstract_terms: FxHashMap<TypeId, Vec<(String, u32)>>,
 }
 
 impl<'a, 'p> Decoder<'a, 'p> {
@@ -133,6 +189,9 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 let atom = sexp.as_atom().ok_or_else(|| {
                     format!("expected abstract atom for T_{}, got {sexp:?}", id.0)
                 })?;
+                if let Some(idx) = parse_abstract_atom_idx(id, atom) {
+                    return Ok(Value::Atom(id, idx));
+                }
                 let next = self.abstract_atoms.keys().filter(|(t, _)| *t == id).count() as u32;
                 let idx = *self.abstract_atoms.entry((id, atom.to_owned())).or_insert(next);
                 Ok(Value::Atom(id, idx))
@@ -230,6 +289,15 @@ impl<'a, 'p> Decoder<'a, 'p> {
             items.sort_by(cmp_value);
             return Ok(Value::Set(items));
         }
+        // Direct interval decoding for `(lambda ((v Int)) (and (<= lo v) (<= v hi)))` (etc.)
+        // when `hi - lo <= 512`, avoiding partial probe windows on concrete integer ranges.
+        if matches!(self.program().tys[elem.index()], Type::Int | Type::Range { .. })
+            && let Some((lo, hi)) = parse_int_interval_lambda(sexp)
+            && lo <= hi
+            && hi.saturating_sub(lo) <= 512
+        {
+            return Ok(Value::Set((lo..=hi).map(Value::Int).collect()));
+        }
         // Probe candidate elements using `smt_path` (always in scope in the solver, unlike Z3's
         // internal `(_ as-array k!N)` symbols) when the array is a lambda, complement, or `as-array`.
         if let Some(dom) = self.probe_domain_values(elem, sexp) {
@@ -254,6 +322,35 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 items.dedup();
                 return Ok(Value::Set(items));
             }
+        }
+        // An un-instantiated abstract sort is always non-empty in SMT-LIB2. For a co-finite set
+        // (`((as const (Array T_i Bool)) true)` with optional store overrides), populate the
+        // discovered universe (or witness atom `0`) and apply every store override rather than
+        // silently decoding a non-empty universal set as `{}`.
+        if parsed
+            && default_in
+            && let Type::Def(id) = self.program().tys[elem.index()]
+            && matches!(self.program().types[id.index()].kind, TypeDefKind::Abstract)
+        {
+            let universe = self
+                .seen_abstract_ids
+                .get(&id)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| vec![0]);
+            let mut items: Vec<Value> = universe.into_iter().map(|i| Value::Atom(id, i)).collect();
+            for (k_sexp, v_sexp) in entries {
+                if let Ok(kv) = self.value(&k_sexp, elem, None) {
+                    if v_sexp.as_atom() == Some("true") {
+                        items.push(kv);
+                    } else if v_sexp.as_atom() == Some("false") {
+                        items.retain(|x| x != &kv);
+                    }
+                }
+            }
+            items.sort_by(cmp_value);
+            items.dedup();
+            return Ok(Value::Set(items));
         }
         Ok(Value::Set(Vec::new()))
     }
@@ -298,6 +395,26 @@ impl<'a, 'p> Decoder<'a, 'p> {
             }
         }
         let mut pairs: Vec<(Value, Option<Value>)> = Vec::new();
+        // Co-finite total map over an un-instantiated abstract sort (`((as const ...) (OptSome v))`):
+        // seed every discovered atom (or witness atom `0`) with the default value before applying
+        // store overrides.
+        if parsed
+            && default_some
+            && let Type::Def(id) = self.program().tys[kty.index()]
+            && matches!(self.program().types[id.index()].kind, TypeDefKind::Abstract)
+            && let Some(def_sexp) = array_const_default(sexp)
+            && let Some(def_val) = self.decode_opt(def_sexp, vty, None)?
+        {
+            let universe = self
+                .seen_abstract_ids
+                .get(&id)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| vec![0]);
+            for idx in universe {
+                pairs.push((Value::Atom(id, idx), Some(def_val.clone())));
+            }
+        }
         for (k_sexp, opt_sexp) in entries {
             let kv = self.value(&k_sexp, kty, None)?;
             let val_path =
@@ -401,7 +518,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
             }
             let sorted_hints: Vec<i64> = pts.iter().copied().collect();
             for win in sorted_hints.windows(2) {
-                if win[1] > win[0] && win[1].saturating_sub(win[0]) <= 8 {
+                if win[1] > win[0] && win[1].saturating_sub(win[0]) <= 256 {
                     for k in win[0]..=win[1] {
                         pts.insert(k);
                     }
@@ -460,7 +577,30 @@ impl<'a, 'p> Decoder<'a, 'p> {
                     .map(|a| (format!("T_{}_a{a}", id.0), Value::Atom(id, a as u32)))
                     .collect(),
             ),
-            TypeDefKind::Atoms(_) | TypeDefKind::Abstract => None,
+            TypeDefKind::Atoms(_) => None,
+            TypeDefKind::Abstract => {
+                if let Some(card) = self.abstract_card
+                    && card <= limit
+                {
+                    return Some(
+                        (0..card)
+                            .map(|a| (format!("T_{}_a{a}", id.0), Value::Atom(id, a as u32)))
+                            .collect(),
+                    );
+                }
+                if let Some(terms) = self.seen_abstract_terms.get(&id)
+                    && !terms.is_empty()
+                    && terms.len() <= limit
+                {
+                    return Some(
+                        terms
+                            .iter()
+                            .map(|(smt_term, idx)| (smt_term.clone(), Value::Atom(id, *idx)))
+                            .collect(),
+                    );
+                }
+                None
+            }
             TypeDefKind::Struct(fields) => {
                 let ftys: Vec<Ty> = fields.iter().map(|f| f.ty).collect();
                 let rows = self.cartesian_values(&ftys, limit)?;
@@ -779,4 +919,113 @@ fn format_sexp(sexp: &Sexp) -> String {
             format!("({})", inner.join(" "))
         }
     }
+}
+
+/// Parses a solver atom for abstract sort `T_{id}` into a deterministic 0-based index:
+/// supports both instantiated datatypes (`T_0_a2`) and Z3 uninterpreted sort values (`T_0!val!2`).
+fn parse_abstract_atom_idx(id: TypeId, atom: &str) -> Option<u32> {
+    let inst_prefix = format!("T_{}_a", id.0);
+    if let Some(rest) = atom.strip_prefix(&inst_prefix)
+        && let Ok(idx) = rest.parse::<u32>()
+    {
+        return Some(idx);
+    }
+    let val_prefix = format!("T_{}!val!", id.0);
+    if let Some(rest) = atom.strip_prefix(&val_prefix)
+        && let Ok(idx) = rest.parse::<u32>()
+    {
+        return Some(idx);
+    }
+    None
+}
+
+fn collect_abstract_atoms(
+    sexp: &Sexp,
+    abstract_sorts: &[usize],
+    out: &mut FxHashMap<TypeId, Vec<u32>>,
+) {
+    match sexp {
+        Sexp::Atom(s) => {
+            for &id in abstract_sorts {
+                let tid = TypeId(id as u32);
+                if let Some(idx) = parse_abstract_atom_idx(tid, s) {
+                    out.entry(tid).or_default().push(idx);
+                }
+            }
+        }
+        Sexp::List(items) => {
+            for item in items {
+                collect_abstract_atoms(item, abstract_sorts, out);
+            }
+        }
+    }
+}
+
+fn array_const_default(sexp: &Sexp) -> Option<&Sexp> {
+    let items = sexp.as_list()?;
+    if items.len() == 4 && items[0].as_atom() == Some("store") {
+        return array_const_default(&items[1]);
+    }
+    if items.len() == 2
+        && let Some(head) = items[0].as_list()
+        && head.len() == 3
+        && head[0].as_atom() == Some("as")
+        && head[1].as_atom() == Some("const")
+    {
+        return Some(&items[1]);
+    }
+    None
+}
+
+/// Recognizes `(lambda ((v Int)) (and (<= lo v) (<= v hi)))` (or `<` / `>=` / `>` equivalents)
+/// and returns `(lo, hi)` inclusive.
+fn parse_int_interval_lambda(sexp: &Sexp) -> Option<(i64, i64)> {
+    let items = sexp.as_list()?;
+    if items.len() != 3 || items[0].as_atom() != Some("lambda") {
+        return None;
+    }
+    let binders = items[1].as_list()?;
+    if binders.len() != 1 {
+        return None;
+    }
+    let binder = binders[0].as_list()?;
+    if binder.len() != 2 || binder[1].as_atom() != Some("Int") {
+        return None;
+    }
+    let var = binder[0].as_atom()?;
+    let body = items[2].as_list()?;
+    if body.len() != 3 || body[0].as_atom() != Some("and") {
+        return None;
+    }
+    let mut lo: Option<i64> = None;
+    let mut hi: Option<i64> = None;
+    for clause in &body[1..] {
+        let c = clause.as_list()?;
+        if c.len() != 3 {
+            return None;
+        }
+        let op = c[0].as_atom()?;
+        if c[1].as_atom() == Some(var) {
+            let n = parse_int(&c[2]).ok()?;
+            match op {
+                "<=" => hi = Some(hi.map_or(n, |cur| cur.min(n))),
+                "<" => hi = Some(hi.map_or(n.checked_sub(1)?, |cur| cur.min(n - 1))),
+                ">=" => lo = Some(lo.map_or(n, |cur| cur.max(n))),
+                ">" => lo = Some(lo.map_or(n.checked_add(1)?, |cur| cur.max(n + 1))),
+                _ => return None,
+            }
+        } else if c[2].as_atom() == Some(var) {
+            let n = parse_int(&c[1]).ok()?;
+            match op {
+                "<=" => lo = Some(lo.map_or(n, |cur| cur.max(n))),
+                "<" => lo = Some(lo.map_or(n.checked_add(1)?, |cur| cur.max(n + 1))),
+                ">=" => hi = Some(hi.map_or(n, |cur| cur.min(n))),
+                ">" => hi = Some(hi.map_or(n.checked_sub(1)?, |cur| cur.min(n - 1))),
+                _ => return None,
+            }
+        } else {
+            return None;
+        }
+    }
+    Some((lo?, hi?))
 }

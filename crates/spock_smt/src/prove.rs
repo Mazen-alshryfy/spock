@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use spock_ir::{ActionId, Program, Span};
 
 use crate::{
-    decode::{DecodedState, decode_state},
+    decode::{DecodedState, decode_state_with_card},
     encode::{Branch, Encoded, NamedPred, Skolem, encode_for},
     sexp::{Sexp, parse_one},
     solver::{CheckSat, Session, Solver},
@@ -131,6 +131,9 @@ pub struct ProveReport {
     pub proved: usize,
     pub failed: usize,
     pub unknown: usize,
+    /// All unknown obligations (preserved even when `outcome` is `Failed`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknowns: Vec<UnknownObligation>,
     /// Map fields automatically proved total on their key types and added to `TypeOK`.
     pub proved_total_maps: Vec<String>,
     pub elapsed: Duration,
@@ -173,6 +176,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
             proved: obligations,
             failed: 0,
             unknown: 0,
+            unknowns: Vec::new(),
             proved_total_maps,
             elapsed: started.elapsed(),
             outcome: ProveOutcome::Proved,
@@ -187,6 +191,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                 proved: 0,
                 failed: 0,
                 unknown: 0,
+                unknowns: Vec::new(),
                 proved_total_maps: Vec::new(),
                 elapsed: started.elapsed(),
                 outcome: ProveOutcome::Error { message: err.message, span: err.span },
@@ -204,6 +209,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                     proved: 0,
                     failed: 1,
                     unknown: 0,
+                    unknowns: Vec::new(),
                     proved_total_maps: Vec::new(),
                     elapsed: started.elapsed(),
                     outcome: ProveOutcome::Failed {
@@ -219,21 +225,21 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                 };
             }
             Ok(CheckSat::Unknown(reason)) => {
+                let u = UnknownObligation {
+                    kind: ObligationKind::Vacuity,
+                    label: "assumptions satisfiability check".to_owned(),
+                    reason,
+                    smt: None,
+                };
                 return ProveReport {
                     obligations: 1,
                     proved: 0,
                     failed: 0,
                     unknown: 1,
+                    unknowns: vec![u.clone()],
                     proved_total_maps: Vec::new(),
                     elapsed: started.elapsed(),
-                    outcome: ProveOutcome::Unknown {
-                        unknowns: vec![UnknownObligation {
-                            kind: ObligationKind::Vacuity,
-                            label: "assumptions satisfiability check".to_owned(),
-                            reason,
-                            smt: None,
-                        }],
-                    },
+                    outcome: ProveOutcome::Unknown { unknowns: vec![u] },
                 };
             }
             Err(message) => {
@@ -242,6 +248,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                     proved: 0,
                     failed: 0,
                     unknown: 0,
+                    unknowns: Vec::new(),
                     proved_total_maps: Vec::new(),
                     elapsed: started.elapsed(),
                     outcome: ProveOutcome::Error { message, span: None },
@@ -260,6 +267,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                 proved: 0,
                 failed: 0,
                 unknown: 0,
+                unknowns: Vec::new(),
                 proved_total_maps: Vec::new(),
                 elapsed: started.elapsed(),
                 outcome: ProveOutcome::Error { message, span: None },
@@ -296,6 +304,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                     proved: statically_proved,
                     failed: 0,
                     unknown: 0,
+                    unknowns: Vec::new(),
                     proved_total_maps,
                     elapsed: started.elapsed(),
                     outcome: ProveOutcome::Error { message: e.to_string(), span: None },
@@ -320,6 +329,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                     proved,
                     failed: failures.len(),
                     unknown: unknowns.len(),
+                    unknowns,
                     proved_total_maps,
                     elapsed: started.elapsed(),
                     outcome: ProveOutcome::Error { message, span: None },
@@ -328,20 +338,14 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
         }
     }
 
+    let failed = failures.len();
+    let unknown = unknowns.len();
     let outcome = if !failures.is_empty() {
         ProveOutcome::Failed { failures }
     } else if !unknowns.is_empty() {
-        ProveOutcome::Unknown { unknowns }
+        ProveOutcome::Unknown { unknowns: unknowns.clone() }
     } else {
         ProveOutcome::Proved
-    };
-    let failed = match &outcome {
-        ProveOutcome::Failed { failures } => failures.len(),
-        _ => 0,
-    };
-    let unknown = match &outcome {
-        ProveOutcome::Unknown { unknowns } => unknowns.len(),
-        _ => 0,
     };
 
     ProveReport {
@@ -349,6 +353,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
         proved,
         failed,
         unknown,
+        unknowns,
         proved_total_maps,
         elapsed: started.elapsed(),
         outcome,
@@ -431,12 +436,13 @@ fn prove_total_maps(
                 )
                 .unwrap();
                 writeln!(q, "(assert (not ({fn_name} s_next)))").unwrap();
-                let sat = attach_transcript_on_err(
-                    session
-                        .send(&enc.preamble)
-                        .and_then(|()| session.send(&assumptions))
-                        .and_then(|()| session.send(&q))
-                        .and_then(|()| session.check_sat()),
+                let sat = session
+                    .send(&enc.preamble)
+                    .and_then(|()| session.send(&assumptions))
+                    .and_then(|()| session.send(&q))
+                    .and_then(|()| session.check_sat());
+                let (sat, _) = attach_transcript_on_err(
+                    crosscheck_abstract_unsat(enc, &mut session, &assumptions, &q, sat, options),
                     &session,
                 )?;
                 if sat != CheckSat::Unsat {
@@ -481,12 +487,13 @@ fn prove_total_maps(
                 )
                 .unwrap();
                 writeln!(q, "(assert (not ({fn_name} s_next)))").unwrap();
-                let sat = attach_transcript_on_err(
-                    session
-                        .send(&enc.preamble)
-                        .and_then(|()| session.send(&assumptions))
-                        .and_then(|()| session.send(&q))
-                        .and_then(|()| session.check_sat()),
+                let sat = session
+                    .send(&enc.preamble)
+                    .and_then(|()| session.send(&assumptions))
+                    .and_then(|()| session.send(&q))
+                    .and_then(|()| session.check_sat());
+                let (sat, _) = attach_transcript_on_err(
+                    crosscheck_abstract_unsat(enc, &mut session, &assumptions, &q, sat, options),
                     &session,
                 )?;
                 if sat != CheckSat::Unsat {
@@ -947,10 +954,13 @@ fn run_task_pooled(
     res
 }
 
+const MAX_ABSTRACT_CROSSCHECK_CARD: usize = 8;
+
 /// Defense-in-depth against Z3 wrong-`unsat` bugs on `declare-sort` + arrays: when an abstract-sort
 /// query comes back `Unsat` from Z3, re-check with every `declare-sort` instantiated to finite
-/// cardinalities 1..=2. Any `Sat` model of size 1 or 2 is a genuine counterexample of the abstract
-/// query (sound with zero false positives).
+/// cardinalities `1..=min(B, 8)` where `B` is a Herbrand-style term bound. Any `Sat` model is a
+/// genuine counterexample of that size; if `B > 8` and all `1..=8` are `Unsat`, degrade to
+/// `Unknown` rather than risking a false `Proved`.
 fn crosscheck_abstract_unsat(
     enc: &Encoded<'_>,
     session: &mut Session,
@@ -958,14 +968,17 @@ fn crosscheck_abstract_unsat(
     body: &str,
     sat: Result<CheckSat, String>,
     options: &ProveOptions,
-) -> Result<CheckSat, String> {
+) -> Result<(CheckSat, Option<usize>), String> {
     if !matches!(sat, Ok(CheckSat::Unsat))
         || enc.abstract_sorts.is_empty()
         || options.solver != Solver::Z3
     {
-        return sat;
+        return sat.map(|s| (s, None));
     }
-    for card in [1usize, 2usize] {
+    let bound = enc.abstract_crosscheck_bound(&format!("{}\n{assumptions}\n{body}", enc.preamble));
+    let limit = bound.min(MAX_ABSTRACT_CROSSCHECK_CARD);
+    let mut saw_unknown: Option<String> = None;
+    for card in 1..=limit {
         let inst_preamble = enc.instantiate_abstract(&enc.preamble, card);
         let check = session
             .reset()
@@ -973,29 +986,55 @@ fn crosscheck_abstract_unsat(
             .and_then(|()| session.send(assumptions))
             .and_then(|()| session.send(body))
             .and_then(|()| session.check_sat());
-        if matches!(check, Ok(CheckSat::Sat)) {
-            return check;
+        match check {
+            Ok(CheckSat::Sat) => return Ok((CheckSat::Sat, Some(card))),
+            Ok(CheckSat::Unsat) => {}
+            Ok(CheckSat::Unknown(r)) => {
+                if saw_unknown.is_none() {
+                    saw_unknown = Some(format!("abstract cross-check (size {card}): {r}"));
+                }
+            }
+            Err(e) => return Err(e),
         }
     }
-    sat
+    if let Some(reason) = saw_unknown {
+        return Ok((CheckSat::Unknown(reason), None));
+    }
+    if bound > MAX_ABSTRACT_CROSSCHECK_CARD {
+        return Ok((
+            CheckSat::Unknown(format!(
+                "Z3 unsat on abstract sort exceeds finite cross-check bound ({bound} > {MAX_ABSTRACT_CROSSCHECK_CARD})"
+            )),
+            None,
+        ));
+    }
+    sat.map(|s| (s, None))
 }
 
 fn finish_task(
     enc: &Encoded<'_>,
     session: &mut Session,
     task: &VcTask,
-    sat: Result<CheckSat, String>,
+    sat: Result<(CheckSat, Option<usize>), String>,
 ) -> VcResult {
     match sat {
-        Ok(CheckSat::Unsat) => VcResult::Proved,
-        Ok(CheckSat::Sat) => {
+        Ok((CheckSat::Unsat, _)) => VcResult::Proved,
+        Ok((CheckSat::Sat, abstract_card)) => {
             let pre = if task.has_pre {
-                decode_state(enc, session, "s_cur", None, &[]).ok()
+                decode_state_with_card(enc, session, "s_cur", None, &[], abstract_card).ok()
             } else {
                 None
             };
             let post = if task.has_post {
-                decode_state(enc, session, "s_next", task.action, &task.step_args).ok()
+                decode_state_with_card(
+                    enc,
+                    session,
+                    "s_next",
+                    task.action,
+                    &task.step_args,
+                    abstract_card,
+                )
+                .ok()
             } else {
                 None
             };
@@ -1008,7 +1047,7 @@ fn finish_task(
                 smt: session.transcript().map(str::to_owned),
             })
         }
-        Ok(CheckSat::Unknown(reason)) => VcResult::Unknown(UnknownObligation {
+        Ok((CheckSat::Unknown(reason), _)) => VcResult::Unknown(UnknownObligation {
             kind: task.kind,
             label: task.label.clone(),
             reason,
