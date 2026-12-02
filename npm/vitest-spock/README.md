@@ -20,7 +20,17 @@ import { defineConfig } from "vitest/config";
 import { spock } from "vitest-spock/node";
 
 export default defineConfig({
-  plugins: [spock({ rootDir: resolve(import.meta.dirname) })],
+  plugins: [
+    spock({
+      rootDir: resolve(import.meta.dirname),
+      // Optional zero-boilerplate mode: auto-capture existing console JSON logs in every test
+      // spec: "specs/counter.spock",
+      // model: "two",
+      // captureConsole: true,
+      // requireAllActions: true,
+      // requireAllFields: true,
+    }),
+  ],
 });
 ```
 
@@ -80,6 +90,13 @@ test("ProjectionDO conforms to spec", async () => {
 });
 ```
 
+### Zero-instrumentation hooks (Console, OpenTelemetry, Cloudflare Workers Tail)
+
+- **`spock({ captureConsole: true, spec, model, requireAllActions: true })`** / **`autoVerifyConsole(...)`**: automatically captures existing structured `console.log`/`info`/`debug` JSON logs (Workers Logs, Pino JSON) across every Vitest test and enforces suite-level coverage in `afterAll`.
+- **`createOtelSpanProcessor()`**: structural OpenTelemetry `SpanProcessor` (zero `@opentelemetry/*` dep, `workerd`-safe) converting existing OTel spans and span events into traces.
+- **`createSpockTailHandler({ session })`** (`vitest-spock/cloudflare/emitter`): 1-line Cloudflare Tail Worker (`export default createSpockTailHandler({ session: "main" })`) that forwards existing `console.log({ ... })` Workers Logs from auxiliary Workers and Durable Objects into `env.SPOCK_TRACE`.
+- **`fromWorkersTail(items)`**: extracts a `Trace` from Cloudflare `TailItem[]` logs (`wrangler tail --format json`).
+
 ### Optional live emission from inside Durable Objects
 
 Import `vitest-spock/cloudflare/emitter` in Worker/DO code (zero Vitest or Node dependencies;
@@ -106,9 +123,9 @@ await expect(session).toConformTo("specs/projection-dlq.spock", { model: "fixed_
 
 | Import | Environment | Purpose |
 |---|---|---|
-| `vitest-spock` | Universal (`workerd` + Node) | `createTrace`, `toConformTo`, `checkTrace`, `formatConformanceFailure`, types |
+| `vitest-spock` | Universal (`workerd` + Node) | `createTrace`, `toConformTo`, `checkTrace`, `createCoverageTracker`, `captureConsole`, `autoVerifyConsole`, `createOtelSpanProcessor`, `fromWorkersTail`, types |
 | `vitest-spock/node` | Node | `spock()` plugin, `setupNodeSpock`, `findSpockBinary`, `runSpockTrace`, `runSpockCheck`, `runSpockProve` |
 | `vitest-spock/node/setup` | Node `setupFiles` | Auto-registers Node transport and `toConformTo` matcher |
 | `vitest-spock/cloudflare` | Node (`vitest.config.ts`) | `spockServiceBinding({ rootDir, spockBin?, binding?, onMissingBinary? })` |
 | `vitest-spock/cloudflare/setup` | `workerd` `setupFiles` | Auto-registers `env.SPOCK_TRACE` transport, `toConformTo`, and exports `startSpockSession` |
-| `vitest-spock/cloudflare/emitter` | `workerd` / Production | Zero-dep, zero-cost-in-prod `emitSpock` and `createTraceSink` |
+| `vitest-spock/cloudflare/emitter` | `workerd` / Production | Zero-dep, zero-cost-in-prod `emitSpock`, `createTraceSink`, `forwardWorkersTail`, `createSpockTailHandler` |

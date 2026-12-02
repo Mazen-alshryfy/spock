@@ -20,7 +20,7 @@ Add `spock_trace` with the `tracing` feature in `[dev-dependencies]`:
 
 ```toml
 [dev-dependencies]
-spock_trace = { version = "0.8", features = ["tracing"] }
+spock_trace = { version = "0.9", features = ["tracing"] }
 ```
 
 Production code only uses `tracing` (target `"spock"` or `"spock::*"`):
@@ -87,7 +87,7 @@ let subscriber = tracing_subscriber::registry().with(layer);
 
 ```toml
 [dev-dependencies]
-spock_trace = { version = "0.8", features = ["log"] }
+spock_trace = { version = "0.9", features = ["log"] }
 ```
 
 Production code emits `log::info!` (with `kv` fields, JSON lines, or `key=value` text):
@@ -125,6 +125,33 @@ $ spock trace specs/counter.spock target/spock-traces/my_test.jsonl --model two
 `Trace::to_file` and `Trace::write_to` also write NDJSON files directly,
 `spock_trace::check_file` validates a single `.jsonl` file, and `spock_trace::check_dir`
 validates every `.jsonl` file in a directory and returns aggregate action coverage.
+
+## Spec action, field & stutter coverage gates
+
+Use `Coverage` (and `CoverageSuite` across multiple tests) to ensure tests actually exercise
+the protocol rather than passing trivially on a partial or stuttering trace:
+
+```rust
+use spock_trace::Coverage;
+
+let matched = COUNTER.assert_conforms(&trace);
+matched.assert_coverage(
+    &Coverage::new()
+        .require_all_actions()
+        .require_all_fields()
+        .max_stutters(0),
+);
+```
+
+## Zero-instrumentation JSON log and OpenTelemetry OTLP adapters
+
+Feed existing `tracing_subscriber::fmt().json()` / structured JSON logs or OpenTelemetry
+OTLP/JSON exports directly into `spock_trace` with zero changes to application code:
+
+```rust
+let trace = spock_trace::from_json_logs_default(ndjson_logs);
+let otel_trace = spock_trace::from_otel_json_default(otlp_json)?;
+```
 
 ## Direct recording with `Trace`
 

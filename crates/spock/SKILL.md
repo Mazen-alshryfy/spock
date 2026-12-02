@@ -440,7 +440,7 @@ initial, hidden and logged state or step along the trace (exiting 12 or 13 on a 
   `--triage-depth N` (default 6; 0 disables) to tell you whether a pre-state is reachable
   (real bug, with witness trace) or unreachable within N steps (strengthen `inductive`).
 
-In a Rust test, with `spock_trace = "0.8"` and `serde_json = "1"`:
+In a Rust test, with `spock_trace = "0.9"` and `serde_json = "1"`:
 
 ```rust
 use serde_json::json;
