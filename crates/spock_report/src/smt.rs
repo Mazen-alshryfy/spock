@@ -57,6 +57,10 @@ fn temporal_is_smt_safety(t: &Temporal) -> bool {
         Temporal::Always(inner) => {
             matches!(inner.as_ref(), Temporal::State(_, _) | Temporal::Step(_, _))
         }
+        Temporal::Not(inner) => matches!(
+            inner.as_ref(),
+            Temporal::Eventually(ev) if matches!(ev.as_ref(), Temporal::State(_, _))
+        ),
         _ => false,
     }
 }
