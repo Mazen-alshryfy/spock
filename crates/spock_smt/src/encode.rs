@@ -66,6 +66,9 @@ pub struct Branch {
     /// Witness-existence obligations for every `choose` evaluated along this branch. Each formula
     /// must hold whenever `guard` holds; otherwise the branch hits `choose found no element`.
     pub choose_defined: Vec<String>,
+    /// Evaluation well-definedness obligations `(reason, smt_bool)` collected along this branch,
+    /// each already guarded by the prior step guards active when that expression was evaluated.
+    pub eval_checks: Vec<(String, String)>,
     /// Conjunction of all path guards (`require`, domain membership, pattern matches).
     pub guard: String,
     /// SMT expression for the resulting state.
@@ -88,6 +91,9 @@ pub struct NamedPred {
     pub axioms: Vec<String>,
     /// Witness-existence obligations for `choose` expressions evaluated in this predicate.
     pub choose_defined: Vec<String>,
+    /// Evaluation well-definedness obligations `(reason, smt_bool)` for partial operations in this
+    /// predicate, already guarded by short-circuiting `if`/`match`/`&&`/`||`/`==>`/`any`/`all`.
+    pub eval_checks: Vec<(String, String)>,
 }
 
 /// A well-definedness or type-range obligation on a bound constant that must be verified before
@@ -789,7 +795,11 @@ impl<'p> Encoder<'p> {
             let c = &self.p.consts[i];
             if let Some(value) = &c.value {
                 let mut ctx = ExprCtx::new(self, &c.locals, FxHashMap::default());
-                ctx.check_eval_errors = true;
+                ctx.eval_mode = if expr_uses_unbound_const(ctx.enc.p, value) {
+                    EvalCheckMode::ConstAbstract
+                } else {
+                    EvalCheckMode::ConstConcrete
+                };
                 let val = ctx.expr(value)?;
                 let skolems = ctx.skolems;
                 let axioms = ctx.axioms;
@@ -816,7 +826,7 @@ impl<'p> Encoder<'p> {
                     self.const_checks.push(ConstCheck {
                         name: c.name.clone(),
                         message: format!(
-                            "evaluating the constant {}: choose found no element",
+                            "evaluating the constant {}: choose found no element for which its condition holds",
                             c.name
                         ),
                         smt,
@@ -1158,7 +1168,8 @@ impl<'p> Encoder<'p> {
             Ok(b)
                 if ctx.skolems.is_empty()
                     && ctx.axioms.is_empty()
-                    && ctx.choose_defined.is_empty() =>
+                    && ctx.choose_defined.is_empty()
+                    && ctx.eval_checks.is_empty() =>
             {
                 b
             }
@@ -1182,6 +1193,7 @@ impl<'p> Encoder<'p> {
                 skolems: Vec::new(),
                 axioms: Vec::new(),
                 choose_defined: Vec::new(),
+                eval_checks: Vec::new(),
             });
         }
         let f = &self.p.fns[fid.index()];
@@ -1197,6 +1209,7 @@ impl<'p> Encoder<'p> {
             skolems: ctx.skolems,
             axioms: ctx.axioms,
             choose_defined: ctx.choose_defined,
+            eval_checks: ctx.eval_checks,
         })
     }
 
@@ -1214,6 +1227,7 @@ impl<'p> Encoder<'p> {
                 skolems: Vec::new(),
                 axioms: Vec::new(),
                 choose_defined: Vec::new(),
+                eval_checks: Vec::new(),
             });
         }
         let f = &self.p.fns[fid.index()];
@@ -1231,6 +1245,7 @@ impl<'p> Encoder<'p> {
             skolems: ctx.skolems,
             axioms: ctx.axioms,
             choose_defined: ctx.choose_defined,
+            eval_checks: ctx.eval_checks,
         })
     }
 
@@ -1246,19 +1261,27 @@ impl<'p> Encoder<'p> {
             out.push(self.encode_state_pred(&f.name, fid, "s_cur")?);
             return Ok(());
         }
+        let mut prior_conjuncts: Vec<String> = Vec::new();
         for (idx, part) in parts.into_iter().enumerate() {
             let mut env = FxHashMap::default();
             env.insert(LocalId(0), "s_cur".to_owned());
             let mut tok = FxHashSet::default();
             tok.insert(LocalId(0));
             let mut ctx = ExprCtx::with_typeok(self, &f.locals, env, &tok);
+            for prev in &prior_conjuncts {
+                ctx.scope.push(ScopeFrame::Guard(prev.clone()));
+            }
             let smt = ctx.expr(part)?;
+            if ctx.skolems.is_empty() {
+                prior_conjuncts.push(smt.clone());
+            }
             out.push(NamedPred {
                 name: format!("{}#{}", f.name, idx + 1),
                 smt,
                 skolems: ctx.skolems,
                 axioms: ctx.axioms,
                 choose_defined: ctx.choose_defined,
+                eval_checks: ctx.eval_checks,
             });
         }
         Ok(())
@@ -1372,8 +1395,10 @@ impl<'p> Encoder<'p> {
             let bsort = ctx.enc.sort(bty);
             let dom_tok = ctx.domain_binds_typeok(lid, dom);
             let cond = ctx.in_domain(&bname, bty, dom)?;
+            ctx.scope.push(ScopeFrame::Bound(bname.clone(), bsort.clone()));
             if cond != "true" {
-                dom_conds.push(cond);
+                dom_conds.push(cond.clone());
+                ctx.scope.push(ScopeFrame::Guard(cond));
             }
             ctx.env.insert(lid, bname.clone());
             if dom_tok {
@@ -1418,6 +1443,7 @@ impl<'p> Encoder<'p> {
             skolems: ctx.skolems,
             axioms: ctx.axioms,
             choose_defined: ctx.choose_defined,
+            eval_checks: ctx.eval_checks,
         })
     }
 
@@ -1450,6 +1476,7 @@ impl<'p> Encoder<'p> {
             axioms: Vec::new(),
             has_unbounded_choose: false,
             choose_defined: Vec::new(),
+            eval_checks: Vec::new(),
             guards: Vec::new(),
             typeok_locals,
         };
@@ -1478,6 +1505,8 @@ impl<'p> Encoder<'p> {
                 axioms.extend(ctx.axioms);
                 let mut choose_defined = st.choose_defined.clone();
                 choose_defined.extend(ctx.choose_defined);
+                let mut eval_checks = st.eval_checks.clone();
+                guard_eval_checks(&st.guards, ctx.eval_checks, &mut eval_checks);
                 out.push(Branch {
                     action: st.action,
                     args: st.args.clone(),
@@ -1485,6 +1514,7 @@ impl<'p> Encoder<'p> {
                     axioms,
                     has_unbounded_choose: st.has_unbounded_choose || ctx.has_unbounded_choose,
                     choose_defined,
+                    eval_checks,
                     guard: smt_and(&st.guards),
                     next,
                     next_fields,
@@ -1505,6 +1535,7 @@ impl<'p> Encoder<'p> {
                 let axioms = ctx.axioms;
                 let has_uc = ctx.has_unbounded_choose;
                 let ch_def = ctx.choose_defined;
+                let ev_chk = ctx.eval_checks;
                 let vname = self.fresh(&format!("{prefix}_let"));
                 let vsort = self.sort(value.ty);
                 let mut next_st = st.clone();
@@ -1512,6 +1543,7 @@ impl<'p> Encoder<'p> {
                 next_st.axioms.extend(axioms);
                 next_st.has_unbounded_choose |= has_uc;
                 next_st.choose_defined.extend(ch_def);
+                guard_eval_checks(&st.guards, ev_chk, &mut next_st.eval_checks);
                 next_st.skolems.push(Skolem::constant(vname.clone(), vsort));
                 next_st.guards.push(format!("(= {vname} {val})"));
                 if val_typeok {
@@ -1533,6 +1565,7 @@ impl<'p> Encoder<'p> {
                 next_st.axioms.extend(ctx.axioms);
                 next_st.has_unbounded_choose |= ctx.has_unbounded_choose;
                 next_st.choose_defined.extend(ctx.choose_defined);
+                guard_eval_checks(&st.guards, ctx.eval_checks, &mut next_st.eval_checks);
                 next_st.skolems.push(Skolem::constant(vname.clone(), vsort));
                 if cond != "true" {
                     next_st.guards.push(cond);
@@ -1559,6 +1592,7 @@ impl<'p> Encoder<'p> {
                 base.axioms.extend(ctx.axioms);
                 base.has_unbounded_choose |= ctx.has_unbounded_choose;
                 base.choose_defined.extend(ctx.choose_defined);
+                guard_eval_checks(&st.guards, ctx.eval_checks, &mut base.eval_checks);
                 if !matches!(then.as_ref(), Step::Stop) {
                     let mut t_st = base.clone();
                     t_st.guards.push(c.clone());
@@ -1578,6 +1612,7 @@ impl<'p> Encoder<'p> {
                 let axioms = ctx.axioms;
                 let has_uc = ctx.has_unbounded_choose;
                 let ch_def = ctx.choose_defined;
+                let ev_chk = ctx.eval_checks;
                 let sname = self.fresh(&format!("{prefix}_scr"));
                 let ssort = self.sort(scrutinee.ty);
                 let mut base = st.clone();
@@ -1585,6 +1620,7 @@ impl<'p> Encoder<'p> {
                 base.axioms.extend(axioms);
                 base.has_unbounded_choose |= has_uc;
                 base.choose_defined.extend(ch_def);
+                guard_eval_checks(&st.guards, ev_chk, &mut base.eval_checks);
                 base.skolems.push(Skolem::constant(sname.clone(), ssort));
                 base.guards.push(format!("(= {sname} {scr})"));
 
@@ -1627,6 +1663,7 @@ impl<'p> Encoder<'p> {
                 base.axioms.extend(ctx.axioms);
                 base.has_unbounded_choose |= ctx.has_unbounded_choose;
                 base.choose_defined.extend(ctx.choose_defined);
+                guard_eval_checks(&st.guards, ctx.eval_checks, &mut base.eval_checks);
 
                 let callee = &self.p.actions[action.index()];
                 let mut callee_env = FxHashMap::default();
@@ -1664,6 +1701,7 @@ impl<'p> Encoder<'p> {
                     axioms: Vec::new(),
                     has_unbounded_choose: false,
                     choose_defined: Vec::new(),
+                    eval_checks: Vec::new(),
                     guards: Vec::new(),
                     typeok_locals: callee_typeok,
                 };
@@ -1681,6 +1719,7 @@ impl<'p> Encoder<'p> {
                     cont_st.axioms.extend(mb.axioms);
                     cont_st.has_unbounded_choose |= mb.has_unbounded_choose;
                     cont_st.choose_defined.extend(mb.choose_defined);
+                    guard_eval_checks(&base.guards, mb.eval_checks, &mut cont_st.eval_checks);
                     if mb.guard != "true" {
                         cont_st.guards.push(mb.guard);
                     }
@@ -2109,8 +2148,35 @@ struct StepState {
     axioms: Vec<String>,
     has_unbounded_choose: bool,
     choose_defined: Vec<String>,
+    eval_checks: Vec<(String, String)>,
     guards: Vec<String>,
     typeok_locals: FxHashSet<LocalId>,
+}
+
+fn guard_eval_checks(
+    prior_guards: &[String],
+    checks: Vec<(String, String)>,
+    out: &mut Vec<(String, String)>,
+) {
+    let g = smt_and(prior_guards);
+    for (reason, smt) in checks {
+        let guarded = if g == "true" { smt } else { format!("(=> {g} {smt})") };
+        out.push((reason, guarded));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvalCheckMode {
+    /// Disabled (used for shadow short-circuit copies inside `any`/`all`).
+    None,
+    /// Partial operations for invariants/actions (`div`/`rem` by zero, `MIN / -1`, `MIN % -1`,
+    /// duplicate map keys, slice/seq-index/seq-update bounds, empty `head`/`tail`/`min`/`max`).
+    PartialOps,
+    /// Constant definitions using abstract constants (`PartialOps` + map key presence).
+    ConstAbstract,
+    /// Concrete constant definitions (`ConstAbstract` + 64-bit signed `Add`/`Sub`/`Mul`/`Neg`
+    /// overflow).
+    ConstConcrete,
 }
 
 #[derive(Clone)]
@@ -2129,7 +2195,7 @@ struct ExprCtx<'a, 'p> {
     axioms: Vec<String>,
     has_unbounded_choose: bool,
     choose_defined: Vec<String>,
-    check_eval_errors: bool,
+    eval_mode: EvalCheckMode,
     eval_checks: Vec<(String, String)>,
     typeok_locals: FxHashSet<LocalId>,
 }
@@ -2149,7 +2215,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             axioms: Vec::new(),
             has_unbounded_choose: false,
             choose_defined: Vec::new(),
-            check_eval_errors: false,
+            eval_mode: EvalCheckMode::PartialOps,
             eval_checks: Vec::new(),
             typeok_locals: FxHashSet::default(),
         }
@@ -2170,7 +2236,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             axioms: Vec::new(),
             has_unbounded_choose: false,
             choose_defined: Vec::new(),
-            check_eval_errors: false,
+            eval_mode: EvalCheckMode::PartialOps,
             eval_checks: Vec::new(),
             typeok_locals: typeok_locals.clone(),
         }
@@ -2240,13 +2306,133 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         self.choose_defined.push(closed);
     }
 
-    /// When encoding a constant definition, records a well-definedness check (division by zero,
-    /// `i64` overflow, map key presence, sequence bounds, non-empty min/max/head/tail).
+    /// Records a well-definedness check for partial operations (division/remainder by zero,
+    /// `MIN / -1`, `MIN % -1`, duplicate map keys, slice/index/update bounds, empty
+    /// `head`/`tail`/`min`/`max`, map key presence).
     fn emit_eval_check(&mut self, reason: &str, cond: String) {
-        if self.check_eval_errors {
+        if self.eval_mode != EvalCheckMode::None {
             let closed = self.close_in_scope(cond);
             self.eval_checks.push((reason.to_owned(), closed));
         }
+    }
+
+    /// Records a 64-bit signed integer overflow check on `Add`/`Sub`/`Mul`/`Neg` when evaluating
+    /// concrete constant definitions.
+    fn emit_int_overflow_check(&mut self, cond: String) {
+        if self.eval_mode == EvalCheckMode::ConstConcrete {
+            let closed = self.close_in_scope(cond);
+            self.eval_checks.push(("integer overflow".to_owned(), closed));
+        }
+    }
+
+    /// Encodes a deterministic `<` comparison matching `spock_engine`'s `Value::cmp` order for
+    /// ordered scalar/atom types, used to guard short-circuited `any`/`all` evaluation checks.
+    fn smt_lt(&self, ty: Ty, a: &str, b: &str) -> Option<String> {
+        match &self.enc.p.tys[ty.index()] {
+            Type::Int | Type::Range { .. } => Some(format!("(< {a} {b})")),
+            Type::Bool => Some(format!("(and (not {a}) {b})")),
+            Type::Def(tid) => match &self.enc.p.types[tid.index()].kind {
+                TypeDefKind::Atoms(atoms) if !atoms.is_empty() => {
+                    let rank = |var: &str| {
+                        let mut acc = (atoms.len() - 1).to_string();
+                        for i in (0..atoms.len() - 1).rev() {
+                            acc = format!("(ite (= {var} T_{}_a{i}) {i} {acc})", tid.0);
+                        }
+                        acc
+                    };
+                    Some(format!("(< {} {})", rank(a), rank(b)))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Builds the short-circuit guard for `any`/`all` binders: "no earlier binder tuple in domain
+    /// already decided this quantifier". Returns `None` if any binder type is not ordered.
+    fn quant_short_circuit_guard(
+        &mut self,
+        exists: bool,
+        binders: &[(LocalId, Domain)],
+        bnames: &[String],
+        btys: &[Ty],
+        body: &Expr,
+    ) -> Result<Option<String>, EncodeError> {
+        if binders.is_empty() {
+            return Ok(None);
+        }
+        let mut y_names = Vec::with_capacity(binders.len());
+        let mut y_decls = Vec::with_capacity(binders.len());
+        let mut y_dom_conds = Vec::new();
+        let mut lt_parts = Vec::with_capacity(binders.len());
+        let mut eq_prefix = Vec::with_capacity(binders.len());
+        for (i, ((_, dom), (&bty, bname))) in
+            binders.iter().zip(btys.iter().zip(bnames.iter())).enumerate()
+        {
+            let y = self.enc.fresh("qs");
+            let Some(lt) = self.smt_lt(bty, &y, bname) else {
+                return Ok(None);
+            };
+            let ysort = self.enc.sort(bty);
+            let saved_mode = self.eval_mode;
+            self.eval_mode = EvalCheckMode::None;
+            let yd = self.in_domain(&y, bty, dom)?;
+            self.eval_mode = saved_mode;
+            if yd != "true" {
+                y_dom_conds.push(yd);
+            }
+            let mut disj_term = eq_prefix.clone();
+            disj_term.push(lt);
+            lt_parts.push(smt_and(&disj_term));
+            if i + 1 < binders.len() {
+                eq_prefix.push(format!("(= {y} {bname})"));
+            }
+            y_decls.push(format!("({y} {ysort})"));
+            y_names.push(y);
+        }
+        let lex_lt = smt_or(&lt_parts);
+        let saved_mode = self.eval_mode;
+        let saved_choose_len = self.choose_defined.len();
+        let saved_skolem_len = self.skolems.len();
+        let saved_axiom_len = self.axioms.len();
+        self.eval_mode = EvalCheckMode::None;
+        let mut saved_env = Vec::with_capacity(binders.len());
+        let scope_len = self.scope.len();
+        for ((lid, _), (y, &bty)) in binders.iter().zip(y_names.iter().zip(btys.iter())) {
+            let ysort = self.enc.sort(bty);
+            self.scope.push(ScopeFrame::Bound(y.clone(), ysort));
+            saved_env.push((*lid, self.env.insert(*lid, y.clone())));
+        }
+        let body_y_res = self.expr(body);
+        self.scope.truncate(scope_len);
+        for (lid, prev) in saved_env.into_iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.env.insert(lid, old);
+                }
+                None => {
+                    self.env.remove(&lid);
+                }
+            }
+        }
+        self.eval_mode = saved_mode;
+        self.choose_defined.truncate(saved_choose_len);
+        let has_new_skolems = self.skolems.len() > saved_skolem_len;
+        if has_new_skolems {
+            // If `body` introduced fresh Skolems, bail out safely instead of leaving dangling refs.
+            self.skolems.truncate(saved_skolem_len);
+            self.axioms.truncate(saved_axiom_len);
+            return Ok(None);
+        }
+        let body_y = body_y_res?;
+        let mut premise = y_dom_conds;
+        premise.push(lex_lt);
+        let not_decided = if exists { format!("(not {body_y})") } else { body_y };
+        Ok(Some(format!(
+            "(forall ({}) (=> {} {not_decided}))",
+            y_decls.join(" "),
+            smt_and(&premise),
+        )))
     }
 
     /// Emits an array term representing `var: key_sort -> body: val_sort`.
@@ -2385,15 +2571,20 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 match &self.enc.p.tys[base.ty.index()] {
                     Type::Map(_, v) => {
                         let cv = self.enc.canon(*v).0;
-                        self.emit_eval_check(
-                            "the key isn't in the map",
-                            format!("((_ is OptSome_{cv}) (select {b} {k}))"),
-                        );
+                        if matches!(
+                            self.eval_mode,
+                            EvalCheckMode::ConstAbstract | EvalCheckMode::ConstConcrete
+                        ) {
+                            self.emit_eval_check(
+                                "the key isn't in the map",
+                                format!("((_ is OptSome_{cv}) (select {b} {k}))"),
+                            );
+                        }
                         Ok(format!("(opt_val_{cv} (select {b} {k}))"))
                     }
                     Type::Seq(_) => {
                         self.emit_eval_check(
-                            "sequence index out of bounds",
+                            "index out of range for sequence",
                             format!("(and (<= 0 {k}) (< {k} (seq.len {b})))"),
                         );
                         Ok(format!("(seq.nth {b} {k})"))
@@ -2406,10 +2597,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 match op {
                     UnOp::Not => Ok(format!("(not {x})")),
                     UnOp::Neg => {
-                        self.emit_eval_check(
-                            "integer overflow",
-                            format!("(not (= {x} (- 9223372036854775808)))"),
-                        );
+                        self.emit_int_overflow_check(format!(
+                            "(not (= {x} (- 9223372036854775808)))"
+                        ));
                         Ok(format!("(- {x})"))
                     }
                 }
@@ -2517,32 +2707,23 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     BinOp::Ge => format!("(>= {sa} {sb})"),
                     BinOp::Add => {
                         let res = format!("(+ {sa} {sb})");
-                        self.emit_eval_check(
-                            "integer overflow",
-                            format!(
-                                "(and (<= (- 9223372036854775808) {res}) (<= {res} 9223372036854775807))"
-                            ),
-                        );
+                        self.emit_int_overflow_check(format!(
+                            "(and (<= (- 9223372036854775808) {res}) (<= {res} 9223372036854775807))"
+                        ));
                         res
                     }
                     BinOp::Sub => {
                         let res = format!("(- {sa} {sb})");
-                        self.emit_eval_check(
-                            "integer overflow",
-                            format!(
-                                "(and (<= (- 9223372036854775808) {res}) (<= {res} 9223372036854775807))"
-                            ),
-                        );
+                        self.emit_int_overflow_check(format!(
+                            "(and (<= (- 9223372036854775808) {res}) (<= {res} 9223372036854775807))"
+                        ));
                         res
                     }
                     BinOp::Mul => {
                         let res = format!("(* {sa} {sb})");
-                        self.emit_eval_check(
-                            "integer overflow",
-                            format!(
-                                "(and (<= (- 9223372036854775808) {res}) (<= {res} 9223372036854775807))"
-                            ),
-                        );
+                        self.emit_int_overflow_check(format!(
+                            "(and (<= (- 9223372036854775808) {res}) (<= {res} 9223372036854775807))"
+                        ));
                         res
                     }
                     BinOp::Div => {
@@ -2555,6 +2736,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     }
                     BinOp::Rem => {
                         self.emit_eval_check("division by zero", format!("(not (= {sb} 0))"));
+                        self.emit_eval_check(
+                            "integer overflow",
+                            format!("(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"),
+                        );
                         format!("(spock_rem {sa} {sb})")
                     }
                     BinOp::Union => {
@@ -2758,9 +2943,17 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let cv = self.enc.canon(vty).0;
                 let sort = self.enc.sort(e.ty);
                 let mut acc = format!("((as const {sort}) OptNone_{cv})");
+                let mut seen_keys: Vec<String> = Vec::with_capacity(pairs.len());
                 for (k, v) in pairs {
                     let sk = self.expr(k)?;
                     let sv = self.expr(v)?;
+                    for prev_k in &seen_keys {
+                        self.emit_eval_check(
+                            "the map literal has the same key twice",
+                            format!("(not (= {prev_k} {sk}))"),
+                        );
+                    }
+                    seen_keys.push(sk.clone());
                     acc = format!("(store {acc} {sk} (OptSome_{cv} {sv}))");
                 }
                 Ok(acc)
@@ -2775,6 +2968,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             ExprKind::Quant { exists, binders, body } => {
                 let mut decls = Vec::with_capacity(binders.len());
+                let mut bnames = Vec::with_capacity(binders.len());
+                let mut btys = Vec::with_capacity(binders.len());
                 let mut conds = Vec::new();
                 let mut saved = Vec::with_capacity(binders.len());
                 let mut saved_tok = Vec::with_capacity(binders.len());
@@ -2789,6 +2984,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         conds.push(c.clone());
                     }
                     decls.push(format!("({bname} {bsort})"));
+                    bnames.push(bname.clone());
+                    btys.push(bty);
                     self.scope.push(ScopeFrame::Bound(bname.clone(), bsort));
                     if c != "true" {
                         self.scope.push(ScopeFrame::Guard(c));
@@ -2800,6 +2997,13 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     };
                     saved_tok.push((*lid, had_tok));
                     saved.push((*lid, self.env.insert(*lid, bname)));
+                }
+                if self.eval_mode != EvalCheckMode::None
+                    && expr_may_eval_error(self.enc.p, body, self.eval_mode)
+                    && let Some(short_circuit_guard) =
+                        self.quant_short_circuit_guard(*exists, binders, &bnames, &btys, body)?
+                {
+                    self.scope.push(ScopeFrame::Guard(short_circuit_guard));
                 }
                 let b = self.expr(body);
                 self.scope.truncate(scope_len);
@@ -3530,18 +3734,22 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             Builtin::Head => {
                 let seq = self.expr(&args[0])?;
-                self.emit_eval_check("empty sequence", format!("(> (seq.len {seq}) 0)"));
+                self.emit_eval_check("head of an empty sequence", format!("(> (seq.len {seq}) 0)"));
                 Ok(format!("(seq.nth {seq} 0)"))
             }
             Builtin::Tail => {
                 let seq = self.expr(&args[0])?;
-                self.emit_eval_check("empty sequence", format!("(> (seq.len {seq}) 0)"));
+                self.emit_eval_check("tail of an empty sequence", format!("(> (seq.len {seq}) 0)"));
                 Ok(format!("(seq.extract {seq} 1 (- (seq.len {seq}) 1))"))
             }
             Builtin::Slice => {
                 let seq = self.expr(&args[0])?;
                 let from = self.expr(&args[1])?;
                 let to = self.expr(&args[2])?;
+                self.emit_eval_check(
+                    "slice out of range",
+                    format!("(and (<= 0 {from}) (<= {from} {to}) (<= {to} (seq.len {seq})))"),
+                );
                 Ok(format!("(seq.extract {seq} {from} (- {to} {from}))"))
             }
             Builtin::Elements => {
@@ -3563,8 +3771,13 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let target = &args[0];
                 let set = self.expr(target)?;
                 let set_sort = self.enc.sort(target.ty);
+                let empty_msg = match b {
+                    Builtin::Min => "min of an empty set",
+                    Builtin::Max => "max of an empty set",
+                    _ => unreachable!(),
+                };
                 self.emit_eval_check(
-                    "empty set",
+                    empty_msg,
                     format!("(not (= {set} ((as const {set_sort}) false)))"),
                 );
                 let Type::Set(et) = self.enc.p.tys[target.ty.index()] else { unreachable!() };
@@ -3659,11 +3872,19 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     Type::Seq(et) => {
                         let bname = self.enc.fresh("u");
                         let iname = self.enc.fresh("ui");
+                        self.emit_eval_check(
+                            "index out of range for sequence",
+                            format!("(and (<= 0 {k}) (< {k} (seq.len {cur})))"),
+                        );
                         let old = format!("(seq.nth {bname} {iname})");
                         let new_v = self.apply_update(old, *et, rest, val)?;
+                        // Z3 5.4.1 does not expose `seq.update`; decompose using standard
+                        // `seq.extract` + `seq.unit` + `seq.++` (supported by both Z3 and cvc5).
                         Ok(format!(
                             "(let (({bname} {cur}) ({iname} {k})) \
-                             (seq.update {bname} {iname} (seq.unit {new_v})))"
+                             (seq.++ (seq.extract {bname} 0 {iname}) \
+                                     (seq.unit {new_v}) \
+                                     (seq.extract {bname} (+ {iname} 1) (- (- (seq.len {bname}) {iname}) 1))))"
                         ))
                     }
                     _ => unreachable!("index update on non-map/seq"),
@@ -4090,7 +4311,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             axioms: Vec::new(),
             has_unbounded_choose: false,
             choose_defined: Vec::new(),
-            check_eval_errors: self.check_eval_errors,
+            eval_mode: self.eval_mode,
             eval_checks: Vec::new(),
             typeok_locals: inner_tok,
         };
@@ -4153,7 +4374,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             axioms: Vec::new(),
             has_unbounded_choose: false,
             choose_defined: Vec::new(),
-            check_eval_errors: self.check_eval_errors,
+            eval_mode: self.eval_mode,
             eval_checks: Vec::new(),
             typeok_locals: inner_tok,
         };
@@ -4549,6 +4770,179 @@ fn expr_is_typeok_in(
         }
         _ => false,
     }
+}
+
+fn expr_uses_unbound_const(p: &Program, e: &Expr) -> bool {
+    fn go(p: &Program, e: &Expr, seen: &mut FxHashSet<ConstId>) -> bool {
+        match &e.kind {
+            ExprKind::Const(cid) => {
+                if !seen.insert(*cid) {
+                    return false;
+                }
+                match &p.consts[cid.index()].value {
+                    None => true,
+                    Some(v) => go(p, v, seen),
+                }
+            }
+            ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Atom(..) | ExprKind::Local(_) => false,
+            ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
+                go(p, x, seen)
+            }
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => go(p, a, seen) || go(p, b, seen),
+            ExprKind::Builtin(_, xs)
+            | ExprKind::Call(_, xs)
+            | ExprKind::Struct(_, xs)
+            | ExprKind::Ctor(_, _, xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Set(xs)
+            | ExprKind::Seq(xs)
+            | ExprKind::Enabled(_, xs) => xs.iter().any(|x| go(p, x, seen)),
+            ExprKind::Map(ps) => ps.iter().any(|(k, v)| go(p, k, seen) || go(p, v, seen)),
+            ExprKind::If { cond, then, otherwise } => {
+                go(p, cond, seen) || go(p, then, seen) || go(p, otherwise, seen)
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                go(p, scrutinee, seen) || arms.iter().any(|(_, b)| go(p, b, seen))
+            }
+            ExprKind::Let { value, body, .. } => go(p, value, seen) || go(p, body, seen),
+            ExprKind::Update { base, updates } => {
+                go(p, base, seen)
+                    || updates.iter().any(|(path, v)| {
+                        go(p, v, seen)
+                            || path
+                                .iter()
+                                .any(|s| matches!(s, PathStep::Index(i) if go(p, i, seen)))
+                    })
+            }
+            ExprKind::Quant { binders, body, .. } => {
+                binders.iter().any(|(_, d)| matches!(d, Domain::Set(s) if go(p, s, seen)))
+                    || go(p, body, seen)
+            }
+            ExprKind::Choose { domain, body, .. } => {
+                matches!(domain.as_ref(), Domain::Set(s) if go(p, s, seen)) || go(p, body, seen)
+            }
+            ExprKind::SetOf { binders, filter, value } => {
+                binders.iter().any(|(_, d)| matches!(d, Domain::Set(s) if go(p, s, seen)))
+                    || filter.as_deref().is_some_and(|f| go(p, f, seen))
+                    || go(p, value, seen)
+            }
+            ExprKind::MapOf { domain, value, .. } => {
+                matches!(domain.as_ref(), Domain::Set(s) if go(p, s, seen)) || go(p, value, seen)
+            }
+        }
+    }
+    go(p, e, &mut FxHashSet::default())
+}
+
+fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
+    let check_map_idx = matches!(mode, EvalCheckMode::ConstAbstract | EvalCheckMode::ConstConcrete);
+    let check_int_ov = mode == EvalCheckMode::ConstConcrete;
+    fn go(
+        p: &Program,
+        e: &Expr,
+        check_map_idx: bool,
+        check_int_ov: bool,
+        seen: &mut FxHashSet<FnId>,
+    ) -> bool {
+        match &e.kind {
+            ExprKind::Index(base, idx) => {
+                let is_seq = matches!(p.tys[base.ty.index()], Type::Seq(_));
+                is_seq
+                    || check_map_idx
+                    || go(p, base, check_map_idx, check_int_ov, seen)
+                    || go(p, idx, check_map_idx, check_int_ov, seen)
+            }
+            ExprKind::Choose { .. }
+            | ExprKind::Binary(BinOp::Div | BinOp::Rem, ..)
+            | ExprKind::Builtin(
+                Builtin::Head | Builtin::Tail | Builtin::Slice | Builtin::Min | Builtin::Max,
+                _,
+            ) => true,
+            ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, ..)
+            | ExprKind::Unary(UnOp::Neg, _)
+                if check_int_ov =>
+            {
+                true
+            }
+            ExprKind::Map(ps) if ps.len() >= 2 => true,
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Atom(..)
+            | ExprKind::Const(_)
+            | ExprKind::Local(_) => false,
+            ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
+                go(p, x, check_map_idx, check_int_ov, seen)
+            }
+            ExprKind::Binary(_, a, b) => {
+                go(p, a, check_map_idx, check_int_ov, seen)
+                    || go(p, b, check_map_idx, check_int_ov, seen)
+            }
+            ExprKind::Call(fid, xs) => {
+                xs.iter().any(|x| go(p, x, check_map_idx, check_int_ov, seen))
+                    || (seen.insert(*fid)
+                        && go(p, &p.fns[fid.index()].body, check_map_idx, check_int_ov, seen))
+            }
+            ExprKind::Builtin(_, xs)
+            | ExprKind::Struct(_, xs)
+            | ExprKind::Ctor(_, _, xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Set(xs)
+            | ExprKind::Seq(xs)
+            | ExprKind::Enabled(_, xs) => {
+                xs.iter().any(|x| go(p, x, check_map_idx, check_int_ov, seen))
+            }
+            ExprKind::Map(ps) => ps.iter().any(|(k, v)| {
+                go(p, k, check_map_idx, check_int_ov, seen)
+                    || go(p, v, check_map_idx, check_int_ov, seen)
+            }),
+            ExprKind::If { cond, then, otherwise } => {
+                go(p, cond, check_map_idx, check_int_ov, seen)
+                    || go(p, then, check_map_idx, check_int_ov, seen)
+                    || go(p, otherwise, check_map_idx, check_int_ov, seen)
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                go(p, scrutinee, check_map_idx, check_int_ov, seen)
+                    || arms.iter().any(|(_, b)| go(p, b, check_map_idx, check_int_ov, seen))
+            }
+            ExprKind::Let { value, body, .. } => {
+                go(p, value, check_map_idx, check_int_ov, seen)
+                    || go(p, body, check_map_idx, check_int_ov, seen)
+            }
+            ExprKind::Update { base, updates } => {
+                go(p, base, check_map_idx, check_int_ov, seen)
+                    || updates.iter().any(|(path, v)| {
+                        go(p, v, check_map_idx, check_int_ov, seen)
+                            || path.iter().any(|s| match s {
+                                PathStep::Index(i) => {
+                                    matches!(p.tys[base.ty.index()], Type::Seq(_))
+                                        || go(p, i, check_map_idx, check_int_ov, seen)
+                                }
+                                _ => false,
+                            })
+                    })
+            }
+            ExprKind::Quant { binders, body, .. } => binders.iter().any(
+                |(_, d)| matches!(d, Domain::Set(s) if go(p, s, check_map_idx, check_int_ov, seen)),
+            ) || go(
+                p,
+                body,
+                check_map_idx,
+                check_int_ov,
+                seen,
+            ),
+            ExprKind::SetOf { binders, filter, value } => binders.iter().any(
+                |(_, d)| matches!(d, Domain::Set(s) if go(p, s, check_map_idx, check_int_ov, seen)),
+            ) || filter
+                .as_deref()
+                .is_some_and(|f| go(p, f, check_map_idx, check_int_ov, seen))
+                || go(p, value, check_map_idx, check_int_ov, seen),
+            ExprKind::MapOf { domain, value, .. } => {
+                matches!(domain.as_ref(), Domain::Set(s) if go(p, s, check_map_idx, check_int_ov, seen))
+                    || go(p, value, check_map_idx, check_int_ov, seen)
+            }
+        }
+    }
+    go(p, e, check_map_idx, check_int_ov, &mut FxHashSet::default())
 }
 
 fn collect_conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {

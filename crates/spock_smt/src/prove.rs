@@ -675,6 +675,30 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             });
         }
 
+        if !b.eval_checks.is_empty() {
+            let mut eval_prefix = String::new();
+            for sk in &b.skolems {
+                sk.declare(&mut eval_prefix);
+            }
+            for ax in &b.axioms {
+                writeln!(eval_prefix, "(assert {ax})").unwrap();
+            }
+            for (reason, check_smt) in &b.eval_checks {
+                let mut body = eval_prefix.clone();
+                writeln!(body, "(assert (not {check_smt}))").unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::InitType,
+                    label: format!("{branch_name} evaluation well-defined: {reason}"),
+                    action: Some(b.action),
+                    target: reason.clone(),
+                    body,
+                    has_pre: false,
+                    has_post: false,
+                    step_args: b.args.clone(),
+                });
+            }
+        }
+
         if enc.state_typeok {
             let mut body = init_prefix.clone();
             writeln!(body, "(assert (not {}))", typeok_call("s_next")).unwrap();
@@ -755,6 +779,30 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 has_post: true,
                 step_args: b.args.clone(),
             });
+        }
+
+        if !b.eval_checks.is_empty() {
+            let mut eval_prefix = pre_block.clone();
+            for sk in &b.skolems {
+                sk.declare(&mut eval_prefix);
+            }
+            for ax in &b.axioms {
+                writeln!(eval_prefix, "(assert {ax})").unwrap();
+            }
+            for (reason, check_smt) in &b.eval_checks {
+                let mut body = eval_prefix.clone();
+                writeln!(body, "(assert (not {check_smt}))").unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::StepType,
+                    label: format!("{act_name} evaluation well-defined: {reason}"),
+                    action: Some(b.action),
+                    target: reason.clone(),
+                    body,
+                    has_pre: true,
+                    has_post: false,
+                    step_args: b.args.clone(),
+                });
+            }
         }
 
         if enc.state_typeok {
@@ -885,6 +933,90 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             has_post: false,
             step_args: Vec::new(),
         });
+    }
+
+    // 4. Predicate evaluation well-definedness (under `Ind(s_cur)` for state predicates and
+    //    under each `next` branch for step properties).
+    for pred in &enc.inductive {
+        for (reason, check_smt) in &pred.eval_checks {
+            // `pre_block` already declares `pred.skolems` and asserts `pred.axioms`.
+            let mut body = pre_block.clone();
+            writeln!(body, "(assert (not {check_smt}))").unwrap();
+            tasks.push(VcTask {
+                kind: ObligationKind::StepInductive,
+                label: format!("{} evaluation well-defined: {reason}", pred.name),
+                action: None,
+                target: pred.name.clone(),
+                body,
+                has_pre: true,
+                has_post: false,
+                step_args: Vec::new(),
+            });
+        }
+    }
+    for inv in &enc.invariants {
+        if inv.eval_checks.is_empty()
+            || (ind_from_invariants
+                && enc
+                    .program
+                    .model
+                    .invariants
+                    .iter()
+                    .any(|&fid| enc.program.fns[fid.index()].name == inv.name))
+        {
+            continue;
+        }
+        let mut prefix = pre_block.clone();
+        for sk in &inv.skolems {
+            sk.declare(&mut prefix);
+        }
+        for a in &inv.axioms {
+            writeln!(prefix, "(assert {a})").unwrap();
+        }
+        for (reason, check_smt) in &inv.eval_checks {
+            let mut body = prefix.clone();
+            writeln!(body, "(assert (not {check_smt}))").unwrap();
+            tasks.push(VcTask {
+                kind: ObligationKind::SafetyInvariant,
+                label: format!("{} evaluation well-defined: {reason}", inv.name),
+                action: None,
+                target: inv.name.clone(),
+                body,
+                has_pre: true,
+                has_post: false,
+                step_args: Vec::new(),
+            });
+        }
+    }
+    for sp in &enc.step_properties {
+        if sp.eval_checks.is_empty() {
+            continue;
+        }
+        for b in &enc.next_branches {
+            let act_name = &enc.program.actions[b.action.index()].name;
+            let mut prefix = format!("{pre_block}{}", branch_smt(enc, b, true));
+            for sk in &sp.skolems {
+                sk.declare(&mut prefix);
+            }
+            for a in &sp.axioms {
+                writeln!(prefix, "(assert {a})").unwrap();
+            }
+            writeln!(prefix, "(assert (not (= s_cur s_next)))").unwrap();
+            for (reason, check_smt) in &sp.eval_checks {
+                let mut body = prefix.clone();
+                writeln!(body, "(assert (not {check_smt}))").unwrap();
+                tasks.push(VcTask {
+                    kind: ObligationKind::StepProperty,
+                    label: format!("{act_name} / {} evaluation well-defined: {reason}", sp.name),
+                    action: Some(b.action),
+                    target: sp.name.clone(),
+                    body,
+                    has_pre: true,
+                    has_post: true,
+                    step_args: b.args.clone(),
+                });
+            }
+        }
     }
 
     (tasks, statically_proved)
@@ -1346,6 +1478,7 @@ mod tests {
             skolems: Vec::new(),
             axioms: Vec::new(),
             choose_defined: Vec::new(),
+            eval_checks: Vec::new(),
         };
         assert_eq!(read_fields(&pred, 2, 3), Some(0b101));
 
@@ -1356,6 +1489,7 @@ mod tests {
             skolems: Vec::new(),
             axioms: Vec::new(),
             choose_defined: Vec::new(),
+            eval_checks: Vec::new(),
         };
         assert_eq!(read_fields(&raw, 2, 3), None);
 
@@ -1366,6 +1500,7 @@ mod tests {
             skolems: vec![Skolem::constant("choose_1".into(), "Int".into())],
             axioms: Vec::new(),
             choose_defined: Vec::new(),
+            eval_checks: Vec::new(),
         };
         assert_eq!(read_fields(&sk, 2, 3), None);
     }

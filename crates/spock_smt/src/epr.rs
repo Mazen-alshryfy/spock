@@ -192,7 +192,9 @@ fn expr_has_index(e: &Expr) -> bool {
         | ExprKind::Set(xs)
         | ExprKind::Seq(xs)
         | ExprKind::Ctor(_, _, xs) => xs.iter().any(expr_has_index),
-        ExprKind::Map(ps) => ps.iter().any(|(k, v)| expr_has_index(k) || expr_has_index(v)),
+        ExprKind::Map(ps) => {
+            ps.len() >= 2 || ps.iter().any(|(k, v)| expr_has_index(k) || expr_has_index(v))
+        }
         ExprKind::Update { base, updates } => {
             expr_has_index(base)
                 || updates.iter().any(|(path, v)| {

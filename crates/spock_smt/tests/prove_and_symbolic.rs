@@ -469,7 +469,7 @@ struct State { s: Set<Int> }
 impl State {
     action init() -> State { State { s: {1, 2} } }
     action next(self) -> State { self }
-    fn a(self) -> Bool { least(self.s) >= 1 }
+    fn a(self) -> Bool { !self.s.is_empty() && least(self.s) >= 1 }
     fn b(self) -> Bool { pick(self.s) >= 1 }
 }
 model a { init = State::init; next = State::next; invariants = [State::a]; }
@@ -1681,4 +1681,148 @@ model fine { const DZ = 1; const CH = 0; const OV = 0; const KM = 1; init = Stat
         check_symbolic(&fine, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() }).outcome,
         SymbolicOutcome::Ok
     );
+}
+
+#[test]
+fn audit12_const_errors_short_circuit_runtime_errors_and_seq_update() {
+    // 1. P2-J rest: duplicate map key, MIN % -1 overflow, slice out of range.
+    let p2j = r#"
+const DUP: Int;
+const RM: Int;
+const SL: Int;
+const Q5: Map<Int, Int> = {1 -> 2, DUP -> 3};
+const Q6: Int = (-9223372036854775807 - 1) % RM;
+const Q7: Seq<Int> = [1, 2].slice(1, SL);
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.x == 0 }
+}
+model dupkey { const DUP = 1; const RM = 1; const SL = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model modmin { const DUP = 2; const RM = -1; const SL = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model slice { const DUP = 2; const RM = 1; const SL = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model fine { const DUP = 2; const RM = 1; const SL = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+"#;
+    for (m, expected) in [("dupkey", "key twice"), ("modmin", "overflow"), ("slice", "slice")] {
+        let p = load_inline(p2j, Some(m));
+        let pr = prove(&p, &ProveOptions::default());
+        assert!(
+            matches!(&pr.outcome, ProveOutcome::Error { message, .. } if message.contains(expected)),
+            "{m}: prove expected `{expected}`, got {pr:#?}"
+        );
+        let sym = check_symbolic(&p, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() });
+        assert!(
+            matches!(&sym.outcome, SymbolicOutcome::Error { message, .. } if message.contains(expected)),
+            "{m}: symbolic expected `{expected}`, got {sym:#?}"
+        );
+    }
+    assert_eq!(
+        prove(&load_inline(p2j, Some("fine")), &ProveOptions::default()).outcome,
+        ProveOutcome::Proved
+    );
+
+    // 2. P2-M: `any`/`all` deterministic sorted-order short-circuiting in constants.
+    let p2m = r#"
+const AS: Int;
+const AL: Int;
+const K1: Bool = any x in {0, 1} { x == 0 || 10 / (x - AS) > 0 };
+const K2: Bool = all x in {0, 1} { x != 0 && 10 / (x - AL) > 0 };
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.x == 0 }
+}
+model any_short { const AS = 1; const AL = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model all_short { const AS = 5; const AL = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model control { const AS = 5; const AL = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+"#;
+    for m in ["any_short", "all_short", "control"] {
+        let p = load_inline(p2m, Some(m));
+        assert_eq!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Proved, "{m}");
+        assert_eq!(
+            check_symbolic(&p, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() }).outcome,
+            SymbolicOutcome::Ok,
+            "{m}"
+        );
+    }
+
+    // 3. P2-L: partial-op evaluation errors in invariants and actions must not be ignored.
+    let p2l = r#"
+struct State { x: Int, sq: Seq<Int>, m: Map<Int, Int> }
+impl State {
+    action init() -> State { State { x: 0, sq: [1, 2], m: {1 -> 2} } }
+    action stay(self) -> State { self }
+    action divguard(self) -> State { require 10 / self.x > 0; self }
+    action dup(self) -> State { Self { ..self, m: {self.x -> 1, 0 -> 2} } }
+    action slice(self) -> State { Self { ..self, sq: self.sq.slice(1, 5) } }
+    action modmin(self) -> State { require (-9223372036854775807 - 1) % (self.x - 1) == 0; self }
+    fn div_inv(self) -> Bool { 10 / self.x > 0 || true }
+    fn mod_inv(self) -> Bool { (-9223372036854775807 - 1) % (self.x - 1) == 0 }
+    fn ok(self) -> Bool { true }
+}
+model div_inv { init = State::init; next = State::stay; deadlock = false; invariants = [State::div_inv]; }
+model mod_inv { init = State::init; next = State::stay; deadlock = false; invariants = [State::mod_inv]; }
+model div_guard { init = State::init; next = State::divguard; deadlock = false; invariants = [State::ok]; }
+model dup_action { init = State::init; next = State::dup; deadlock = false; invariants = [State::ok]; }
+model slice_action { init = State::init; next = State::slice; deadlock = false; invariants = [State::ok]; }
+model modmin_guard { init = State::init; next = State::modmin; deadlock = false; invariants = [State::ok]; }
+"#;
+    for m in ["div_inv", "mod_inv", "div_guard", "dup_action", "slice_action", "modmin_guard"] {
+        let p = load_inline(p2l, Some(m));
+        assert!(
+            !matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Proved),
+            "{m}: prove must not ignore runtime error"
+        );
+        assert!(
+            matches!(
+                check_symbolic(&p, &SymbolicOptions { depth: 0, ..SymbolicOptions::default() })
+                    .outcome,
+                SymbolicOutcome::Error { .. }
+            ),
+            "{m}: symbolic must report runtime error"
+        );
+    }
+
+    // 4. P2: Seq::update without Z3-missing `seq.update`, plus P3 abstract derived constant.
+    let seq_spec = r#"
+struct State { sq: Seq<Int> }
+impl State {
+    action init() -> State { State { sq: [1, 2] } }
+    action bump(self) -> State { require self.sq[0] < 3; Self { sq: self.sq.update(0, self.sq[0] + 1) } }
+    action next(self) -> State { self.bump() }
+    fn small(self) -> Bool { self.sq.len() == 2 && self.sq[0] <= 3 }
+    fn tiny(self) -> Bool { self.sq.len() == 2 && self.sq[0] <= 2 }
+}
+model small { init = State::init; next = State::next; deadlock = false; invariants = [State::small]; }
+model tiny { init = State::init; next = State::next; deadlock = false; invariants = [State::tiny]; }
+"#;
+    let sp_small = load_inline(seq_spec, Some("small"));
+    assert_eq!(prove(&sp_small, &ProveOptions::default()).outcome, ProveOutcome::Proved);
+    assert_eq!(
+        check_symbolic(&sp_small, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() })
+            .outcome,
+        SymbolicOutcome::Ok
+    );
+    let sp_tiny = load_inline(seq_spec, Some("tiny"));
+    assert!(matches!(
+        check_symbolic(&sp_tiny, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() })
+            .outcome,
+        SymbolicOutcome::InvariantViolated { .. }
+    ));
+
+    let abs_derived = r#"
+const N: Int;
+const LAST: Int = N - 1;
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: LAST } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.x == N - 1 }
+}
+model plain { init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+"#;
+    let ad = load_inline_abstract(abs_derived, Some("plain"));
+    assert_eq!(prove(&ad, &ProveOptions::default()).outcome, ProveOutcome::Proved);
 }
