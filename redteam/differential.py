@@ -26,7 +26,8 @@ or size1..size9 in the same file that check the same invariants and properties):
   P2 TRACE-ERROR           X.behavior.txt next to X.spock: spock trace errors or panics.
   P2 SYMBOLIC-TRACE-INVALID  a --symbolic counterexample doesn't replay through spock trace
   P2 SYMBOLIC-ERROR-TRACE-INVALID  a --symbolic evaluation error's trace doesn't replay to
-                           that error on its last state (or, for an action, as a behavior)
+                           that error on its last state (an invariant), or as a behavior
+                           (an action or a constraint, which spock trace doesn't evaluate)
                            (on the model itself, or for an abstract model on a sibling of
                            the same size under some renaming of the decoded atoms; an
                            abstract counterexample with no sibling that big isn't judged).
@@ -198,7 +199,11 @@ def main():
             flags.append(f"P2 PROVED-BUT-ERRONEOUS ({ex['message'][:80]})")
         if viol:
             depth = min(t["steps"] for t in viol.values())
-        elif ex["kind"] == "ok" or erroneous:
+        elif erroneous:
+            # check's trace ends at the state it was exploring; an error computing its
+            # successors (an action, or a constraint on a successor) is one step further.
+            depth = min(ex["steps"] + 1, a.max_depth)
+        elif ex["kind"] == "ok":
             depth = min(max((ex.get("depth") or 1) - 1, 0), a.max_depth)
         elif ex["abstract"] and witnesses:
             depth = 0  # siblings all ok or erroring: still ask, for the assumption rule
@@ -248,13 +253,14 @@ def main():
                     flags.append(f"P2 SYMBOLIC-TRACE-INVALID {name}: spock trace rejects the counterexample")
             message = (d or {}).get("outcome", {}).get("message", "")
             if sk == "error" and trace and not ex["abstract"] and message.startswith("in "):
-                # "in invariant X: .." must replay to the same evaluation error on the last state;
-                # "in action A: .." must replay as a behavior (spock trace doesn't step past it).
+                # "in invariant X: .." must replay to the same evaluation error on the last state.
+                # Anything else (an action, a constraint, ...) must replay as a behavior: spock
+                # trace doesn't step past the last state or evaluate constraints.
                 got = replay_outcome(S, spec, model, trace, a.timeout)
-                if message.startswith("in action "):
-                    ok = got.get("kind") in ("matches", "error")
-                else:
+                if message.startswith("in invariant "):
                     ok = got.get("kind") == "error" and got.get("line") == len(trace)
+                else:
+                    ok = got.get("kind") in ("matches", "error")
                 if not ok:
                     flags.append(f"P2 SYMBOLIC-ERROR-TRACE-INVALID ({message[:60]}): spock trace "
                                  f"gives {got.get('kind')} {got.get('message', '')[:60]}")

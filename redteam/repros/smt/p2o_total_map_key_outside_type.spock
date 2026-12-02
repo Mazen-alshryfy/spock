@@ -1,0 +1,50 @@
+// P2-O: prove says "proved" where check stops with "the key isn't in the map": a map that
+// stays total over its key type "discharges" every key check on it, including keys outside
+// that type. Each predicate is a tautology, so only the key check can fail.
+// Cause, spock_smt (b849d7c):
+// - encode.rs, the Index arm (2763-2768), tags the check `is_Some(m[k])` with map_field = fi
+//   whenever m is `self.<fi>`, whatever k is;
+// - prove.rs build_tasks: `ev_proved_total` (625) counts every tagged check as statically
+//   proved (728, 777, 826, 902, 981, 1122, 1158, 1196, 1231) once prove_total_maps proves dom_f;
+// - dom_f (encode.rs emit_total_map_candidates, 1136) only says `is_Some(m[k]) == typeok(k)`:
+//   a key outside the key type is not in the map.
+// The discharge is sound only for a key within the key type; for the rest, the remaining check
+// is `typeok_K(k)`.
+// - off_expr (`self.m[self.x + 2]`), off_const (`self.m[K]`, K = 5), off_quant
+//   (`all k in 0..=3`), off_late (`self.m[self.x]`, out of range from depth 2), off_tuple
+//   (`Map<(Bool, 0..=1), Int>` at `(true, 2)`), off_option (`Map<Option<0..=1>, Int>` at
+//   `Some(2)`), off_step (a step property reading `next.m[next.x + 2]`): check 150, prove 0,
+//   --symbolic 150. The same with EPR on and off (`--dump-smt`).
+// - in_range: the control, 0/0/0.
+// f110e7a gave prove 0 on all of them too (P2-N, no key checks).
+const K: Int = 5;
+struct State { m: Map<0..=1, Int>, tm: Map<(Bool, 0..=1), Int>, om: Map<Option<0..=1>, Int>, x: 0..=3 }
+impl State {
+    action init() -> State {
+        State {
+            m: {0 -> 1, 1 -> 2},
+            tm: { k -> 1 for k in { (b, i) for b: Bool, i in 0..=1 } },
+            om: {None -> 1, Some(0) -> 1, Some(1) -> 1},
+            x: 0,
+        }
+    }
+    action stay(self) -> State { self }
+    action step(self) -> State { require self.x < 3; State { ..self, x: self.x + 1 } }
+    fn off_expr(self) -> Bool { self.m[self.x + 2] == self.m[self.x + 2] }
+    fn off_const(self) -> Bool { self.m[K] == self.m[K] }
+    fn off_quant(self) -> Bool { all k in 0..=3 { self.m[k] == self.m[k] } }
+    fn off_late(self) -> Bool { self.m[self.x] == self.m[self.x] }
+    fn off_tuple(self) -> Bool { self.tm[(true, 2)] == self.tm[(true, 2)] }
+    fn off_option(self) -> Bool { self.om[Some(2)] == self.om[Some(2)] }
+    fn yes(self) -> Bool { true }
+    fn off_step(self, next: State) -> Bool { next.m[next.x + 2] == next.m[next.x + 2] }
+    fn in_range(self) -> Bool { all k in 0..=1 { self.m[k] > 0 } }
+}
+model off_expr { init = State::init; next = State::stay; deadlock = false; invariants = [State::off_expr]; }
+model off_const { init = State::init; next = State::stay; deadlock = false; invariants = [State::off_const]; }
+model off_quant { init = State::init; next = State::stay; deadlock = false; invariants = [State::off_quant]; }
+model off_late { init = State::init; next = State::step; deadlock = false; invariants = [State::off_late]; }
+model off_tuple { init = State::init; next = State::stay; deadlock = false; invariants = [State::off_tuple]; }
+model off_option { init = State::init; next = State::stay; deadlock = false; invariants = [State::off_option]; }
+model off_step { init = State::init; next = State::step; deadlock = false; invariants = [State::yes]; step_properties = [State::off_step]; }
+model in_range { init = State::init; next = State::step; deadlock = false; invariants = [State::in_range]; }

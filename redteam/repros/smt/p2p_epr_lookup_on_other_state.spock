@@ -1,0 +1,26 @@
+// P2-P: the EPR fast path says "proved" where check stops with "the key isn't in the map": it
+// treats a lookup on a proved-total State map field as total on *any* State-typed value, not
+// only on the current state. Here the value is the current state with the map emptied.
+// Cause, spock_smt epr.rs (b849d7c): all_map_indices_proved_total (238), the guard that keeps
+// EPR away from key checks, accepts `X.f[k]` whenever X has type State and f is proved total
+// (is_proved_state_field, 239-245); it never asks whether X is `self`/`next`. EPR then treats
+// the lookup as total ("EPR map indexing treats every map lookup as total", 113).
+// The SMT path gets it right: its tag (encode.rs state_map_field) requires the state parameter.
+// - let_two: check 150, prove 0 ("proved 3/3" in 0.00 s), prove --dump-smt (no EPR) 12,
+//   --symbolic 150.
+// - let_abs, the same model over an abstract Node: prove 0, prove --dump-smt 15,
+//   --symbolic 15; `spock test` passes it with `expect = ok` ("proved 3/3 obligations").
+// - ok_two, ok_abs: the controls, a lookup on self: 0/0/0 (ok_abs: prove 0, --symbolic 0).
+type Node;
+struct State { m: Map<Node, Bool>, b: Bool }
+fn drop_all(s: State) -> State { State { ..s, m: {} } }
+impl State {
+    action init() -> State { State { m: { n -> false for n: Node }, b: false } }
+    action stay(self) -> State { self }
+    fn via_let(self) -> Bool { let t = drop_all(self); all n: Node { t.m[n] == t.m[n] } }
+    fn ok_self(self) -> Bool { all n: Node { self.m[n] == self.m[n] } }
+}
+model let_two { type Node = {n1, n2}; init = State::init; next = State::stay; deadlock = false; invariants = [State::via_let]; }
+model ok_two { type Node = {n1, n2}; init = State::init; next = State::stay; deadlock = false; invariants = [State::ok_self]; }
+model let_abs { init = State::init; next = State::stay; deadlock = false; invariants = [State::via_let]; }
+model ok_abs { init = State::init; next = State::stay; deadlock = false; invariants = [State::ok_self]; }

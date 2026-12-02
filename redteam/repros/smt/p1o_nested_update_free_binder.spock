@@ -1,0 +1,47 @@
+// P1-O: prove and --symbolic send z3 a query with a free constant ("solver error: unknown
+// constant __u_N", exit 150) on well-defined specs whose nested update `m.update(k, S { ..m[k],
+// f: v })` isn't the action's own next state: in a helper function, a `let`, a nested struct
+// field, or an invariant. check is ok on all of them but missing_in_let.
+// Cause, spock_smt encode.rs apply_update (4081): a Field or Component step binds the value to
+// a fresh SMT `let` (`__u_N`, 4097 and 4112) and passes `(T_f __u_N)` down as `cur`; the Index
+// step under it emits its evaluation check over that `cur` ("the key isn't in the map", 4131;
+// "index out of range for sequence", 4148), and the check is closed over the encoder's scope,
+// where `__u_N` isn't bound. An action's own next state starts the path at the State field, so
+// `direct` never builds the `let`.
+// - via_helper, via_let, deep, inv_bumped: check 0, prove and --symbolic 150 since b849d7c
+//   (map key checks); f110e7a gave 0/0/0.
+// - via_seq_helper: the same through a Seq, 0/150/150 since f110e7a or earlier.
+// - missing_in_let: the key is missing; check 150 ("the key isn't in the map"), prove and
+//   --symbolic 150 with the solver error instead of that evaluation error.
+// - direct: the control, 0/0/0.
+const K: Int = 5;
+struct P { a: Int, b: Int }
+struct Inner { pm: Map<0..=1, P> }
+struct State { pm: Map<0..=1, P>, sq: Seq<P>, inner: Inner, x: 0..=1 }
+fn bump(s: State) -> State { State { ..s, pm: s.pm.update(0, P { ..s.pm[0], a: 9 }), x: 1 } }
+fn bump_seq(s: State) -> State { State { ..s, sq: s.sq.update(0, P { ..s.sq[0], a: 9 }), x: 1 } }
+impl State {
+    action init() -> State {
+        State {
+            pm: {0 -> P { a: 1, b: 2 }, 1 -> P { a: 1, b: 2 }},
+            sq: [P { a: 1, b: 2 }],
+            inner: Inner { pm: {0 -> P { a: 1, b: 2 }, 1 -> P { a: 1, b: 2 }} },
+            x: 0,
+        }
+    }
+    action direct(self) -> State { require self.x == 0; State { ..self, pm: self.pm.update(0, P { ..self.pm[0], a: 9 }), x: 1 } }
+    action via_helper(self) -> State { require self.x == 0; bump(self) }
+    action via_let(self) -> State { require self.x == 0; let t = State { ..self, pm: self.pm.update(0, P { ..self.pm[0], a: 9 }) }; State { ..t, x: 1 } }
+    action via_seq_helper(self) -> State { require self.x == 0; bump_seq(self) }
+    action deep(self) -> State { require self.x == 0; State { ..self, inner: Inner { ..self.inner, pm: self.inner.pm.update(0, P { ..self.inner.pm[0], a: 9 }) }, x: 1 } }
+    action missing_in_let(self) -> State { let t = State { ..self, pm: self.pm.update(K, P { ..self.pm[K], a: 9 }) }; self }
+    fn yes(self) -> Bool { true }
+    fn inv_bumped(self) -> Bool { bump(self).pm[0].a == 9 }
+}
+model direct { init = State::init; next = State::direct; deadlock = false; invariants = [State::yes]; }
+model via_helper { init = State::init; next = State::via_helper; deadlock = false; invariants = [State::yes]; }
+model via_let { init = State::init; next = State::via_let; deadlock = false; invariants = [State::yes]; }
+model via_seq_helper { init = State::init; next = State::via_seq_helper; deadlock = false; invariants = [State::yes]; }
+model deep { init = State::init; next = State::deep; deadlock = false; invariants = [State::yes]; }
+model inv_bumped { init = State::init; next = State::direct; deadlock = false; invariants = [State::inv_bumped]; }
+model missing_in_let { init = State::init; next = State::missing_in_let; deadlock = false; invariants = [State::yes]; }

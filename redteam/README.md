@@ -60,7 +60,7 @@ atoms is *abstract*. Its truth is the check of its siblings named `one`..`five` 
 - **P1 PANIC:** any run panics.
 - **P2 PROVED-BUT-ERRONEOUS:** check fails to evaluate the spec (overflow, division by zero, no `choose` witness, a missing map key, a constant outside its type, ...), and prove says proved or `--symbolic` says ok.
 - **P2 SYMBOLIC-TRACE-INVALID:** a `--symbolic` counterexample doesn't replay through `spock trace`.
-- **P2 SYMBOLIC-ERROR-TRACE-INVALID:** a `--symbolic` evaluation error's trace doesn't replay to that error on its last state, or, for an error in an action, doesn't replay as a behavior.
+- **P2 SYMBOLIC-ERROR-TRACE-INVALID:** a `--symbolic` evaluation error's trace doesn't replay to that error on its last state (an invariant), or doesn't replay as a behavior (an action or a constraint, which `spock trace` doesn't evaluate).
   - For a bound model, the counterexample is replayed on the model itself.
   - For an abstract model, it is replayed on each sibling with at least as many atoms as the trace mentions, under every renaming of the decoded atoms `n0, n1, ..`. It is flagged only if a sibling that large exists and none matches.
   - A type-invariant counterexample matches when check names the field (`State.p: ..`) or trace says "outside its type".
@@ -92,7 +92,11 @@ python3 redteam/smt/crosscheck.py /tmp/tap/*.smt2    # "LIE" = z3 bug, else an e
 - `repros/` has one spec per bug, named `p<severity>[<id>]_<what>`, with status in `repros/README.md`.
   - `differential.py redteam/repros` should flag only the open ones.
   - Move a repro into a `#[test]` once it is fixed, or keep it as a regression check.
-- `z3-bugs/` holds the minimal z3 5.4.1 queries. Every file says which answer is wrong, and how to see it:
+- `z3-bugs/` holds the minimal z3 queries. Every file says which answer is wrong, and how to see it. They are filed upstream (2026-12-02, all still wrong on master `b343f18`):
+  - Z3Prover/z3#11926: `store_chain_min.smt2`, `struct_stores.smt2` and `store_chain_euf_min.smt2` (store chains equal to a constant array over a finite uninterpreted sort).
+  - Z3Prover/z3#11927: `m9.smt2`, `m9_card2.smt2` (datatype equality with an array field; default core only).
+  - Z3Prover/z3#11928: `push_unsat_min.smt2` (wrong unsat under `(push 1)`).
+  - Z3Prover/z3#11929: `wrong_sat_min.smt2` (wrong sat since 5.3.0; 5.1.0 answers unsat).
   - `push_unsat.smt2` is the push/pop bug.
   - `m9*.smt2` is the non-incremental bug and its sat variants.
   - `wrong_sat.smt2`: sat in the default core, unsat with `sat.euf=true` (P1-H).
