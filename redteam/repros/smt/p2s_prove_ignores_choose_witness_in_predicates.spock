@@ -1,0 +1,39 @@
+// P2-S: prove never checks that a `choose` in an invariant, an inductive invariant or a
+// constraint has a witness, so it says proved where check stops with "choose found no element
+// for which its condition holds" (here the set is empty). --symbolic checks it.
+// Cause, spock_smt prove.rs (b849d7c): build_tasks emits "satisfies choose witness" tasks only
+// for init branches (702) and next branches (876). The predicates' own `choose_defined`
+// (encode.rs 1261, 1297, 1333, collected for every NamedPred) is never read by prove;
+// symbolic.rs checks it (561, 654, 1105).
+// - b_or, d_int_or, g_int_all, f_eq_self, cons: check 150, prove 0, --symbolic 150 (since
+//   74111a1 or earlier).
+// - c_plain, inv_eq: 150/12/150, but prove fails on the value ("doesn't establish"), not the
+//   witness.
+// - act (a choose in an action): 150/12/150 with "doesn't satisfy choose witness", the
+//   control; act_guard: 0/0/0.
+type Node = | N1 | N2;
+struct State { s: Set<Node>, t: Set<Int>, x: Int }
+impl State {
+    action init() -> State { State { s: {}, t: {}, x: 0 } }
+    action stay(self) -> State { self }
+    action pick(self) -> State { State { ..self, x: (choose k in self.t { true }) * 0 } }
+    action pick_guard(self) -> State { require !self.t.is_empty(); State { ..self, x: choose k in self.t { true } } }
+    fn yes(self) -> Bool { true }
+    fn b_or(self) -> Bool { (choose k in self.s { k == N1 }) == N1 || true }
+    fn c_plain(self) -> Bool { (choose k in self.s { k == N1 }) == N1 }
+    fn d_int_or(self) -> Bool { (choose k in self.t { k == 1 }) == 1 || true }
+    fn f_eq_self(self) -> Bool { (choose k in self.s { true }) == (choose k in self.s { true }) }
+    fn g_int_all(self) -> Bool { all i in {1, 2} { (choose k in self.t { k == i }) == i || true } }
+    fn inv_eq(self) -> Bool { (choose k in self.t { true }) == (choose k in self.t { true }) }
+    fn cons(self) -> Bool { (choose k in self.t { true }) * 0 == 0 }
+}
+model b_or { init = State::init; next = State::stay; deadlock = false; invariants = [State::b_or]; }
+model c_plain { init = State::init; next = State::stay; deadlock = false; invariants = [State::c_plain]; }
+model d_int_or { init = State::init; next = State::stay; deadlock = false; invariants = [State::d_int_or]; }
+model f_eq_self { init = State::init; next = State::stay; deadlock = false; invariants = [State::f_eq_self]; }
+model g_int_all { init = State::init; next = State::stay; deadlock = false; invariants = [State::g_int_all]; }
+model inv_eq { init = State::init; next = State::stay; deadlock = false; invariants = [State::inv_eq]; }
+model ind_or { init = State::init; next = State::stay; deadlock = false; invariants = [State::yes]; inductive = [State::d_int_or]; }
+model cons { init = State::init; next = State::stay; deadlock = false; invariants = [State::yes]; constraints = [State::cons]; }
+model act { init = State::init; next = State::pick; deadlock = false; invariants = [State::yes]; }
+model act_guard { init = State::init; next = State::pick_guard; deadlock = false; invariants = [State::yes]; }

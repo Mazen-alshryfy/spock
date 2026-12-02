@@ -1,0 +1,38 @@
+// P2-U: `spock check --symbolic` never checks `choose` witnesses in step properties, so it
+// says ok where check fails with "choose found no element for which its condition holds".
+// Step properties include refinement (lowered to step properties): `ref_late`'s mapping fails
+// on the first step. A division in the same place is caught (`sp_div`), and so is a `choose`
+// in a step constraint or in an invariant.
+// Cause: symbolic.rs, section 4 (step properties, ~990-1058) runs `sp.eval_checks` but not
+// `sp.choose_defined`; `check_state_pred` (~1105) does it for state predicates only.
+// Since 74111a1 at least; prove is fixed in f7d6d60 (13).
+// check / prove / --symbolic --depth 2 at f7d6d60:
+//   sp_choose, sp_choose_self, sp_choose_type, ref_late  150/13/0
+//   sp_div (control)  150/13/150      sp_ok (control)  0/0/0
+// Expected: 150/13/150.
+struct Counter { n: Int }
+impl Counter {
+    action init() -> Counter { Counter { n: 0 } }
+    action up(self) -> Counter { Counter { n: self.n + 1 } }
+}
+spec counter { init = Counter::init; next = Counter::up; }
+
+struct State { s: Set<0..=3>, k: 0..=3 }
+impl State {
+    action init() -> State { State { s: {}, k: 0 } }
+    action add(self) -> State { any v in 0..=3 { State { ..self, s: self.s | {v} } } }
+    action up(self) -> State { require self.k < 3; State { ..self, k: self.k + 1 } }
+    fn yes(self) -> Bool { true }
+    fn sp_choose(self, next: State) -> Bool { (choose v in next.s { v > 10 }) >= 0 || true }
+    fn sp_choose_self(self, next: State) -> Bool { (choose v in self.s { v > 10 }) >= 0 || true }
+    fn sp_choose_type(self, next: State) -> Bool { (choose v: 0..=3 { v > 10 }) >= 0 || true }
+    fn sp_div(self, next: State) -> Bool { 10 / next.k > 0 || true }
+    fn sp_ok(self, next: State) -> Bool { (choose v: 0..=3 { v >= 0 }) >= 0 }
+    fn as_late(self) -> Counter { Counter { n: self.k + (if self.k == 0 { 0 } else { (choose x in self.s { true }) * 0 }) } }
+}
+model sp_choose { init = State::init; next = State::add; deadlock = false; invariants = [State::yes]; step_properties = [State::sp_choose]; }
+model sp_choose_self { init = State::init; next = State::add; deadlock = false; invariants = [State::yes]; step_properties = [State::sp_choose_self]; }
+model sp_choose_type { init = State::init; next = State::add; deadlock = false; invariants = [State::yes]; step_properties = [State::sp_choose_type]; }
+model ref_late { init = State::init; next = State::up; deadlock = false; invariants = [State::yes]; refines = [counter via State::as_late]; }
+model sp_div { init = State::init; next = State::add; deadlock = false; invariants = [State::yes]; step_properties = [State::sp_div]; }
+model sp_ok { init = State::init; next = State::add; deadlock = false; invariants = [State::yes]; step_properties = [State::sp_ok]; }

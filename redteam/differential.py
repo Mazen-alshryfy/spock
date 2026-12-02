@@ -39,6 +39,9 @@ run once and its verdict on each abstract model judged against prove and the sib
   P2 TEST-CTI-AS-VIOLATION  spock test passes `expect = invariant(..)`, but check finds
                            every sibling ok: prove's failure was a counterexample to
                            induction, not a reachable violation.
+  P2 TEST-PASSES-EVAL-ERROR  spock test passes an abstract model's expectation, but check
+                           stops every sibling with an evaluation error, which no
+                           expectation matches.
 Prove failing on a true invariant is incompleteness and is only tallied.
 
 usage: differential.py [--spock BIN] [--jobs 2] [--out DIR] [--only SUBSTR] SPEC_OR_DIR...
@@ -293,6 +296,11 @@ def main():
                         all(t["kind"] == "ok" and t["complete"] for t in sibs):
                     r["flags"].append(f"P2 TEST-CTI-AS-VIOLATION: spock test passes "
                                       f"{c['expected']}, but check finds every sibling ok")
+                errs = [t for t in sibs if t["kind"] == "error"]
+                if errs and all(t["kind"] == "error" for t in sibs):
+                    r["flags"].append(f"P2 TEST-PASSES-EVAL-ERROR: spock test passes "
+                                      f"{c['expected']}, but check stops every sibling with an "
+                                      f"error ({errs[0].get('message', '')[:60]})")
 
         def spec_job(spec, ms):
             truth = {m: check(spec, m) for m in models_of(spec)}

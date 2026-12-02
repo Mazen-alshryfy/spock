@@ -11,8 +11,14 @@ state (engine/gen.py, with a reference evaluator); each becomes `fn e<k>(self) -
     MISSED (P0)         spock check --symbolic --depth 0 says ok (bisected to single e<k>)
   Expressions the encoder rejects are dropped. spock check must accept model t and reject
   model c0 (else ENGINE).
+With --errors, it keeps the expressions whose evaluation fails instead (division by zero, a
+missing key, an index out of range, no choose witness, ...), each in a model of its own as
+`fn e<k>(self) -> Bool { (X) == (X) || true }`, which only the error can decide:
+    PROVED-BUT-ERRONEOUS (P2)    spock prove says proved
+    SYMBOLIC-OK-BUT-ERRONEOUS (P2)  spock check --symbolic --depth 0 says ok
+  spock check must stop with an evaluation error (exit 150), else ENGINE.
 
-usage: expr_smt_fuzz.py FROM TO [--n 25] [--jobs N] [--spock BIN] [--out DIR]"""
+usage: expr_smt_fuzz.py FROM TO [--n 25] [--errors] [--jobs N] [--spock BIN] [--out DIR]"""
 import argparse, concurrent.futures as cf, json, os, random, re, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -24,6 +30,56 @@ from expr_fuzz import FIELDS, rand_state, state_lit, cmp_lit  # noqa: E402
 
 HEADER = "struct State { a: Int, b: Int, c: Int, s: Set<Int>, t: Set<Int>, q: Seq<Int>, r: Seq<Int>, m: Map<Int, Int> }\n"
 A = None
+
+# Evaluation errors the reference evaluator raises that spock reports the same way; the rest
+# (known spock limits, sizes the evaluator refuses) aren't errors in spock.
+NOT_SPOCK_ERRORS = ("KNOWN", "toolarge")
+
+def gen_error_exprs(seed, n):
+    rng = random.Random(seed)
+    g = Gen(rng)
+    st = rand_state(rng)
+    env = {f"self.{f}": t for f, t in FIELDS.items()}
+    ev = {f"self.{f}": st[f] for f in FIELDS}
+    out = []
+    for _ in range(n * 40):
+        if len(out) >= n:
+            break
+        ty = rng.choice(TYPES)
+        try:
+            src, f = g.gen(ty, 4, env)
+        except (SpockErr, RecursionError):
+            continue
+        try:
+            f(ev)
+            continue
+        except SpockErr as e:
+            if any(k in str(e) for k in NOT_SPOCK_ERRORS) or "sum(" in src:
+                continue
+            out.append((src, str(e)))
+        except RecursionError:
+            continue
+    return st, out
+
+def one_err(seed):
+    st, exprs = gen_error_exprs(seed, A.n)
+    finds = []
+    for k, (src, why) in enumerate(exprs):
+        path = f"{A.outdir}/err_{seed}_{k}.spock"
+        open(path, "w").write(spec(st, {k: f"({src}) == ({src}) || true"}, {"t": [f"State::e{k}"]}))
+        c, _, _ = run([A.spock, "check", path, "--model", "t", "--no-cache"], 60)
+        if c != 150:
+            finds.append(("ENGINE", f"check {c}, reference evaluator: {why}", src, path))
+            continue
+        p, pout, perr = prove(path, "t")
+        y, yout, yerr = symbolic(path, "t")
+        if p == 0:
+            finds.append(("PROVED-BUT-ERRONEOUS", why, src, path))
+        if y == 0:
+            finds.append(("SYMBOLIC-OK-BUT-ERRONEOUS", why, src, path))
+        if p != 0 and y != 0 and not any(f[-1] == path for f in finds):
+            os.remove(path)
+    return seed, finds
 
 def gen_exprs(seed, n):
     rng = random.Random(seed)
@@ -149,14 +205,16 @@ def main():
     ap.add_argument("--n", type=int, default=25, help="expressions per seed")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--solver-timeout", type=int, default=5)
+    ap.add_argument("--errors", action="store_true",
+                    help="fuzz evaluation errors: expressions whose evaluation fails")
     add_common_args(ap, "expr_smt_fuzz")
     A = ap.parse_args()
     isolate_cache()
     A.outdir = out_dir("expr_smt_fuzz", A.out)
     with cf.ThreadPoolExecutor(A.jobs) as pool:
-        for seed, finds in pool.map(one, range(A.lo, A.hi)):
+        for seed, finds in pool.map(one_err if A.errors else one, range(A.lo, A.hi)):
             for f in finds:
-                print(seed, f[0], json.dumps(f[1], default=str)[:600], flush=True)
+                print(seed, f[0], json.dumps(f[1:], default=str)[:600], flush=True)
 
 if __name__ == "__main__":
     main()

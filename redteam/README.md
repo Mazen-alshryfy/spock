@@ -44,6 +44,8 @@ python3 redteam/engine/expr_fuzz.py 0 500 --jobs 4        # evaluator against a 
 | `smt/abstract_fuzz.py FROM TO [--max-size 4]` | Random `type Node;` specs: `prove every` / `--symbolic` against `check` at sizes 1..4, with `--symbolic` at the shortest violation's depth. Actions bind nodes (`any v: Node`) and pairs (`any v in self.r`), so the cross-check's atom bound is exercised. Predicates compare `.len()` with 0, 1 or 2, either way round. Finds are tagged `Z3-LIE` by crosscheck. | the z3 push/pop unsat (97f2e92); the z3 non-incremental unsat (P0-J) |
 | `smt/z3tap`, `smt/bin/z3` | Put `smt/bin` first on `PATH`: every solver session spock opens is logged to `$Z3TAP_DIR/*.smt2` (input) and `*.out` (answers). | |
 | `smt/expr_smt_fuzz.py FROM TO` | Random expressions, each an invariant over a fixed state: `check` is the truth for `prove` and `--symbolic --depth 0` (model `t`: all true; `f`: negated; `c<j>`: chunks of 5). FALSE-FAILURE / SPURIOUS (P1), PROVED-FALSE / MISSED (P0, confirmed alone), ENCODE-ERROR. | the z3 wrong sat (P1-H) |
+| `smt/expr_smt_fuzz.py FROM TO --errors` | Random expressions whose evaluation fails (division by zero, a missing key, no `choose` witness, overflow, ...), each in a model of its own as `(X) == (X) \|\| true`: check must stop with an error, prove must not prove it, and `--symbolic` must not say ok |
+| `smt/cti_replay.py SPEC\|DIR...` | Replays each counterexample to induction that `spock prove --json` reports through `spock trace`, starting from its pre-state (an added init action returns it as a literal) and checking only the failing target: the step must exist, the pre-state must satisfy the target, the post-state must violate it. Skips well-definedness, refinement and atom-valued states |
 | `smt/crosscheck.py LOG.. [--maxk 3] [--euf]` | Re-asks each logged query in a fresh z3. A query with `declare-sort` answered unsat is re-asked with each sort as a 1..maxk element enumeration; sat there is a LIE. `--euf` also re-asks every query with `sat.euf=true` and reports a DISAGREE, for lies on Int queries. | |
 | `smt/minimize.py Q`, `smt/reduce.py Q` | Delta-debug a lying query: first by top-level command, then subterm by subterm. `--oracle abstract` (the default) keeps "unsat, but sat at size k"; `--oracle euf` keeps "the two cores disagree". | `z3-bugs/m9.smt2` (10 lines), `z3-bugs/struct_stores.smt2` |
 
@@ -73,6 +75,7 @@ For a spec with an abstract model, `spock test` runs once. It hands abstract mod
 
 - **P0 TEST-OK-BUT-UNCHECKED:** `spock test` passes `expect = ok` though prove lists properties as unchecked, and a sibling violates a property. It is P2 when no sibling shows a violation, since the pass still hides them.
 - **P2 TEST-CTI-AS-VIOLATION:** `spock test` passes `expect = invariant(..)`, and check finds every sibling ok. Prove's failure was a counterexample to induction, not a reachable violation.
+- **P2 TEST-PASSES-EVAL-ERROR:** `spock test` passes an abstract model's expectation, but check stops every sibling with an evaluation error, which no expectation matches.
 
 A failing prove on a true invariant is incompleteness. It is tallied, not flagged.
 

@@ -12,6 +12,9 @@ and models size1..size4. spock check on the sizes 1..--max-size is the truth:
                a query that is sat with Node finite (sizes 1..--max-size), i.e. a solver bug
                that spock's own cross-check should have caught, not an encoding bug.
   EPR-vs-SMT   prove says proved, prove --dump-smt (no EPR fast path, fresh solver) fails.
+  PROVE-ERRONEOUS  prove says proved, and check stops some size with an evaluation error.
+  SOLVER-ERROR prove / --symbolic  a solver error, i.e. spock sent a malformed query (a free
+               constant, an unknown function): an encoder bug.
 Finds are appended to OUT/FOUND.log and their specs kept as OUT/f_<seed>.spock.
 
 usage: abstract_fuzz.py FROM TO [--jobs N] [--max-size 4] [--spock BIN] [--out DIR]
@@ -363,17 +366,25 @@ def one(seed):
         f.write(src)
     code, out = run([S, "prove", path, "--model", "every", "--timeout", "2", "--workers", "1"], 60)
     stats[f"prove{code}"] = 1
+    found = []
+    if "solver error" in out:
+        # A malformed query (a free constant, an unknown function) is an encoder bug.
+        found.append(("SOLVER-ERROR prove", out.split("solver error", 1)[1][:120]))
     checks = {k: check_json(path, f"size{k}") for k in range(1, MAX_SIZE + 1)}
     viol = {k: v for k, v in checks.items() if v[0] == "invariant"}
-    found = []
     if code == 0 and viol:
         found.append(("PROVE", viol))
+    errs = {k: v for k, v in checks.items() if v[0] == "error"}
+    if code == 0 and errs:
+        found.append(("PROVE-ERRONEOUS", errs))
     short = {k: v for k, v in viol.items() if v[1] <= 4}
     if short:
         depth = min(v[1] for v in short.values()) - 1
         cmd = [S, "check", path, "--model", "every", "--symbolic", "--depth", str(depth), "--timeout", "5"]
         sc, so = run(cmd, 90)
         stats[f"sym{sc}"] = 1
+        if "solver error" in so:
+            found.append(("SOLVER-ERROR --symbolic", so.split("solver error", 1)[1][:120]))
         if sc == 0:
             lies = z3_lies(cmd)
             found.append(("SYMBOLIC" + (f" Z3-LIE x{lies}" if lies else ""), short))

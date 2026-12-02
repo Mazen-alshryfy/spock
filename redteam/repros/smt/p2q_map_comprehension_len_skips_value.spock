@@ -1,0 +1,27 @@
+// P2-Q: `{ k -> v for k in D }.len()` compared with a number: prove says proved and --symbolic
+// says ok, but check stops evaluating `v` ("index 2 is out of range", "division by zero", "the
+// key isn't in the map"). check computes every value of a comprehension, len or not.
+// Cause, spock_smt encode.rs encode_map_len (b849d7c, 4478-4486): for a MapOf it returns the
+// domain's size (`encode_set_len(dom)`, or the element count of `Domain::Type`) and never
+// encodes `value`, so the value's evaluation checks are never emitted. `!= 0` and `== 0` take
+// try_encode_len_zero_cmp and are checked; map literals and `update` encode their values.
+// - len_seq, len_div, len_key, len_type: check 150, prove 0, --symbolic 0 (since 74111a1 or
+//   earlier).
+// - ne_zero (`!= 0`) and ok (every value defined): the controls, 150/12/150 and 0/0/0.
+struct State { sq: Seq<Int>, m: Map<Int, Int> }
+impl State {
+    action init() -> State { State { sq: [7, 8], m: {0 -> 1} } }
+    action stay(self) -> State { self }
+    fn len_seq(self) -> Bool { { x -> self.sq[x] for x in {0, 1, 2} }.len() >= 0 }
+    fn len_div(self) -> Bool { { x -> 10 / (x - 1) for x in {0, 1} }.len() >= 0 }
+    fn len_key(self) -> Bool { { x -> self.m[x] for x in {0, 1} }.len() == 2 }
+    fn len_type(self) -> Bool { { b -> 10 / (if b { 1 } else { 0 }) for b: Bool }.len() == 2 }
+    fn ne_zero(self) -> Bool { { x -> self.sq[x] for x in {0, 1, 2} }.len() != 0 }
+    fn ok(self) -> Bool { { x -> self.sq[x] for x in {0, 1} }.len() == 2 }
+}
+model len_seq { init = State::init; next = State::stay; deadlock = false; invariants = [State::len_seq]; }
+model len_div { init = State::init; next = State::stay; deadlock = false; invariants = [State::len_div]; }
+model len_key { init = State::init; next = State::stay; deadlock = false; invariants = [State::len_key]; }
+model len_type { init = State::init; next = State::stay; deadlock = false; invariants = [State::len_type]; }
+model ne_zero { init = State::init; next = State::stay; deadlock = false; invariants = [State::ne_zero]; }
+model ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::ok]; }

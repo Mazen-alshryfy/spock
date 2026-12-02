@@ -1,0 +1,35 @@
+// P2-T: prove and --symbolic treat Int as unbounded in states, actions and predicates. RFD0001
+// (180): "Int | 64-bit signed integers; overflow is an error", and check stops with "integer
+// overflow"; prove says proved and --symbolic says ok.
+// Cause, spock_smt encode.rs: emit_int_overflow_check (after emit_eval_check_with_field)
+// records `+`/`-`/`*`/negation overflow checks only in EvalCheckMode::ConstConcrete, i.e. for
+// constant definitions. `MIN / -1` and `MIN % -1` are checked everywhere (74111a1).
+// Either check overflow in PartialOps too (cheap in --symbolic; for prove it's an inductive wd
+// obligation, trivially true on range-typed fields), or say in RFD0009 that prove and
+// --symbolic check mathematical integers.
+// - inv_add (`self.b + 1 > 0 || true` with b = MAX), inv_mul, inv_neg (b = MIN): check 150,
+//   prove 0, --symbolic 0.
+// - act_add (the step from MAX - 1 to MAX, then past it): check 150 at depth 2, prove 0,
+//   --symbolic 0.
+// - div_min (`MIN / -1`): 150/12/150, the control.
+// Found by smt/expr_smt_fuzz.py --errors (seed 22).
+const MAX: Int = 9223372036854775807;
+const MIN: Int = -9223372036854775807 - 1;
+struct State { b: Int }
+impl State {
+    action init() -> State { State { b: MAX } }
+    action init_min() -> State { State { b: MIN } }
+    action init_near() -> State { State { b: MAX - 1 } }
+    action stay(self) -> State { self }
+    action inc(self) -> State { State { b: self.b + 1 } }
+    fn yes(self) -> Bool { true }
+    fn inv_add(self) -> Bool { self.b + 1 > 0 || true }
+    fn inv_mul(self) -> Bool { self.b * 2 > 0 || true }
+    fn inv_neg(self) -> Bool { -self.b > 0 || true }
+    fn div_min(self) -> Bool { self.b / -1 > 0 || true }
+}
+model inv_add { init = State::init; next = State::stay; deadlock = false; invariants = [State::inv_add]; }
+model inv_mul { init = State::init; next = State::stay; deadlock = false; invariants = [State::inv_mul]; }
+model inv_neg { init = State::init_min; next = State::stay; deadlock = false; invariants = [State::inv_neg]; }
+model act_add { init = State::init_near; next = State::inc; deadlock = false; invariants = [State::yes]; }
+model div_min { init = State::init_min; next = State::stay; deadlock = false; invariants = [State::div_min]; }

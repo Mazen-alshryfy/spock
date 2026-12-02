@@ -1,0 +1,44 @@
+// P1-P: prove and --symbolic send z3 a query with a free constant ("solver error: unknown
+// constant __q_N / __mk_N / __el_N", exit 150) on well-defined specs where a binder ranges over
+// a filtered comprehension with an evaluation check in its filter (a division, a map key):
+// `all x in { y for y in S if 10 / y > 0 } { .. }`, the same with `any`, a `require`, a map
+// comprehension's keys, or a filtered identity comprehension over it. check is ok on every model.
+// Cause, spock_smt encode.rs: every caller computes `in_domain(var, ..)` (4670), which encodes
+// the comprehension's filter and its checks over `var`, before it pushes
+// `ScopeFrame::Bound(var, ..)`: the Quant arm (in_domain 3201, Bound 3208), the MapOf arm
+// (3596), encode_setof_member's identity branch (3689, Bound 3704). The checks are closed over a
+// scope without `var`. Same class as P1-O (apply_update's `__u_N`).
+// - q_all_div, q_any_div, q_map_div, act_all: 0/150/150 since c8722a3 or earlier.
+// - q_all_key: 0/150/150 since b849d7c; f110e7a 0/0/0.
+// - g_div: 0/150/150 since c8722a3 or earlier (division checks).
+// - g_key: 0/150/150 since b849d7c (map key checks); f110e7a 0/0/0.
+// - node_key (`{ v8 for v8 in { v9 for v9: Node if self.m[v9] } if true }`): check 0, prove 0
+//   (EPR), --symbolic 150. Found by smt/abstract_fuzz.py seed 6508.
+// - no_outer_filter, plain_filter: the controls, 0/0/0.
+type Node = | N1 | N2;
+struct State { t: Set<Int>, m: Map<Int, Bool>, s: Set<Node>, nm: Map<Node, Bool> }
+impl State {
+    action init() -> State { State { t: {1, 2}, m: {1 -> true, 2 -> false}, s: {}, nm: { n -> false for n: Node } } }
+    action stay(self) -> State { self }
+    fn g_div(self) -> Bool { { x for x in { y for y in self.t if 10 / y > 0 } if true } <= self.t }
+    fn g_key(self) -> Bool { { x for x in { y for y in self.t if self.m[y] } if true } <= self.t }
+    fn node_key(self) -> Bool { { v8 for v8 in { v9 for v9: Node if self.nm[v9] } if true } <= self.s }
+    fn no_outer_filter(self) -> Bool { { x for x in { y for y in self.t if 10 / y > 0 } } <= self.t }
+    fn plain_filter(self) -> Bool { { x for x in self.t if 10 / x > 0 } <= self.t }
+    fn q_all_div(self) -> Bool { all x in { y for y in self.t if 10 / y > 0 } { x > 0 } }
+    fn q_any_div(self) -> Bool { any x in { y for y in self.t if 10 / y > 0 } { x > 0 } }
+    fn q_all_key(self) -> Bool { all x in { y for y in self.t if self.m[y] } { x > 0 } }
+    fn q_map_div(self) -> Bool { { x -> 1 for x in { y for y in self.t if 10 / y > 0 } }.keys() <= self.t }
+    action act_all(self) -> State { require all x in { y for y in self.t if 10 / y > 0 } { x > 0 }; self }
+    fn yes(self) -> Bool { true }
+}
+model g_div { init = State::init; next = State::stay; deadlock = false; invariants = [State::g_div]; }
+model g_key { init = State::init; next = State::stay; deadlock = false; invariants = [State::g_key]; }
+model node_key { init = State::init; next = State::stay; deadlock = false; invariants = [State::node_key]; }
+model no_outer_filter { init = State::init; next = State::stay; deadlock = false; invariants = [State::no_outer_filter]; }
+model plain_filter { init = State::init; next = State::stay; deadlock = false; invariants = [State::plain_filter]; }
+model q_all_div { init = State::init; next = State::stay; deadlock = false; invariants = [State::q_all_div]; }
+model q_any_div { init = State::init; next = State::stay; deadlock = false; invariants = [State::q_any_div]; }
+model q_all_key { init = State::init; next = State::stay; deadlock = false; invariants = [State::q_all_key]; }
+model q_map_div { init = State::init; next = State::stay; deadlock = false; invariants = [State::q_map_div]; }
+model act_all { init = State::init; next = State::act_all; deadlock = false; invariants = [State::yes]; }

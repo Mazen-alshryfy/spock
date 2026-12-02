@@ -1,0 +1,24 @@
+// P2-R: `spock test` passes `expect = invariant` and `expect = invariant(State::div_inv)` on an
+// abstract model whose invariant divides by zero in the initial state. check stops every
+// concrete instance with "evaluating State::div_inv: division by zero", which no expectation
+// matches, so the same test fails on `two` and `three`.
+// Cause: prove files initiation well-definedness failures ("State::init#1 / State::div_inv
+// evaluation well-defined: division by zero") under ObligationKind::InitType / InitInductive
+// (spock_smt prove.rs, the init eval-check tasks), and crates/spock test_cmd.rs
+// matches_prove_expect (431-434) accepts any InitType/InitInductive failure as a reachable
+// invariant violation. A well-definedness failure needs a kind of its own, which no
+// expectation matches, as in check.
+// - abstract_inv, abstract_named: spock test passes (prove 12, "evaluation well-defined").
+// - two, three: spock test fails (check 150), as it should.
+// differential.py: P2 TEST-PASSES-EVAL-ERROR.
+type Node;
+struct State { x: Int, s: Set<Node> }
+impl State {
+    action init() -> State { State { x: 0, s: {} } }
+    action stay(self) -> State { self }
+    fn div_inv(self) -> Bool { 10 / self.x > 0 || true }
+}
+model abstract_inv { init = State::init; next = State::stay; deadlock = false; invariants = [State::div_inv]; expect = invariant; }
+model abstract_named { init = State::init; next = State::stay; deadlock = false; invariants = [State::div_inv]; expect = invariant(State::div_inv); }
+model two { type Node = {n1, n2}; init = State::init; next = State::stay; deadlock = false; invariants = [State::div_inv]; expect = invariant; }
+model three { type Node = {n1, n2, n3}; init = State::init; next = State::stay; deadlock = false; invariants = [State::div_inv]; expect = invariant; }
