@@ -1753,6 +1753,44 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     UnOp::Neg => Ok(format!("(- {x})")),
                 }
             }
+            ExprKind::Binary(BinOp::Union, a, b) => {
+                // Lower `s | {e1, ..}` and `{e1, ..} | s` directly to `(store ... true)` chains:
+                // standard SMT-LIB2 (works in both Z3 and cvc5), faster than `(_ map or)`, and
+                // avoids Z3 5.4.1's incomplete model completion on `(_ map or)`.
+                if let ExprKind::Set(elems) = &b.kind {
+                    let mut acc = self.expr(a)?;
+                    for el in elems {
+                        let se = self.expr(el)?;
+                        acc = format!("(store {acc} {se} true)");
+                    }
+                    return Ok(acc);
+                }
+                if let ExprKind::Set(elems) = &a.kind {
+                    let mut acc = self.expr(b)?;
+                    for el in elems {
+                        let se = self.expr(el)?;
+                        acc = format!("(store {acc} {se} true)");
+                    }
+                    return Ok(acc);
+                }
+                let sa = self.expr(a)?;
+                let sb = self.expr(b)?;
+                Ok(format!("((_ map or) {sa} {sb})"))
+            }
+            ExprKind::Binary(BinOp::Diff, a, b) => {
+                // Lower `s - {e1, ..}` directly to `(store ... false)` chains.
+                if let ExprKind::Set(elems) = &b.kind {
+                    let mut acc = self.expr(a)?;
+                    for el in elems {
+                        let se = self.expr(el)?;
+                        acc = format!("(store {acc} {se} false)");
+                    }
+                    return Ok(acc);
+                }
+                let sa = self.expr(a)?;
+                let sb = self.expr(b)?;
+                Ok(format!("((_ map and) {sa} ((_ map not) {sb}))"))
+            }
             ExprKind::Binary(BinOp::In, a, b) => {
                 let sa = self.expr(a)?;
                 if let ExprKind::SetOf { binders, filter, value } = &b.kind {
@@ -2104,6 +2142,16 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             ExprKind::SetOf { binders, filter, value } => {
                 let Type::Set(et) = self.enc.p.tys[e.ty.index()] else { unreachable!() };
+                // Fast constant-array shortcut for `{ x for x: T }` when `T` covers its whole SMT
+                // sort (e.g. `Abstract`, `Atoms`, `Bool`, `Int`): avoids both `lambda` and `exists`.
+                if let [(lid, Domain::Type(dty))] = binders.as_slice()
+                    && filter.is_none()
+                    && matches!(&value.kind, ExprKind::Local(v) if v == lid)
+                    && !self.enc.ty_needs_typeok(*dty)
+                {
+                    let sort = self.enc.sort(e.ty);
+                    return Ok(format!("((as const {sort}) true)"));
+                }
                 // Fast quantifier-free store chain when a single binder has a small finite domain
                 // and no filter (e.g. `{ d for d: Disk }`).
                 if let [(lid, Domain::Type(dty))] = binders.as_slice()

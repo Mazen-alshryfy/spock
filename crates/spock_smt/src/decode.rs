@@ -34,14 +34,16 @@ pub fn decode_state(
     let sexps = session.get_values(&queries)?;
     let mut dec = Decoder { enc, session, abstract_atoms: FxHashMap::default() };
     let mut decoded_fields = Vec::with_capacity(fields.len());
-    for (field, sexp) in fields.iter().zip(sexps.iter()) {
+    for ((field, sexp), q) in fields.iter().zip(sexps.iter()).zip(queries.iter()) {
         let sexp = expand_lets(sexp, &FxHashMap::default());
-        decoded_fields.push(dec.value(&sexp, field.ty)?);
+        decoded_fields.push(dec.value(&sexp, field.ty, Some(q))?);
     }
     let mut decoded_args = Vec::with_capacity(args.len());
-    for ((_, ty, _), sexp) in args.iter().zip(sexps[fields.len()..].iter()) {
+    for (((_, ty, _), sexp), q) in
+        args.iter().zip(sexps[fields.len()..].iter()).zip(queries[fields.len()..].iter())
+    {
         let sexp = expand_lets(sexp, &FxHashMap::default());
-        decoded_args.push(dec.value(&sexp, *ty)?);
+        decoded_args.push(dec.value(&sexp, *ty, Some(q))?);
     }
     Ok(DecodedState { action, args: decoded_args, fields: decoded_fields })
 }
@@ -63,7 +65,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
         self.enc.program
     }
 
-    fn value(&mut self, sexp: &Sexp, ty: Ty) -> Result<Value, String> {
+    fn value(&mut self, sexp: &Sexp, ty: Ty, smt_path: Option<&str>) -> Result<Value, String> {
         match &self.program().tys[ty.index()] {
             Type::Bool => match sexp.as_atom() {
                 Some("true") => Ok(Value::Bool(true)),
@@ -71,7 +73,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 _ => Err(format!("expected Bool from solver, got {sexp:?}")),
             },
             Type::Int | Type::Range { .. } => Ok(Value::Int(parse_int(sexp)?)),
-            Type::Def(id) => self.decode_def(sexp, *id),
+            Type::Def(id) => self.decode_def(sexp, *id, smt_path),
             Type::Tuple(elems) => {
                 let elems = elems.clone();
                 if elems.is_empty() {
@@ -80,9 +82,11 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 let list = sexp
                     .as_list()
                     .ok_or_else(|| format!("expected Tuple constructor, got {sexp:?}"))?;
+                let ct = self.enc.canonical_tys[ty.index()].0;
                 let mut out = Vec::with_capacity(elems.len());
-                for (sub, &et) in list.iter().skip(1).zip(elems.iter()) {
-                    out.push(self.value(sub, et)?);
+                for (i, (sub, &et)) in list.iter().skip(1).zip(elems.iter()).enumerate() {
+                    let sub_path = smt_path.map(|p| format!("(tup_{ct}_{i} {p})"));
+                    out.push(self.value(sub, et, sub_path.as_deref())?);
                 }
                 Ok(Value::Tuple(out))
             }
@@ -94,16 +98,21 @@ impl<'a, 'p> Decoder<'a, 'p> {
             }
             Type::Set(elem) => {
                 let elem = *elem;
-                self.decode_set(sexp, elem)
+                self.decode_set(sexp, elem, smt_path)
             }
             Type::Map(k, v) => {
                 let (k, v) = (*k, *v);
-                self.decode_map(sexp, k, v)
+                self.decode_map(sexp, k, v, smt_path)
             }
         }
     }
 
-    fn decode_def(&mut self, sexp: &Sexp, id: TypeId) -> Result<Value, String> {
+    fn decode_def(
+        &mut self,
+        sexp: &Sexp,
+        id: TypeId,
+        smt_path: Option<&str>,
+    ) -> Result<Value, String> {
         match &self.program().types[id.index()].kind {
             TypeDefKind::Atoms(names) => {
                 let atom = sexp
@@ -137,8 +146,9 @@ impl<'a, 'p> Decoder<'a, 'p> {
                     .as_list()
                     .ok_or_else(|| format!("expected struct constructor, got {sexp:?}"))?;
                 let mut out = Vec::with_capacity(field_tys.len());
-                for (sub, fty) in list.iter().skip(1).zip(field_tys) {
-                    out.push(self.value(sub, fty)?);
+                for (fi, (sub, fty)) in list.iter().skip(1).zip(field_tys).enumerate() {
+                    let sub_path = smt_path.map(|p| format!("(T_{}_f{fi} {p})", id.0));
+                    out.push(self.value(sub, fty, sub_path.as_deref())?);
                 }
                 Ok(Value::Struct(id, out))
             }
@@ -160,8 +170,9 @@ impl<'a, 'p> Decoder<'a, 'p> {
                     .ok_or_else(|| format!("unexpected variant ctor `{head}` for T_{}", id.0))?;
                 let field_tys: Vec<Ty> = ctors[ci as usize].fields.iter().map(|f| f.ty).collect();
                 let mut out = Vec::with_capacity(field_tys.len());
-                for (sub, fty) in args.iter().zip(field_tys) {
-                    out.push(self.value(sub, fty)?);
+                for (fi, (sub, fty)) in args.iter().zip(field_tys).enumerate() {
+                    let sub_path = smt_path.map(|p| format!("(T_{}_c{ci}_{fi} {p})", id.0));
+                    out.push(self.value(sub, fty, sub_path.as_deref())?);
                 }
                 Ok(Value::Ctor(id, ci, out))
             }
@@ -176,7 +187,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
                     return Ok(());
                 }
                 Some("seq.unit") if items.len() == 2 => {
-                    out.push(self.value(&items[1], elem)?);
+                    out.push(self.value(&items[1], elem, None)?);
                     return Ok(());
                 }
                 Some("seq.++") => {
@@ -194,29 +205,19 @@ impl<'a, 'p> Decoder<'a, 'p> {
         Err(format!("unexpected Seq value from solver: {sexp:?}"))
     }
 
-    fn decode_set(&mut self, sexp: &Sexp, elem: Ty) -> Result<Value, String> {
+    fn decode_set(
+        &mut self,
+        sexp: &Sexp,
+        elem: Ty,
+        smt_path: Option<&str>,
+    ) -> Result<Value, String> {
         let mut entries = Vec::new();
         let mut default_in = false;
-        if self.collect_array_stores(sexp, &mut entries, &mut default_in, true)? {
-            // If finite domain & default_in is true (complement representation), enumerate finite
-            // elements to get the exact positive set.
-            if default_in && let Some(dom) = self.finite_domain_values(elem) {
-                let mut set = Vec::new();
-                for (smt_e, val_e) in dom {
-                    let q = format!("(select {} {smt_e})", format_sexp(sexp));
-                    if let Ok(res) = self.session.get_values(&[q])
-                        && res[0].as_atom() == Some("true")
-                    {
-                        set.push(val_e);
-                    }
-                }
-                set.sort_by(cmp_value);
-                set.dedup();
-                return Ok(Value::Set(set));
-            }
+        let parsed = self.collect_array_stores(sexp, &mut entries, &mut default_in, true)?;
+        if parsed && !default_in {
             let mut present: Vec<(Value, bool)> = Vec::new();
             for (k_sexp, v_sexp) in entries {
-                let kv = self.value(&k_sexp, elem)?;
+                let kv = self.value(&k_sexp, elem, None)?;
                 let is_in = v_sexp.as_atom() == Some("true");
                 if let Some(slot) = present.iter_mut().find(|(x, _)| *x == kv) {
                     slot.1 = is_in;
@@ -229,10 +230,17 @@ impl<'a, 'p> Decoder<'a, 'p> {
             items.sort_by(cmp_value);
             return Ok(Value::Set(items));
         }
-        // Fallback: probe concrete candidate elements (finite domain, or small integer window
-        // when Z3 returns a lambda over `Int`).
+        // Probe candidate elements using `smt_path` (always in scope in the solver, unlike Z3's
+        // internal `(_ as-array k!N)` symbols) when the array is a lambda, complement, or `as-array`.
         if let Some(dom) = self.probe_domain_values(elem) {
-            let arr = format_sexp(sexp);
+            let arr_owned;
+            let arr = match smt_path {
+                Some(p) => p,
+                None => {
+                    arr_owned = format_sexp(sexp);
+                    &arr_owned
+                }
+            };
             let queries: Vec<String> =
                 dom.iter().map(|(smt_e, _)| format!("(select {arr} {smt_e})")).collect();
             if let Ok(res) = self.session.get_values(&queries) {
@@ -243,29 +251,45 @@ impl<'a, 'p> Decoder<'a, 'p> {
                     .map(|((_, v), _)| v)
                     .collect();
                 items.sort_by(cmp_value);
+                items.dedup();
                 return Ok(Value::Set(items));
             }
         }
         Ok(Value::Set(Vec::new()))
     }
 
-    fn decode_map(&mut self, sexp: &Sexp, kty: Ty, vty: Ty) -> Result<Value, String> {
+    fn decode_map(
+        &mut self,
+        sexp: &Sexp,
+        kty: Ty,
+        vty: Ty,
+        smt_path: Option<&str>,
+    ) -> Result<Value, String> {
         let mut entries = Vec::new();
         let mut default_some = false;
         let parsed = self.collect_array_stores(sexp, &mut entries, &mut default_some, false)?;
-        // For finite key domains (or lambda arrays over `Int`), probing candidate keys gives the
-        // cleanest decoded map regardless of whether Z3 returned `store` or `lambda`.
-        if (!parsed || default_some)
+        let cv = self.enc.canonical_tys[vty.index()].0;
+        // For finite key domains (or lambda/`as-array` maps over `Int`), probing via `smt_path`
+        // gives the exact map and preserves live SMT paths into nested values (like `Map<Tower, Set<Disk>>`).
+        if (!parsed || default_some || smt_path.is_some())
             && let Some(dom) = self.probe_domain_values(kty)
         {
-            let arr = format_sexp(sexp);
+            let arr_owned;
+            let arr = match smt_path {
+                Some(p) => p,
+                None => {
+                    arr_owned = format_sexp(sexp);
+                    &arr_owned
+                }
+            };
             let queries: Vec<String> =
                 dom.iter().map(|(smt_k, _)| format!("(select {arr} {smt_k})")).collect();
             if let Ok(res) = self.session.get_values(&queries) {
                 let mut pairs = Vec::new();
-                for ((_, kv), opt_sexp) in dom.into_iter().zip(res) {
+                for ((smt_k, kv), opt_sexp) in dom.into_iter().zip(res) {
                     let opt_sexp = expand_lets(&opt_sexp, &FxHashMap::default());
-                    if let Some(val) = self.decode_opt(&opt_sexp, vty)? {
+                    let val_path = format!("(opt_val_{cv} (select {arr} {smt_k}))");
+                    if let Some(val) = self.decode_opt(&opt_sexp, vty, Some(&val_path))? {
                         pairs.push((kv, val));
                     }
                 }
@@ -275,8 +299,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
         }
         let mut pairs: Vec<(Value, Option<Value>)> = Vec::new();
         for (k_sexp, opt_sexp) in entries {
-            let kv = self.value(&k_sexp, kty)?;
-            let vv = self.decode_opt(&opt_sexp, vty)?;
+            let kv = self.value(&k_sexp, kty, None)?;
+            let val_path =
+                smt_path.map(|p| format!("(opt_val_{cv} (select {p} {}))", format_sexp(&k_sexp)));
+            let vv = self.decode_opt(&opt_sexp, vty, val_path.as_deref())?;
             if let Some(slot) = pairs.iter_mut().find(|(k, _)| *k == kv) {
                 slot.1 = vv;
             } else {
@@ -289,7 +315,12 @@ impl<'a, 'p> Decoder<'a, 'p> {
         Ok(Value::Map(out))
     }
 
-    fn decode_opt(&mut self, sexp: &Sexp, vty: Ty) -> Result<Option<Value>, String> {
+    fn decode_opt(
+        &mut self,
+        sexp: &Sexp,
+        vty: Ty,
+        val_path: Option<&str>,
+    ) -> Result<Option<Value>, String> {
         let cv = self.enc.canonical_tys[vty.index()].0;
         let none_name = format!("OptNone_{cv}");
         let some_name = format!("OptSome_{cv}");
@@ -300,7 +331,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
             && items.len() == 2
             && items[0].as_atom() == Some(some_name.as_str())
         {
-            return Ok(Some(self.value(&items[1], vty)?));
+            return Ok(Some(self.value(&items[1], vty, val_path)?));
         }
         Err(format!("unexpected Option value for Opt_{cv}: {sexp:?}"))
     }
@@ -351,6 +382,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
     }
 
     fn finite_domain_values(&mut self, ty: Ty) -> Option<Vec<(String, Value)>> {
+        self.finite_domain_values_lim(ty, 64)
+    }
+
+    fn finite_domain_values_lim(&mut self, ty: Ty, limit: usize) -> Option<Vec<(String, Value)>> {
         match &self.program().tys[ty.index()] {
             Type::Bool => Some(vec![
                 ("false".to_owned(), Value::Bool(false)),
@@ -358,22 +393,111 @@ impl<'a, 'p> Decoder<'a, 'p> {
             ]),
             Type::Range { lo, hi } => {
                 let (&lo, &hi) = (self.enc.const_ints.get(lo)?, self.enc.const_ints.get(hi)?);
-                if lo > hi || hi - lo > 64 {
+                if lo > hi || (hi - lo) as usize >= limit {
                     return None;
                 }
                 Some((lo..=hi).map(|n| (crate::encode::smt_int(n), Value::Int(n))).collect())
             }
-            Type::Def(id) => match &self.program().types[id.index()].kind {
-                TypeDefKind::Atoms(names) if names.len() <= 64 => Some(
-                    (0..names.len())
-                        .map(|a| (format!("T_{}_a{a}", id.0), Value::Atom(*id, a as u32)))
+            Type::Def(id) => self.finite_def_values(*id, limit),
+            Type::Tuple(elems) => {
+                let elems = elems.clone();
+                let ct = self.enc.canonical_tys[ty.index()].0;
+                let rows = self.cartesian_values(&elems, limit)?;
+                Some(
+                    rows.into_iter()
+                        .map(|(s, v)| {
+                            let smt = if s.is_empty() {
+                                format!("mk_Tup_{ct}")
+                            } else {
+                                format!("(mk_Tup_{ct} {})", s.join(" "))
+                            };
+                            (smt, Value::Tuple(v))
+                        })
                         .collect(),
-                ),
-                _ => None,
-            },
-            _ => None,
+                )
+            }
+            Type::Int | Type::Set(_) | Type::Map(_, _) | Type::Seq(_) => None,
         }
     }
+
+    fn finite_def_values(&mut self, id: TypeId, limit: usize) -> Option<Vec<(String, Value)>> {
+        match &self.program().types[id.index()].kind {
+            TypeDefKind::Atoms(names) if names.len() <= limit => Some(
+                (0..names.len())
+                    .map(|a| (format!("T_{}_a{a}", id.0), Value::Atom(id, a as u32)))
+                    .collect(),
+            ),
+            TypeDefKind::Atoms(_) | TypeDefKind::Abstract => None,
+            TypeDefKind::Struct(fields) => {
+                let ftys: Vec<Ty> = fields.iter().map(|f| f.ty).collect();
+                let rows = self.cartesian_values(&ftys, limit)?;
+                Some(
+                    rows.into_iter()
+                        .map(|(s, v)| {
+                            let smt = if s.is_empty() {
+                                format!("mk_T_{}", id.0)
+                            } else {
+                                format!("(mk_T_{} {})", id.0, s.join(" "))
+                            };
+                            (smt, Value::Struct(id, v))
+                        })
+                        .collect(),
+                )
+            }
+            TypeDefKind::Variant(ctors) => {
+                let ctor_tys: Vec<Vec<Ty>> =
+                    ctors.iter().map(|c| c.fields.iter().map(|f| f.ty).collect()).collect();
+                let mut out = Vec::new();
+                for (ci, ftys) in ctor_tys.into_iter().enumerate() {
+                    for (s, v) in self.cartesian_values(&ftys, limit)? {
+                        if out.len() >= limit {
+                            return None;
+                        }
+                        let smt = if s.is_empty() {
+                            format!("T_{}_c{ci}", id.0)
+                        } else {
+                            format!("(T_{}_c{ci} {})", id.0, s.join(" "))
+                        };
+                        out.push((smt, Value::Ctor(id, ci as u32, v)));
+                    }
+                }
+                Some(out)
+            }
+        }
+    }
+
+    fn cartesian_values(
+        &mut self,
+        tys: &[Ty],
+        limit: usize,
+    ) -> Option<Vec<(Vec<String>, Vec<Value>)>> {
+        let mut acc: Vec<(Vec<String>, Vec<Value>)> = vec![(Vec::new(), Vec::new())];
+        for &ty in tys {
+            let elems = self.finite_domain_values_lim(ty, limit)?;
+            if acc.len().saturating_mul(elems.len()) > limit {
+                return None;
+            }
+            acc = extend_cartesian(&acc, &elems);
+        }
+        Some(acc)
+    }
+}
+
+fn extend_cartesian(
+    prefixes: &[(Vec<String>, Vec<Value>)],
+    elems: &[(String, Value)],
+) -> Vec<(Vec<String>, Vec<Value>)> {
+    let mut next = Vec::with_capacity(prefixes.len() * elems.len());
+    for (ps, pv) in prefixes {
+        for (es, ev) in elems {
+            let mut ns = ps.clone();
+            ns.push(es.clone());
+            let mut nv = pv.clone();
+            nv.push(ev.clone());
+            next.push((ns, nv));
+        }
+    }
+    next
 }
 
 fn cmp_value(a: &Value, b: &Value) -> std::cmp::Ordering {

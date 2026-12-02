@@ -67,7 +67,7 @@ impl Session {
                 cmd.args(["-in", "-smt2"]);
             }
             Solver::Cvc5 => {
-                cmd.args(["--lang", "smt2", &format!("--tlimit-per={ms}")]);
+                cmd.args(["--lang", "smt2", "--arrays-exp", &format!("--tlimit-per={ms}")]);
             }
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
