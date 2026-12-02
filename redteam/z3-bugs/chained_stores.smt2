@@ -1,0 +1,12 @@
+; z3 5.4.1: unsat in both cores; sat when U has at most 2 elements.
+(declare-sort U 0)
+(declare-const a0 (Array U Bool))
+(assert (= a0 ((as const (Array U Bool)) false)))
+(declare-const k1 U)
+(declare-const a1 (Array U Bool))
+(assert (= a1 (store a0 k1 true)))
+(declare-const k2 U)
+(declare-const a2 (Array U Bool))
+(assert (= a2 (store a1 k2 true)))
+(assert (= a2 ((as const (Array U Bool)) true)))
+(check-sat)

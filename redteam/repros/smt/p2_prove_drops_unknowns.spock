@@ -1,10 +1,13 @@
-// One invariant fails at once, the other times out: prove must count one unknown.
-struct State { q: Seq<Int>, s: Set<Int>, x: Int }
+// `wrong` fails at the first step. `fermat` holds in every state (Fermat, n = 3), but the
+// step obligation is beyond the solver, so it ends unknown. prove --model both must report
+// 1 failed and 1 unknown; --model fermat alone reports the unknown.
+struct State { x: Int, y: Int, z: Int }
 impl State {
-    action init() -> State { State { q: [5, 5, 4], s: {1}, x: 0 } }
-    action next(self) -> State { self }
+    action init() -> State { State { x: 1, y: 1, z: 1 } }
+    action next(self) -> State { Self { x: self.x + 1, y: self.y + 2, z: self.z + 1 } }
+    fn small(self) -> Bool { self.x <= 20 }
     fn wrong(self) -> Bool { self.x == 1 }
-    fn hard(self) -> Bool { !((self.q.elements() != ((0..0) - (if (false ==> true) { ((0..0) - self.s) } else { self.q.elements() }))) == true) }
+    fn fermat(self) -> Bool { self.x * self.x * self.x + self.y * self.y * self.y != self.z * self.z * self.z || self.x * self.y * self.z == 0 }
 }
-model both { init = State::init; next = State::next; deadlock = false; invariants = [State::wrong, State::hard]; }
-model hard { init = State::init; next = State::next; deadlock = false; invariants = [State::hard]; }
+model both { init = State::init; next = State::next; deadlock = false; constraints = [State::small]; invariants = [State::wrong, State::fermat]; }
+model fermat { init = State::init; next = State::next; deadlock = false; constraints = [State::small]; invariants = [State::fermat]; }

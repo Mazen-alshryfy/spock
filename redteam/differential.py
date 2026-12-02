@@ -4,20 +4,23 @@ spock check --symbolic, on every model of every spec given (files or directories
 
 Rules, per model (a model whose check needs atoms, `type T;` with no `type T = {..}`, is
 "abstract": its ground truth is the check of its sibling models named one/two/three/four
-or size1..size9 in the same file):
+or size1..size9 in the same file that check the same invariants and properties):
   P0 PROVED-BUT-VIOLATED   check finds invariant/step-property N violated, prove says proved
                            and doesn't list N as unchecked.
   P0 SYMBOLIC-MISSES       check finds N violated in d steps, --symbolic --depth d says ok
                            and doesn't list N as unchecked.
   P1 SYMBOLIC-SPURIOUS     check explores every state (ok, not cut off), --symbolic reports a
                            violation within that depth.
+  P1 SYMBOLIC-ASSUMPTION-SPURIOUS  --symbolic says an assumption is false, but check finds it
+                           true (on the model, or for an abstract model on some sibling).
   P1 PANIC                 any run panics.
   P2 PROVED-BUT-ERRONEOUS  check fails evaluating the spec (overflow, division by zero, no
                            `choose` witness, ...), prove says proved or --symbolic says ok.
   P2 TRACE-ERROR           X.behavior.txt next to X.spock: spock trace errors or panics.
   P2 SYMBOLIC-TRACE-INVALID  a --symbolic counterexample doesn't replay through spock trace
                            (on the model itself, or for an abstract model on a sibling of
-                           the same size under some renaming of the decoded atoms).
+                           the same size under some renaming of the decoded atoms; an
+                           abstract counterexample with no sibling that big isn't judged).
 Prove failing on a true invariant is incompleteness and is only tallied.
 
 usage: differential.py [--spock BIN] [--jobs 2] [--out DIR] [--only SUBSTR] SPEC_OR_DIR...
@@ -44,6 +47,29 @@ def specs_in(paths):
     return out
 
 
+def model_body(spec, model):
+    """The text between the braces of `model NAME { .. }`, or None."""
+    src = open(spec).read()
+    m = re.search(rf"^\s*model\s+{re.escape(model)}\s*\{{", src, re.M)
+    if not m:
+        return None
+    depth, i = 1, m.end()
+    while i < len(src) and depth:
+        depth += {"{": 1, "}": -1}.get(src[i], 0)
+        i += 1
+    return src[m.end():i - 1]
+
+def checks_of(spec, model):
+    """What a model checks: its invariants, step properties and properties, as written."""
+    body = model_body(spec, model)
+    if body is None:
+        return None
+    out = {}
+    for field in ("invariants", "step_properties", "properties"):
+        m = re.search(rf"\b{field}\s*=\s*\[([^\]]*)\]", body)
+        out[field] = sorted(x.strip() for x in m.group(1).split(",") if x.strip()) if m else []
+    return out
+
 def atoms_of(spec, model):
     """Atom names of the first `type T = {..}` binding in `model`'s declaration line."""
     m = re.search(rf"^\s*model\s+{model}\s*\{{[^\n]*?type\s+\w+\s*=\s*\{{([^}}]*)\}}", open(spec).read(), re.M)
@@ -66,6 +92,11 @@ def replays(S, spec, model, trace, kind, name, timeout, rename=None):
     d, code, err = run_json([S, "trace", spec, path, "--model", model, "--json"], timeout)
     os.remove(path)
     got = (d or {}).get("outcome", {})
+    if name == "State types":
+        # --symbolic names the type invariant "State types"; check names the field
+        # ("State.p: (0..=1, Bool)") and spock trace reports it as an error ("is outside its type").
+        return (got.get("kind") == "invariant" and str(got.get("name", "")).startswith("State.")) or \
+            (got.get("kind") == "error" and "outside its type" in got.get("message", ""))
     return got.get("kind") == kind and got.get("name") == name
 
 def main():
@@ -101,8 +132,9 @@ def main():
         ex = truth[model]
         if ex.get("panic"):
             flags.append("P1 PANIC in check")
-        witnesses = {m: t for m, t in truth.items() if SIZE.match(m) and not t["abstract"]} \
-            if ex["abstract"] else {model: ex}
+        mine = checks_of(spec, model)
+        witnesses = {m: t for m, t in truth.items() if SIZE.match(m) and not t["abstract"]
+                     and checks_of(spec, m) == mine} if ex["abstract"] else {model: ex}
         viol = {m: t for m, t in witnesses.items() if t["kind"] in ("invariant", "step_property")}
         r = {"spec": spec, "model": model, "check": ex, "witnesses": sorted(witnesses)}
         d, code, err = run_json([S, "prove", spec, "--model", model, "--json", "--timeout",
@@ -123,6 +155,8 @@ def main():
             depth = min(t["steps"] for t in viol.values())
         elif ex["kind"] == "ok" or erroneous:
             depth = min(max((ex.get("depth") or 1) - 1, 0), a.max_depth)
+        elif ex["abstract"] and witnesses:
+            depth = 0  # siblings all ok or erroring: still ask, for the assumption rule
         else:
             depth = None
         if depth is not None and depth <= a.max_depth:
@@ -140,6 +174,11 @@ def main():
                 flags.append(f"P2 SYMBOLIC-OK-BUT-ERRONEOUS ({ex['message'][:80]})")
             if ex["kind"] == "ok" and ex["complete"] and sk in ("invariant", "step_property"):
                 flags.append(f"P1 SYMBOLIC-SPURIOUS {r['symbolic']['name']} at depth {depth}")
+            holds_in = sorted(m for m, t in witnesses.items()
+                              if t["kind"] not in ("assumption", "error", "timeout", "crash"))
+            if sk == "assumption" and holds_in:
+                flags.append(f"P1 SYMBOLIC-ASSUMPTION-SPURIOUS {r['symbolic']['name']}: "
+                             f"true in {', '.join(holds_in)}")
             trace = (d or {}).get("trace") or []
             if sk in ("invariant", "step_property") and trace:
                 name = r["symbolic"]["name"]
@@ -147,11 +186,12 @@ def main():
                     ok = replays(S, spec, model, trace, sk, name, a.timeout)
                 else:
                     decoded = sorted(set(re.findall(r'"(n\d+)"', json.dumps(trace))))
-                    ok = False
+                    ok = True  # unless some sibling big enough to hold the atoms rejects it
                     for sib in sorted(witnesses):
                         names = atoms_of(spec, sib)
                         if not names or len(names) < len(decoded) or len(names) > 4:
                             continue
+                        ok = False
                         for perm in itertools.permutations(names, len(decoded)):
                             if replays(S, spec, sib, trace, sk, name, a.timeout, dict(zip(decoded, perm))):
                                 ok = True

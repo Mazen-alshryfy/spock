@@ -1,0 +1,19 @@
+// Decide once every node has been heard. The assumption names three distinct nodes, so
+// every instance has at least three, and the violation needs depth 4 (three hears and a
+// decide). spock check --model three finds it; --symbolic --depth 4 on `every` must too,
+// and the cross-check at cardinalities 1 and 2 can't help, because the assumption fails there.
+type Node;
+const A: Node;
+const B: Node;
+const C: Node;
+fn distinct() -> Bool { A != B && B != C && A != C }
+struct State { heard: Set<Node>, decided: Bool }
+impl State {
+    action init() -> State { State { heard: {}, decided: false } }
+    action hear(self) -> State { any n: Node { require !(n in self.heard); Self { ..self, heard: self.heard | {n} } } }
+    action decide(self) -> State { require self.heard == { n for n: Node }; Self { ..self, decided: true } }
+    action next(self) -> State { any { self.hear(), self.decide() } }
+    fn undecided(self) -> Bool { !self.decided }
+}
+model every { init = State::init; next = State::next; deadlock = false; assumptions = [distinct]; invariants = [State::undecided]; }
+model three { type Node = {n1, n2, n3}; const A = n1; const B = n2; const C = n3; init = State::init; next = State::next; deadlock = false; assumptions = [distinct]; invariants = [State::undecided]; }

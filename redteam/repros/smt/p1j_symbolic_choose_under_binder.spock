@@ -1,0 +1,15 @@
+// Every `choose` below has a witness in every reachable state, and check says ok. Since
+// 4cbb7a4, --symbolic reports "choose found no element": the witness obligation for a choose
+// under a comprehension binder is closed with forall over the binder's whole sort, without
+// the binder's domain (or the filter) as a guard (encode.rs encode_setof_member, MapOf).
+struct State { s: Set<Int>, t: Set<Int> }
+impl State {
+    action init() -> State { State { s: {1, 2, 3}, t: {1, 2, 3, 10} } }
+    action next(self) -> State { self }
+    fn in_set(self) -> Bool { { (choose y in self.s { y >= x }) for x in self.s } == self.s }
+    fn in_map(self) -> Bool { all x in self.s { { k -> (choose y in self.s { y >= k }) for k in self.s }[x] >= x } }
+    fn in_filter(self) -> Bool { { (choose y in self.s { y >= x }) for x in self.t if x <= 3 } == self.s }
+}
+model set { init = State::init; next = State::next; deadlock = false; invariants = [State::in_set]; }
+model map { init = State::init; next = State::next; deadlock = false; invariants = [State::in_map]; }
+model filter { init = State::init; next = State::next; deadlock = false; invariants = [State::in_filter]; }

@@ -1,0 +1,14 @@
+// `s` starts as every node, so `nothing` fails at the initial state of every instance.
+// --symbolic on `every` finds it, but prints the counterexample's s as {}, the one value
+// that satisfies the invariant: decode_set can't enumerate an abstract sort, so the
+// all-true array decodes as the empty set.
+type Node;
+struct State { s: Set<Node>, k: Int }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, k: 0 } }
+    action next(self) -> State { Self { ..self, k: 1 - self.k } }
+    fn nothing(self) -> Bool { self.s == {} }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::nothing]; }
+model one { type Node = {n1}; init = State::init; next = State::next; deadlock = false; invariants = [State::nothing]; }
+model two { type Node = {n1, n2}; init = State::init; next = State::next; deadlock = false; invariants = [State::nothing]; }

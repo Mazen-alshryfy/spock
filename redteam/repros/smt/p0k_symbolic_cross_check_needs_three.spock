@@ -1,0 +1,19 @@
+// P0-K: z3 5.4.1 answers unsat at depth 4 (redteam/z3-bugs/struct_stores.smt2), and the
+// 1..=2 cross-check (symbolic.rs:248) can't find the 3-node counterexample, so --symbolic
+// --depth 4 on `every` says ok while check --model three is violated at depth 4.
+// Same protocol with no assumption. The violation needs three distinct named nodes, so
+// only instances with 3 or more nodes reach it, at depth 4 (three hears and a decide).
+type Node;
+const A: Node;
+const B: Node;
+const C: Node;
+struct State { heard: Set<Node>, decided: Bool }
+impl State {
+    action init() -> State { State { heard: {}, decided: false } }
+    action hear(self) -> State { any n: Node { require !(n in self.heard); Self { ..self, heard: self.heard | {n} } } }
+    action decide(self) -> State { require self.heard == { n for n: Node }; Self { ..self, decided: true } }
+    action next(self) -> State { any { self.hear(), self.decide() } }
+    fn safe(self) -> Bool { !(self.decided && A != B && B != C && A != C) }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::safe]; }
+model three { type Node = {n1, n2, n3}; const A = n1; const B = n2; const C = n3; init = State::init; next = State::next; deadlock = false; invariants = [State::safe]; }

@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Liveness fuzzer (metamorphic): equivalent formulations of a temporal property, with the
-same fairness given in `fairness = [..]` or as an implication inside the property, must get
-the same verdict from spock check.
+"""Liveness fuzzer (metamorphic): equivalent formulations of a temporal property must get the
+same verdict from spock check. The same fairness F is given three ways:
+  f<j>  `fairness = [F]`, property L;
+  g<j>  property `F ==> L` (spock moves top-level fairness conjuncts of the negated property
+        onto the SCC check, the same code as f<j>);
+  h<j>  property `eventually(F) ==> L`, equivalent because fairness is prefix-independent,
+        and not a top-level conjunct, so it stays in the tableau: an independent oracle.
+--baseline BIN also runs every model with another spock (say the last release, or the
+commit before a liveness change) and reports any verdict that differs.
 
-usage: liveness_fuzz.py FROM TO [--spock BIN] [--out DIR]"""
+usage: liveness_fuzz.py FROM TO [--spock BIN] [--baseline BIN] [--out DIR]"""
 import random, sys, subprocess, json, os
 import argparse, concurrent.futures as cf
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -64,6 +70,8 @@ def gen(seed):
         src.append(f"    fn f{j}() -> Temporal {{ {f} }}")
         conj = " && ".join(f"({x})" for x in fair) if fair else "true"
         src.append(f"    fn g{j}() -> Temporal {{ ({conj}) ==> ({f}) }}" if fair else f"    fn g{j}() -> Temporal {{ {f} }}")
+        if fair:
+            src.append(f"    fn h{j}() -> Temporal {{ eventually({conj}) ==> ({f}) }}")
     src.append("}")
     fl = ", ".join(fair)
     models = []
@@ -71,39 +79,59 @@ def gen(seed):
         src.append(f"model f{j} {{ init = State::init; next = State::next; deadlock = false; fairness = [{fl}]; properties = [State::f{j}]; }}")
         src.append(f"model g{j} {{ init = State::init; next = State::next; deadlock = false; properties = [State::g{j}]; }}")
         models += [f"f{j}", f"g{j}"]
+        if fair:
+            src.append(f"model h{j} {{ init = State::init; next = State::next; deadlock = false; properties = [State::h{j}]; }}")
+            models.append(f"h{j}")
     return "\n".join(src) + "\n", models
 
 
-def main(lo, hi):
+def verdict(binary, path, m):
+    try:
+        p = subprocess.run([binary, "check", path, "--model", m, "--no-cache", "--json", "--workers", "2"], capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT"
+    try:
+        d = json.loads(p.stdout)
+        v = d["outcome"]["kind"]
+        if v == "error":
+            v += ":" + d["outcome"].get("message", "")[:120]
+        return v
+    except Exception:
+        return "CRASH " + p.stderr[:200]
+
+
+def main(lo, hi, baseline):
+    tally = {"seeds": 0, "timeouts": 0, "finds": 0}
     for seed in range(lo, hi):
         spec, models = gen(seed)
         path = f"{OUT}/l_{seed}.spock"
         open(path, "w").write(spec)
-        res = {}
-        for m in models:
-            try:
-                p = subprocess.run([S, "check", path, "--model", m, "--no-cache", "--json", "--workers", "2"], capture_output=True, text=True, timeout=20)
-            except subprocess.TimeoutExpired:
-                res[m] = "TIMEOUT"; continue
-            try:
-                d = json.loads(p.stdout)
-                res[m] = d["outcome"]["kind"]
-                if res[m] == "error":
-                    res[m] += ":" + d["outcome"].get("message", "")[:120]
-            except Exception:
-                res[m] = "CRASH " + p.stderr[:200]
+        res = {m: verdict(S, path, m) for m in models}
         vals = set(v for v in res.values() if v != "TIMEOUT")
-        if len(vals) > 1 or any(v.startswith("CRASH") or v.startswith("error") for v in vals):
+        bad = len(vals) > 1 or any(v.startswith("CRASH") or v.startswith("error") for v in vals)
+        if baseline:
+            base = {m: verdict(baseline, path, m) for m in models}
+            diff = {m: (res[m], base[m]) for m in models
+                    if "TIMEOUT" not in (res[m], base[m]) and res[m] != base[m]}
+            if diff:
+                bad = True
+                res = {"new": res, "baseline": base, "differ": diff}
+        tally["seeds"] += 1
+        tally["timeouts"] += sum(v == "TIMEOUT" for v in (res.get("new", res)).values())
+        if bad:
+            tally["finds"] += 1
             print(seed, json.dumps(res), flush=True)
         else:
             os.remove(path)
+    print("tally", json.dumps(tally), flush=True)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("lo", type=int); ap.add_argument("hi", type=int)
+    ap.add_argument("--baseline", help="another spock binary to compare every verdict with")
     add_common_args(ap, "liveness_fuzz")
     a = ap.parse_args()
     isolate_cache()
     S, OUT = a.spock, out_dir("liveness_fuzz", a.out)
-    main(a.lo, a.hi)
+    main(a.lo, a.hi, a.baseline)
