@@ -3801,13 +3801,15 @@ impl<'a> Lowerer<'a> {
                 ),
             },
             ("invariant", None) => Ok(crate::Expect::Invariant(None)),
-            ("invariant", Some(target)) => match has_fn(&m.invariants, target) {
-                Some(name) => Ok(crate::Expect::Invariant(Some(name))),
-                None => err(
-                    target.span,
-                    format!("{} isn't one of the model's invariants", target.text()),
-                ),
-            },
+            ("invariant", Some(target)) => {
+                match has_fn(&m.invariants, target).or_else(|| has_fn(&m.inductive, target)) {
+                    Some(name) => Ok(crate::Expect::Invariant(Some(name))),
+                    None => err(
+                        target.span,
+                        format!("{} isn't one of the model's invariants", target.text()),
+                    ),
+                }
+            }
             ("step_property", None) => {
                 if m.step_properties.is_empty() {
                     return err(value.span, "the model has no step properties");

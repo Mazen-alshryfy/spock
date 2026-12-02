@@ -1012,6 +1012,14 @@ model stronger {
     let names: Vec<&str> =
         stronger.model.inductive.iter().map(|id| stronger.fns[id.index()].name.as_str()).collect();
     assert_eq!(names, ["State::nonneg", "State::even"]);
+
+    // `expect = invariant(f);` accepts predicates declared in `inductive = [..]`.
+    let with_expect = format!(
+        "{source}\nmodel bad_ind {{ ..base; inductive = [State::even]; expect = invariant(State::even); }}"
+    );
+    let loaded = spock_types::load_with_expect("i.spock", &with_expect, Some("bad_ind"))
+        .expect("expect accepts inductive predicate");
+    assert_eq!(loaded.expect, spock_types::Expect::Invariant(Some("State::even".into())));
 }
 
 #[test]
