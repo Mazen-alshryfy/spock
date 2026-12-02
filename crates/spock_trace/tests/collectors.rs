@@ -360,3 +360,65 @@ fn coverage_gate_catches_missing_actions_fields_and_stutters() {
         &Coverage::new().require_all_actions().require_all_fields().max_stutters(0),
     );
 }
+
+#[test]
+fn zero_instrumentation_json_logs_and_otlp_adapters() {
+    use spock_trace::{Coverage, Spec, from_json_logs_default, from_otel_json_default};
+
+    const COUNTER: Spec<'static> = Spec::new("crates/spock_trace/tests/counter.spock", Some("two"));
+
+    // 1. Existing tracing-subscriber JSON format + noisy app logs (zero manual spock calls).
+    let json_logs = r#"
+not even json — ignored cleanly
+{"timestamp":"2026-12-02T00:00:00Z","level":"INFO","target":"app::boot","fields":{"message":"server ready"}}
+{"timestamp":"2026-12-02T00:00:01Z","level":"INFO","target":"counter","fields":{"event":"init","x":0,"done":"[]"}}
+{"timestamp":"2026-12-02T00:00:02Z","level":"INFO","target":"counter","fields":{"action":"incr","arg":"a","x":1}}
+{"timestamp":"2026-12-02T00:00:03Z","level":"INFO","target":"counter","fields":{"action":"incr","args":["b"],"x":2}}
+"#;
+    let trace = from_json_logs_default(json_logs);
+    let matched = COUNTER.assert_conforms(&trace);
+    matched.assert_coverage(
+        &Coverage::new().require_all_actions().require_all_fields().max_stutters(0),
+    );
+
+    // 2. Standard OpenTelemetry OTLP/JSON export (spans sorted by timestamp, unrelated spans skipped).
+    let otlp = r#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [
+            {
+              "name": "incr",
+              "startTimeUnixNano": "200",
+              "endTimeUnixNano": "210",
+              "attributes": [
+                {"key": "spock.arg", "value": {"stringValue": "a"}},
+                {"key": "state.x", "value": {"intValue": "1"}}
+              ]
+            },
+            {
+              "name": "http.request",
+              "startTimeUnixNano": "150",
+              "endTimeUnixNano": "160",
+              "attributes": [
+                {"key": "http.method", "value": {"stringValue": "GET"}}
+              ]
+            },
+            {
+              "name": "init",
+              "startTimeUnixNano": "100",
+              "endTimeUnixNano": "110",
+              "attributes": [
+                {"key": "state.x", "value": {"intValue": "0"}},
+                {"key": "state.done", "value": {"stringValue": "[]"}}
+              ]
+            }
+          ]
+        }]
+      }]
+    }"#;
+    let otel_trace = from_otel_json_default(otlp).unwrap();
+    let otel_matched = COUNTER.assert_conforms(&otel_trace);
+    otel_matched.assert_coverage(
+        &Coverage::new().require_all_actions().require_all_fields().max_stutters(0),
+    );
+}

@@ -1,4 +1,23 @@
 export {
+  captureConsole,
+  createOtelSpanProcessor,
+  defaultRecordMapper,
+  fromWorkersTail,
+} from "./adapters.js";
+export type {
+  ConsoleCapture,
+  ConsoleCaptureOptions,
+  LogRecord,
+  OtelProcessorOptions,
+  OtelReadableSpan,
+  OtelSpanEvent,
+  OtelSpanProcessor,
+  RecordMapper,
+  TraceTarget,
+  WorkersTailItem,
+  WorkersTailLog,
+} from "./adapters.js";
+export {
   createCoverageTracker,
   evaluateCoverage,
   extractTraceCoverage,

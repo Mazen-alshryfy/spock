@@ -5,10 +5,13 @@ import { beforeAll, describe, expect, test } from "vitest";
 import { createSpockHandler, spockServiceBinding } from "../dist/cloudflare/binding.js";
 import { createTraceSink, emitSpock } from "../dist/cloudflare/emitter.js";
 import {
+  captureConsole,
   checkTrace,
   createCoverageTracker,
+  createOtelSpanProcessor,
   createTrace,
   formatConformanceFailure,
+  fromWorkersTail,
   registerSpockMatchers,
   registerSpockTransport,
   type TraceReport,
@@ -248,5 +251,62 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
       maxStutters: 0,
     });
     expect(tracker.snapshot().traces).toBe(2);
+  });
+
+  test("zero-instrumentation adapters: captureConsole, OTel SpanProcessor, and Workers Tail", async () => {
+    setupNodeSpock({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+
+    // 1. Existing console.log structured JSON (Workers Logs / Pino style) — no app changes!
+    const cap = captureConsole();
+    try {
+      console.log("unrelated startup banner");
+      console.log({ level: "info", event: "init", x: 0, done: [] });
+      console.info(JSON.stringify({ action: "incr", arg: "a", x: 1 }));
+      console.debug({ action: "incr", args: ["b"], x: 2 });
+    } finally {
+      cap.restore();
+    }
+    await expect(cap.trace).toConformTo(COUNTER_SPEC, {
+      model: "two",
+      requireActions: ["incr"],
+      requireFields: ["x", "done"],
+      maxStutters: 0,
+    });
+
+    // 2. Existing OpenTelemetry SpanProcessor (zero @opentelemetry/* dependency!)
+    const otel = createOtelSpanProcessor();
+    otel.onEnd({
+      name: "init",
+      attributes: { "state.x": 0, "state.done": [] },
+    });
+    otel.onEnd({
+      name: "http.request",
+      attributes: { "http.method": "POST" }, // unrelated span ignored cleanly
+    });
+    otel.onEnd({
+      name: "incr",
+      attributes: { "spock.arg": "a", "state.x": 1 },
+    });
+    await expect(otel.trace).toConformTo(COUNTER_SPEC, {
+      model: "two",
+      requireActions: ["incr"],
+      requireFields: ["x", "done"],
+    });
+
+    // 3. Cloudflare Workers TailItem[] logs (wrangler tail / Tail Worker)
+    const tailTrace = fromWorkersTail([
+      {
+        logs: [
+          { level: "log", message: ["noise"] },
+          { level: "log", message: [{ event: "init", x: 0, done: [] }] },
+          { level: "info", message: ['{"action":"incr","args":["a"],"state":{"x":1}}'] },
+        ],
+      },
+    ]);
+    await expect(tailTrace).toConformTo(COUNTER_SPEC, {
+      model: "two",
+      requireActions: ["incr"],
+      requireFields: ["x", "done"],
+    });
   });
 });
