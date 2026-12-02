@@ -441,3 +441,32 @@ model m { init = State::init; next = State::next; }
     assert_eq!(ok.events.len(), 2);
     assert_eq!(ok.events[1].action.as_ref().unwrap().1, vec![Seen::Unknown]);
 }
+
+#[test]
+fn json_rejects_empty_object_for_non_empty_struct() {
+    let source = r#"
+struct P { a: 0..=3, b: 0..=3 }
+struct State { x: 0..=3, p: P, m: Map<Int, Int> }
+impl State {
+    action init() -> State { State { x: 0, p: P { a: 0, b: 0 }, m: {} } }
+    action stay(self) -> State { self }
+}
+model m { init = State::init; next = State::stay; }
+"#;
+    let program = spock_types::load("p2ac.spock", source, None).expect("loads");
+
+    // Empty `{}` for non-empty struct `P` (e.g. JS class with private fields / Map / Set) errors.
+    let err = spock_types::trace(&program, "run.jsonl", "{\"state\":{\"x\":0,\"p\":{}}}\n")
+        .expect_err("empty object for non-empty struct must error");
+    assert!(
+        err[0].message.contains("state.p: empty object `{}` gives no fields of P"),
+        "{}",
+        err[0].message
+    );
+    assert!(err[0].message.contains("leave the field out"), "{}", err[0].message);
+
+    // Empty `{}` for `Map<Int, Int>` is still a valid empty map.
+    let ok = spock_types::trace(&program, "run.jsonl", "{\"state\":{\"x\":0,\"m\":{}}}\n")
+        .expect("empty object for Map is valid");
+    assert_eq!(ok.events.len(), 1);
+}

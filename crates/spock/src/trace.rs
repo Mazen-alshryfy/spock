@@ -4,7 +4,7 @@
 use std::{collections::BTreeSet, io::Read as _, process::ExitCode};
 
 use spock_engine::trace::{Matched, Options, Outcome};
-use spock_ir::{Program, Seen, Trace, TypeDefKind};
+use spock_ir::{Program, Seen, Trace, Ty, Type, TypeDefKind};
 use spock_report::{Sources, TraceFile};
 
 use crate::{SPEC_ERROR, in_color, json, json::TraceCoverage, load, location};
@@ -150,24 +150,13 @@ fn compute_coverage(program: &Program, trace: &Trace, behavior: &[Matched]) -> T
     }
     let leaf_actions = spock_engine::trace::step_actions(program);
     let missing_actions = leaf_actions.iter().filter(|a| !actions.contains(*a)).cloned().collect();
-    let spec_fields: Vec<String> = match &program.types[program.state.index()].kind {
-        TypeDefKind::Struct(fields) => fields.iter().map(|f| f.name.clone()).collect(),
-        _ => Vec::new(),
-    };
+    let spec_fields = state_field_paths(program);
     let mut observed = BTreeSet::new();
-    for ev in &trace.events {
-        match &ev.state {
-            Seen::Is(_) => observed.extend(spec_fields.iter().cloned()),
-            Seen::Fields(fields) => {
-                for (i, seen) in fields.iter().enumerate() {
-                    if !matches!(seen, Seen::Unknown)
-                        && let Some(name) = spec_fields.get(i)
-                    {
-                        observed.insert(name.clone());
-                    }
-                }
-            }
-            _ => {}
+    let state_ty = program.tys.iter().position(|t| *t == Type::Def(program.state));
+    if let Some(ty_idx) = state_ty {
+        let state_ty = Ty(ty_idx as u32);
+        for ev in &trace.events {
+            collect_observed_paths(program, state_ty, "", &ev.state, &mut observed);
         }
     }
     let missing_fields = spec_fields.iter().filter(|f| !observed.contains(*f)).cloned().collect();
@@ -180,6 +169,108 @@ fn compute_coverage(program: &Program, trace: &Trace, behavior: &[Matched]) -> T
         missing_fields,
         stutters,
     }
+}
+
+/// Lists every leaf field path on `State`, expanding nested structs as `p.a`, `p.b`
+/// (while keeping empty structs and non-struct fields as a single entry).
+fn state_field_paths(program: &Program) -> Vec<String> {
+    fn walk(program: &Program, ty: Ty, prefix: &str, out: &mut Vec<String>) {
+        if let Type::Def(id) = program.ty(ty)
+            && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+            && !fields.is_empty()
+        {
+            for f in fields {
+                let path =
+                    if prefix.is_empty() { f.name.clone() } else { format!("{prefix}.{}", f.name) };
+                walk(program, f.ty, &path, out);
+            }
+            return;
+        }
+        if !prefix.is_empty() {
+            out.push(prefix.to_owned());
+        }
+    }
+    let mut out = Vec::new();
+    if let TypeDefKind::Struct(fields) = &program.def(program.state).kind {
+        for f in fields {
+            walk(program, f.ty, &f.name, &mut out);
+        }
+    }
+    out
+}
+
+fn seen_has_observation(seen: &Seen) -> bool {
+    match seen {
+        Seen::Unknown => false,
+        Seen::Is(_) => true,
+        Seen::Fields(parts) => parts.iter().any(seen_has_observation),
+        Seen::Keys(entries) => entries.iter().any(|(_, v)| seen_has_observation(v)),
+        Seen::Items(items) => items.iter().any(|(_, v)| seen_has_observation(v)),
+    }
+}
+
+fn collect_observed_paths(
+    program: &Program,
+    ty: Ty,
+    prefix: &str,
+    seen: &Seen,
+    out: &mut BTreeSet<String>,
+) {
+    match seen {
+        Seen::Unknown => {}
+        Seen::Is(_) => {
+            if let Type::Def(id) = program.ty(ty)
+                && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+                && !fields.is_empty()
+            {
+                for f in fields {
+                    let path = if prefix.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{prefix}.{}", f.name)
+                    };
+                    collect_observed_paths(program, f.ty, &path, seen, out);
+                }
+            } else if !prefix.is_empty() {
+                out.insert(prefix.to_owned());
+            }
+        }
+        Seen::Fields(parts) => {
+            if let Type::Def(id) = program.ty(ty)
+                && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+                && !fields.is_empty()
+            {
+                for (f, part) in fields.iter().zip(parts) {
+                    let path = if prefix.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{prefix}.{}", f.name)
+                    };
+                    collect_observed_paths(program, f.ty, &path, part, out);
+                }
+            } else if !prefix.is_empty() && seen_has_observation(seen) {
+                out.insert(prefix.to_owned());
+            }
+        }
+        Seen::Keys(_) | Seen::Items(_) => {
+            if !prefix.is_empty() && seen_has_observation(seen) {
+                out.insert(prefix.to_owned());
+            }
+        }
+    }
+}
+
+fn field_is_observed(cov: &TraceCoverage, wanted: &str) -> bool {
+    if cov.observed_fields.iter().any(|f| f == wanted) {
+        return true;
+    }
+    // A struct field name like `p` is satisfied when all of its expanded leaf paths (`p.*`)
+    // are observed.
+    let prefix = format!("{wanted}.");
+    let matching: Vec<&String> =
+        cov.spec_fields.iter().filter(|f| f.starts_with(&prefix)).collect();
+    !matching.is_empty()
+        && matching.iter().all(|leaf| cov.observed_fields.iter().any(|obs| obs == *leaf))
 }
 
 fn action_matches(observed: &[String], req: &str) -> bool {
@@ -223,7 +314,7 @@ fn check_coverage_gates(cov: &TraceCoverage, args: &TraceArgs) -> Vec<String> {
         }
     }
     for wanted in &args.require_fields {
-        if !cov.observed_fields.iter().any(|f| f == wanted) && !missing_fields.contains(wanted) {
+        if !field_is_observed(cov, wanted) && !missing_fields.contains(wanted) {
             missing_fields.push(wanted.clone());
         }
     }

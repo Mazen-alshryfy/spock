@@ -556,3 +556,68 @@ model nontail { init = State::init; next = State::next_nontail; deadlock = false
         serde_json::json!(["State::direct", "State::next_inline"])
     );
 }
+
+#[test]
+fn trace_coverage_tracks_nested_struct_fields_and_rejects_empty_struct() {
+    let spec = r#"
+struct P { a: 0..=3, b: 0..=3 }
+struct State { x: 0..=3, p: P }
+impl State {
+    action init() -> State { State { x: 0, p: P { a: 0, b: 0 } } }
+    action set(self, v: 0..=3) -> State { State { x: v, p: P { a: v, b: v } } }
+    action next(self) -> State { any v in 0..=3 { self.set(v) } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+    let d = dir(&[
+        ("p2ac.spock", spec),
+        ("empty_struct.jsonl", "{\"state\":{\"x\":0,\"p\":{}}}\n"),
+        (
+            "partial_struct.jsonl",
+            "{\"state\":{\"x\":0,\"p\":{\"a\":0}}}\n\
+             {\"action\":\"State::set\",\"args\":[2],\"state\":{\"x\":2,\"p\":{\"a\":2}}}\n",
+        ),
+        (
+            "full_struct.jsonl",
+            "{\"state\":{\"x\":0,\"p\":{\"a\":0}}}\n\
+             {\"action\":\"State::set\",\"args\":[2],\"state\":{\"x\":2,\"p\":{\"b\":2}}}\n",
+        ),
+    ]);
+
+    // Empty `{}` for non-empty struct `P` is rejected with exit 150.
+    let run =
+        spock(d.path(), &["trace", "p2ac.spock", "empty_struct.jsonl", "--require-all-fields"]);
+    assert_eq!(run.code, 150, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("empty object `{}` gives no fields of P"), "{}", run.stderr);
+
+    // Partial struct observing only `p.a` leaves `p.b` missing under `--require-all-fields`
+    // and fails `--require-fields p`.
+    let (code, v) =
+        json(d.path(), &["trace", "p2ac.spock", "partial_struct.jsonl", "--require-all-fields"]);
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["outcome"]["kind"], "coverage");
+    assert_eq!(v["coverage"]["spec_fields"], serde_json::json!(["x", "p.a", "p.b"]));
+    assert_eq!(v["coverage"]["observed_fields"], serde_json::json!(["p.a", "x"]));
+    assert_eq!(v["coverage"]["missing_fields"], serde_json::json!(["p.b"]));
+
+    let run =
+        spock(d.path(), &["trace", "p2ac.spock", "partial_struct.jsonl", "--require-fields", "p"]);
+    assert_eq!(run.code, 16, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+
+    // Observing `p.a` on one line and `p.b` on another satisfies both `--require-all-fields`
+    // and `--require-fields p`.
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "p2ac.spock",
+            "full_struct.jsonl",
+            "--require-all-fields",
+            "--require-fields",
+            "p",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["outcome"]["kind"], "matches");
+    assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
+}

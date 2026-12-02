@@ -757,6 +757,13 @@ impl Reader<'_> {
             },
             (J::Object(object), Type::Def(id)) => match &program.def(*id).kind {
                 TypeDefKind::Struct(decl) => {
+                    if object.is_empty() && !decl.is_empty() {
+                        let def = &program.def(*id).name;
+                        return Err(format!(
+                            "{path}: empty object `{{}}` gives no fields of {def}; \
+                             leave the field out to say it wasn't seen"
+                        ));
+                    }
                     let mut parts = vec![Seen::Unknown; decl.len()];
                     for (name, value) in object {
                         let Some(i) = decl.iter().position(|f| f.name == *name) else {
