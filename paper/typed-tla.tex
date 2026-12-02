@@ -596,6 +596,10 @@ def StutterEquiv {S : Type} (s1 s2 : Behavior S) : Prop :=
 
 Notice how clean \leanid{StutterMap} is: \texttt{step} says $f$ either repeats the current index (inserting a stutter) or advances by $1$, and \texttt{unbounded} ensures $f$ never gets stuck repeating a single state forever, which immediately implies surjectivity onto $\mathbb{N}$ (\leanid{StutterMap.surj}).
 
+\begin{remark}[State and Step Constraints]
+Finite-state and bounded symbolic models may additionally specify state constraints $C_{\mathrm{st}}(s)$ and step constraints $C_{\mathrm{step}}(s, s')$ (analogous to \textsc{TLC}'s \texttt{CONSTRAINT} and \texttt{ACTION\_CONSTRAINT}). Crucially, constraints prune \emph{further exploration} out of a state rather than hiding violations on the constrained step itself: an initial state $s_0 \in I$ or a successor $s_{k+1}$ reached from an explored state $s_k$ is still checked for safety invariants and step properties even when $\neg C_{\mathrm{st}}(s_{k+1})$ or $\neg C_{\mathrm{step}}(s_k, s_{k+1})$, while no further transitions are explored beyond $s_{k+1}$. Both bounded symbolic search and counterexample reachability triage must follow this exact boundary to avoid classifying reachable bugs as unreachable.
+\end{remark}
+
 \begin{theorem}[Stuttering Invariance]
 \label{thm:stutter}
 If $\sigma_1 \approx_{\mathrm{st}} \sigma_2$ (i.e., \leanid{StutterEquiv $\sigma_1$ $\sigma_2$}), then:
@@ -847,6 +851,10 @@ Frontier emptiness is monotone: if $F_k = \emptyset$, then $F_j = \emptyset$ for
 \label{cor:label}
 Suppose observation $e_{i+1}$ logs an action label $\ell \in \mathcal{L}$ that is not enabled from any state in $F_i$ ($\forall s \in F_i, s'.\; (s, s') \notin R_\ell$). Because labeled observations disallow stuttering, the frontier immediately becomes empty ($F_{i+1} = \emptyset$), even if $e_{i+1}$ matches a state in $F_i$. Mechanized as \leanid{unenabled\ub label\ub cannot\ub step} (zero axioms). Viewed through Cirstea et al.~\cite{cirstea2024trace}, $F_n \neq \emptyset$ is equivalent to the existence of a refinement mapping projecting a finite prefix of $\mathcal{M}_\Sigma$ onto $\tau_{\mathrm{obs}}$.
 \end{corollary}
+
+\begin{remark}[Strict Observation Decoding and Coverage Discipline]
+Because an empty observation predicate ($\matchop(e) = S$) matches every state vacuously and unlabeled lines permit arbitrary stuttering, practical trace conformance pairs Theorem~\ref{thm:trace} with two discipline rules at the boundary: (1) malformed or non-finite values in non-optional observed fields (such as JSON \texttt{null} or floating-point \texttt{NaN}) are rejected at decoding time rather than silently degraded into omitted fields; and (2) test suites may enforce action, field, and stuttering coverage gates over the exact set of compiled leaf actions $\mathcal{L}$ to rule out vacuously passing traces.
+\end{remark}
 
 % ============================================================================
 \section{Four Worked Litmus Specifications}
