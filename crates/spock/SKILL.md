@@ -211,7 +211,7 @@ other branch of an `if`.
 | Type | Values |
 |---|---|
 | `Bool` | `true`, `false` |
-| `Int` | 64-bit integers; overflow is an error |
+| `Int` | 64-bit integers; overflow is an error in `spock check` (`spock prove` and `--symbolic` use unbounded integers, RFD0009) |
 | `lo..hi`, `lo..=hi` | integers in a range, with constant bounds |
 | `Set<T>`, `Map<K, V>`, `Seq<T>` | finite sets, maps and sequences; sequences index from 0 |
 | `(A, B)`, `Option<T>` | tuples, and `None` or `Some(x)` |

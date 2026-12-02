@@ -177,7 +177,7 @@ What to notice:
 | Type | Values |
 |---|---|
 | `Bool` | `true`, `false` |
-| `Int` | 64-bit signed integers; overflow is an error |
+| `Int` | 64-bit signed integers; overflow is an error in `spock check` (`spock prove` and `--symbolic` use unbounded integers, RFD0009) |
 | `lo..hi`, `lo..=hi` | integers in a range, with constant bounds |
 | `Set<T>` | finite sets |
 | `Map<K, V>` | finite maps: a set of keys and a value for each |
