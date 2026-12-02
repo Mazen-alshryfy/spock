@@ -71,8 +71,9 @@ enum Command {
     ///
     /// Splits initiation, consecution (per action and conjunct), safety, and step properties
     /// into independent SMT queries in parallel, decoding failures into concrete two-state
-    /// counterexamples to induction. Exits 0 when proved, 12 on an invariant/inductive failure,
-    /// 13 on a step-property failure, 15 on unknown/timeout, and 150 on an error.
+    /// counterexamples to induction. Exits 0 when proved, 10 on false or contradictory
+    /// assumptions, 12 on an invariant/inductive failure, 13 on a step-property failure, 15 on
+    /// unknown/timeout, and 150 on an error.
     Prove(prove::ProveArgs),
     /// Check a trace of a system's run against a model of a `.spock` file (RFD0008).
     ///

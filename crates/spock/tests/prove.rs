@@ -332,3 +332,41 @@ model m {
         "stdout:\n{stdout}"
     );
 }
+
+#[test]
+fn prove_exits_10_on_contradictory_assumptions() {
+    if !has_z3() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let vacuous = write_spec(
+        &dir,
+        "vacuous.spock",
+        r#"
+const N: Int;
+fn bad_a() -> Bool { N > 5 }
+fn bad_b() -> Bool { N < 0 }
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.x >= 0 }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    assumptions = [bad_a, bad_b];
+    invariants = [State::ok];
+    deadlock = false;
+}
+"#,
+    );
+    let out = spock().args(["prove", &vacuous]).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(10),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
