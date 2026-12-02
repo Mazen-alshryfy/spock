@@ -152,7 +152,8 @@ model full {
     type RM = {r1, r2, r3};
     init = State::init;
     next = State::next;
-    invariants = [State::consistent, State::ind_inv];
+    invariants = [State::consistent];
+    inductive = [State::ind_inv];
 }
 
 model weak {

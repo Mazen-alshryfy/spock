@@ -209,9 +209,15 @@ impl<'p> Encoder<'p> {
         let mut initial_props = Vec::new();
         self.extract_temporal_safety(&mut initial_props, &mut invariants, &mut step_properties)?;
 
-        // Inductive conjuncts: split top-level `&&` of each invariant for fine-grained CTIs.
+        // Inductive conjuncts: prefer `model.inductive` when specified, otherwise fall back to
+        // `model.invariants` (splitting top-level `&&` of each predicate for fine-grained CTIs).
         let mut inductive = Vec::new();
-        for &fid in &self.p.model.invariants {
+        let ind_fns = if self.p.model.inductive.is_empty() {
+            &self.p.model.invariants
+        } else {
+            &self.p.model.inductive
+        };
+        for &fid in ind_fns {
             self.split_inductive_fn(fid, &mut inductive)?;
         }
 
