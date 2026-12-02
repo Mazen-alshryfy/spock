@@ -176,6 +176,9 @@ pub fn symbolic(sources: &Sources, report: &SymbolicReport) -> String {
     let program = sources.program;
     let model = &program.model.name;
     let behavior = |what: &str, trace: &[DecodedState]| {
+        if trace.is_empty() {
+            return "  (counterexample trace could not be decoded completely)\n".to_owned();
+        }
         let converted: Vec<State> = trace.iter().map(as_state).collect();
         format!("{what}, {}:\n{}", states(converted.len()), show::trace(program, &converted))
     };
@@ -295,5 +298,23 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("error: solver returned unknown"), "{rendered}");
+    }
+
+    #[test]
+    fn symbolic_empty_trace_explains_decode_omission() {
+        let program = empty_program();
+        let sources = Sources { spec: "t.spock", source: "", program: &program, color: false };
+        let report = SymbolicReport {
+            depth_checked: 1,
+            elapsed: Duration::from_millis(5),
+            outcome: SymbolicOutcome::InvariantViolated {
+                name: "State::big".into(),
+                trace: Vec::new(),
+            },
+            smt: None,
+        };
+        let rendered = symbolic(&sources, &report);
+        assert!(rendered.contains("counterexample trace could not be decoded"), "{rendered}");
+        assert!(!rendered.contains("0 states"), "{rendered}");
     }
 }
