@@ -1,8 +1,10 @@
 # spock 🖖
 
+**A modern, statically typed, natively compiled model checking and proof language.**
+
 Find the bugs in a design before they are in the code. spock tries every way your system
-can run, and when one goes wrong it shows you the shortest way there. You write the spec in a
-language that reads like a little Rust. Live long and prosper.
+can run, proves invariants for all sizes, and checks real runs against the spec. You write
+the spec in a language that reads like a little Rust. Live long and prosper.
 
 - **Specs read like Rust.** The state is a struct, an action is a function that returns the
   next state, and a property is a function that returns `Bool`.

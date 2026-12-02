@@ -43,7 +43,7 @@ const SPEC_ERROR: u8 = 150;
 /// spock's skill for coding agents, which `spock skill` prints.
 const SKILL: &str = include_str!("../SKILL.md");
 
-/// 🖖 Spock checks models of `.spock` files: TLA's logic of actions, in a small Rust.
+/// 🖖 Spock: a modern, statically typed, natively compiled model checking and proof language.
 ///
 /// With no subcommand, runs `spock test` across `.spock` files in the current directory
 /// (or any paths and test options passed directly, as `spock`, `spock specs/`, or

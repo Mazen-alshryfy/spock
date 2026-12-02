@@ -1,6 +1,6 @@
 [package]
 name = "spock-cli"
-description = "A model checker for specs that read like Rust: TLA's logic of actions, checked on every core in machine code"
+description = "A modern, statically typed, natively compiled model checking and proof language"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

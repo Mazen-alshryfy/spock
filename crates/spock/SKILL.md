@@ -1,18 +1,18 @@
 ---
 name: spock
-description: Write, check and debug `.spock` specs with spock, a model checker whose specs read like a little Rust, and check a system's runs against its spec. Use when designing, reviewing or debugging a concurrent, distributed or stateful algorithm or protocol; when a task mentions spock, TLA+, TLC, PlusCal, model checking, invariants, deadlocks, liveness or fairness; or when code should be checked against a spec.
+description: Write, check, prove and debug `.spock` specs with spock, a modern, statically typed, natively compiled model checking and proof language, and check a system's runs against its spec. Use when designing, reviewing or debugging a concurrent, distributed or stateful algorithm or protocol; when a task mentions spock, TLA+, TLC, PlusCal, TLAPS, model checking, proofs, invariants, deadlocks, liveness or fairness; or when code should be checked against a spec.
 ---
 
 # spock 🖖
 
-spock finds the bugs in a design before they are in the code. A spec says what state a
-system has and which steps it may take. `spock check` tries every behavior of a model of the
-spec, and reports the shortest one that breaks an invariant or a property. `spock prove`
-proves invariants by induction across unbounded types and constants. `spock` (or
-`spock test`) runs a directory of models in parallel against each model's `expect`
-(including bug models). `spock trace` checks a log of a real run against the spec and its
-invariants. spock checks the properties TLA+'s TLC checks, and on 180 models ported from
-the TLA+ examples it gives TLC's answers.
+spock is a modern, statically typed, natively compiled model checking and proof language.
+A spec says what state a system has and which steps it may take. `spock check` tries every
+behavior of a model of the spec, and reports the shortest one that breaks an invariant or a
+property. `spock prove` proves invariants by induction across unbounded types and constants.
+`spock` (or `spock test`) runs a directory of models in parallel against each model's
+`expect` (including bug models and unbounded proofs). `spock trace` checks a log of a real
+run against the spec and its invariants. On 180 models ported from the TLA+ examples it
+gives TLC's answers.
 
 ## Install
 
