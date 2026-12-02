@@ -2545,3 +2545,89 @@ fn audit15_part6_p1_p_filtered_comp_binders_and_p2_u_symbolic_step_choose() {
     assert!(tmp.join("smt/v1/store").is_file(), "cache_dir must populate smt/v1/store");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn audit_16_p2w_p2x_p3_regressions() {
+    use spock_ir::Value;
+    use spock_smt::Solver;
+
+    // 1. P2-W: comprehension-lambda set membership must decode non-empty post-state sets
+    //    (never silently drop elements when Z3 replies with an unevaluated `exists`).
+    let p2w = r#"
+type Person;
+struct PS { dest: 1..=2, waiting: Bool }
+struct State { ps: Map<Person, PS>, buttons: Set<1..=2>, n: 0..=1 }
+impl State {
+    action init() -> State {
+        State { ps: { p -> PS { dest: 2, waiting: true } for p: Person }, buttons: {}, n: 0 }
+    }
+    action board(self) -> State {
+        let g = { p for p: Person if self.ps[p].waiting };
+        require !g.is_empty();
+        State { ..self, buttons: self.buttons | { self.ps[p].dest for p in g }, n: 1 }
+    }
+    action board_direct(self) -> State {
+        State { ..self, buttons: self.buttons | { self.ps[p].dest for p: Person if self.ps[p].waiting }, n: 1 }
+    }
+    fn none_pressed(self) -> Bool { self.buttons.is_empty() }
+}
+model board { type Person = {p1, p2}; init = State::init; next = State::board; deadlock = false; invariants = [State::none_pressed]; }
+model board_direct { type Person = {p1, p2}; init = State::init; next = State::board_direct; deadlock = false; invariants = [State::none_pressed]; }
+"#;
+    for m in ["board", "board_direct"] {
+        let p = load_inline(p2w, Some(m));
+        let pr = prove(&p, &ProveOptions { no_cache: true, ..Default::default() });
+        let ProveOutcome::Failed { failures } = &pr.outcome else {
+            panic!("P2-W {m} prove must fail with CTI: {pr:#?}");
+        };
+        let post = failures[0].cti.post.as_ref().expect("post_state must decode");
+        assert!(
+            matches!(&post.fields[1], Value::Set(items) if !items.is_empty()),
+            "P2-W {m} prove CTI must show non-empty buttons set: {post:#?}"
+        );
+        let sym = check_symbolic(&p, &SymbolicOptions { depth: 2, ..Default::default() });
+        let SymbolicOutcome::InvariantViolated { trace, .. } = &sym.outcome else {
+            panic!("P2-W {m} symbolic must violate: {sym:#?}");
+        };
+        let last = trace.last().expect("non-empty trace");
+        assert!(
+            matches!(&last.fields[1], Value::Set(items) if !items.is_empty()),
+            "P2-W {m} symbolic trace must show non-empty buttons set: {last:#?}"
+        );
+    }
+
+    // 2. P2-X: cvc5 theory-limitation errors surface cleanly as Unknown (never raw exit 150)
+    //    with cvc5's message preserved in both single-worker and pooled multi-worker modes.
+    if std::process::Command::new("cvc5").arg("--version").output().is_ok() {
+        let lock = load_spec("lock_hs.spock", Some("two_procs"));
+        let res = prove(
+            &lock,
+            &ProveOptions { solver: Solver::Cvc5, no_cache: true, ..Default::default() },
+        );
+        let ProveOutcome::Unknown { unknowns } = &res.outcome else {
+            panic!("P2-X lock_hs cvc5 must report Unknown (not Error): {res:#?}");
+        };
+        assert!(
+            unknowns.iter().all(|u| u.reason.contains("cvc5:")),
+            "P2-X lock_hs cvc5 must preserve cvc5 reason: {unknowns:#?}"
+        );
+    }
+
+    // 3. P3: recursive-function refusal does not advertise non-existent Lean export.
+    let rec = r#"
+fn fact(n: Int) -> Int { if n <= 0 { 1 } else { n * fact(n - 1) } }
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { fact(self.x) >= 1 }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+"#;
+    let rec_prog = load_inline(rec, Some("m"));
+    let pr = prove(&rec_prog, &ProveOptions { no_cache: true, ..Default::default() });
+    let ProveOutcome::Error { message, .. } = &pr.outcome else {
+        panic!("recursive fn must error: {pr:#?}");
+    };
+    assert!(!message.contains("Lean"), "P3 refusal must not mention Lean export: {message}");
+}

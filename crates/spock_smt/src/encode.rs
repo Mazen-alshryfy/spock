@@ -5190,7 +5190,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             return Err(EncodeError::new(
                 format!(
                     "recursive function `{}` is not supported by automatic SMT yet; \
-                     use `spock check` or export to Lean",
+                     use `spock check`",
                     f.name
                 ),
                 Some(f.span),

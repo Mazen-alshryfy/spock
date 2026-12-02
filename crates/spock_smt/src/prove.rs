@@ -539,7 +539,7 @@ fn prove_total_maps(
             .and_then(|()| s.send(q))
             .and_then(|()| s.check_sat());
         let (sat, _) = attach_transcript_on_err(
-            crosscheck_abstract_unsat(enc, s, assumptions, q, sat, options, false),
+            crosscheck_abstract_unsat(enc, s, assumptions, q, sat, false),
             s,
         )?;
         if sat == CheckSat::Unsat {
@@ -1641,15 +1641,9 @@ fn run_task_fresh(
             .and_then(|()| session.send(assumptions))
             .and_then(|()| session.send(fast_body))
             .and_then(|()| session.check_sat());
-        if let Ok((CheckSat::Unsat, _)) = crosscheck_abstract_unsat(
-            enc,
-            &mut session,
-            assumptions,
-            fast_body,
-            sat,
-            options,
-            false,
-        ) {
+        if let Ok((CheckSat::Unsat, _)) =
+            crosscheck_abstract_unsat(enc, &mut session, assumptions, fast_body, sat, false)
+        {
             return VcResult::Proved;
         }
         if session.reset().is_err() {
@@ -1670,7 +1664,6 @@ fn run_task_fresh(
         assumptions,
         &task.body,
         sat,
-        options,
         task.has_pre || task.has_post,
     );
     finish_task(enc, &mut session, task, sat)
@@ -1709,15 +1702,9 @@ fn run_task_pooled(
             .and_then(|()| session.send(assumptions))
             .and_then(|()| session.send(fast_body))
             .and_then(|()| session.check_sat());
-        if let Ok((CheckSat::Unsat, _)) = crosscheck_abstract_unsat(
-            enc,
-            session,
-            assumptions,
-            fast_body,
-            fast_query,
-            options,
-            false,
-        ) {
+        if let Ok((CheckSat::Unsat, _)) =
+            crosscheck_abstract_unsat(enc, session, assumptions, fast_body, fast_query, false)
+        {
             if let (Some(c), Some(&k)) = (cache, fast_keys.get(i)) {
                 c.record_proved(k);
             }
@@ -1736,7 +1723,6 @@ fn run_task_pooled(
         assumptions,
         &task.body,
         query,
-        options,
         task.has_pre || task.has_post,
     );
     let res = finish_task(enc, session, task, query);
@@ -1758,17 +1744,15 @@ const UNBOUNDED_SMALL_CHECK_CARD: usize = 4;
 /// Handles abstract-sort queries in two ways:
 /// - On `Sat` (when `minimize_sat` is true): finds the smallest finite cardinality `1..=8`
 ///   satisfying the query so CTI decoding has an exact, explicit universe (P2-H).
-/// - On `Unsat` (for Z3): defense-in-depth against Z3 wrong-`unsat` bugs on `declare-sort` +
+/// - On `Unsat`: defense-in-depth against solver wrong-`unsat` bugs on `declare-sort` +
 ///   arrays, re-checking finite cardinalities up to the sound Herbrand bound `B` (capped at 8).
 ///   Degrades to `Unknown` whenever any cardinality is `Unknown`, `B > 8`, or `B` is unbounded.
-#[allow(clippy::too_many_arguments)]
 fn crosscheck_abstract_unsat(
     enc: &Encoded<'_>,
     session: &mut Session,
     assumptions: &str,
     body: &str,
     sat: Result<CheckSat, String>,
-    options: &ProveOptions,
     minimize_sat: bool,
 ) -> Result<(CheckSat, Option<usize>), String> {
     if enc.abstract_sorts.is_empty() {
@@ -1796,7 +1780,7 @@ fn crosscheck_abstract_unsat(
             .and_then(|()| session.check_sat());
         return Ok((CheckSat::Sat, None));
     }
-    if !matches!(sat, Ok(CheckSat::Unsat)) || options.solver != Solver::Z3 {
+    if !matches!(sat, Ok(CheckSat::Unsat)) {
         return sat.map(|s| (s, None));
     }
     let bound = enc.abstract_crosscheck_bound(&format!("{}\n{assumptions}\n{body}", enc.preamble));
@@ -1830,13 +1814,13 @@ fn crosscheck_abstract_unsat(
     match bound {
         Some(b) if b > MAX_ABSTRACT_CROSSCHECK_CARD => Ok((
             CheckSat::Unknown(format!(
-                "Z3 unsat on abstract sort exceeds finite cross-check bound ({b} > {MAX_ABSTRACT_CROSSCHECK_CARD})"
+                "solver unsat on abstract sort exceeds finite cross-check bound ({b} > {MAX_ABSTRACT_CROSSCHECK_CARD})"
             )),
             None,
         )),
         None => Ok((
             CheckSat::Unknown(
-                "Z3 unsat on abstract sort has no finite cross-check bound".to_owned(),
+                "solver unsat on abstract sort has no finite cross-check bound".to_owned(),
             ),
             None,
         )),

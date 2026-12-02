@@ -273,7 +273,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
         let mut entries = Vec::new();
         let mut default_in = false;
         let parsed = self.collect_array_stores(sexp, &mut entries, &mut default_in, true)?;
-        if parsed && !default_in {
+        if parsed
+            && !default_in
+            && entries.iter().all(|(_, v)| matches!(v.as_atom(), Some("true") | Some("false")))
+        {
             let mut present: Vec<(Value, bool)> = Vec::new();
             for (k_sexp, v_sexp) in entries {
                 let kv = self.value(&k_sexp, elem, None)?;
@@ -314,56 +317,56 @@ impl<'a, 'p> Decoder<'a, 'p> {
             };
             let queries: Vec<String> =
                 dom.iter().map(|(smt_e, _)| format!("(select {arr} {smt_e})")).collect();
-            if let Ok(res) = self.session.get_values(&queries) {
-                let mut pairs: Vec<(String, Value)> = dom
-                    .into_iter()
-                    .zip(res)
-                    .filter(|(_, r)| r.as_atom() == Some("true"))
-                    .map(|(pair, _)| pair)
+            let res = self.session.get_values(&queries)?;
+            let flags = self.resolve_bool_answers(res)?;
+            let mut pairs: Vec<(String, Value)> = dom
+                .into_iter()
+                .zip(flags)
+                .filter(|(_, is_in)| *is_in)
+                .map(|(pair, _)| pair)
+                .collect();
+            // For unbounded `Int` sets, verify with the solver that our finite probe captured
+            // the entire set (`(= arr (store ... false ...))`) and that no un-bridged gap
+            // midpoint belongs to `arr`, rather than silently printing a truncated subset.
+            if matches!(self.program().tys[elem.index()], Type::Int) && smt_path.is_some() {
+                let mut recon = "((as const (Array Int Bool)) false)".to_owned();
+                for (smt_e, _) in &pairs {
+                    recon = format!("(store {recon} {smt_e} true)");
+                }
+                let mut check_queries = vec![format!("(= {arr} {recon})")];
+                let ints: Vec<i64> = pairs
+                    .iter()
+                    .filter_map(|(_, v)| match v {
+                        Value::Int(n) => Some(*n),
+                        _ => None,
+                    })
                     .collect();
-                // For unbounded `Int` sets, verify with the solver that our finite probe captured
-                // the entire set (`(= arr (store ... false ...))`) and that no un-bridged gap
-                // midpoint belongs to `arr`, rather than silently printing a truncated subset.
-                if matches!(self.program().tys[elem.index()], Type::Int) && smt_path.is_some() {
-                    let mut recon = "((as const (Array Int Bool)) false)".to_owned();
-                    for (smt_e, _) in &pairs {
-                        recon = format!("(store {recon} {smt_e} true)");
-                    }
-                    let mut check_queries = vec![format!("(= {arr} {recon})")];
-                    let ints: Vec<i64> = pairs
-                        .iter()
-                        .filter_map(|(_, v)| match v {
-                            Value::Int(n) => Some(*n),
-                            _ => None,
-                        })
-                        .collect();
-                    let mut sorted_ints = ints;
-                    sorted_ints.sort_unstable();
-                    sorted_ints.dedup();
-                    for win in sorted_ints.windows(2) {
-                        if win[1].saturating_sub(win[0]) > 1024 {
-                            let mid = win[0] + (win[1] - win[0]) / 2;
-                            check_queries
-                                .push(format!("(select {arr} {})", crate::encode::smt_int(mid)));
-                            check_queries.push(format!(
-                                "(select {arr} {})",
-                                crate::encode::smt_int(mid.saturating_add(1))
-                            ));
-                        }
-                    }
-                    if let Ok(checks) = self.session.get_values(&check_queries)
-                        && (checks.first().and_then(Sexp::as_atom) == Some("false")
-                            || checks[1..].iter().any(|r| r.as_atom() == Some("true")))
-                    {
-                        return Err(
-                            "integer set is too large or symbolic to decode completely".to_owned()
-                        );
+                let mut sorted_ints = ints;
+                sorted_ints.sort_unstable();
+                sorted_ints.dedup();
+                for win in sorted_ints.windows(2) {
+                    if win[1].saturating_sub(win[0]) > 1024 {
+                        let mid = win[0] + (win[1] - win[0]) / 2;
+                        check_queries
+                            .push(format!("(select {arr} {})", crate::encode::smt_int(mid)));
+                        check_queries.push(format!(
+                            "(select {arr} {})",
+                            crate::encode::smt_int(mid.saturating_add(1))
+                        ));
                     }
                 }
-                pairs.sort_by(|(_, a), (_, b)| cmp_value(a, b));
-                pairs.dedup_by(|(_, a), (_, b)| a == b);
-                return Ok(Value::Set(pairs.into_iter().map(|(_, v)| v).collect()));
+                if let Ok(checks) = self.session.get_values(&check_queries)
+                    && (checks.first().and_then(Sexp::as_atom) == Some("false")
+                        || checks[1..].iter().any(|r| r.as_atom() == Some("true")))
+                {
+                    return Err(
+                        "integer set is too large or symbolic to decode completely".to_owned()
+                    );
+                }
             }
+            pairs.sort_by(|(_, a), (_, b)| cmp_value(a, b));
+            pairs.dedup_by(|(_, a), (_, b)| a == b);
+            return Ok(Value::Set(pairs.into_iter().map(|(_, v)| v).collect()));
         }
         // An un-instantiated abstract sort is always non-empty in SMT-LIB2. For a co-finite set
         // (`((as const (Array T_i Bool)) true)` with optional store overrides), populate the
@@ -394,7 +397,153 @@ impl<'a, 'p> Decoder<'a, 'p> {
             items.dedup();
             return Ok(Value::Set(items));
         }
-        Ok(Value::Set(Vec::new()))
+        Err("set value could not be decoded completely".to_owned())
+    }
+
+    /// Resolves a batch of solver boolean answers (e.g. `(select set elem)`). When the solver
+    /// returns an unevaluated quantifier over finite sorts (such as Z3's response to probing a
+    /// comprehension lambda), expands the quantifier into finite `or`/`and` instances and re-asks
+    /// `get-value`. Never silently treats a non-literal answer as `false`.
+    fn resolve_bool_answers(&mut self, mut answers: Vec<Sexp>) -> Result<Vec<bool>, String> {
+        const MAX_ROUNDS: usize = 3;
+        for _ in 0..MAX_ROUNDS {
+            let mut pending: Vec<(usize, String)> = Vec::new();
+            let mut unresolved = false;
+            for (i, ans) in answers.iter().enumerate() {
+                if matches!(ans.as_atom(), Some("true") | Some("false")) {
+                    continue;
+                }
+                let expanded_let = expand_lets(ans, &FxHashMap::default());
+                if let Some(ground) = self.expand_finite_quantifiers(&expanded_let) {
+                    pending.push((i, ground));
+                } else {
+                    unresolved = true;
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            let queries: Vec<String> = pending.iter().map(|(_, q)| q.clone()).collect();
+            let refreshed = self.session.get_values(&queries)?;
+            for ((idx, _), val) in pending.into_iter().zip(refreshed) {
+                answers[idx] = val;
+            }
+            if unresolved {
+                break;
+            }
+        }
+        let mut out = Vec::with_capacity(answers.len());
+        for ans in answers {
+            match ans.as_atom() {
+                Some("true") => out.push(true),
+                Some("false") => out.push(false),
+                _ => {
+                    return Err("set membership could not be decoded completely".to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Expands finite-sort `exists`/`forall` quantifiers inside `sexp` into ground `or`/`and`
+    /// `let`-expressions so the solver can evaluate them to `true` or `false`.
+    fn expand_finite_quantifiers(&mut self, sexp: &Sexp) -> Option<String> {
+        let (out, changed) = self.expand_finite_quantifiers_inner(sexp);
+        changed.then_some(out)
+    }
+
+    fn expand_finite_quantifiers_inner(&mut self, sexp: &Sexp) -> (String, bool) {
+        let Some(items) = sexp.as_list() else {
+            return (format_sexp(sexp), false);
+        };
+        if items.len() == 3
+            && let Some(q @ ("exists" | "forall")) = items[0].as_atom()
+            && let Some(bindings) = items[1].as_list()
+        {
+            let mut domains: Vec<(String, Vec<String>)> = Vec::with_capacity(bindings.len());
+            let mut total: usize = 1;
+            let mut all_finite = !bindings.is_empty();
+            for b in bindings {
+                let Some(pair) = b.as_list() else {
+                    all_finite = false;
+                    break;
+                };
+                if pair.len() != 2 {
+                    all_finite = false;
+                    break;
+                }
+                let Some(var) = pair[0].as_atom() else {
+                    all_finite = false;
+                    break;
+                };
+                let Some(sort_name) = pair[1].as_atom() else {
+                    all_finite = false;
+                    break;
+                };
+                let Some(vals) = self.finite_sort_smt_terms(sort_name, 64) else {
+                    all_finite = false;
+                    break;
+                };
+                total = total.saturating_mul(vals.len());
+                if total > 64 {
+                    all_finite = false;
+                    break;
+                }
+                domains.push((var.to_owned(), vals));
+            }
+            if all_finite {
+                let (body_str, _) = self.expand_finite_quantifiers_inner(&items[2]);
+                let mut rows: Vec<Vec<(String, String)>> = vec![Vec::new()];
+                for (var, vals) in &domains {
+                    let mut next = Vec::with_capacity(rows.len() * vals.len());
+                    for row in &rows {
+                        for v in vals {
+                            let mut r = row.clone();
+                            r.push((var.clone(), v.clone()));
+                            next.push(r);
+                        }
+                    }
+                    rows = next;
+                }
+                if rows.is_empty() {
+                    return (if q == "exists" { "false" } else { "true" }.to_owned(), true);
+                }
+                let op = if q == "exists" { "or" } else { "and" };
+                let mut parts = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let binds: Vec<String> =
+                        row.into_iter().map(|(var, val)| format!("({var} {val})")).collect();
+                    parts.push(format!("(let ({}) {body_str})", binds.join(" ")));
+                }
+                return if parts.len() == 1 {
+                    (parts.pop().unwrap(), true)
+                } else {
+                    (format!("({op} {})", parts.join(" ")), true)
+                };
+            }
+        }
+        let mut changed = false;
+        let mut rendered = Vec::with_capacity(items.len());
+        for item in items {
+            let (s, c) = self.expand_finite_quantifiers_inner(item);
+            changed |= c;
+            rendered.push(s);
+        }
+        (format!("({})", rendered.join(" ")), changed)
+    }
+
+    fn finite_sort_smt_terms(&mut self, sort_name: &str, limit: usize) -> Option<Vec<String>> {
+        if sort_name == "Bool" {
+            return Some(vec!["false".to_owned(), "true".to_owned()]);
+        }
+        let id_str = sort_name.strip_prefix("T_")?;
+        let id: u32 = id_str.parse().ok()?;
+        let tid = TypeId(id);
+        if tid.index() >= self.program().types.len() {
+            return None;
+        }
+        self.finite_def_values(tid, limit)
+            .map(|vals| vals.into_iter().map(|(smt, _)| smt).collect())
     }
 
     fn decode_map(

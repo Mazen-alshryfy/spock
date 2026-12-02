@@ -1,8 +1,8 @@
 //! External SMT-LIB2 solver driver (`z3` or `cvc5`) over stdin/stdout pipes.
 
 use std::{
-    io::{BufRead, BufReader, Write},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    io::{BufRead, BufReader, Read, Write},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -255,6 +255,7 @@ pub struct Session {
     spawned_at: Instant,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr: Option<ChildStderr>,
     transcript: Option<String>,
     dirty: bool,
 }
@@ -266,7 +267,7 @@ impl Session {
         unix_proc::install_signal_handlers();
         let timeout = timeout.min(MAX_SOLVER_TIMEOUT);
         let ms = if timeout.is_zero() { 0 } else { timeout.as_millis().max(1) };
-        let (child, pid_slot, stdin, stdout) = Self::spawn_child(solver, timeout, ms)?;
+        let (child, pid_slot, stdin, stdout, stderr) = Self::spawn_child(solver, timeout, ms)?;
         let mut session = Session {
             solver,
             timeout,
@@ -276,6 +277,7 @@ impl Session {
             spawned_at: Instant::now(),
             stdin,
             stdout,
+            stderr,
             transcript: record.then(String::new),
             dirty: false,
         };
@@ -291,11 +293,15 @@ impl Session {
         mul.max(plus).min(u64::from(u32::MAX))
     }
 
+    #[allow(clippy::type_complexity)]
     fn spawn_child(
         solver: Solver,
         timeout: Duration,
         ms: u128,
-    ) -> Result<(Child, Option<usize>, ChildStdin, BufReader<ChildStdout>), String> {
+    ) -> Result<
+        (Child, Option<usize>, ChildStdin, BufReader<ChildStdout>, Option<ChildStderr>),
+        String,
+    > {
         let mut cmd = Command::new(solver.binary());
         match solver {
             Solver::Z3 => {
@@ -326,7 +332,35 @@ impl Session {
         let pid_slot = None;
         let stdin = child.stdin.take().ok_or("solver stdin unavailable")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("solver stdout unavailable")?);
-        Ok((child, pid_slot, stdin, stdout))
+        let stderr = child.stderr.take();
+        Ok((child, pid_slot, stdin, stdout, stderr))
+    }
+
+    fn drain_stderr_after_exit(&mut self) -> String {
+        let _ = self.child.wait();
+        let Some(mut err_pipe) = self.stderr.take() else {
+            return String::new();
+        };
+        let mut raw = String::new();
+        let _ = err_pipe.read_to_string(&mut raw);
+        let trimmed = raw.trim();
+        if let Ok((sexp, _)) = sexp::parse_one(trimmed)
+            && let Sexp::List(items) = &sexp
+            && items.first().and_then(Sexp::as_atom) == Some("error")
+            && let Some(msg) = items.get(1).and_then(Sexp::as_atom)
+        {
+            return msg.to_owned();
+        }
+        trimmed.to_owned()
+    }
+
+    fn is_cvc5_unsupported_error(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("array theory solver does not yet support")
+            || lower.contains("arrays cannot be indexed by array types")
+            || lower.contains("does not yet support")
+            || lower.contains("not yet supported")
+            || lower.contains("unsupported")
     }
 
     fn kill_and_reap(&mut self) {
@@ -338,13 +372,14 @@ impl Session {
 
     fn respawn(&mut self) -> Result<(), String> {
         self.kill_and_reap();
-        let (child, pid_slot, stdin, stdout) =
+        let (child, pid_slot, stdin, stdout, stderr) =
             Self::spawn_child(self.solver, self.timeout, self.timeout_ms)?;
         self.child = child;
         self.pid_slot = pid_slot;
         self.spawned_at = Instant::now();
         self.stdin = stdin;
         self.stdout = stdout;
+        self.stderr = stderr;
         self.dirty = false;
         self.configure_options()
     }
@@ -428,7 +463,22 @@ impl Session {
                 self.respawn()?;
                 return Ok(CheckSat::Unknown("timeout".to_owned()));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                let detail = if err == "solver exited unexpectedly" {
+                    let stderr = self.drain_stderr_after_exit();
+                    if stderr.is_empty() { err } else { format!("solver error: {stderr}") }
+                } else {
+                    err
+                };
+                if self.solver == Solver::Cvc5 {
+                    let _ = self.respawn();
+                    if Self::is_cvc5_unsupported_error(&detail) {
+                        let clean = detail.strip_prefix("solver error: ").unwrap_or(&detail);
+                        return Ok(CheckSat::Unknown(format!("cvc5: {clean}")));
+                    }
+                }
+                return Err(detail);
+            }
         };
 
         match resp.as_atom() {
