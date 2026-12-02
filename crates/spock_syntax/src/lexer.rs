@@ -7,7 +7,9 @@ use crate::{Diagnostic, Span};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tok {
     Ident(String),
-    Int(i64),
+    /// Non-negative magnitude of an integer literal (up to `1u64 << 63` so `-9223372036854775808`
+    /// can be folded into `i64::MIN` by the parser).
+    Int(u64),
     Keyword(Keyword),
     Punct(Punct),
     Eof,
@@ -80,7 +82,7 @@ macro_rules! puncts {
             #[regex("[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+")]
             Word,
             #[regex("[0-9][0-9_]*", number)]
-            Int(i64),
+            Int(u64),
             #[token("/*", block_comment)]
             BlockComment,
             $(#[token($text, |_| Punct::$variant)])*
@@ -139,10 +141,14 @@ enum Problem {
 }
 
 /// An integer, with `_` between digits for legibility. A letter right after it is an error
-/// that takes it in, so the message points at both.
-fn number(lexer: &mut Lexer<Lexeme>) -> Result<i64, Problem> {
+/// that takes it in, so the message points at both. Accepts up to `1u64 << 63` so the parser
+/// can fold `-9223372036854775808` into `i64::MIN` and reject positive `9223372036854775808`.
+fn number(lexer: &mut Lexer<Lexeme>) -> Result<u64, Problem> {
     let digits: String = lexer.slice().chars().filter(|c| *c != '_').collect();
-    let value = digits.parse::<i64>().map_err(|_| Problem::IntTooBig)?;
+    let value = digits.parse::<u64>().map_err(|_| Problem::IntTooBig)?;
+    if value > (i64::MAX as u64) + 1 {
+        return Err(Problem::IntTooBig);
+    }
     if lexer.remainder().starts_with(|c: char| c.is_ascii_alphabetic()) {
         lexer.bump(1);
         return Err(Problem::NumberRunsIntoName);

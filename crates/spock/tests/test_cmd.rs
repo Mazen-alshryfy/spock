@@ -178,3 +178,29 @@ fn bare_spock_runs_test_and_skips_ignored_dirs() {
     assert_eq!(ver.code, 0);
     assert!(ver.stdout.starts_with("spock "), "{}", ver.stdout);
 }
+
+#[test]
+fn load_error_does_not_claim_expected_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = "struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn other(self) -> Bool { true }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    expect = invariant(State::other);
+}";
+    fs::write(dir.path().join("bad.spock"), bad).unwrap();
+    let run = spock(dir.path(), &["test", "bad.spock"]);
+    assert_eq!(run.code, 1, "stdout:\n{}", run.stdout);
+    assert!(!run.stdout.contains("expected ok"), "stdout:\n{}", run.stdout);
+    assert!(
+        run.stdout
+            .contains("FAIL  bad.spock m: error: State::other isn't one of the model's invariants"),
+        "stdout:\n{}",
+        run.stdout
+    );
+}

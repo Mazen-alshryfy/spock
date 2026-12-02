@@ -154,6 +154,10 @@ impl Run<'_> {
                 ),
                 "",
             ),
+            (Outcome::Error { at: Some(at), .. }, _) => {
+                (format!("error at line {} of {path}", self.line(*at)), "")
+            }
+            (Outcome::Error { at: None, .. }, _) => (format!("error checking {path}"), ""),
             (_, 0) => (format!("no behavior matches the first of {} of {path}", states(total)), ""),
             (_, n) => (format!("a behavior matches {n} of {} of {path}", states(total)), ""),
         };

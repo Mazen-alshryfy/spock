@@ -364,3 +364,30 @@ fn a_model_names_the_actions_a_system_does_not_log() {
         assert!(message.contains(expected), "for {setting}: {message}");
     }
 }
+
+#[test]
+fn trace_rejects_duplicate_json_keys_and_reads_i64_min() {
+    let source = "struct State { x: Int }
+impl State {
+    action init() -> State { State { x: -9223372036854775808 } }
+    action next(self) -> State { self }
+}
+model m { init = State::init; next = State::next; }";
+    let program = spock_types::load("min.spock", source, None).expect("loads");
+
+    // Text trace with i64::MIN reads back cleanly.
+    let text = "  1  State::init\n       x = -9223372036854775808\n";
+    let t = spock_types::trace(&program, "run.trace", text).expect("i64::MIN text trace");
+    assert_eq!(t.events.len(), 1);
+    assert_eq!(t.events[0].state, Seen::Fields(vec![Seen::Is(Value::Int(i64::MIN))]));
+
+    // Duplicate JSON keys at top level or inside state are rejected.
+    for dup in [
+        r#"{"state": {"x": 1, "x": 5}}"#,
+        r#"{"state": {"x": 1}, "state": {"x": 2}}"#,
+        r#"{"state": {"x": 1, "\u0078": 5}}"#,
+    ] {
+        let errs = spock_types::trace(&program, "run.jsonl", dup).expect_err(dup);
+        assert!(errs[0].message.contains("duplicate JSON key"), "{dup}: {}", errs[0].message);
+    }
+}

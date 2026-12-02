@@ -641,6 +641,7 @@ impl Reader<'_> {
         let fail = |m: String| Diagnostic::new(span, m);
         let object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(line.text)
             .map_err(|e| fail(format!("expected a JSON object on each line: {e}")))?;
+        check_no_duplicate_json_keys(line.text).map_err(fail)?;
         for key in object.keys() {
             if !["action", "args", "state"].contains(&key.as_str()) {
                 let message = format!("a line has `action`, `args` and `state`, not `{key}`");
@@ -957,4 +958,73 @@ fn joined(items: &[&str], last: &str) -> String {
         out.push_str(item);
     }
     out
+}
+
+/// Rejects duplicate keys anywhere in a valid JSON text, since `serde_json::Map` silently
+/// keeps only the last value.
+fn check_no_duplicate_json_keys(text: &str) -> Result<(), String> {
+    use std::collections::HashSet;
+
+    enum Frame {
+        Object { expect_key: bool, keys: HashSet<String> },
+        Array,
+    }
+
+    let bytes = text.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'{' => {
+                stack.push(Frame::Object { expect_key: true, keys: HashSet::new() });
+                i += 1;
+            }
+            b'[' => {
+                stack.push(Frame::Array);
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                i += 1;
+            }
+            b':' => {
+                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = false;
+                }
+                i += 1;
+            }
+            b',' => {
+                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = true;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if let Some(Frame::Object { expect_key, keys }) = stack.last_mut()
+                    && *expect_key
+                {
+                    let key: String = serde_json::from_str(&text[start..i])
+                        .map_err(|e| format!("invalid JSON key: {e}"))?;
+                    if !keys.insert(key.clone()) {
+                        return Err(format!("duplicate JSON key `{key}`"));
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
 }

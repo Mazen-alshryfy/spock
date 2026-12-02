@@ -360,3 +360,14 @@ model m {
         serde_json::json!({ "kind": "step_property", "name": "State::non_decreasing", "line": 2 })
     );
 }
+
+#[test]
+fn trace_error_summary_reports_error_line_not_first_state() {
+    let d = dir(&[(
+        "bad_action.jsonl",
+        "{\"action\":\"State::init\",\"state\":{\"in_flight\":[],\"got\":[]}}\n{\"action\":\"State::next\"}\n",
+    )]);
+    let run = spock(d.path(), &["trace", "channel.spock", "bad_action.jsonl", "--model", "lossy"]);
+    assert_eq!(run.code, 150, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(!run.stdout.contains("no behavior matches the first of"), "stdout:\n{}", run.stdout);
+}

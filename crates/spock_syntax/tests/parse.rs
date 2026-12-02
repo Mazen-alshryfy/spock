@@ -297,3 +297,20 @@ fn a_model_may_start_from_another() {
     assert_eq!(m.base.as_ref().map(|b| b.text.as_str()), Some("fixed"));
     assert_eq!(m.entries.len(), 1);
 }
+
+#[test]
+fn i64_min_parses_in_exprs_patterns_and_changes() {
+    let e = spock_syntax::parse_expr("-9223372036854775808").expect("i64::MIN expr");
+    assert!(matches!(e.kind, spock_syntax::ast::ExprKind::Int(i64::MIN)));
+
+    let err = spock_syntax::parse_expr("9223372036854775808").unwrap_err();
+    assert_eq!(err.message, "this integer doesn't fit in 64 bits");
+
+    let changes = spock_syntax::parse_changes("x = -9223372036854775808").expect("i64::MIN change");
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(changes[0].value.kind, spock_syntax::ast::ExprKind::Int(i64::MIN)));
+
+    let pat =
+        parse("fn f(x: Int) -> Bool { match x { -9223372036854775808 => true, _ => false } }");
+    assert!(pat.is_ok(), "{pat:?}");
+}

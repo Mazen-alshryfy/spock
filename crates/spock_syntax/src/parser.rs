@@ -688,6 +688,10 @@ impl Parser {
             _ => return self.postfix(r),
         };
         let start = self.bump().span;
+        if op == UnaryOp::Neg && matches!(self.peek(), Tok::Int(n) if *n == I64_MIN_MAG) {
+            let end = self.bump().span;
+            return Ok(Expr { kind: ExprKind::Int(i64::MIN), span: start.to(end) });
+        }
         let operand = self.binary(PREFIX_LEVEL, r)?;
         Ok(Expr {
             span: start.to(operand.span),
@@ -703,11 +707,8 @@ impl Parser {
                 match self.peek().clone() {
                     Tok::Int(index) => {
                         let index_span = self.bump().span;
-                        let kind = ExprKind::Component {
-                            base: Box::new(expr),
-                            index: index as u32,
-                            index_span,
-                        };
+                        let index = fit_u32(index, index_span)?;
+                        let kind = ExprKind::Component { base: Box::new(expr), index, index_span };
                         expr = Expr { kind, span: start.to(index_span) };
                     }
                     _ => {
@@ -779,7 +780,7 @@ impl Parser {
                 match self.peek().clone() {
                     Tok::Int(i) => {
                         let span = self.bump().span;
-                        path.push(PathStep::Component(i as u32, span));
+                        path.push(PathStep::Component(fit_u32(i, span)?, span));
                     }
                     _ => path.push(PathStep::Field(self.ident("a field")?)),
                 }
@@ -796,7 +797,10 @@ impl Parser {
         let start = self.span();
         let expr = |kind, end: Span| Expr { kind, span: start.to(end) };
         match self.peek().clone() {
-            Tok::Int(n) => Ok(expr(ExprKind::Int(n), self.bump().span)),
+            Tok::Int(n) => {
+                let span = self.bump().span;
+                Ok(expr(ExprKind::Int(fit_i64(n, span)?), span))
+            }
             Tok::Keyword(Keyword::True) => Ok(expr(ExprKind::Bool(true), self.bump().span)),
             Tok::Keyword(Keyword::False) => Ok(expr(ExprKind::Bool(false), self.bump().span)),
             Tok::Keyword(Keyword::SelfValue) => Ok(expr(ExprKind::SelfValue, self.bump().span)),
@@ -1073,11 +1077,18 @@ impl Parser {
         let pattern = |kind, end: Span| Pattern { kind, span: start.to(end) };
         match self.peek().clone() {
             Tok::Punct(Punct::Underscore) => Ok(pattern(PatternKind::Wild, self.bump().span)),
-            Tok::Int(n) => Ok(pattern(PatternKind::Int(n), self.bump().span)),
+            Tok::Int(n) => {
+                let span = self.bump().span;
+                Ok(pattern(PatternKind::Int(fit_i64(n, span)?), span))
+            }
             Tok::Punct(Punct::Minus) => {
                 self.bump();
                 match self.peek().clone() {
-                    Tok::Int(n) => Ok(pattern(PatternKind::Int(-n), self.bump().span)),
+                    Tok::Int(n) => {
+                        let span = self.bump().span;
+                        let value = if n == I64_MIN_MAG { i64::MIN } else { -fit_i64(n, span)? };
+                        Ok(pattern(PatternKind::Int(value), span))
+                    }
                     _ => Err(self.unexpected("a number")),
                 }
             }
@@ -1125,4 +1136,15 @@ impl Parser {
             _ => Err(self.unexpected("a pattern")),
         }
     }
+}
+
+/// The magnitude of `i64::MIN` (`9223372036854775808`), valid only right after unary `-`.
+const I64_MIN_MAG: u64 = 1u64 << 63;
+
+fn fit_i64(n: u64, span: Span) -> Result<i64> {
+    i64::try_from(n).map_err(|_| Diagnostic::new(span, "this integer doesn't fit in 64 bits"))
+}
+
+fn fit_u32(n: u64, span: Span) -> Result<u32> {
+    u32::try_from(n).map_err(|_| Diagnostic::new(span, "this tuple index is too large"))
 }

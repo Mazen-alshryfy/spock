@@ -55,7 +55,8 @@ struct CaseResult {
     spec: String,
     model: String,
     passed: bool,
-    expected: String,
+    /// `None` when the file or model failed to load before checking.
+    expected: Option<String>,
     actual: String,
     distinct: u64,
     generated: u64,
@@ -80,7 +81,8 @@ struct JsonCase {
     spec: String,
     model: String,
     passed: bool,
-    expected: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected: Option<String>,
     actual: String,
     distinct: u64,
     generated: u64,
@@ -269,7 +271,7 @@ fn run_task(task: &Task, options: &Options, cache: Option<&Cache>, color: bool) 
             spec: spec.clone(),
             model: String::new(),
             passed: false,
-            expected: "ok".into(),
+            expected: None,
             actual: format!("error: {message}"),
             distinct: 0,
             generated: 0,
@@ -288,7 +290,7 @@ fn run_task(task: &Task, options: &Options, cache: Option<&Cache>, color: bool) 
                         spec: spec.clone(),
                         model: model.clone(),
                         passed: false,
-                        expected: "ok".into(),
+                        expected: None,
                         actual: format!("error: {message}"),
                         distinct: 0,
                         generated: 0,
@@ -314,7 +316,7 @@ fn run_task(task: &Task, options: &Options, cache: Option<&Cache>, color: bool) 
                 spec: spec.clone(),
                 model: model.clone(),
                 passed,
-                expected: loaded.expect.to_string(),
+                expected: Some(loaded.expect.to_string()),
                 actual,
                 distinct: report.distinct,
                 generated: report.generated,
@@ -374,7 +376,10 @@ fn print_human(results: &[CaseResult], passed: usize, failed: usize, elapsed: f6
             let cached = if r.cached { ", cached" } else { "" };
             println!("{ok} {name} ({note}{cached})");
         } else {
-            println!("{fail} {name}: expected {}, got {}", r.expected, r.actual);
+            match &r.expected {
+                Some(expected) => println!("{fail} {name}: expected {expected}, got {}", r.actual),
+                None => println!("{fail} {name}: {}", r.actual),
+            }
             if let Some(detail) = &r.detail {
                 for line in detail.lines() {
                     println!("      {line}");
