@@ -16,7 +16,7 @@ export default defineConfig(({ mode }) => {
       entrypoint,
       assets: {
         notFoundHandling: 'none',
-        runWorkerFirst: ['/', '/llms.txt'],
+        runWorkerFirst: ['/', '/llms.txt', '/book', '/book/*'],
       },
       domains: local ? [] : ['spock.leostera.dev'],
       workersDev: false,

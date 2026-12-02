@@ -2,6 +2,7 @@
  * The spock website at spock.leostera.dev: the page, /llms.txt for agents, and the mark,
  * logos, install script, and styles from static assets.
  */
+import { resolveBook } from './book/index.ts';
 import { landing } from './landing.ts';
 import { onboarding } from './onboarding.ts';
 
@@ -28,10 +29,22 @@ export function handle(request: Request): Response | null {
     '/llms.txt': { body: () => onboarding, headers: TEXT },
   };
   const page = pages[pathname];
-  if (!page) return null;
+  if (page) {
+    if (request.method !== 'GET' && request.method !== 'HEAD')
+      return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
+    return new Response(request.method === 'HEAD' ? null : page.body(), { headers: page.headers });
+  }
+  const book = resolveBook(pathname);
+  if (!book) return null;
   if (request.method !== 'GET' && request.method !== 'HEAD')
     return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
-  return new Response(request.method === 'HEAD' ? null : page.body(), { headers: page.headers });
+  if (book.redirect) {
+    return new Response(null, { status: book.status, headers: { location: book.redirect } });
+  }
+  return new Response(request.method === 'HEAD' ? null : book.html ?? '', {
+    status: book.status,
+    headers: HTML,
+  });
 }
 
 export default {
