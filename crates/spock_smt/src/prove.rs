@@ -16,7 +16,7 @@ use spock_ir::{ActionId, Program, Span};
 
 use crate::{
     decode::{DecodedState, decode_state},
-    encode::{Branch, Encoded, NamedPred, Skolem, encode},
+    encode::{Branch, Encoded, NamedPred, Skolem, encode_for},
     sexp::{Sexp, parse_one},
     solver::{CheckSat, Session, Solver},
 };
@@ -179,7 +179,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
         };
     }
 
-    let enc = match encode(program) {
+    let enc = match encode_for(program, options.solver) {
         Ok(enc) => enc,
         Err(err) => {
             return ProveReport {
@@ -364,10 +364,12 @@ fn assumptions_smt(enc: &Encoded<'_>) -> String {
 }
 
 fn check_assumptions_sat(enc: &Encoded<'_>, options: &ProveOptions) -> Result<CheckSat, String> {
-    let mut session = Session::start(options.solver, options.timeout, false)?;
-    session.send(&enc.preamble)?;
-    session.send(&assumptions_smt(enc))?;
-    session.check_sat()
+    let mut session = Session::start(options.solver, options.timeout, options.dump_smt)?;
+    let res = session
+        .send(&enc.preamble)
+        .and_then(|()| session.send(&assumptions_smt(enc)))
+        .and_then(|()| session.check_sat());
+    attach_transcript_on_err(res, &session)
 }
 
 /// Proves which `State` map fields are inductively total on their key type.
@@ -398,8 +400,11 @@ fn prove_total_maps(
 
     // Quick fixpoint: keep only candidates preserved by both `init` and all `next` branches.
     // Reuse one warm solver process with `(reset)` (non-incremental, never `(push 1)`).
-    let mut session =
-        Session::start(options.solver, options.timeout.min(Duration::from_secs(2)), false)?;
+    let mut session = Session::start(
+        options.solver,
+        options.timeout.min(Duration::from_secs(2)),
+        options.dump_smt,
+    )?;
     let assumptions = assumptions_smt(enc);
 
     loop {
@@ -421,10 +426,14 @@ fn prove_total_maps(
                 writeln!(q, "(declare-const s_next {})", enc.state_sort).unwrap();
                 writeln!(q, "(assert (= s_next {}))", b.next).unwrap();
                 writeln!(q, "(assert (not ({fn_name} s_next)))").unwrap();
-                session.send(&enc.preamble)?;
-                session.send(&assumptions)?;
-                session.send(&q)?;
-                let sat = session.check_sat()?;
+                let sat = attach_transcript_on_err(
+                    session
+                        .send(&enc.preamble)
+                        .and_then(|()| session.send(&assumptions))
+                        .and_then(|()| session.send(&q))
+                        .and_then(|()| session.check_sat()),
+                    &session,
+                )?;
                 if sat != CheckSat::Unsat {
                     ok = false;
                     break;
@@ -462,10 +471,14 @@ fn prove_total_maps(
                 writeln!(q, "(declare-const s_next {})", enc.state_sort).unwrap();
                 writeln!(q, "(assert (= s_next {}))", b.next).unwrap();
                 writeln!(q, "(assert (not ({fn_name} s_next)))").unwrap();
-                session.send(&enc.preamble)?;
-                session.send(&assumptions)?;
-                session.send(&q)?;
-                let sat = session.check_sat()?;
+                let sat = attach_transcript_on_err(
+                    session
+                        .send(&enc.preamble)
+                        .and_then(|()| session.send(&assumptions))
+                        .and_then(|()| session.send(&q))
+                        .and_then(|()| session.check_sat()),
+                    &session,
+                )?;
                 if sat != CheckSat::Unsat {
                     ok = false;
                     break;
@@ -903,8 +916,21 @@ fn finish_task(
             reason,
             smt: session.transcript().map(str::to_owned),
         }),
-        Err(e) => VcResult::Error(e),
+        Err(e) => {
+            let msg = match session.transcript() {
+                Some(t) => format!("{e}\n--- smt-lib2 ---\n{t}"),
+                None => e,
+            };
+            VcResult::Error(msg)
+        }
     }
+}
+
+fn attach_transcript_on_err<T>(res: Result<T, String>, session: &Session) -> Result<T, String> {
+    res.map_err(|e| match session.transcript() {
+        Some(t) => format!("{e}\n--- smt-lib2 ---\n{t}"),
+        None => e,
+    })
 }
 
 /// Replaces whole-identifier occurrences of `from` with `to` in an SMT-LIB2 string.

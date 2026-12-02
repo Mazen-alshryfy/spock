@@ -198,7 +198,8 @@ fn multi_solver_oracle_epr_z3_cvc5_and_explicit_engine() {
     //    `cvc5` (when installed), and `spock_engine::check`.
     let prove_cases: &[(&str, Option<&str>, bool)] = &[
         ("tcommit.spock", Some("three_rms"), true),
-        ("simple_allocator.spock", Some("three_clients"), false),
+        ("simple_allocator.spock", Some("three_clients"), true),
+        ("ewd840.spock", Some("ring_of_3"), true),
     ];
     for &(file, model, cvc5_compatible) in prove_cases {
         let program = load_spec(file, model);
@@ -252,6 +253,52 @@ fn multi_solver_oracle_epr_z3_cvc5_and_explicit_engine() {
             replay_and_assert_violation(&program, &z_trace, &z_name, &format!("{file} z3"));
             replay_and_assert_violation(&program, &c_trace, &c_name, &format!("{file} cvc5"));
         }
+
+        // 3. Non-literal set union/intersect/diff and comprehension lambdas prove identically
+        //    under both Z3 and standard SMT-LIB2 (`cvc5`), with no `(_ map ...)` parse errors.
+        let set_ops_spec = r#"
+type Item;
+struct State { pending: Set<Item>, inflight: Set<Item>, done: Set<Item> }
+impl State {
+    action init() -> State {
+        State { pending: { x for x: Item }, inflight: {}, done: {} }
+    }
+    action dispatch(self) -> State {
+        let avail = self.pending - self.done;
+        any x in avail {
+            Self { ..self, pending: self.pending - {x}, inflight: self.inflight | {x} }
+        }
+    }
+    action finish(self) -> State {
+        let ready = self.inflight & { x for x: Item if !(x in self.done) };
+        any x in ready {
+            Self { ..self, inflight: self.inflight - {x}, done: self.done | {x} }
+        }
+    }
+    action next(self) -> State { any { self.dispatch(), self.finish() } }
+    fn disjoint(self) -> Bool {
+        (self.pending & self.inflight) == {}
+            && (self.pending & self.done) == {}
+            && (self.inflight & self.done) == {}
+            && (self.pending | self.inflight | self.done) == { x for x: Item }
+    }
+}
+model m {
+    type Item = {a, b, c};
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::disjoint];
+}
+"#;
+        let set_prog = load_inline(set_ops_spec, Some("m"));
+        let z3_set = prove(&set_prog, &ProveOptions { dump_smt: true, ..ProveOptions::default() });
+        let cvc5_set = prove(
+            &set_prog,
+            &ProveOptions { solver: Solver::Cvc5, dump_smt: true, ..ProveOptions::default() },
+        );
+        assert_eq!(z3_set.outcome, ProveOutcome::Proved, "set ops: Z3");
+        assert_eq!(cvc5_set.outcome, ProveOutcome::Proved, "set ops: cvc5");
     }
 }
 

@@ -117,14 +117,18 @@ pub struct Encoded<'p> {
     pub canonical_tys: Vec<Ty>,
 }
 
-/// Encodes `program` into typed SMT-LIB2.
-pub fn encode(program: &Program) -> Result<Encoded<'_>, EncodeError> {
-    let enc = Encoder::new(program);
+/// Encodes `program` into typed SMT-LIB2 targeting `solver`.
+///
+/// When targeting `cvc5`, avoids Z3-only extensions (`(_ map ...)` and `(lambda ...)`) by
+/// emitting standard SMT-LIB2 Skolem arrays with pointwise `forall` axioms.
+pub fn encode_for(program: &Program, solver: crate::Solver) -> Result<Encoded<'_>, EncodeError> {
+    let enc = Encoder::new(program, matches!(solver, crate::Solver::Cvc5));
     enc.run()
 }
 
 struct Encoder<'p> {
     p: &'p Program,
+    standard_smt: bool,
     preamble: String,
     const_ints: FxHashMap<ConstId, i64>,
     canonical_tys: Vec<Ty>,
@@ -133,6 +137,13 @@ struct Encoder<'p> {
     needs_typeok: FxHashMap<Ty, bool>,
     fn_defined: FxHashSet<FnId>,
     fresh_id: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SetBinOp {
+    Union,
+    Intersect,
+    Diff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -178,10 +189,11 @@ fn compute_canonical_tys(p: &Program) -> Vec<Ty> {
 }
 
 impl<'p> Encoder<'p> {
-    fn new(p: &'p Program) -> Self {
+    fn new(p: &'p Program, standard_smt: bool) -> Self {
         let canonical_tys = compute_canonical_tys(p);
         Encoder {
             p,
+            standard_smt,
             preamble: String::new(),
             const_ints: FxHashMap::default(),
             canonical_tys,
@@ -1690,6 +1702,44 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         self.axioms.push(ax);
     }
 
+    /// Emits an array term representing `var: key_sort -> body: val_sort`.
+    /// Uses Z3's `(lambda ...)` extension when targeting Z3, and a standard SMT-LIB2 Skolem
+    /// array with a pointwise `forall` axiom when targeting `cvc5`.
+    fn emit_array_lambda(
+        &mut self,
+        key_sort: &str,
+        val_sort: &str,
+        var: &str,
+        body: String,
+    ) -> String {
+        if !self.enc.standard_smt {
+            return format!("(lambda (({var} {key_sort})) {body})");
+        }
+        let arr_sort = format!("(Array {key_sort} {val_sort})");
+        let arr = self.emit_skolem("arr", arr_sort);
+        self.emit_axiom(format!("(forall (({var} {key_sort})) (= (select {arr} {var}) {body}))"));
+        arr
+    }
+
+    /// Emits a pointwise boolean set operation (`|`, `&`, `-`) on two `(Array E Bool)` terms.
+    fn emit_set_binop(&mut self, op: SetBinOp, elem_ty: Ty, sa: &str, sb: &str) -> String {
+        if !self.enc.standard_smt {
+            return match op {
+                SetBinOp::Union => format!("((_ map or) {sa} {sb})"),
+                SetBinOp::Intersect => format!("((_ map and) {sa} {sb})"),
+                SetBinOp::Diff => format!("((_ map and) {sa} ((_ map not) {sb}))"),
+            };
+        }
+        let es = self.enc.sort(elem_ty);
+        let x = self.enc.fresh("u");
+        let body = match op {
+            SetBinOp::Union => format!("(or (select {sa} {x}) (select {sb} {x}))"),
+            SetBinOp::Intersect => format!("(and (select {sa} {x}) (select {sb} {x}))"),
+            SetBinOp::Diff => format!("(and (select {sa} {x}) (not (select {sb} {x})))"),
+        };
+        self.emit_array_lambda(&es, "Bool", &x, body)
+    }
+
     /// True when `e` is syntactically guaranteed to satisfy `TypeOK` (a `State` value, a
     /// field/component/element projected from one, or a subset/union of such values). Used ONLY
     /// to select the quantifier-free `Min`/`Max`/`Len` fast path over finite `Range` types;
@@ -1775,7 +1825,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 }
                 let sa = self.expr(a)?;
                 let sb = self.expr(b)?;
-                Ok(format!("((_ map or) {sa} {sb})"))
+                let Type::Set(et) = self.enc.p.tys[a.ty.index()] else { unreachable!() };
+                Ok(self.emit_set_binop(SetBinOp::Union, et, &sa, &sb))
             }
             ExprKind::Binary(BinOp::Diff, a, b) => {
                 // Lower `s - {e1, ..}` directly to `(store ... false)` chains.
@@ -1789,15 +1840,12 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 }
                 let sa = self.expr(a)?;
                 let sb = self.expr(b)?;
-                Ok(format!("((_ map and) {sa} ((_ map not) {sb}))"))
+                let Type::Set(et) = self.enc.p.tys[a.ty.index()] else { unreachable!() };
+                Ok(self.emit_set_binop(SetBinOp::Diff, et, &sa, &sb))
             }
             ExprKind::Binary(BinOp::In, a, b) => {
                 let sa = self.expr(a)?;
-                if let ExprKind::SetOf { binders, filter, value } = &b.kind {
-                    return self.encode_setof_member(&sa, binders, filter.as_deref(), value);
-                }
-                let sb = self.expr(b)?;
-                Ok(format!("(select {sb} {sa})"))
+                self.encode_set_member(&sa, a.ty, b)
             }
             ExprKind::Binary(op, a, b) => {
                 let sa = self.expr(a)?;
@@ -1833,9 +1881,18 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     BinOp::Mul => format!("(* {sa} {sb})"),
                     BinOp::Div => format!("(spock_div {sa} {sb})"),
                     BinOp::Rem => format!("(spock_rem {sa} {sb})"),
-                    BinOp::Union => format!("((_ map or) {sa} {sb})"),
-                    BinOp::Intersect => format!("((_ map and) {sa} {sb})"),
-                    BinOp::Diff => format!("((_ map and) {sa} ((_ map not) {sb}))"),
+                    BinOp::Union => {
+                        let Type::Set(et) = self.enc.p.tys[a.ty.index()] else { unreachable!() };
+                        self.emit_set_binop(SetBinOp::Union, et, &sa, &sb)
+                    }
+                    BinOp::Intersect => {
+                        let Type::Set(et) = self.enc.p.tys[a.ty.index()] else { unreachable!() };
+                        self.emit_set_binop(SetBinOp::Intersect, et, &sa, &sb)
+                    }
+                    BinOp::Diff => {
+                        let Type::Set(et) = self.enc.p.tys[a.ty.index()] else { unreachable!() };
+                        self.emit_set_binop(SetBinOp::Diff, et, &sa, &sb)
+                    }
                     BinOp::In => format!("(select {sb} {sa})"),
                     BinOp::Subset => {
                         let Type::Set(et) = self.enc.p.tys[a.ty.index()] else { unreachable!() };
@@ -2180,7 +2237,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 self.scope.push(ScopeFrame::Bound(el.clone(), esort.clone()));
                 let mem = self.encode_setof_member(&el, binders, filter.as_deref(), value);
                 self.scope.pop();
-                Ok(format!("(lambda (({el} {esort})) {})", mem?))
+                Ok(self.emit_array_lambda(&esort, "Bool", &el, mem?))
             }
             ExprKind::MapOf { local, domain, value } => {
                 let Type::Map(kt, vt) = self.enc.p.tys[e.ty.index()] else { unreachable!() };
@@ -2223,13 +2280,13 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 }
                 self.scope.pop();
                 let val = val?;
-                if in_dom == "true" {
-                    Ok(format!("(lambda (({kvar} {ksort})) (OptSome_{cv} {val}))"))
+                let opt_sort = format!("Opt_{cv}");
+                let body = if in_dom == "true" {
+                    format!("(OptSome_{cv} {val})")
                 } else {
-                    Ok(format!(
-                        "(lambda (({kvar} {ksort})) (ite {in_dom} (OptSome_{cv} {val}) OptNone_{cv}))"
-                    ))
-                }
+                    format!("(ite {in_dom} (OptSome_{cv} {val}) OptNone_{cv})")
+                };
+                Ok(self.emit_array_lambda(&ksort, &opt_sort, &kvar, body))
             }
             ExprKind::Enabled(aid, args) => {
                 let mut evaled = Vec::with_capacity(args.len());
@@ -2447,7 +2504,12 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let cv = self.enc.canon(vt).0;
                 let ks = self.enc.sort(kt);
                 let v = self.enc.fresh("k");
-                Ok(format!("(lambda (({v} {ks})) ((_ is OptSome_{cv}) (select {m} {v})))"))
+                Ok(self.emit_array_lambda(
+                    &ks,
+                    "Bool",
+                    &v,
+                    format!("((_ is OptSome_{cv}) (select {m} {v}))"),
+                ))
             }
             Builtin::HasKey => {
                 let m = self.expr(&args[0])?;
@@ -2467,7 +2529,12 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let lo = self.expr(&args[0])?;
                 let hi = self.expr(&args[1])?;
                 let v = self.enc.fresh("r");
-                Ok(format!("(lambda (({v} Int)) (and (<= {lo} {v}) (<= {v} {hi})))"))
+                Ok(self.emit_array_lambda(
+                    "Int",
+                    "Bool",
+                    &v,
+                    format!("(and (<= {lo} {v}) (<= {v} {hi}))"),
+                ))
             }
             Builtin::UnionAll => {
                 let ss = self.expr(&args[0])?;
@@ -2476,8 +2543,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let set_sort = self.enc.sort(ret_ty);
                 let x = self.enc.fresh("x");
                 let s = self.enc.fresh("s");
-                Ok(format!(
-                    "(lambda (({x} {es})) (exists (({s} {set_sort})) (and (select {ss} {s}) (select {s} {x}))))"
+                Ok(self.emit_array_lambda(
+                    &es,
+                    "Bool",
+                    &x,
+                    format!("(exists (({s} {set_sort})) (and (select {ss} {s}) (select {s} {x})))"),
                 ))
             }
             Builtin::Subsets => {
@@ -2487,8 +2557,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let set_sort = self.enc.sort(args[0].ty);
                 let sub = self.enc.fresh("sub");
                 let x = self.enc.fresh("x");
-                Ok(format!(
-                    "(lambda (({sub} {set_sort})) (forall (({x} {es})) (=> (select {sub} {x}) (select {sup} {x}))))"
+                Ok(self.emit_array_lambda(
+                    &set_sort,
+                    "Bool",
+                    &sub,
+                    format!("(forall (({x} {es})) (=> (select {sub} {x}) (select {sup} {x})))"),
                 ))
             }
             Builtin::Maps => {
@@ -2501,10 +2574,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let ks = self.enc.sort(kt);
                 let m = self.enc.fresh("m");
                 let k = self.enc.fresh("k");
-                Ok(format!(
-                    "(lambda (({m} {map_sort})) (forall (({k} {ks})) \
-                     (and (= ((_ is OptSome_{cv}) (select {m} {k})) (select {dom} {k})) \
-                          (=> ((_ is OptSome_{cv}) (select {m} {k})) (select {cod} (opt_val_{cv} (select {m} {k})))))))"
+                Ok(self.emit_array_lambda(
+                    &map_sort,
+                    "Bool",
+                    &m,
+                    format!(
+                        "(forall (({k} {ks})) \
+                         (and (= ((_ is OptSome_{cv}) (select {m} {k})) (select {dom} {k})) \
+                              (=> ((_ is OptSome_{cv}) (select {m} {k})) (select {cod} (opt_val_{cv} (select {m} {k}))))))"
+                    ),
                 ))
             }
             Builtin::Push => {
@@ -2532,8 +2610,13 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let es = self.enc.sort(et);
                 let x = self.enc.fresh("x");
                 let i = self.enc.fresh("i");
-                Ok(format!(
-                    "(lambda (({x} {es})) (exists (({i} Int)) (and (<= 0 {i}) (< {i} (seq.len {seq})) (= (seq.nth {seq} {i}) {x}))))"
+                Ok(self.emit_array_lambda(
+                    &es,
+                    "Bool",
+                    &x,
+                    format!(
+                        "(exists (({i} Int)) (and (<= 0 {i}) (< {i} (seq.len {seq})) (= (seq.nth {seq} {i}) {x})))"
+                    ),
                 ))
             }
             Builtin::Min | Builtin::Max => {
@@ -2703,48 +2786,80 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     Ok("true".to_owned())
                 }
             }
-            Domain::Set(set_expr) => {
-                // Fast path: `RangeSet(lo, hi)` becomes `(and (<= lo var) (<= var hi))` directly,
-                // avoiding a lambda array allocation.
-                if let ExprKind::Builtin(Builtin::RangeSet, args) = &set_expr.kind {
-                    let lo = self.expr(&args[0])?;
-                    let hi = self.expr(&args[1])?;
-                    return Ok(format!("(and (<= {lo} {var}) (<= {var} {hi}))"));
+            Domain::Set(set_expr) => self.encode_set_member(var, ty, set_expr),
+        }
+    }
+
+    /// Directly encodes `var in set_expr`, β-reducing set literals, boolean set ops (`|`, `&`,
+    /// `-`), comprehensions, `RangeSet`, `Maps`, and `Subsets` without allocating intermediate
+    /// array lambdas or `store` wrappers.
+    fn encode_set_member(
+        &mut self,
+        var: &str,
+        ty: Ty,
+        set_expr: &Expr,
+    ) -> Result<String, EncodeError> {
+        match &set_expr.kind {
+            ExprKind::Set(elems) => {
+                let mut disj = Vec::with_capacity(elems.len());
+                for el in elems {
+                    let se = self.expr(el)?;
+                    disj.push(format!("(= {var} {se})"));
                 }
-                // Fast path: `Maps(dom, cod)` becomes direct membership over `var`.
-                if let ExprKind::Builtin(Builtin::Maps, args) = &set_expr.kind {
-                    let dom_s = self.expr(&args[0])?;
-                    let cod_s = self.expr(&args[1])?;
-                    let Type::Map(kt, vt) = self.enc.p.tys[ty.index()] else { unreachable!() };
-                    let cv = self.enc.canon(vt).0;
-                    let ks = self.enc.sort(kt);
-                    let k = self.enc.fresh("k");
-                    return Ok(format!(
-                        "(forall (({k} {ks})) \
-                         (and (= ((_ is OptSome_{cv}) (select {var} {k})) (select {dom_s} {k})) \
-                              (=> ((_ is OptSome_{cv}) (select {var} {k})) \
-                                  (select {cod_s} (opt_val_{cv} (select {var} {k}))))))"
-                    ));
+                Ok(smt_or(&disj))
+            }
+            ExprKind::Binary(BinOp::Union, a, b) => {
+                let ma = self.encode_set_member(var, ty, a)?;
+                let mb = self.encode_set_member(var, ty, b)?;
+                Ok(format!("(or {ma} {mb})"))
+            }
+            ExprKind::Binary(BinOp::Intersect, a, b) => {
+                let ma = self.encode_set_member(var, ty, a)?;
+                let mb = self.encode_set_member(var, ty, b)?;
+                Ok(format!("(and {ma} {mb})"))
+            }
+            ExprKind::Binary(BinOp::Diff, a, b) => {
+                let ma = self.encode_set_member(var, ty, a)?;
+                let mb = self.encode_set_member(var, ty, b)?;
+                Ok(format!("(and {ma} (not {mb}))"))
+            }
+            ExprKind::SetOf { binders, filter, value } => {
+                self.encode_setof_member(var, binders, filter.as_deref(), value)
+            }
+            ExprKind::Builtin(Builtin::RangeSet, args) => {
+                let lo = self.expr(&args[0])?;
+                let hi = self.expr(&args[1])?;
+                Ok(format!("(and (<= {lo} {var}) (<= {var} {hi}))"))
+            }
+            ExprKind::Builtin(Builtin::Maps, args) => {
+                let dom_s = self.expr(&args[0])?;
+                let cod_s = self.expr(&args[1])?;
+                let Type::Map(kt, vt) = self.enc.p.tys[ty.index()] else { unreachable!() };
+                let cv = self.enc.canon(vt).0;
+                let ks = self.enc.sort(kt);
+                let k = self.enc.fresh("k");
+                Ok(format!(
+                    "(forall (({k} {ks})) \
+                     (and (= ((_ is OptSome_{cv}) (select {var} {k})) (select {dom_s} {k})) \
+                          (=> ((_ is OptSome_{cv}) (select {var} {k})) \
+                              (select {cod_s} (opt_val_{cv} (select {var} {k}))))))"
+                ))
+            }
+            ExprKind::Builtin(Builtin::Subsets, args) => {
+                let sup_s = self.expr(&args[0])?;
+                let Type::Set(et) = self.enc.p.tys[ty.index()] else { unreachable!() };
+                if let Some(elems) = self.enc.exact_sort_elements(et, 16) {
+                    let conds: Vec<String> = elems
+                        .into_iter()
+                        .map(|el| format!("(=> (select {var} {el}) (select {sup_s} {el}))"))
+                        .collect();
+                    return Ok(smt_and(&conds));
                 }
-                // Fast path: `Subsets(sup)` becomes subset condition directly. Only enumerate when
-                // the element sort has no `Range` (otherwise elements outside the range would be
-                // left unconstrained).
-                if let ExprKind::Builtin(Builtin::Subsets, args) = &set_expr.kind {
-                    let sup_s = self.expr(&args[0])?;
-                    let Type::Set(et) = self.enc.p.tys[ty.index()] else { unreachable!() };
-                    if let Some(elems) = self.enc.exact_sort_elements(et, 16) {
-                        let conds: Vec<String> = elems
-                            .into_iter()
-                            .map(|el| format!("(=> (select {var} {el}) (select {sup_s} {el}))"))
-                            .collect();
-                        return Ok(smt_and(&conds));
-                    }
-                    let es = self.enc.sort(et);
-                    let x = self.enc.fresh("x");
-                    return Ok(format!(
-                        "(forall (({x} {es})) (=> (select {var} {x}) (select {sup_s} {x})))"
-                    ));
-                }
+                let es = self.enc.sort(et);
+                let x = self.enc.fresh("x");
+                Ok(format!("(forall (({x} {es})) (=> (select {var} {x}) (select {sup_s} {x})))"))
+            }
+            _ => {
                 let set = self.expr(set_expr)?;
                 Ok(format!("(select {set} {var})"))
             }

@@ -14,7 +14,7 @@ use spock_ir::{Program, Span};
 
 use crate::{
     decode::{DecodedState, decode_int, decode_state},
-    encode::{Branch, Encoded, NamedPred, encode, smt_and, smt_or},
+    encode::{Branch, Encoded, NamedPred, encode_for, smt_and, smt_or},
     prove::replace_ident,
     solver::{CheckSat, Session, Solver},
 };
@@ -75,7 +75,7 @@ pub struct SymbolicReport {
 /// Runs bounded symbolic model checking on `program` up to `options.depth` steps.
 pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicReport {
     let started = Instant::now();
-    let enc = match encode(program) {
+    let enc = match encode_for(program, options.solver) {
         Ok(e) => e,
         Err(err) => {
             return SymbolicReport {
