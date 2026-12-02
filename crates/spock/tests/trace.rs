@@ -305,3 +305,58 @@ fn a_behavior_spock_check_printed_reads_back_as_a_trace() {
         assert_eq!(run.code, checked.code, "{spec}: {}{}", run.stdout, run.stderr);
     }
 }
+
+#[test]
+fn a_trace_that_violates_an_invariant_or_step_property_exits_12_or_13() {
+    let spec = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self, d: Int) -> State { Self { ..self, x: self.x + d } }
+    action next(self) -> State { any d in {-1, 1} { self.step(d) } }
+    fn small(self) -> Bool { self.x < 2 }
+    fn non_decreasing(self, next: State) -> Bool { next.x >= self.x }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::small];
+    step_properties = [State::non_decreasing];
+}
+"#;
+    let inv_trace = "{\"state\":{\"x\":0}}\n{\"state\":{\"x\":1}}\n{\"state\":{\"x\":2}}\n";
+    let step_trace = "{\"state\":{\"x\":0}}\n{\"state\":{\"x\":-1}}\n";
+    let d = dir(&[("s.spock", spec), ("inv.jsonl", inv_trace), ("step.jsonl", step_trace)]);
+
+    let run = spock(d.path(), &["trace", "s.spock", "inv.jsonl"]);
+    assert_eq!(run.code, 12, "{}", run.stdout);
+    assert!(
+        run.stdout.contains("invariant State::small is violated at line 3 of inv.jsonl"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("a behavior to the violating state, 3 states:"), "{}", run.stdout);
+    assert!(run.stdout.contains("— Spock"), "{}", run.stdout);
+    let (code, report) = json(d.path(), &["trace", "s.spock", "inv.jsonl"]);
+    assert_eq!(code, 12);
+    assert_eq!(
+        report["outcome"],
+        serde_json::json!({ "kind": "invariant", "name": "State::small", "line": 3 })
+    );
+
+    let run = spock(d.path(), &["trace", "s.spock", "step.jsonl"]);
+    assert_eq!(run.code, 13, "{}", run.stdout);
+    assert!(
+        run.stdout
+            .contains("step property State::non_decreasing is violated at line 2 of step.jsonl"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("— Spock"), "{}", run.stdout);
+    let (code, report) = json(d.path(), &["trace", "s.spock", "step.jsonl"]);
+    assert_eq!(code, 13);
+    assert_eq!(
+        report["outcome"],
+        serde_json::json!({ "kind": "step_property", "name": "State::non_decreasing", "line": 2 })
+    );
+}

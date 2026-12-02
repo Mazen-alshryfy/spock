@@ -382,5 +382,9 @@ fn print_human(results: &[CaseResult], passed: usize, failed: usize, elapsed: f6
         }
     }
     let noun = if results.len() == 1 { "model" } else { "models" };
-    println!("{} {noun}: {passed} passed, {failed} failed ({elapsed:.2} s)", results.len());
+    if failed == 0 {
+        println!("🖖 {} {noun}: {passed} passed, 0 failed ({elapsed:.2} s)", results.len());
+    } else {
+        println!("{} {noun}: {passed} passed, {failed} failed ({elapsed:.2} s)", results.len());
+    }
 }

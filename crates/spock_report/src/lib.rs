@@ -3,6 +3,7 @@
 //! these, and spock_trace's rejections are these, so a test that checks a trace fails with
 //! what `spock trace` would print.
 
+pub mod quote;
 pub mod show;
 mod trace;
 
@@ -154,12 +155,19 @@ pub fn check(sources: &Sources, report: &Report) -> String {
             out
         }
     };
-    out += &format!("{model}: {}\n", show::summary(report));
+    if report.outcome == Outcome::Ok {
+        out += &format!("{model}: {} 🖖\n", show::summary(report));
+    } else {
+        out += &format!("{model}: {}\n", show::summary(report));
+    }
     if !report.unchecked.is_empty() {
         out += &format!(
             "warning: the check stopped before liveness, so it didn't check all of {}\n",
             report.unchecked.join(", ")
         );
+    }
+    if let Some(q) = quote::for_check(model, &report.outcome) {
+        out += &q;
     }
     out
 }

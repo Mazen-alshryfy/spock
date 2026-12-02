@@ -1,8 +1,8 @@
-# spock
+# spock 🖖
 
 Find the bugs in a design before they are in the code. spock tries every way your system
 can run, and when one goes wrong it shows you the shortest way there. You write the spec in a
-language that reads like a little Rust.
+language that reads like a little Rust. Live long and prosper.
 
 - **Specs read like Rust.** The state is a struct, an action is a function that returns the
   next state, and a property is a function that returns `Bool`.
@@ -19,7 +19,9 @@ language that reads like a little Rust.
 - **Never checks the same thing twice.** If nothing changed, the answer comes from the cache.
 - **Checks your code against the spec.** `spock trace` reads a log of a real run and finds a
   behavior of the spec that matches it, or the first step the spec doesn't allow.
-- **Ready for CI.** The exit code says what was found, and `--json` gives the full report.
+- **Ready for CI.** `spock test specs/` checks every model in parallel against its `expect`
+  setting (including bug models that must fail), exit codes say what was found, and `--json`
+  gives the full report.
 
 ## Install
 
@@ -112,6 +114,7 @@ a shortest behavior to a state that violates it, 5 states:
   5  State::write(b)
        pc[b] = Done
 two_procs: 12 distinct states, depth 5 (13 generated in 0.00 s)
+🖖 "Once you have eliminated the impossible, whatever remains, however improbable, must be the truth." — Spock
 ```
 
 Both processes read 0 before either writes, so one update is lost and the counter ends at 1.
@@ -152,6 +155,7 @@ a behavior that violates it, 1 state, then stutters forever:
        pc = {a -> Read, b -> Read}
        reg = {a -> 0, b -> 0}
 finishes: 13 distinct states, depth 5 (15 generated in 0.00 s)
+🖖 "Live long and prosper — though this behavior does neither." — Spock
 ```
 
 Nothing forces a process to take a step, so the system may just stop. Say that `next` keeps
@@ -163,7 +167,7 @@ running whenever it can, and the property holds:
 
 ```console
 $ spock check counter.spock --model finishes
-finishes: ok, 13 distinct states, depth 5 (15 generated in 0.01 s)
+finishes: ok, 13 distinct states, depth 5 (15 generated in 0.01 s) 🖖
 ```
 
 ## Check a run of your code
@@ -202,6 +206,7 @@ a behavior that matches lines 1 to 4, 4 states:
        pc[b] = Write
        reg[b] = 1
 two_procs: a behavior matches 4 of 5 states of run.jsonl (at most 1 candidate state, 7 generated in 0.00 s)
+🖖 "Highly illogical. The trace departs from the specification." — Spock
 ```
 
 A line without an action is any step, or none. A behavior `spock check` prints is a trace
@@ -229,11 +234,13 @@ the model, `hidden = [State::lose];`, and any number of them may come between tw
   commit, the bakery algorithm, dining philosophers and Dijkstra's termination detection.
 - [The language guide](docs/rfds/RFD0001-spock-language.md#guide-level-explanation) covers
   types, functions, actions, properties, fairness and models.
-- `spock check --help` lists the options: `--model`, `--workers`, `--json`, `--no-cache`
-  and more.
+- `spock check --help`, `spock test --help` and `spock trace --help` list the options:
+  `--model`, `--filter`, `--workers`, `--json`, `--no-cache` and more.
 - The exit code is 0 when everything holds, 10 for a false assumption, 11 for a deadlock, 12
-  for an invariant, 13 for a property, and 150 for an error in the spec. `spock trace`
-  exits 0 when a behavior matches, and 14 when none does.
+  for an invariant, 13 for a property, and 150 for an error in the spec. `spock trace` exits
+  0 when a behavior matches, 12 or 13 when it violates an invariant or step property, and 14
+  when none matches. `spock test` exits 0 when every model matches its `expect`, and 1
+  otherwise.
 - [Trace validation](docs/rfds/RFD0008-trace-validation.md) says how `spock trace` matches
   a run against the spec.
 - `spock skill` prints a skill that teaches coding agents to write, check and trace specs.

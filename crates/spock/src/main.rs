@@ -42,7 +42,7 @@ const SPEC_ERROR: u8 = 150;
 /// spock's skill for coding agents, which `spock skill` prints.
 const SKILL: &str = include_str!("../SKILL.md");
 
-/// Spock checks models of `.spock` files: TLA's logic of actions, in a small Rust.
+/// 🖖 Spock checks models of `.spock` files: TLA's logic of actions, in a small Rust.
 #[derive(clap::Parser)]
 #[command(name = "spock", version)]
 enum Command {

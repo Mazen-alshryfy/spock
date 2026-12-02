@@ -7,7 +7,7 @@ use spock_engine::{
 use spock_ir::{Program, Seen, Trace};
 use spock_syntax::{Diagnostic, Span};
 
-use crate::{Sources, render, show};
+use crate::{Sources, quote, render, show};
 
 /// A trace, and the file it was read from: its path, as the report names it, and its text.
 pub struct TraceFile<'a> {
@@ -82,7 +82,7 @@ impl Run<'_> {
                     "invariant {name} is violated {where_} line {line} of {}",
                     self.file.path
                 );
-                self.error_at(*at, message) + &self.behavior(behavior)
+                self.error_at(*at, message) + &self.violating_behavior(behavior)
             }
             Outcome::PropertyViolated { name, at, behavior } => {
                 let line = self.line(*at);
@@ -92,10 +92,10 @@ impl Run<'_> {
                     "at"
                 };
                 let message = format!(
-                    "property {name} is violated {where_} line {line} of {}",
+                    "step property {name} is violated {where_} line {line} of {}",
                     self.file.path
                 );
-                self.error_at(*at, message) + &self.behavior(behavior)
+                self.error_at(*at, message) + &self.violating_behavior(behavior)
             }
             Outcome::Diverges { at, behavior, misses } => {
                 let line = self.line(*at);
@@ -119,34 +119,73 @@ impl Run<'_> {
             }
         };
         out += &self.summary(report);
+        if let Some(q) = quote::for_trace(model, &report.outcome) {
+            out += &q;
+        }
         out
     }
 
-    /// `two: ok, a behavior matches all 3 states of run.jsonl (..)`.
+    /// `two: ok, a behavior matches all 3 states of run.jsonl (..) 🖖`.
     fn summary(&self, report: &Report) -> String {
         let model = &self.program().model.name;
+        let path = self.file.path;
         let total = self.file.trace.events.len();
         let states = |n: usize| if n == 1 { "1 state".to_owned() } else { format!("{n} states") };
-        let matched = match (&report.outcome, report.matched) {
-            (Outcome::Matches { .. }, _) => format!("ok, a behavior matches all {}", states(total)),
-            (Outcome::InvariantViolated { name, .. }, _) => {
-                format!("invariant {name} is violated on")
+        let where_ = |behavior: &[Matched]| {
+            if behavior.last().is_some_and(|m| m.event.is_none()) { "before" } else { "at" }
+        };
+        let (headline, salute) = match (&report.outcome, report.matched) {
+            (Outcome::Matches { .. }, _) => {
+                (format!("ok, a behavior matches all {} of {path}", states(total)), " 🖖")
             }
-            (Outcome::PropertyViolated { name, .. }, _) => {
-                format!("property {name} is violated on")
-            }
-            (_, 0) => format!("no behavior matches the first of {}", states(total)),
-            (_, n) => format!("a behavior matches {n} of {}", states(total)),
+            (Outcome::InvariantViolated { name, at, behavior }, _) => (
+                format!(
+                    "invariant {name} is violated {} line {} of {path}",
+                    where_(behavior),
+                    self.line(*at)
+                ),
+                "",
+            ),
+            (Outcome::PropertyViolated { name, at, behavior }, _) => (
+                format!(
+                    "step property {name} is violated {} line {} of {path}",
+                    where_(behavior),
+                    self.line(*at)
+                ),
+                "",
+            ),
+            (_, 0) => (format!("no behavior matches the first of {} of {path}", states(total)), ""),
+            (_, n) => (format!("a behavior matches {n} of {} of {path}", states(total)), ""),
         };
         let most = match report.most {
             1 => "1 candidate state".to_owned(),
             n => format!("{} candidate states", show::count(n as u64)),
         };
         format!(
-            "{model}: {matched} of {} (at most {most}, {} generated in {})\n",
-            self.file.path,
+            "{model}: {headline} (at most {most}, {} generated in {}){salute}\n",
             show::count(report.generated),
             show::seconds(report.elapsed)
+        )
+    }
+
+    /// The behavior ending in a state or step that violated an invariant or step property.
+    fn violating_behavior(&self, behavior: &[Matched]) -> String {
+        if behavior.is_empty() {
+            return String::new();
+        }
+        let states = if behavior.len() == 1 {
+            "1 state".to_owned()
+        } else {
+            format!("{} states", behavior.len())
+        };
+        let trace: Vec<State> = behavior.iter().map(|m| m.state.clone()).collect();
+        let note = |i: usize| match behavior[i].event {
+            Some(event) => Some(format!("line {}", self.line(event))),
+            None => Some("hidden".to_owned()),
+        };
+        format!(
+            "a behavior to the violating state, {states}:\n{}",
+            show::noted(self.program(), &trace, note)
         )
     }
 

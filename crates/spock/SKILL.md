@@ -3,13 +3,15 @@ name: spock
 description: Write, check and debug `.spock` specs with spock, a model checker whose specs read like a little Rust, and check a system's runs against its spec. Use when designing, reviewing or debugging a concurrent, distributed or stateful algorithm or protocol; when a task mentions spock, TLA+, TLC, PlusCal, model checking, invariants, deadlocks, liveness or fairness; or when code should be checked against a spec.
 ---
 
-# spock
+# spock 🖖
 
 spock finds the bugs in a design before they are in the code. A spec says what state a
 system has and which steps it may take. `spock check` tries every behavior of a model of the
-spec, and reports the shortest one that breaks an invariant or a property. `spock trace`
-checks a log of a real run against the spec. spock checks the properties TLA+'s TLC
-checks, and on 180 models ported from the TLA+ examples it gives TLC's answers.
+spec, and reports the shortest one that breaks an invariant or a property. `spock test` runs
+a directory of models in parallel against each model's `expect` (including bug models).
+`spock trace` checks a log of a real run against the spec and its invariants. spock checks
+the properties TLA+'s TLC checks, and on 180 models ported from the TLA+ examples it gives
+TLC's answers.
 
 ## Install
 
@@ -17,8 +19,8 @@ checks, and on 180 models ported from the TLA+ examples it gives TLC's answers.
 $ cargo install --locked spock-cli
 ```
 
-The command is `spock`. `spock skill` prints this file. `spock check --help` and
-`spock trace --help` list every option.
+The command is `spock`. `spock skill` prints this file. `spock check --help`,
+`spock test --help` and `spock trace --help` list every option.
 
 ## Work in this order
 
@@ -123,9 +125,9 @@ model finishes {
 
 ```console
 $ spock check jobs.spock --model three_workers
-three_workers: ok, 80 distinct states, depth 9 (321 generated in 0.01 s)
+three_workers: ok, 80 distinct states, depth 9 (321 generated in 0.01 s) 🖖
 $ spock check jobs.spock --model finishes
-finishes: ok, 44 distinct states, depth 7 (97 generated in 0.01 s)
+finishes: ok, 44 distinct states, depth 7 (97 generated in 0.01 s) 🖖
 ```
 
 Without `require self.status[w] == Idle;`, a busy worker can take a second job and drop the
@@ -150,6 +152,7 @@ a shortest behavior to a state that violates it, 3 states:
        todo = {2, 3}
        status[w1] = Busy(1)
 three_workers: 6 distinct states, depth 3 (14 generated in 0.00 s)
+🖖 "Once you have eliminated the impossible, whatever remains, however improbable, must be the truth." — Spock
 ```
 
 Each state is under the action and the arguments of the step that reached it. The first
@@ -171,6 +174,7 @@ a behavior that violates it, 1 state, then stutters forever:
        status = {w1 -> Idle, w2 -> Idle}
        done = {}
 finishes: 44 distinct states, depth 7 (97 generated in 0.00 s)
+🖖 "The needs of the many outweigh the needs of the few." — Spock
 ```
 
 ## The language
@@ -178,8 +182,10 @@ finishes: 44 distinct states, depth 7 (97 generated in 0.00 s)
 ### Declarations
 
 - `type Worker;` is a set of atoms, which each model lists: `type Worker = {w1, w2};`.
-  Atoms only compare for equality.
-- `type Status = | Idle | Busy(Job) | Wait { since: Int }` is a variant. A constructor is
+  Atoms only compare for equality. Use `Map<Worker, V>` (or `Map<0..N, V>`) for per-entity
+  or per-shard state rather than duplicating fields like `w1_state`, `w2_state`.
+- `type Status = | Idle | Busy(Job) | Wait { since: Int }` is an enum/variant with optional
+  positional or named payloads (matchable with `match` and `require let`). A constructor is
   written bare (`Idle`) when its name is unique in the file or the type expected where it
   stands says which, as in `self.status[w] == Idle`, and as `Status::Idle` otherwise.
 - `struct State { .. }` is a struct. A model's state type is the struct its `init` returns.
@@ -290,6 +296,7 @@ A model picks the values to check with and what must hold. A file may have sever
 
 | Setting | Means |
 |---|---|
+| `..fixed;` | first in a model: inherit `fixed`'s types, constants and settings, overriding any redeclared |
 | `type Worker = {w1, w2};` | the atoms of `type Worker;` |
 | `const JOBS = 3;` | the value of a `const` declared without one |
 | `init = State::init;`, `next = State::next;` | the initial states, and the steps |
@@ -302,15 +309,22 @@ A model picks the values to check with and what must hold. A file may have sever
 | `step_constraints = [State::fair_step];` | a step outside one is checked, but the state it reaches isn't explored |
 | `symmetry = [Worker];` | states that differ by renaming workers count as one |
 | `deadlock = false;` | a state with no step isn't a violation; it is by default |
+| `terminal = State::is_done;` | valid terminal states (`fn(self) -> Bool`) when `deadlock` is true |
 | `hidden = [State::lose];` | steps that a system's traces don't log |
+| `expect = invariant(State::safe);` | what `spock test` expects (`ok` by default) |
 | `spec = main;`, `refines = [other::main via State::as_other];` | see Refinement, below |
 
+- **Model inheritance.** Start a bug or variant model from a base model with `..fixed;`
+  first: `model bug { ..fixed; const CHECK = false; expect = invariant(State::safe); }`.
+  It keeps everything `fixed` set and replaces only what it names.
 - **Fairness.** `weakly_fair(a)` is TLA+'s `WF`: an action that stays enabled eventually
   takes a step. `strongly_fair(a)` is `SF`: an action enabled again and again eventually
   takes one. For each process, write
   `fairness = [all p: Proc { weakly_fair(|s: State| s.step(p)) }];`.
-- **Deadlock** is checked by default: a reachable state with no step is a violation. Say
-  `deadlock = false;` when the system may stop.
+- **Deadlock and terminal states.** Deadlock is checked by default: a reachable state with
+  no step is a violation. Set `terminal = State::is_done;` when valid terminal states may
+  stop (without writing a manual `action done` stutter) while unexpected deadlocks must
+  still fail, or `deadlock = false;` when any state may stop.
 - **Constraints** bound a model whose state grows forever, such as a counter or a queue.
 - **Refinement.** `spec main { init = ..; next = ..; fairness = [..]; }` names a behavior, and
   a model may say `spec = main;` in place of `init`, `next` and `fairness`.
@@ -323,6 +337,8 @@ A model picks the values to check with and what must hold. A file may have sever
 |---|---|
 | `spock check FILE` | checks the file's only model |
 | `spock check FILE --model NAME` | checks one model of several |
+| `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect` |
+| `--filter SUBSTR` | `spock test`: run only models whose `FILE MODEL` contains SUBSTR |
 | `--workers N` | uses N threads, one per core by default |
 | `--max-distinct N` | stops with an error after N distinct states |
 | `--json` | prints the report as one JSON object |
@@ -330,11 +346,12 @@ A model picks the values to check with and what must hold. A file may have sever
 
 | Exit code | Means |
 |---|---|
-| 0 | nothing is violated; for `spock trace`, a behavior matches the trace |
+| 0 | nothing is violated; for `spock test`, all match; for `spock trace`, a behavior matches |
+| 1 | `spock test`: one or more models didn't match their `expect` |
 | 10 | an assumption is false |
 | 11 | a deadlock |
-| 12 | an invariant, or a field's range, is violated |
-| 13 | a step property or a temporal property is violated |
+| 12 | an invariant, or a field's range, is violated (`spock check` and `spock trace`) |
+| 13 | a step property or temporal property is violated (`spock check` and `spock trace`) |
 | 14 | `spock trace`: no behavior matches the trace |
 | 150 | an error in the spec or the trace, or while checking |
 | 2 | the command line is wrong |
@@ -378,9 +395,12 @@ a behavior that matches lines 1 to 2, 2 states:
        todo = {1, 2}
        status[w1] = Busy(0)
 finishes: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate state, 10 generated in 0.00 s)
+🖖 "Speculation is unnecessary when the facts contradict the model." — Spock
 ```
 
-The worker `w1` took a second job while it was busy, which the spec doesn't allow.
+The worker `w1` took a second job while it was busy, which the spec doesn't allow. `spock
+trace` also checks the model's range types, `invariants` and `step_properties` on every
+initial, hidden and logged state or step along the trace (exiting 12 or 13 on a violation).
 
 - A line without an action is any step, or none. A field may be `null`, which is unknown,
   but in an `Option`, where `null` is `None`. A line may give one key of a map as a path:
@@ -414,8 +434,9 @@ tests without spock's compiler and engine, depend on `spock_trace` with
 - **A state space that never ends.** A field of type `Int` that only grows makes the check
   run until memory runs out. Give the field a range, add a constraint, or pass
   `--max-distinct`.
-- **Forgetting `deadlock = false;`** for a system that is meant to stop. Its final states
-  are then deadlocks, and spock reports one.
+- **Forgetting `terminal = State::is_done;` or `deadlock = false;`** for a system that is
+  meant to stop. Use `terminal` when only valid final states may stop (and unexpected
+  deadlocks should still fail), or `deadlock = false;` when any state may stop.
 - **"eventually" without fairness.** Without fairness, a behavior may stop taking steps at
   any point, so an `eventually` that doesn't hold at the start fails there.
 - **Symmetry with temporal properties.** spock refuses to check liveness under symmetry.

@@ -69,7 +69,8 @@ a behavior that matches lines 1 to 2, 2 states:
        done = {a}
 two: a behavior matches 2 of 3 states of the trace (at most 1 candidate state, 4"#
     );
-    assert!(took.ends_with(" s)\n"), "{took}");
+    assert!(took.contains(" s)\n🖖 \""), "{took}");
+    assert!(took.ends_with(" — Spock\n"), "{took}");
 }
 
 #[test]

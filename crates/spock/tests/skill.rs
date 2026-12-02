@@ -40,6 +40,9 @@ fn untimed(text: &str) -> String {
     text.lines()
         .map(|line| match line.rfind(" generated in ") {
             Some(at) if line.ends_with(" s)") => format!("{} generated in T s)", &line[..at]),
+            Some(at) if line.ends_with(" s) 🖖") => {
+                format!("{} generated in T s) 🖖", &line[..at])
+            }
             _ => line.to_owned(),
         })
         .collect::<Vec<_>>()

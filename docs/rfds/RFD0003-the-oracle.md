@@ -221,8 +221,9 @@ other, and a `--baseline` run against an unchanged build takes seconds.
 
 `spock trace --json` prints the report of checking a trace of a system's run against a
 model (RFD0008), as one object in the same way. It exits 0 when a behavior of the model
-matches the trace, 14 when none does, and 150 for an error in the spec or the trace, or
-while checking it. The oracle doesn't read it; it is for CI and tools.
+matches the trace, 12 when an invariant is violated, 13 when a step property is violated,
+14 when no behavior matches, and 150 for an error in the spec or the trace, or while
+checking it. The oracle doesn't read it; it is for CI and tools.
 
 ```json
 {
@@ -260,7 +261,9 @@ while checking it. The oracle doesn't read it; it is for CI and tools.
 }
 ```
 
-- `outcome.kind` is `matches`, `diverges` or `error`.
+- `outcome.kind` is `matches`, `invariant`, `step_property`, `diverges` or `error`.
+  - `invariant` and `step_property` give the violated `name` and the `line` of the trace at
+    or before which it failed; `behavior` ends in the violating state.
   - `diverges` gives the `line` of the trace's first state that no behavior explains, and
     `misses`: why its step fails from a few of the states the run could be in before it.
   - `error` has a `message`, a `location` as `spock check`'s, in the spec or the trace, and
