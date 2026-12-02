@@ -15,6 +15,7 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('179/179');
     expect(html).toContain('spock.leostera.dev/install.sh');
     expect(html).toContain('spock.leostera.dev/llms.txt');
+    expect(html).toContain('/paper.pdf');
   });
 
   test('serves /llms.txt as plain text', async () => {
