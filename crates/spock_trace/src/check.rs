@@ -13,7 +13,7 @@ use spock_engine::{
     Outcome as CheckOutcome,
     trace::{Options, Outcome},
 };
-use spock_ir::{Program, Seen, TypeDefKind};
+use spock_ir::{Program, Seen, Ty, Type, TypeDefKind};
 use spock_report::{Sources, TraceFile};
 
 use crate::{AsTrace, Trace};
@@ -532,7 +532,7 @@ pub fn check_dir(
     })?;
     let spec_actions: Vec<String> = program.actions.iter().map(|a| a.name.clone()).collect();
     let leaf_actions = spock_engine::trace::step_actions(&program);
-    let spec_fields = state_field_names(&program);
+    let spec_fields = state_field_paths(&program);
 
     let sources = Sources { spec: &path_str, source: &source, program: &program, color: false };
     let mut total_lines = 0usize;
@@ -666,8 +666,8 @@ fn check_loaded(sources: &Sources<'_>, trace_label: &str, text: &str) -> Result<
             }
             let spec_actions = program.actions.iter().map(|a| a.name.clone()).collect();
             let leaf_actions = spock_engine::trace::step_actions(program);
-            let spec_fields = state_field_names(program);
-            let observed_fields = collect_observed_fields(&read, &spec_fields);
+            let spec_fields = state_field_paths(program);
+            let observed_fields = collect_observed_fields(program, &read);
             return Ok(Matched {
                 lines: read.events.len(),
                 most: report.most,
@@ -687,43 +687,114 @@ fn check_loaded(sources: &Sources<'_>, trace_label: &str, text: &str) -> Result<
     Err(Rejected { line, message: spock_report::trace(sources, &file, &report) })
 }
 
-fn state_field_names(program: &Program) -> Vec<String> {
-    match &program.types[program.state.index()].kind {
-        TypeDefKind::Struct(fields) => fields.iter().map(|f| f.name.clone()).collect(),
-        _ => Vec::new(),
+/// Lists every leaf field path on `State`, expanding nested structs as `p.a`, `p.b`
+/// (matching `spock trace`'s coverage reporting).
+fn state_field_paths(program: &Program) -> Vec<String> {
+    fn walk(program: &Program, ty: Ty, prefix: &str, out: &mut Vec<String>) {
+        if let Type::Def(id) = program.ty(ty)
+            && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+            && !fields.is_empty()
+        {
+            for f in fields {
+                let path =
+                    if prefix.is_empty() { f.name.clone() } else { format!("{prefix}.{}", f.name) };
+                walk(program, f.ty, &path, out);
+            }
+            return;
+        }
+        if !prefix.is_empty() {
+            out.push(prefix.to_owned());
+        }
     }
+    let mut out = Vec::new();
+    if let TypeDefKind::Struct(fields) = &program.def(program.state).kind {
+        for f in fields {
+            walk(program, f.ty, &f.name, &mut out);
+        }
+    }
+    out
 }
 
 fn seen_has_observation(seen: &Seen) -> bool {
     match seen {
         Seen::Unknown => false,
         Seen::Is(_) => true,
-        Seen::Fields(fields) => fields.is_empty() || fields.iter().any(seen_has_observation),
+        Seen::Fields(parts) => parts.iter().any(seen_has_observation),
         Seen::Keys(entries) => entries.iter().any(|(_, v)| seen_has_observation(v)),
         Seen::Items(items) => items.iter().any(|(_, v)| seen_has_observation(v)),
     }
 }
 
-fn collect_observed_fields(trace: &spock_ir::Trace, spec_fields: &[String]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for ev in &trace.events {
-        match &ev.state {
-            Seen::Is(_) => {
-                out.extend(spec_fields.iter().cloned());
-            }
-            Seen::Fields(fields) => {
-                for (i, seen) in fields.iter().enumerate() {
-                    if seen_has_observation(seen)
-                        && let Some(name) = spec_fields.get(i)
-                    {
-                        out.insert(name.clone());
-                    }
+fn collect_observed_paths(
+    program: &Program,
+    ty: Ty,
+    prefix: &str,
+    seen: &Seen,
+    out: &mut BTreeSet<String>,
+) {
+    match seen {
+        Seen::Unknown => {}
+        Seen::Is(_) => {
+            if let Type::Def(id) = program.ty(ty)
+                && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+                && !fields.is_empty()
+            {
+                for f in fields {
+                    let path = if prefix.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{prefix}.{}", f.name)
+                    };
+                    collect_observed_paths(program, f.ty, &path, seen, out);
                 }
+            } else if !prefix.is_empty() {
+                out.insert(prefix.to_owned());
             }
-            _ => {}
+        }
+        Seen::Fields(parts) => {
+            if let Type::Def(id) = program.ty(ty)
+                && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+                && !fields.is_empty()
+            {
+                for (f, part) in fields.iter().zip(parts) {
+                    let path = if prefix.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{prefix}.{}", f.name)
+                    };
+                    collect_observed_paths(program, f.ty, &path, part, out);
+                }
+            } else if !prefix.is_empty() && seen_has_observation(seen) {
+                out.insert(prefix.to_owned());
+            }
+        }
+        Seen::Keys(_) | Seen::Items(_) => {
+            if !prefix.is_empty() && seen_has_observation(seen) {
+                out.insert(prefix.to_owned());
+            }
         }
     }
+}
+
+fn collect_observed_fields(program: &Program, trace: &spock_ir::Trace) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Some(ty_idx) = program.tys.iter().position(|t| *t == Type::Def(program.state)) else {
+        return out;
+    };
+    let state_ty = Ty(ty_idx as u32);
+    for ev in &trace.events {
+        collect_observed_paths(program, state_ty, "", &ev.state, &mut out);
+    }
     out
+}
+
+fn field_is_observed(observed: &BTreeSet<String>, spec_fields: &[String], wanted: &str) -> bool {
+    if observed.contains(wanted) {
+        return true;
+    }
+    let prefix = format!("{wanted}.");
+    let matching: Vec<&String> = spec_fields.iter().filter(|f| f.starts_with(&prefix)).collect();
+    !matching.is_empty() && matching.iter().all(|leaf| observed.contains(*leaf))
 }
 
 fn missing_from(expected: &[String], observed: &BTreeSet<String>) -> Vec<String> {
@@ -769,7 +840,9 @@ fn evaluate_coverage(
         }
     }
     for wanted in &req.fields {
-        if !observed_fields.contains(wanted) && !missing_fields.contains(wanted) {
+        if !field_is_observed(observed_fields, spec_fields, wanted)
+            && !missing_fields.contains(wanted)
+        {
             missing_fields.push(wanted.clone());
         }
     }

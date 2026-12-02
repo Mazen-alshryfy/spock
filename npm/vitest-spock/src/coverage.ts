@@ -16,6 +16,17 @@ function topLevelField(key: string): string {
   return key.slice(0, cut);
 }
 
+function fieldIsObserved(
+  observed: ReadonlySet<string>,
+  specFields: readonly string[],
+  wanted: string,
+): boolean {
+  if (observed.has(wanted)) return true;
+  const prefix = `${wanted}.`;
+  const matching = specFields.filter((f) => f.startsWith(prefix));
+  return matching.length > 0 && matching.every((leaf) => observed.has(leaf));
+}
+
 function actionMatches(observed: ReadonlySet<string>, wanted: string): boolean {
   if (observed.has(wanted)) return true;
   const suffix = `::${wanted}`;
@@ -94,7 +105,7 @@ export function evaluateCoverage(
   }
   if (req.requireFields !== undefined) {
     for (const wanted of req.requireFields) {
-      if (!fieldSet.has(wanted) && !missingFields.includes(wanted)) {
+      if (!fieldIsObserved(fieldSet, snapshot.specFields, wanted) && !missingFields.includes(wanted)) {
         missingFields.push(wanted);
       }
     }
