@@ -4,7 +4,7 @@
 // Usage:
 //   node npm/scripts/stage.mjs --target aarch64-apple-darwin --binary target/release/spock --out dist/npm
 //   node npm/scripts/stage.mjs --main --out dist/npm
-//   node npm/scripts/stage.mjs --version 0.9.0 --main --out dist/npm
+//   node npm/scripts/stage.mjs --version 0.10.0 --main --out dist/npm
 
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";

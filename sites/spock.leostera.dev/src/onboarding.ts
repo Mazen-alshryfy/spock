@@ -83,7 +83,7 @@ spock check specs/protocol.spock --model any_n --symbolic --depth 8
 
 4. Tie the spec to your real implementation's tests:
 
-- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.9", features = ["tracing"] }\`
+- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.10", features = ["tracing"] }\`
   under \`[dev-dependencies]\` (zero production dependency). Hook existing \`tracing\` / \`log\`
   events, OTLP/JSON spans, or JSON logs and enforce coverage with \`Coverage::new().require_all_actions()\`.
 - **TypeScript / Vitest / Cloudflare Workers:** install \`vitest-spock\` and \`spock-cli\` as

@@ -19,7 +19,7 @@ const INSTALLS = [
   },
 ];
 
-const RUST_SNIPPET = `// Cargo.toml [dev-dependencies]: spock_trace = { version = "0.9", features = ["tracing"] }
+const RUST_SNIPPET = `// Cargo.toml [dev-dependencies]: spock_trace = { version = "0.10", features = ["tracing"] }
 #[test]
 fn counter_matches_spec() {
     let collector = spock_trace::TracingCollector::new();
@@ -102,7 +102,7 @@ export function landing(): string {
         <p class="copy-toast" role="status" hidden></p>
       </div>
     </div>
-    <p class="small">Typed TLA · Cranelift JIT · EPR + Z3/cvc5 · Rust &amp; Vitest trace conformance · <a href="/typed-tla.pdf">Typed TLA paper</a> · <a href="/paper.pdf">Systems paper</a> · v0.9.0</p>
+    <p class="small">Typed TLA · Cranelift JIT · EPR + Z3/cvc5 · Rust &amp; Vitest trace conformance · <a href="/typed-tla.pdf">Typed TLA paper</a> · <a href="/paper.pdf">Systems paper</a> · v0.10.0</p>
   </div>
 </header>
 <main>

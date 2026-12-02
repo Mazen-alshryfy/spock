@@ -3,7 +3,7 @@
 #
 #   install.sh [VERSION] [DIR]
 #
-# VERSION is a release tag (`v0.9.0`) or `latest` (the default); DIR is where `spock`
+# VERSION is a release tag (`v0.10.0`) or `latest` (the default); DIR is where `spock`
 # goes (default `~/.local/bin`). `SPOCK_VERSION`, `SPOCK_INSTALL_DIR` and `SPOCK_REPO`
 # say the same. With `gh` and a token (`GH_TOKEN`), the release is downloaded through
 # GitHub's API; else from its public URL.
