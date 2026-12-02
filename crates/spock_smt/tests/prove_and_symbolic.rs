@@ -2813,4 +2813,30 @@ model m {
         ),
         "P2-AA real bug failing final step_constraint must triage Reachable in 1 step: {p2aa_triaged:?}"
     );
+
+    // P2-AB: SafetyInvariant CTIs (`post == None`) check `s_d` directly even when `s_d` fails a
+    // `state_constraint` or the step into `s_d` fails a `step_constraint`, whereas `inc preserves
+    // le2` (`post == Some`) still requires `s_d` to be explored.
+    let p2ab_src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../redteam/repros/smt/p2ab_triage_safety_target_constrained.spock"),
+    )
+    .expect("read p2ab repro");
+    for (model_name, expected_len) in
+        [("state_constraint", 3usize), ("step_constraint", 3usize), ("initial", 1usize)]
+    {
+        let p2ab_prog = load_inline(&p2ab_src, Some(model_name));
+        let p2ab_rep = prove(&p2ab_prog, &ProveOptions { no_cache: true, ..Default::default() });
+        let p2ab_triaged = triage_failure_ctis(&p2ab_prog, &p2ab_rep, &TriageOptions::default());
+        assert!(
+            p2ab_triaged.iter().any(|r| {
+                matches!(r, Some(CtiReachability::Reachable { witness }) if witness.len() == expected_len)
+            }),
+            "P2-AB {model_name}: SafetyInvariant CTI must triage Reachable with {expected_len} states: {p2ab_triaged:?}"
+        );
+        assert!(
+            p2ab_triaged.iter().any(|r| matches!(r, Some(CtiReachability::Unreachable { .. }))),
+            "P2-AB {model_name}: constrained step CTI must triage Unreachable: {p2ab_triaged:?}"
+        );
+    }
 }

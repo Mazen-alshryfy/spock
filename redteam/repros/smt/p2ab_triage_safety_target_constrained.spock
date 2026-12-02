@@ -1,0 +1,30 @@
+// P2-AB: prove's CTI triage of a failure without a post-state ("inductive implies X", a
+// SafetyInvariant obligation) asserts the state constraints at the CTI's own state s_d, and the
+// step constraints on the step into it (symbolic.rs triage_single_cti: the base script's
+// `append_state_constraints(enc, &mut base_script, 0)` at 1495, and `append_step_constraints` /
+// `append_state_constraints(.., d)` at 1520-1521, shared by both kinds of CTI). With a
+// post-state that is right, since s_d has to be explored; here s_d is the violating state, and
+// a state that fails a constraint is still checked (RFD0001 "constraints", as TLC's CONSTRAINT
+// and ACTION_CONSTRAINT). In all three models check and `check --symbolic` report le1 violated
+// at x = 2 (2, 2 and 0 steps from an initial state), and prove's triage says
+//   inductive implies State::le1 ... triage: pre-state is unreachable within 6 steps
+//   (strengthen `inductive`)
+// (Expected: "reachable in 2 steps (real bug)", 2 and 0.) Its other failure, "State::inc
+// preserves State::le2" at x = 2, is rightly unreachable: x = 2 is never explored. Same class as
+// P2-AA (354e593), which removed the step constraint on the step to the post-state. Fix: assert
+// s_d's constraints (the state constraints at s_d and the step constraints into it) only when
+// the CTI has a post-state, e.g. in the query tail, and those of s_0..s_{d-1} in the base script.
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action init_two() -> State { let x = one_of({0, 2}); State { x: x } }
+    action inc(self) -> State { require self.x < 3; State { x: self.x + 1 } }
+    action next(self) -> State { self.inc() }
+    fn le1(self) -> Bool { self.x <= 1 }
+    fn le2(self) -> Bool { self.x <= 2 }
+    fn small(self) -> Bool { self.x <= 1 }
+    fn bound(self, next: State) -> Bool { next.x <= 1 }
+}
+model state_constraint { init = State::init; next = State::next; invariants = [State::le1]; inductive = [State::le2]; constraints = [State::small]; deadlock = false; }
+model step_constraint { init = State::init; next = State::next; invariants = [State::le1]; inductive = [State::le2]; step_constraints = [State::bound]; deadlock = false; }
+model initial { init = State::init_two; next = State::next; invariants = [State::le1]; inductive = [State::le2]; constraints = [State::small]; deadlock = false; }

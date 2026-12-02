@@ -1492,7 +1492,6 @@ fn triage_single_cti(
     if enc.state_typeok {
         writeln!(base_script, "(assert (typeok_{state_ty_idx} s_0))").unwrap();
     }
-    append_state_constraints(enc, &mut base_script, 0);
     let mut step_branch_args: Vec<StepBranchArgs> = vec![init_skolems];
 
     // Branches allowed for the CTI's failing transition `s_d -> s_post`.
@@ -1512,14 +1511,18 @@ fn triage_single_cti(
             if enc.next_branches.is_empty() {
                 return Some(CtiReachability::Unreachable { depth: options.max_depth });
             }
+            // Extending past `s_{d-1}` requires `s_{d-1}` (and the step into it, if `d > 1`) to
+            // satisfy constraints so exploration actually continues from `s_{d-1}`.
+            if d > 1 {
+                append_step_constraints(enc, &mut base_script, d - 1);
+            }
+            append_state_constraints(enc, &mut base_script, d - 1);
             let prev = format!("s_{}", d - 1);
             let (skolems, _) =
                 append_step(enc, &mut base_script, &enc.next_branches, Some(&prev), d);
             if enc.state_typeok {
                 writeln!(base_script, "(assert (typeok_{state_ty_idx} s_{d}))").unwrap();
             }
-            append_step_constraints(enc, &mut base_script, d);
-            append_state_constraints(enc, &mut base_script, d);
             step_branch_args.push(skolems);
         }
 
@@ -1532,15 +1535,20 @@ fn triage_single_cti(
 
         let s_d = format!("s_{d}");
         if let Some(post_smts) = &post_field_smts {
+            // Taking the CTI's failing step `s_d -> s_post` requires `s_d` (and the step into it,
+            // if `d > 0`) to be explored; `s_post` itself is checked even if it violates
+            // constraints, per RFD0001. When `post` is `None` (`SafetyInvariant`), `s_d` itself is
+            // the checked violating state, so neither constraint is asserted on `s_d`.
+            if d > 0 {
+                append_step_constraints(enc, &mut query_tail, d);
+            }
+            append_state_constraints(enc, &mut query_tail, d);
             let post_step = d + 1;
             let _ = append_step(enc, &mut query_tail, &post_branches, Some(&s_d), post_step);
             let checking_typeok = matches!(target, Some(TriageTarget::StateTypeOk));
             if enc.state_typeok && !checking_typeok {
                 writeln!(query_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))").unwrap();
             }
-            // Note: per RFD0001 (like TLC's ACTION_CONSTRAINT), step constraints are enforced on
-            // path steps `1..=d` (limiting further exploration), NOT on the final violating step
-            // `s_d -> s_post`, whose successor is still checked for invariants/step properties.
             let mut post_eqs = Vec::with_capacity(post_smts.len());
             for (fi, val_smt) in post_smts.iter().enumerate() {
                 post_eqs.push(format!("(= (T_{}_f{fi} s_{post_step}) {val_smt})", program.state.0));
