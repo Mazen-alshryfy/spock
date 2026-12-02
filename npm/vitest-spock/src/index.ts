@@ -38,6 +38,7 @@ export {
   isTraceBuilder,
   normalizeTraceInput,
   toNdjson,
+  validateTraceLine,
 } from "./trace.js";
 export type {
   ConformOptions,

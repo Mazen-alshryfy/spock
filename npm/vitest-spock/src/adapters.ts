@@ -72,11 +72,13 @@ export function defaultRecordMapper(record: LogRecord): TraceLine | null {
   }
 
   // Extract flat state fields when `state` wasn't passed as a nested object.
+  // Preserve explicit `undefined` values so `validateTraceLine` catches broken JS fields
+  // instead of silently dropping them into spock wildcards.
   const collectFlatState = (): TraceState | undefined => {
     const flat: Record<string, unknown> = {};
     let count = 0;
     for (const [k, v] of Object.entries(record)) {
-      if (IGNORED_META_KEYS.has(k) || v === undefined) continue;
+      if (IGNORED_META_KEYS.has(k)) continue;
       flat[k] = v;
       count += 1;
     }

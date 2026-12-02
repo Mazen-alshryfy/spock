@@ -456,3 +456,24 @@ fn p2z_coverage_uses_compiled_tail_step_sites() {
         "expected State::next_inline in missing_actions: {err:?}"
     );
 }
+
+#[test]
+fn p0o_tracing_collector_rejects_nan_and_infinity_f64_fields() {
+    let run = spock_trace::tracing::capture();
+    tracing::info!(target: "spock", event = "init", x = 0, done = "[]");
+    tracing::info!(target: "spock", action = "incr", arg = "a", x = f64::NAN);
+    let err = run
+        .check("crates/spock_trace/tests/counter.spock", Some("two"))
+        .expect_err("NaN f64 must NOT be silently dropped into wildcard");
+    let msg = err.to_string();
+    assert!(msg.contains("NaN"), "expected error mentioning NaN, got:\n{msg}");
+
+    let run_inf = spock_trace::tracing::capture();
+    tracing::info!(target: "spock", event = "init", x = 0, done = "[]");
+    tracing::info!(target: "spock", action = "incr", arg = "a", x = f64::INFINITY);
+    let err_inf = run_inf
+        .check("crates/spock_trace/tests/counter.spock", Some("two"))
+        .expect_err("Infinity f64 must NOT be silently dropped into wildcard");
+    let msg_inf = err_inf.to_string();
+    assert!(msg_inf.contains("inf"), "expected error mentioning inf, got:\n{msg_inf}");
+}

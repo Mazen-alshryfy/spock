@@ -5,6 +5,7 @@ import {
   type RecordMapper,
   type WorkersTailItem,
 } from "../adapters.js";
+import { validateTraceLine } from "../trace.js";
 import type { TraceArgs, TraceLine, TraceState } from "../types.js";
 
 /** Default Cloudflare service binding name used by `vitest-spock/cloudflare`. */
@@ -50,6 +51,7 @@ export async function emitSpock(
 ): Promise<void> {
   const fetcher = getFetcher(env, binding);
   if (fetcher === undefined) return;
+  validateTraceLine(line);
   await fetcher.fetch("https://spock.internal/emit", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -94,6 +96,7 @@ export function createTraceSink(
   if (fetcher === undefined) return NOOP_SINK;
 
   const send = async (line: TraceLine): Promise<void> => {
+    validateTraceLine(line);
     await fetcher.fetch("https://spock.internal/emit", {
       method: "POST",
       headers: { "content-type": "application/json" },

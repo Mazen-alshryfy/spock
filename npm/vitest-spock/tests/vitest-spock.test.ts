@@ -388,3 +388,48 @@ describe("autoVerifyConsole zero-boilerplate suite hook", () => {
     console.info({ action: "incr", arg: "a", x: 1 });
   });
 });
+
+describe("P0-O: reject NaN, Infinity, and undefined instead of turning them into wildcards", () => {
+  setupNodeSpock({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+
+  test("toNdjson, toConformTo, captureConsole, and emitSpock reject NaN/Infinity/undefined", async () => {
+    // NaN in state field
+    const tNan = createTrace({ x: 0, done: [] }).step("incr", ["a"], { x: Number.NaN });
+    expect(() => tNan.toNdjson()).toThrow(/trace line 2 \(state\.x\) is NaN/);
+    await expect(expect(tNan).toConformTo(COUNTER_SPEC, { model: "two" })).rejects.toThrow(
+      /state\.x.*NaN/,
+    );
+
+    // Infinity / -Infinity in state field
+    const tInf = createTrace({ x: 0, done: [] }).step("incr", ["a"], { x: Number.POSITIVE_INFINITY });
+    expect(() => tInf.toNdjson()).toThrow(/trace line 2 \(state\.x\) is Infinity/);
+
+    // Explicit undefined in state field
+    const tUndef = createTrace({ x: 0, done: [] }).step("incr", ["a"], { x: undefined });
+    expect(() => tUndef.toNdjson()).toThrow(/trace line 2 \(state\.x\) is undefined/);
+
+    // Undefined in nested array / args
+    const tArr = createTrace({ x: 0, done: [] }).step("incr", [undefined], { x: 1 });
+    expect(() => tArr.toNdjson()).toThrow(/trace line 2 \(args\[0\]\) is undefined/);
+
+    // captureConsole preserves explicit undefined fields so they are caught, not dropped
+    const cap = captureConsole();
+    try {
+      console.log({ event: "init", x: 0, done: [] });
+      console.log({ action: "incr", arg: "a", x: undefined });
+    } finally {
+      cap.restore();
+    }
+    expect(() => cap.trace.toNdjson()).toThrow(/state\.x.*undefined/);
+
+    // Live Cloudflare emitSpock rejects NaN before JSON.stringify
+    const dummyBinding = {
+      async fetch() {
+        return { ok: true, status: 200, text: async () => "{}" };
+      },
+    };
+    await expect(
+      emitSpock({ SPOCK_TRACE: dummyBinding }, "s", { action: "incr", state: { x: Number.NaN } }),
+    ).rejects.toThrow(/state\.x.*NaN/);
+  });
+});

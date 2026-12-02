@@ -581,9 +581,10 @@ impl Visit for FieldVisitor {
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
-        if let Some(num) = Number::from_f64(value) {
-            self.fields.insert(field.name().to_owned(), Value::Number(num));
-        }
+        let json = Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(value.to_string()));
+        self.fields.insert(field.name().to_owned(), json);
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {

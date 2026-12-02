@@ -1504,10 +1504,9 @@ fn triage_single_cti(
         return None;
     }
 
-    let mut last_unsat_depth: Option<usize> = None;
     for d in 0..=options.max_depth {
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
-            return last_unsat_depth.map(|depth| CtiReachability::Unreachable { depth });
+            return None;
         }
         if d > 0 {
             if enc.next_branches.is_empty() {
@@ -1579,11 +1578,11 @@ fn triage_single_cti(
                     decode_trace(enc, session, d, &step_branch_args, abstract_card).ok()?;
                 return Some(CtiReachability::Reachable { witness });
             }
-            Ok(CheckSat::Unsat) => {
-                last_unsat_depth = Some(d);
-            }
+            Ok(CheckSat::Unsat) => {}
             Ok(CheckSat::Unknown(_)) | Err(_) => {
-                return last_unsat_depth.map(|depth| CtiReachability::Unreachable { depth });
+                // Do not report `Unreachable` (with "strengthen inductive") when the solver
+                // was inconclusive at depth `d`: a witness may exist at depth `d`.
+                return None;
             }
         }
     }
