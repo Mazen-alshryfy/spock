@@ -392,6 +392,12 @@ fn validate_rejects_wrong_shapes() {
     not_a_predicate.model.invariants.push(FnId(9));
     assert!(not_a_predicate.validate().unwrap_err().message.contains("function 9"));
 
+    let mut inductive = lost_update();
+    inductive.model.inductive.push(FnId(0));
+    assert_eq!(inductive.validate(), Ok(()));
+    inductive.model.inductive.push(FnId(9));
+    assert!(inductive.validate().unwrap_err().message.contains("function 9"));
+
     let mut terminal = lost_update();
     terminal.model.terminal = Some(FnId(0));
     assert_eq!(terminal.validate(), Ok(()));

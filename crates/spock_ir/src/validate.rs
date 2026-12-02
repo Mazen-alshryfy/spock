@@ -546,6 +546,9 @@ impl<'p> Validator<'p> {
         for id in &m.invariants {
             predicate(*id, 1, "invariant")?;
         }
+        for id in &m.inductive {
+            predicate(*id, 1, "inductive invariant")?;
+        }
         for id in &m.constraints {
             predicate(*id, 1, "constraint")?;
         }

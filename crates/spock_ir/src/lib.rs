@@ -466,6 +466,11 @@ pub struct Model {
     pub assumptions: Vec<FnId>,
     /// Must hold in every state found, in this order.
     pub invariants: Vec<FnId>,
+    /// Inductive invariant conjuncts proved by `spock prove` (RFD0009): `Init => Ind`,
+    /// `Ind /\ Next => Ind'`, and `Ind => invariants`. When empty, `spock prove` uses
+    /// `invariants` directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inductive: Vec<FnId>,
     /// Must hold for every step `(s, t)` found, to a new state or not: TLA+'s `[][P]_vars`.
     pub step_properties: Vec<FnId>,
     /// A state that fails one, initial or a successor, is checked but not counted or

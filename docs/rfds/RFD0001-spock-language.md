@@ -357,6 +357,7 @@ model name {
     next = State::next;
     assumptions = [enough_procs];  // fn() -> Bool of the constants, checked first
     invariants = [State::safe, State::no_overflow];
+    inductive = [State::inv1, State::inv2];  // inductive invariant for `spock prove` (RFD0009)
     step_properties = [State::x_grows];
     constraints = [State::bounded];          // states outside it are checked, not explored
     step_constraints = [State::fair_step];   // so are the successors of steps outside it

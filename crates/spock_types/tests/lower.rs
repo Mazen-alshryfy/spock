@@ -464,7 +464,7 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(
         error("", "colour = 3;"),
-        "a model has no setting colour; it has init, next, assumptions, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, terminal, hidden, expect, spec and refines"
+        "a model has no setting colour; it has init, next, assumptions, invariants, inductive, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, terminal, hidden, expect, spec and refines"
     );
 }
 
@@ -984,4 +984,32 @@ model m {{ init = State::init; next = State::next; {setting} }}"
     let conflict =
         load("t.spock", &source("deadlock = false; terminal = State::is_done;"), None).unwrap_err();
     assert_eq!(conflict.message, "the model has `deadlock = false`, so `terminal` does nothing");
+}
+
+#[test]
+fn inductive_lowers_and_inherits() {
+    let source = "struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { Self { ..self, x: self.x + 1 } }
+    fn nonneg(self) -> Bool { self.x >= 0 }
+    fn even(self) -> Bool { self.x % 2 == 0 }
+}
+model base {
+    init = State::init;
+    next = State::next;
+    invariants = [State::nonneg];
+    inductive = [State::nonneg];
+}
+model stronger {
+    ..base;
+    inductive = [State::nonneg, State::even];
+}";
+    let base = load("i.spock", source, Some("base")).expect("base lowers");
+    assert_eq!(base.model.inductive.len(), 1);
+    assert_eq!(base.fns[base.model.inductive[0].index()].name, "State::nonneg");
+    let stronger = load("i.spock", source, Some("stronger")).expect("stronger lowers");
+    let names: Vec<&str> =
+        stronger.model.inductive.iter().map(|id| stronger.fns[id.index()].name.as_str()).collect();
+    assert_eq!(names, ["State::nonneg", "State::even"]);
 }

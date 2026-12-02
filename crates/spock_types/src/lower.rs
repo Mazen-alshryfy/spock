@@ -490,6 +490,7 @@ const SETTINGS: &[&str] = &[
     "next",
     "assumptions",
     "invariants",
+    "inductive",
     "step_properties",
     "constraints",
     "step_constraints",
@@ -3562,6 +3563,7 @@ impl<'a> Lowerer<'a> {
             Ok(ids)
         };
         m.invariants = predicates(self, "invariants", 1)?;
+        m.inductive = predicates(self, "inductive", 1)?;
         m.constraints = predicates(self, "constraints", 1)?;
         m.step_properties = predicates(self, "step_properties", 2)?;
         m.step_constraints = predicates(self, "step_constraints", 2)?;
