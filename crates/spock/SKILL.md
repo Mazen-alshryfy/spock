@@ -339,7 +339,12 @@ A model picks the values to check with and what must hold. A file may have sever
 - **Inductive invariants and unbounded proof models.** Set `inductive = [State::inv1, ..];`
   when an inductive invariant is stronger than `invariants`. Models checked by `spock prove`
   or `spock check --symbolic` may leave abstract types (`type RM;`) and constants
-  (`const N: Int;`) unbound to prove safety for all sizes.
+  (`const N: Int;`) unbound to prove safety for all sizes. `spock` / `spock test`
+  automatically dispatches models with unbound types or constants to `spock prove` (matching
+  `expect`), so finite checks and unbounded proofs can live side by side in one `.spock`
+  file and both run in CI. On unbounded sets and maps in `spock prove`, `len() == 0`,
+  `len() <= 1`, `len() == 1`, and `len() >= 2` are supported directly; for larger
+  cardinalities, write `all`/`any` quantifiers.
 
 ## Running checks
 

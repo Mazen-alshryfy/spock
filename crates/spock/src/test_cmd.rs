@@ -15,8 +15,10 @@ use std::{
 use serde::Serialize;
 use spock_check::{Cache, Source};
 use spock_engine::{Options, Outcome};
+use spock_ir::{Program, TypeDefKind};
 use spock_report::Sources;
-use spock_types::Expect;
+use spock_smt::{ObligationKind, ProveOptions, ProveOutcome, ProveReport};
+use spock_types::{Expect, Loaded};
 
 use crate::{SPEC_ERROR, in_color};
 
@@ -61,6 +63,8 @@ struct CaseResult {
     distinct: u64,
     generated: u64,
     depth: u32,
+    obligations: Option<usize>,
+    proved: Option<usize>,
     seconds: f64,
     cached: bool,
     /// Diagnostic or counterexample shown when `!passed`.
@@ -87,6 +91,10 @@ struct JsonCase {
     distinct: u64,
     generated: u64,
     depth: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    obligations: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proved: Option<usize>,
     seconds: f64,
     cached: bool,
 }
@@ -162,6 +170,8 @@ pub fn run(args: TestArgs) -> ExitCode {
                     distinct: r.distinct,
                     generated: r.generated,
                     depth: r.depth,
+                    obligations: r.obligations,
+                    proved: r.proved,
                     seconds: r.seconds,
                     cached: r.cached,
                 })
@@ -265,42 +275,62 @@ fn display_path(path: &Path) -> String {
     s.strip_prefix("./").unwrap_or(&s).to_owned()
 }
 
+fn load_error(spec: &str, model: &str, message: String, detail: String) -> CaseResult {
+    CaseResult {
+        spec: spec.to_owned(),
+        model: model.to_owned(),
+        passed: false,
+        expected: None,
+        actual: format!("error: {message}"),
+        distinct: 0,
+        generated: 0,
+        depth: 0,
+        obligations: None,
+        proved: None,
+        seconds: 0.0,
+        cached: false,
+        detail: Some(detail),
+    }
+}
+
+fn is_abstract(program: &Program) -> bool {
+    program.types.iter().any(|t| matches!(t.kind, TypeDefKind::Abstract))
+        || program.consts.iter().any(|c| c.value.is_none())
+}
+
+fn has_proof_obligations(program: &Program) -> bool {
+    let m = &program.model;
+    if !m.invariants.is_empty() || !m.inductive.is_empty() || !m.step_properties.is_empty() {
+        return true;
+    }
+    let unchecked = spock_report::smt_unchecked(program);
+    m.properties.iter().any(|p| !unchecked.contains(&p.name))
+}
+
 fn run_task(task: &Task, options: &Options, cache: Option<&Cache>, color: bool) -> CaseResult {
     match task {
-        Task::FileError { spec, message, detail } => CaseResult {
-            spec: spec.clone(),
-            model: String::new(),
-            passed: false,
-            expected: None,
-            actual: format!("error: {message}"),
-            distinct: 0,
-            generated: 0,
-            depth: 0,
-            seconds: 0.0,
-            cached: false,
-            detail: Some(detail.clone()),
-        },
+        Task::FileError { spec, message, detail } => {
+            load_error(spec, "", message.clone(), detail.clone())
+        }
         Task::Model { spec, source, model } => {
-            let loaded = match spock_types::load_with_expect(spec, source, Some(model)) {
+            let loaded = match spock_types::load_with_expect_abstract(spec, source, Some(model)) {
                 Ok(loaded) => loaded,
                 Err(diagnostics) => {
                     let message = diagnostics[0].message.clone();
                     let detail = spock_report::diagnostics(&diagnostics, spec, source, color);
-                    return CaseResult {
-                        spec: spec.clone(),
-                        model: model.clone(),
-                        passed: false,
-                        expected: None,
-                        actual: format!("error: {message}"),
-                        distinct: 0,
-                        generated: 0,
-                        depth: 0,
-                        seconds: 0.0,
-                        cached: false,
-                        detail: Some(detail),
-                    };
+                    return load_error(spec, model, message, detail);
                 }
             };
+            if is_abstract(&loaded.program) {
+                if has_proof_obligations(&loaded.program) {
+                    return run_prove_task(spec, source, model, &loaded, options.workers, color);
+                }
+                if let Err(diagnostics) = spock_types::load_with_expect(spec, source, Some(model)) {
+                    let message = diagnostics[0].message.clone();
+                    let detail = spock_report::diagnostics(&diagnostics, spec, source, color);
+                    return load_error(spec, model, message, detail);
+                }
+            }
             let checked = spock_check::check(&loaded.program, options, cache);
             let cached = matches!(checked.source, Source::Cache { .. });
             let report = checked.report;
@@ -321,11 +351,107 @@ fn run_task(task: &Task, options: &Options, cache: Option<&Cache>, color: bool) 
                 distinct: report.distinct,
                 generated: report.generated,
                 depth: report.depth,
+                obligations: None,
+                proved: None,
                 seconds: report.elapsed.as_secs_f64(),
                 cached,
                 detail,
             }
         }
+    }
+}
+
+fn run_prove_task(
+    spec: &str,
+    source: &str,
+    model: &str,
+    loaded: &Loaded,
+    workers: usize,
+    color: bool,
+) -> CaseResult {
+    let prove_opts = ProveOptions { workers, ..ProveOptions::default() };
+    let report = spock_smt::prove(&loaded.program, &prove_opts);
+    let passed = matches_prove_expect(&loaded.expect, &report.outcome);
+    let actual = describe_prove_outcome(&report);
+    let detail = if passed {
+        None
+    } else {
+        let sources = Sources { spec, source, program: &loaded.program, color };
+        Some(spock_report::prove(&sources, &report))
+    };
+    CaseResult {
+        spec: spec.to_owned(),
+        model: model.to_owned(),
+        passed,
+        expected: Some(loaded.expect.to_string()),
+        actual,
+        distinct: 0,
+        generated: 0,
+        depth: 0,
+        obligations: Some(report.obligations),
+        proved: Some(report.proved),
+        seconds: report.elapsed.as_secs_f64(),
+        cached: false,
+        detail,
+    }
+}
+
+fn base_target(target: &str) -> &str {
+    target.split_once('#').map_or(target, |(base, _)| base)
+}
+
+fn matches_prove_expect(expect: &Expect, outcome: &ProveOutcome) -> bool {
+    match (expect, outcome) {
+        (Expect::Ok, ProveOutcome::Proved) => true,
+        (Expect::Assumption(want), ProveOutcome::Failed { failures }) => failures.iter().any(|f| {
+            f.kind == ObligationKind::Vacuity
+                && want.as_deref().is_none_or(|w| base_target(&f.target) == w)
+        }),
+        (Expect::Invariant(want), ProveOutcome::Failed { failures }) => failures.iter().any(|f| {
+            matches!(
+                f.kind,
+                ObligationKind::InitType
+                    | ObligationKind::InitInductive
+                    | ObligationKind::StepType
+                    | ObligationKind::StepInductive
+                    | ObligationKind::SafetyInvariant
+            ) && want.as_deref().is_none_or(|w| base_target(&f.target) == w)
+        }),
+        (Expect::StepProperty(want), ProveOutcome::Failed { failures }) => {
+            failures.iter().any(|f| {
+                matches!(f.kind, ObligationKind::StepProperty | ObligationKind::InitProperty)
+                    && want.as_deref().is_none_or(|w| base_target(&f.target) == w)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn describe_prove_outcome(report: &ProveReport) -> String {
+    match &report.outcome {
+        ProveOutcome::Proved => {
+            format!("proved {}/{} obligations", report.proved, report.obligations)
+        }
+        ProveOutcome::Failed { failures } => match failures.first() {
+            Some(f) if f.kind == ObligationKind::Vacuity => "assumption".into(),
+            Some(f)
+                if matches!(
+                    f.kind,
+                    ObligationKind::StepProperty | ObligationKind::InitProperty
+                ) =>
+            {
+                format!("step_property({})", base_target(&f.target))
+            }
+            Some(f) => format!("invariant({})", base_target(&f.target)),
+            None => format!("failed ({}/{})", report.proved, report.obligations),
+        },
+        ProveOutcome::Unknown { .. } => {
+            format!(
+                "unknown ({}/{} proved, {} unknown)",
+                report.proved, report.obligations, report.unknown
+            )
+        }
+        ProveOutcome::Error { message, .. } => format!("error: {message}"),
     }
 }
 

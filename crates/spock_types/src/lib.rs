@@ -17,7 +17,7 @@ use std::fmt;
 
 use spock_syntax::{Diagnostic, ast};
 
-pub use lower::{lower, lower_abstract, lower_with_expect};
+pub use lower::{lower, lower_abstract, lower_with_expect, lower_with_expect_abstract};
 pub use trace::trace;
 
 /// What outcome `spock test` expects a model to produce. Without `expect = ..;`, a model
@@ -111,6 +111,15 @@ pub fn load_abstract(
     source: &str,
     model: Option<&str>,
 ) -> Result<spock_ir::Program, Vec<Diagnostic>> {
+    load_with_expect_abstract(path, source, model).map(|loaded| loaded.program)
+}
+
+/// As [`load_abstract`], and also returns what the model's `expect` setting expects of it.
+pub fn load_with_expect_abstract(
+    path: &str,
+    source: &str,
+    model: Option<&str>,
+) -> Result<Loaded, Vec<Diagnostic>> {
     let file = spock_syntax::parse(source).map_err(|d| vec![d])?;
-    lower_abstract(&file, path, model)
+    lower_with_expect_abstract(&file, path, model)
 }

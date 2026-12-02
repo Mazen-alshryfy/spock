@@ -204,3 +204,88 @@ model m {
         run.stdout
     );
 }
+
+#[test]
+fn spock_test_auto_proves_unbounded_models_alongside_finite_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = "type RM;
+type RmState = | Working | Prepared | Committed | Aborted
+
+struct State { rm: Map<RM, RmState>, flag: Bool }
+
+impl State {
+    action init() -> State {
+        State { rm: { r -> Working for r: RM }, flag: true }
+    }
+    action prepare(self, r: RM) -> State {
+        require self.rm[r] == Working;
+        Self { ..self, rm: self.rm.update(r, Prepared) }
+    }
+    action commit(self, r: RM) -> State {
+        require self.rm[r] == Prepared;
+        require all o: RM { self.rm[o] == Prepared || self.rm[o] == Committed };
+        Self { ..self, rm: self.rm.update(r, Committed) }
+    }
+    action abort(self, r: RM) -> State {
+        require self.rm[r] == Working || self.rm[r] == Prepared;
+        require all o: RM { self.rm[o] != Committed };
+        Self { ..self, rm: self.rm.update(r, Aborted) }
+    }
+    action next(self) -> State {
+        any r: RM {
+            any { self.prepare(r), self.commit(r), self.abort(r) }
+        }
+    }
+    fn consistent(self) -> Bool {
+        all r1: RM, r2: RM { !(self.rm[r1] == Aborted && self.rm[r2] == Committed) }
+    }
+    fn ind_inv(self) -> Bool {
+        self.consistent()
+            && (all r: RM { self.rm[r] == Committed ==> all o: RM { self.rm[o] != Working } })
+    }
+    fn too_strong(self) -> Bool {
+        all r: RM { self.rm[r] == Working }
+    }
+}
+
+model finite {
+    type RM = {r1, r2};
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    deadlock = false;
+}
+
+model unbounded {
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    inductive = [State::ind_inv];
+    deadlock = false;
+}
+
+model unbounded_bug {
+    ..unbounded;
+    inductive = [State::too_strong];
+    expect = invariant(State::too_strong);
+}";
+    fs::write(dir.path().join("tcommit.spock"), spec).unwrap();
+
+    let run = spock(dir.path(), &["test", "tcommit.spock"]);
+    assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("ok    tcommit.spock finite ("), "{}", run.stdout);
+    assert!(run.stdout.contains("ok    tcommit.spock unbounded (proved "), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("ok    tcommit.spock unbounded_bug (invariant(State::too_strong),"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("3 models: 3 passed, 0 failed"), "{}", run.stdout);
+
+    let json_run = spock(dir.path(), &["test", "tcommit.spock", "--json"]);
+    assert_eq!(json_run.code, 0, "stdout:\n{}\nstderr:\n{}", json_run.stdout, json_run.stderr);
+    let v: serde_json::Value = serde_json::from_str(&json_run.stdout).unwrap();
+    assert_eq!(v["passed"], 3);
+    assert_eq!(v["failed"], 0);
+    assert!(v["results"][1]["proved"].as_u64().unwrap() > 0);
+}

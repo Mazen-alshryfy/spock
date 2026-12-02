@@ -69,7 +69,16 @@ pub fn lower_abstract(
     path: &str,
     model: Option<&str>,
 ) -> Result<ir::Program, Vec<Diagnostic>> {
-    lower_files_mode(file, path, model, true).map(|loaded| loaded.program)
+    lower_with_expect_abstract(file, path, model).map(|loaded| loaded.program)
+}
+
+/// As [`lower_abstract`], and also returns what the model's `expect` setting expects of it.
+pub fn lower_with_expect_abstract(
+    file: &ast::File,
+    path: &str,
+    model: Option<&str>,
+) -> Result<crate::Loaded, Vec<Diagnostic>> {
+    lower_files_mode(file, path, model, true)
 }
 
 fn lower_files_mode(
