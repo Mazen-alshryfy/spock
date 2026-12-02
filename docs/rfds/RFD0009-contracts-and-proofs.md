@@ -206,18 +206,30 @@ obligations.
 
 ### Language and IR changes (coordinated with front-end session)
 
+Identifier compatibility across all 125 existing `specs/*.spock`: `where`, `requires`, and
+`ensures` have zero hits (`requires` and `ensures` are also contextual between `-> Ret` and
+`{`); `result` appears as a field in `specs/binary_search.spock` so it stays a scoped
+local inside `ensures` rather than a keyword; `inductive` appears as a model name in
+`specs/consensus.spock` so it stays a model setting name rather than a keyword.
+
 1. **Type refinements (`where`):**
-   - Lowered in `spock_types` to an optional predicate `FnId` (`fn(self: T) -> Bool`)
-     attached to `TypeDef` / `Field` in `spock_ir`.
+   - Mirroring `Type::Range`, add `Type::Refined { base: Ty, check: FnId }` (where `check`
+     is `fn(self: base) -> Bool`) to `spock_ir::Type`. This unifies `type Pos = Int where
+     self > 0;`, `Map<K, Pos>`, `Option<Pos>`, `Seq<Pos>`, and field-level `balance: Int
+     where balance >= 0` into one mechanism, unwrapping to `base` for operators just like
+     `Type::Range` unwraps to `Int`. Cross-field struct refinements (`struct Range { lo:
+     Int, hi: Int } where self.lo <= self.hi`) can attach `Option<FnId>` on
+     `TypeDefKind::Struct`.
    - Checked in `spock_engine::types::TypeChecks` right after range checks, on constants,
      initial states, and changed fields of successor states.
    - In `spock_smt`, conjoined into the type-validity predicate `TypeOK_T(x)`.
 2. **Function contracts (`requires`, `ensures`):**
-   - Lowered in `spock_types` to `requires: Vec<Expr>` and `ensures: Vec<Expr>` (with
-     `result` bound to the return value) on `spock_ir::Function`.
+   - Lowered in `spock_types` to `requires: Vec<Expr>`, `ensures: Vec<Expr>`, and
+     `ensures_result: Option<LocalId>` (binding `result: Ret` in `Function.locals`) on
+     `spock_ir::Function`, keeping `Program::validate` exact.
    - Checked in `spock_engine`: compiled as checks at function entry and exit; a failure
-     returns `Outcome::InvariantViolated` (exit 12) naming the function and contract (or a
-     dedicated `ContractViolated` variant, exit 12 — see Unresolved questions).
+     returns `Outcome::ContractViolated` (exit 12) naming the function, clause span, and
+     argument/return values (`expect = contract[(fn)];` in `spock test`).
    - In `spock_smt`: for every function `f(x)` with contracts, emit a contract obligation
      `assumptions /\ TypeOK(x) /\ requires(x) => ensures(x, body(x))`, and at every call
      site emit `call_guard => requires(arg)`.
@@ -225,8 +237,9 @@ obligations.
    - Today `spock_types` requires every `type T;` and `const C: Ty;` to be bound in a
      `model`. For proof/symbolic models, allow leaving `type T;` or `const C: Ty;` unbound
      (represented in `spock_ir` as `TypeDefKind::Abstract` and `Const::Abstract(Ty)`).
-   - `spock_engine` (explicit-state checker) refuses abstract types/constants cleanly with
-     an error pointing at `spock prove` / `spock check --symbolic`.
+   - `spock_engine` (explicit-state checker) refuses abstract types/constants with a sharp
+     two-way error: `"bind const N = ..; for spock check, or run spock prove / spock check
+     --symbolic"`.
    - Add `#[serde(default, skip_serializing_if = "Vec::is_empty")] pub inductive: Vec<FnId>`
      to `spock_ir::Model` (each `fn(self: State) -> Bool`). When empty, `spock prove`
      treats `model.invariants` as the inductive invariant directly.
