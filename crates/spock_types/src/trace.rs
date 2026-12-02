@@ -410,7 +410,7 @@ impl Reader<'_> {
         match given {
             Given::Expr(e, at) => self.seen_expr(e, ty, *at),
             Given::Json(j, span, path) => {
-                self.seen_json(j, ty, path).map_err(|m| Diagnostic::new(*span, m))
+                self.seen_json(j, ty, path, false).map_err(|m| Diagnostic::new(*span, m))
             }
         }
     }
@@ -670,7 +670,8 @@ impl Reader<'_> {
                         let mut seen = Vec::new();
                         for (i, (arg, ty)) in args.iter().zip(&params).enumerate() {
                             seen.push(
-                                self.seen_json(arg, *ty, &format!("args[{i}]")).map_err(fail)?,
+                                self.seen_json(arg, *ty, &format!("args[{i}]"), true)
+                                    .map_err(fail)?,
                             );
                         }
                         seen
@@ -713,7 +714,16 @@ impl Reader<'_> {
     }
 
     /// What the JSON value `j`, at `path` of its line, says of a value of type `ty`.
-    fn seen_json(&self, j: &serde_json::Value, ty: Ty, path: &str) -> Result<Seen, String> {
+    /// `null` is `Option::None` for `Option<T>`, `Seen::Unknown` only when `allow_null_unknown`
+    /// is true (positional action arguments), and an error for non-`Option` state fields so
+    /// upstream `NaN`/`Infinity` -> `null` serialization can never silently pass as a wildcard.
+    fn seen_json(
+        &self,
+        j: &serde_json::Value,
+        ty: Ty,
+        path: &str,
+        allow_null_unknown: bool,
+    ) -> Result<Seen, String> {
         use serde_json::Value as J;
         let program = self.program;
         let expected = || format!("{path}: expected {}, found {j}", self.describe(ty));
@@ -722,7 +732,11 @@ impl Reader<'_> {
             return Ok(seen);
         }
         match (j, program.ty(ty)) {
-            (J::Null, _) => Ok(Seen::Unknown),
+            (J::Null, _) if allow_null_unknown => Ok(Seen::Unknown),
+            (J::Null, _) => Err(format!(
+                "{path}: expected {}, found null (leave the field out to say it wasn't seen)",
+                self.describe(ty)
+            )),
             (J::Bool(b), Type::Bool) => whole(Value::Bool(*b)),
             (J::Number(n), Type::Int | Type::Range { .. }) => match n.as_i64() {
                 Some(n) => whole(Value::Int(n)),
@@ -749,7 +763,8 @@ impl Reader<'_> {
                             let def = &program.def(*id).name;
                             return Err(format!("{path}: {def} has no field `{name}`"));
                         };
-                        parts[i] = self.seen_json(value, decl[i].ty, &format!("{path}.{name}"))?;
+                        parts[i] =
+                            self.seen_json(value, decl[i].ty, &format!("{path}.{name}"), false)?;
                     }
                     Ok(settle_struct(*id, parts))
                 }
@@ -794,7 +809,7 @@ impl Reader<'_> {
             (J::Array(items), Type::Tuple(tys)) if items.len() == tys.len() => {
                 let mut parts = Vec::new();
                 for (i, (item, t)) in items.iter().zip(tys).enumerate() {
-                    parts.push(self.seen_json(item, *t, &format!("{path}[{i}]"))?);
+                    parts.push(self.seen_json(item, *t, &format!("{path}[{i}]"), false)?);
                 }
                 Ok(match whole_values(parts.clone()) {
                     Some(values) => Seen::Is(Value::Tuple(values)),
@@ -877,7 +892,7 @@ impl Reader<'_> {
     }
 
     fn json_value(&self, j: &serde_json::Value, ty: Ty, path: &str) -> Result<Value, String> {
-        match self.seen_json(j, ty, path)? {
+        match self.seen_json(j, ty, path, false)? {
             Seen::Is(v) => Ok(v),
             _ => Err(format!("{path}: {WHOLE}")),
         }

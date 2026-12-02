@@ -424,8 +424,9 @@ The worker `w1` took a second job while it was busy, which the spec doesn't allo
 trace` also checks the model's range types, `invariants` and `step_properties` on every
 initial, hidden and logged state or step along the trace (exiting 12 or 13 on a violation).
 
-- A line without an action is any step, or none. A field may be `null`, which is unknown,
-  but in an `Option`, where `null` is `None`. A line may give one key of a map as a path:
+- A line without an action is any step, or none. Leave a field out to say it wasn't
+  observed; `null` is `None` in an `Option` (and an unknown positional argument in `args`),
+  and an error for any other state field. A line may give one key of a map as a path:
   `{"status[w1]": "Idle"}`.
 - Steps the system can't log, such as a lost message, go in the model's `hidden`. Any
   number of them may come between two lines.

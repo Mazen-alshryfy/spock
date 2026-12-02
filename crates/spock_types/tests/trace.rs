@@ -295,9 +295,10 @@ _
             Seen::Is(Value::Set(vec![Value::Atom(proc, 1), Value::Atom(proc, 0)])),
         ])
     );
-    // JSON: an Option as serde writes it, or as --json does, and a tuple with a part unknown.
+    // JSON: an Option as serde writes it, or as --json does, and a tuple with a part observed
+    // via a path (`last.0`).
     let json = r#"{"state": {"leader": null, "log": [{"term": 1, "who": "a"}]}}
-{"state": {"leader": "a", "last": [1, null]}}
+{"state": {"leader": "a", "last.0": 1}}
 {"state": {"leader": {"Some": "b"}}}
 "#;
     let trace = read(&program, json);
@@ -390,4 +391,53 @@ model m { init = State::init; next = State::next; }";
         let errs = spock_types::trace(&program, "run.jsonl", dup).expect_err(dup);
         assert!(errs[0].message.contains("duplicate JSON key"), "{dup}: {}", errs[0].message);
     }
+}
+
+#[test]
+fn json_rejects_null_for_non_option_state_fields() {
+    let source = r#"
+struct State { x: 0..=3, leader: Option<Int>, pair: (Int, Bool) }
+impl State {
+    action init() -> State { State { x: 0, leader: None, pair: (0, false) } }
+    action set(self, n: 0..=3) -> State { State { ..self, x: n } }
+    action next(self) -> State { any n in 0..=3 { self.set(n) } }
+}
+model m { init = State::init; next = State::next; }
+"#;
+    let program = spock_types::load("p0o.spock", source, None).expect("loads");
+
+    // Non-Option state field with JSON `null` (e.g. from JS `NaN`/`Infinity`) must be rejected.
+    let err = spock_types::trace(
+        &program,
+        "run.jsonl",
+        "{\"action\":\"State::init\",\"state\":{\"x\":0}}\n\
+         {\"action\":\"State::set\",\"state\":{\"x\":null}}\n",
+    )
+    .expect_err("null in non-Option state field must error");
+    assert!(
+        err[0].message.contains("state.x: expected a value of 0..=3, found null"),
+        "{}",
+        err[0].message
+    );
+    assert!(err[0].message.contains("leave the field out"), "{}", err[0].message);
+
+    // Non-Option tuple element with JSON `null` must also be rejected.
+    let err = spock_types::trace(&program, "run.jsonl", "{\"state\":{\"pair\":[1, null]}}\n")
+        .expect_err("null in non-Option tuple element must error");
+    assert!(
+        err[0].message.contains("state.pair[1]: expected a value of Bool, found null"),
+        "{}",
+        err[0].message
+    );
+
+    // Option field `null` is still `None`, and positional `args` `null` is still unknown (`_`).
+    let ok = spock_types::trace(
+        &program,
+        "run.jsonl",
+        "{\"action\":\"State::init\",\"state\":{\"x\":0,\"leader\":null}}\n\
+         {\"action\":\"State::set\",\"args\":[null],\"state\":{\"pair.0\":0}}\n",
+    )
+    .expect("Option::None and positional arg null still work");
+    assert_eq!(ok.events.len(), 2);
+    assert_eq!(ok.events[1].action.as_ref().unwrap().1, vec![Seen::Unknown]);
 }
