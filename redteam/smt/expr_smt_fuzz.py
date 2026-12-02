@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "engine"))
 sys.setrecursionlimit(10000)
-from common import add_common_args, isolate_cache, out_dir, run  # noqa: E402
+from common import add_common_args, check_only_error, isolate_cache, out_dir, run  # noqa: E402
 from gen import Gen, SpockErr, TYPES  # noqa: E402
 from expr_fuzz import FIELDS, rand_state, state_lit, cmp_lit  # noqa: E402
 
@@ -70,6 +70,9 @@ def one_err(seed):
         c, _, _ = run([A.spock, "check", path, "--model", "t", "--no-cache"], 60)
         if c != 150:
             finds.append(("ENGINE", f"check {c}, reference evaluator: {why}", src, path))
+            continue
+        if check_only_error(why):
+            os.remove(path)  # overflow: prove's Int is unbounded by design (RFD0009)
             continue
         p, pout, perr = prove(path, "t")
         y, yout, yerr = symbolic(path, "t")

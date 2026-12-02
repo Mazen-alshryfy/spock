@@ -12,7 +12,8 @@ and models size1..size4. spock check on the sizes 1..--max-size is the truth:
                a query that is sat with Node finite (sizes 1..--max-size), i.e. a solver bug
                that spock's own cross-check should have caught, not an encoding bug.
   EPR-vs-SMT   prove says proved, prove --dump-smt (no EPR fast path, fresh solver) fails.
-  PROVE-ERRONEOUS  prove says proved, and check stops some size with an evaluation error.
+  PROVE-ERRONEOUS  prove says proved, and check stops some size with an evaluation error
+                   (not integer overflow: prove's Int is unbounded by design, RFD0009).
   SOLVER-ERROR prove / --symbolic  a solver error, i.e. spock sent a malformed query (a free
                constant, an unknown function): an encoder bug.
 Finds are appended to OUT/FOUND.log and their specs kept as OUT/f_<seed>.spock.
@@ -32,7 +33,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
-from common import add_common_args, isolate_cache, out_dir  # noqa: E402
+from common import add_common_args, check_only_error, isolate_cache, out_dir  # noqa: E402
 from common import run as run_group  # noqa: E402
 import crosscheck  # noqa: E402
 
@@ -374,7 +375,7 @@ def one(seed):
     viol = {k: v for k, v in checks.items() if v[0] == "invariant"}
     if code == 0 and viol:
         found.append(("PROVE", viol))
-    errs = {k: v for k, v in checks.items() if v[0] == "error"}
+    errs = {k: v for k, v in checks.items() if v[0] == "error" and not check_only_error(v[2])}
     if code == 0 and errs:
         found.append(("PROVE-ERRONEOUS", errs))
     short = {k: v for k, v in viol.items() if v[1] <= 4}

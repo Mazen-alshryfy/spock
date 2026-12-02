@@ -1,0 +1,38 @@
+// P2-V: membership in an identity or tuple-projection comprehension, as in
+// `x in { y for y in D if P(y) }`, checks P's evaluation errors only at x. check evaluates
+// the whole comprehension, so it stops on any element of D where P fails; prove proves and
+// `--symbolic` says ok.
+// Cause: encode.rs `encode_setof_member` (~3894-3944 at 94b5744). The identity shortcut
+// rewrites the membership to `(and in_D(el) P(el))` and encodes P at `el` only; the bijective
+// tuple shortcut after it does the same. Under a binder (`all x in {..}`, `bind_el`) the checks
+// are closed over every `el`, so quantifier domains are caught; a membership of a value isn't.
+// The general branch (`5 in { 10 / y for y in u }`) is caught too.
+// Since 74111a1 at least. check / prove / --symbolic --depth 1 at 94b5744:
+//   m_filter, m_filter_not, m_union, m_tuple, act_member   150/0/0
+//   controls: m_value, m_all_dom 150/12/150; ok_filter, ok_tuple 0/0/0
+// Expected: 150/12/150. Fix: when the element isn't bound (`bind_el` false), also encode the
+// filter (and the tuple shortcut's filter) under a fresh binder over D for its checks only.
+struct State { t: Set<Int>, u: Set<Int>, z: Int }
+impl State {
+    action init() -> State { State { t: {1, 2}, u: {0, 1, 2}, z: 0 } }
+    action stay(self) -> State { self }
+    action member(self) -> State { require 1 in { y for y in self.u if 10 / y > 0 }; State { ..self, z: 1 } }
+    fn yes(self) -> Bool { true }
+    fn m_filter(self) -> Bool { 1 in { y for y in self.u if 10 / y > 0 } }
+    fn m_filter_not(self) -> Bool { !(7 in { y for y in self.u if 10 / y > 0 }) }
+    fn m_union(self) -> Bool { 1 in ({ y for y in self.u if 10 / y > 0 } | {5}) }
+    fn m_tuple(self) -> Bool { (1, 1) in { (a, b) for a in self.u, b in self.u if 10 / a > 0 } }
+    fn m_value(self) -> Bool { 5 in { 10 / y for y in self.u } || true }
+    fn m_all_dom(self) -> Bool { all x in { y for y in self.u if 10 / y > 0 } { true } }
+    fn ok_filter(self) -> Bool { 1 in { y for y in self.t if 10 / y > 0 } }
+    fn ok_tuple(self) -> Bool { (1, 1) in { (a, b) for a in self.t, b in self.t if 10 / a > 0 } }
+}
+model m_filter { init = State::init; next = State::stay; deadlock = false; invariants = [State::m_filter]; }
+model m_filter_not { init = State::init; next = State::stay; deadlock = false; invariants = [State::m_filter_not]; }
+model m_union { init = State::init; next = State::stay; deadlock = false; invariants = [State::m_union]; }
+model m_tuple { init = State::init; next = State::stay; deadlock = false; invariants = [State::m_tuple]; }
+model act_member { init = State::init; next = State::member; deadlock = false; invariants = [State::yes]; }
+model m_value { init = State::init; next = State::stay; deadlock = false; invariants = [State::m_value]; }
+model m_all_dom { init = State::init; next = State::stay; deadlock = false; invariants = [State::m_all_dom]; }
+model ok_filter { init = State::init; next = State::stay; deadlock = false; invariants = [State::ok_filter]; }
+model ok_tuple { init = State::init; next = State::stay; deadlock = false; invariants = [State::ok_tuple]; }

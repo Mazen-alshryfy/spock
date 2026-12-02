@@ -71,5 +71,11 @@ def run_json(cmd, timeout, env=None):
     except ValueError:
         return None, code, err
 
+def check_only_error(message):
+    """An evaluation error that only spock check reports, by design: RFD0009 ("Integer
+    semantics") makes prove and --symbolic use unbounded Int, so integer overflow outside a
+    constant's definition is documented, not a finding."""
+    return "integer overflow" in message and "evaluating the constant" not in message
+
 def panicked(stderr):
     return "panicked" in stderr or "RUST_BACKTRACE" in stderr

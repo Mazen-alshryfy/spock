@@ -16,7 +16,8 @@ or size1..size9 in the same file that check the same invariants and properties):
   P1 PANIC                 any run panics.
   P2 PROVED-BUT-ERRONEOUS  check fails evaluating the spec (overflow, division by zero, no
                            `choose` witness, a constant outside its type, ...), prove says
-                           proved or --symbolic says ok.
+                           proved or --symbolic says ok. Integer overflow counts only in a
+                           constant: prove and --symbolic use unbounded Int (RFD0009).
   P1 SYMBOLIC-SPURIOUS-EVAL-ERROR  check explores every state without an evaluation error,
                            and --symbolic reports one on a state (division by zero, ...).
   P2 PROVE-FALSE-EVAL-ERROR  check accepts a bound model, and prove or --symbolic refuses it
@@ -48,7 +49,7 @@ usage: differential.py [--spock BIN] [--jobs 2] [--out DIR] [--only SUBSTR] SPEC
 exit 1 if any rule fires."""
 import argparse, concurrent.futures as cf, itertools, json, os, re, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import add_common_args, isolate_cache, out_dir, panicked, run, run_json
+from common import add_common_args, check_only_error, isolate_cache, out_dir, panicked, run, run_json
 
 SIZE = re.compile(r"^(one|two|three|four|five|size\d+)$")
 EVAL_ERRORS = ("overflow", "division by zero", "no element", "not in the map", "isn't in the map",
@@ -196,13 +197,14 @@ def main():
         names = {t["name"] for t in viol.values()}
         if pk == "proved" and names - set(unchecked):
             flags.append(f"P0 PROVED-BUT-VIOLATED {sorted(names - set(unchecked))}")
-        erroneous = ex["kind"] == "error" and not ex["abstract"] and \
+        evaluation_error = ex["kind"] == "error" and not ex["abstract"] and \
             any(w in ex["message"] for w in EVAL_ERRORS)
+        erroneous = evaluation_error and not check_only_error(ex["message"])
         if pk == "proved" and erroneous:
             flags.append(f"P2 PROVED-BUT-ERRONEOUS ({ex['message'][:80]})")
         if viol:
             depth = min(t["steps"] for t in viol.values())
-        elif erroneous:
+        elif evaluation_error:
             # check's trace ends at the state it was exploring; an error computing its
             # successors (an action, or a constraint on a successor) is one step further.
             depth = min(ex["steps"] + 1, a.max_depth)
