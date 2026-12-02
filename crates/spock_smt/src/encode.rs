@@ -3209,6 +3209,31 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     format!("(and (<= {lo} {v}) (<= {v} {hi}))"),
                 ))
             }
+            Builtin::RangeSetExcl => {
+                if let (Some(lo_i), Some(hi_i)) =
+                    (self.eval_const_int(&args[0]), self.eval_const_int(&args[1]))
+                {
+                    if lo_i >= hi_i {
+                        return Ok("((as const (Array Int Bool)) false)".to_owned());
+                    }
+                    if hi_i.abs_diff(lo_i) <= 16 {
+                        let mut acc = "((as const (Array Int Bool)) false)".to_owned();
+                        for n in lo_i..hi_i {
+                            acc = format!("(store {acc} {} true)", smt_int(n));
+                        }
+                        return Ok(acc);
+                    }
+                }
+                let lo = self.expr(&args[0])?;
+                let hi = self.expr(&args[1])?;
+                let v = self.enc.fresh("r");
+                Ok(self.emit_array_lambda(
+                    "Int",
+                    "Bool",
+                    &v,
+                    format!("(and (<= {lo} {v}) (< {v} {hi}))"),
+                ))
+            }
             Builtin::UnionAll => {
                 let ss = self.expr(&args[0])?;
                 let Type::Set(et) = self.enc.p.tys[ret_ty.index()] else { unreachable!() };
@@ -3800,6 +3825,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let lo = self.expr(&args[0])?;
                 let hi = self.expr(&args[1])?;
                 Ok(format!("(and (<= {lo} {var}) (<= {var} {hi}))"))
+            }
+            ExprKind::Builtin(Builtin::RangeSetExcl, args) => {
+                let lo = self.expr(&args[0])?;
+                let hi = self.expr(&args[1])?;
+                Ok(format!("(and (<= {lo} {var}) (< {var} {hi}))"))
             }
             ExprKind::Builtin(Builtin::Maps, args) => {
                 let dom_s = self.expr(&args[0])?;

@@ -857,7 +857,7 @@ impl Gen<'_, '_> {
                 let zero = self.b.ins().iconst(I64, 0);
                 self.start_iter(it, len, words, zero);
             }
-            Inst::IterRange { it, lo, hi } => {
+            Inst::IterRange { it, lo, hi, inclusive } => {
                 // As `Iter::range` when both ends are small integers, and the helper, which
                 // makes the set, otherwise.
                 let (l, h) = (self.reg(lo), self.reg(hi));
@@ -870,14 +870,20 @@ impl Gen<'_, '_> {
                 self.next_epoch(it);
                 let (l, h) = (self.small(l), self.small(h));
                 let span = self.b.ins().isub(h, l);
-                let n = self.b.ins().iadd_imm_s(span, 1);
-                let empty = self.b.ins().icmp(IntCC::SignedLessThan, h, l);
+                let (n, empty) = if inclusive {
+                    (
+                        self.b.ins().iadd_imm_s(span, 1),
+                        self.b.ins().icmp(IntCC::SignedLessThan, h, l),
+                    )
+                } else {
+                    (span, self.b.ins().icmp(IntCC::SignedLessThanOrEqual, h, l))
+                };
                 let zero = self.b.ins().iconst(I64, 0);
                 let n = self.b.ins().select(empty, zero, n);
                 self.start_iter(it, n, zero, l);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(slow);
-                self.fallible(H::IterRange, &[it.into(), r(lo), r(hi), at]);
+                self.fallible(H::IterRange, &[it.into(), r(lo), r(hi), i64::from(inclusive), at]);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
             }
@@ -1458,7 +1464,7 @@ const HELPERS: &[Helper] = &[
     ("spock_split", h_split as *const u8, 2),
     ("spock_unsplit", h_unsplit as *const u8, 0),
     ("spock_fail", h_fail as *const u8, 2),
-    ("spock_iter_range", h_iter_range as *const u8, 4),
+    ("spock_iter_range", h_iter_range as *const u8, 5),
     ("spock_build_push", h_build_push as *const u8, 2),
     ("spock_build_finish", h_build_finish as *const u8, 4),
     ("spock_op1", h_op1 as *const u8, 4),
@@ -1657,16 +1663,36 @@ extern "C" fn h_fail(ctx: *mut Ctx, message: i64, at: i64) -> i64 {
     })
 }
 
-extern "C" fn h_iter_range(ctx: *mut Ctx, it: i64, lo: i64, hi: i64, at: i64) -> i64 {
+extern "C" fn h_iter_range(
+    ctx: *mut Ctx,
+    it: i64,
+    lo: i64,
+    hi: i64,
+    inclusive: i64,
+    at: i64,
+) -> i64 {
     helper(ctx, |r| {
         r.vm.epochs[it as usize] += 1;
         let (lo, hi) = (r.reg(lo), r.reg(hi));
+        let inclusive = inclusive != 0;
         let iter = match (lo.as_small(), hi.as_small()) {
-            (Some(l), Some(h)) => Iter::range(l, if h < l { 0 } else { (h - l + 1) as usize }),
-            _ => match r.heap.range(lo, hi) {
-                Ok(set) => Iter::slice(r.heap.store.words(set)),
-                Err(e) => return r.fail(e, at),
-            },
+            (Some(l), Some(h)) => {
+                let n = if inclusive {
+                    if h < l { 0 } else { (h - l + 1) as usize }
+                } else if h <= l {
+                    0
+                } else {
+                    (h - l) as usize
+                };
+                Iter::range(l, n)
+            }
+            _ => {
+                let set = if inclusive { r.heap.range(lo, hi) } else { r.heap.range_excl(lo, hi) };
+                match set {
+                    Ok(set) => Iter::slice(r.heap.store.words(set)),
+                    Err(e) => return r.fail(e, at),
+                }
+            }
         };
         r.vm.iters[it as usize] = iter;
         0
@@ -1713,7 +1739,7 @@ extern "C" fn h_op1(ctx: *mut Ctx, op: i64, dst: i64, a: i64, at: i64) -> i64 {
     })
 }
 
-const OP2S: [Op2; 26] = [
+const OP2S: [Op2; 27] = [
     Op2::Eq,
     Op2::Ne,
     Op2::Lt,
@@ -1737,6 +1763,7 @@ const OP2S: [Op2; 26] = [
     Op2::Index,
     Op2::Push,
     Op2::Range,
+    Op2::RangeExcl,
     Op2::Maps,
     Op2::With,
     Op2::Without,

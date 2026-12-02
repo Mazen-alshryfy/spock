@@ -73,6 +73,8 @@ pub(crate) enum Op2 {
     Push,
     /// The set `a..=b`.
     Range,
+    /// The set `a..b`.
+    RangeExcl,
     /// Every map with keys `a` and values in `b`.
     Maps,
     /// The set `a` with the element `b`: `a | {b}`.
@@ -206,11 +208,12 @@ pub(crate) enum Inst {
         it: u32,
         src: Reg,
     },
-    /// Iterates over `lo..=hi`.
+    /// Iterates over `lo..=hi` (`inclusive`) or `lo..hi` (`!inclusive`).
     IterRange {
         it: u32,
         lo: Reg,
         hi: Reg,
+        inclusive: bool,
     },
     IterNext {
         it: u32,

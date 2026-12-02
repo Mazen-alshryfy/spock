@@ -178,6 +178,10 @@ impl<'p> Hoist<'p> {
                         }
                         _ => true,
                     },
+                    Builtin::RangeSetExcl => match (self.int(&args[0]), self.int(&args[1])) {
+                        (Some(lo), Some(hi)) => hi > lo && hi.abs_diff(lo) > MAX_ELEMENTS as u64,
+                        _ => true,
+                    },
                     Builtin::Subsets
                     | Builtin::Maps
                     | Builtin::Head

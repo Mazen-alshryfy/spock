@@ -321,3 +321,33 @@ fn a_second_run_is_answered_from_the_cache_with_the_same_output() {
     assert_eq!((uncached.code, untimed(&uncached.stdout)), (first.code, untimed(&first.stdout)));
     assert!(!uncached.stderr.contains("answered from the cache"), "{}", uncached.stderr);
 }
+
+#[test]
+fn exclusive_range_with_i64_min_is_empty_without_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("min_range.spock");
+    std::fs::write(
+        &spec,
+        "const MINI: Int = -9223372036854775808;
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: MINI } }
+    action next(self) -> State { self }
+    fn checks(self) -> Bool {
+        (0..self.x).len() == 0
+            && (MINI..self.x).len() == 0
+            && !(0 in 0..self.x)
+            && !(MINI in MINI..self.x)
+            && (all k in 0..self.x { false })
+            && (all k in MINI..self.x { false })
+            && (0..3).len() == 3
+            && (2 in 0..3)
+            && !(3 in 0..3)
+    }
+}
+model m { init = State::init; next = State::next; invariants = [State::checks]; }",
+    )
+    .unwrap();
+    let run = spock(&["check", spec.to_str().unwrap(), "--no-cache"]);
+    assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+}

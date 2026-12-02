@@ -1739,18 +1739,11 @@ impl<'a> Lowerer<'a> {
             ExprKind::Range { lo, hi, inclusive } => {
                 let int = self.int_ty();
                 let lo = self.expr(b, lo, Some(int))?;
-                let mut hi = self.expr(b, hi, Some(int))?;
-                if !inclusive {
-                    let one = self.mk(K::Int(1), int, span);
-                    let hi_span = hi.span;
-                    hi = ir::Expr {
-                        kind: K::Binary(ir::BinOp::Sub, Box::new(hi), Box::new(one)),
-                        ty: int,
-                        span: hi_span,
-                    };
-                }
+                let hi = self.expr(b, hi, Some(int))?;
+                let builtin =
+                    if *inclusive { ir::Builtin::RangeSet } else { ir::Builtin::RangeSetExcl };
                 let ty = self.intern(Type::Set(int));
-                Ok(self.mk(K::Builtin(ir::Builtin::RangeSet, vec![lo, hi]), ty, span))
+                Ok(self.mk(K::Builtin(builtin, vec![lo, hi]), ty, span))
             }
             ExprKind::If { cond, then, otherwise } => {
                 let bool_ty = self.bool_ty();

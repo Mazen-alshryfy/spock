@@ -1139,6 +1139,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     _ => false,
                 }
             }
+            ExprKind::Builtin(Builtin::RangeSetExcl, args) => {
+                match (self.known_int(&args[0]), self.known_int(&args[1])) {
+                    (Some(lo), Some(hi)) => hi <= lo || hi.abs_diff(lo) <= FOLD_MAX as u64,
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
@@ -1198,6 +1204,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             ExprKind::Builtin(Builtin::RangeSet, args) => {
                 let (lo, hi) = (self.literal(&args[0]), self.literal(&args[1]));
                 self.heap.range(lo, hi).expect("a range of at most FOLD_MAX integers")
+            }
+            ExprKind::Builtin(Builtin::RangeSetExcl, args) => {
+                let (lo, hi) = (self.literal(&args[0]), self.literal(&args[1]));
+                self.heap.range_excl(lo, hi).expect("a range of at most FOLD_MAX integers")
             }
             kind => unreachable!("not a literal: {kind:?}"),
         }
@@ -1296,6 +1306,16 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.place(end);
                 Ok(dst)
             }
+            ExprKind::Builtin(Builtin::RangeSetExcl, args) => {
+                let x = self.expr(x, scope)?;
+                let (lo, hi) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
+                let dst = self.op2(Op2::Le, lo, x);
+                let end = self.label();
+                self.emit(Inst::Test { cond: dst, when: false, to: end });
+                self.emit(Inst::Op2 { op: Op2::Lt, dst, a: x, b: hi });
+                self.place(end);
+                Ok(dst)
+            }
             ExprKind::Builtin(Builtin::Subsets, args) => {
                 let (x, t) = (self.expr(x, scope)?, self.expr(&args[0], scope)?);
                 Ok(self.op2(Op2::Subset, x, t))
@@ -1325,6 +1345,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Builtin::HasKey => self.op2(Op2::HasKey, arg(0), arg(1)),
             Builtin::Remove => self.op2(Op2::Remove, arg(0), arg(1)),
             Builtin::RangeSet => self.op2(Op2::Range, arg(0), arg(1)),
+            Builtin::RangeSetExcl => self.op2(Op2::RangeExcl, arg(0), arg(1)),
             Builtin::UnionAll => self.op1(Op1::UnionAll, arg(0)),
             Builtin::Subsets => self.op1(Op1::Subsets, arg(0)),
             Builtin::Maps => self.op2(Op2::Maps, arg(0), arg(1)),
@@ -1491,7 +1512,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Domain::Set(set) => match &set.kind {
                 ExprKind::Builtin(Builtin::RangeSet, args) => {
                     let (lo, hi) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
-                    self.emit(Inst::IterRange { it, lo, hi });
+                    self.emit(Inst::IterRange { it, lo, hi, inclusive: true });
+                }
+                ExprKind::Builtin(Builtin::RangeSetExcl, args) => {
+                    let (lo, hi) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
+                    self.emit(Inst::IterRange { it, lo, hi, inclusive: false });
                 }
                 _ => {
                     let src = self.expr(set, scope)?;
@@ -1793,11 +1818,12 @@ mod tests {
         let store = Store::new(12, 1);
         let mut heap = Heap::new(store.writer(0));
         let compiled = compile(&program, &[], &[], &mut heap).expect("the spec compiles");
-        compiled
-            .code
-            .insts
-            .iter()
-            .any(|inst| matches!(inst, Inst::BuildFinish { .. } | Inst::Op2 { op: Op2::Range, .. }))
+        compiled.code.insts.iter().any(|inst| {
+            matches!(
+                inst,
+                Inst::BuildFinish { .. } | Inst::Op2 { op: Op2::Range | Op2::RangeExcl, .. }
+            )
+        })
     }
 
     #[test]

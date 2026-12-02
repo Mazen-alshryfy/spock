@@ -421,6 +421,23 @@ impl<'s> Heap<'s> {
         Ok(self.intern_scratch(Kind::Set, out))
     }
 
+    /// The set `lo..hi`. Empty whenever `hi <= lo` (including `hi == i64::MIN`).
+    pub fn range_excl(&mut self, lo: Word, hi: Word) -> Result<Word> {
+        let (lo, hi) = (self.as_int(lo), self.as_int(hi));
+        if hi <= lo {
+            return Ok(self.set_sorted(&[]));
+        }
+        if hi.abs_diff(lo) > MAX_ELEMENTS as u64 {
+            return err(format!("the set {lo}..{hi} has more elements than spock builds"));
+        }
+        let mut out = self.take_scratch();
+        for k in lo..hi {
+            let w = self.int(k);
+            out.push(w);
+        }
+        Ok(self.intern_scratch(Kind::Set, out))
+    }
+
     pub fn min(&self, s: Word) -> Result<Word> {
         match self.store.words(s).first() {
             Some(w) => Ok(*w),

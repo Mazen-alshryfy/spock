@@ -409,6 +409,8 @@ pub enum Builtin {
     Remove,
     /// `(lo: Int, hi: Int) -> Set<Int>`: `lo..=hi`.
     RangeSet,
+    /// `(lo: Int, hi: Int) -> Set<Int>`: `lo..hi` (empty when `lo >= hi`, including `hi == i64::MIN`).
+    RangeSetExcl,
     /// `Set<Set<T>> -> Set<T>`.
     UnionAll,
     /// `Set<T> -> Set<Set<T>>`.
