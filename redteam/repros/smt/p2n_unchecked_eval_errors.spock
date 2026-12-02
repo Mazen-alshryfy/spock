@@ -1,0 +1,32 @@
+// P2-N: evaluation errors that prove and --symbolic still don't check (the rest of P2-L).
+// check stops on each model with an evaluation error (150); prove says "proved" (0) and
+// --symbolic "ok" (0) on all but key_plain:
+// - key_eq, key_or_true, key_act: a missing map key, in an invariant or an action. encode.rs
+//   checks key presence only for constants (EvalCheckMode::ConstAbstract | ConstConcrete at
+//   the Index arm, and check_map_idx in expr_may_eval_error); PartialOps leaves it out.
+// - key_plain: the same, but the key's arbitrary SMT value falsifies the invariant, so
+//   --symbolic reports it violated (12) and its trace replays to check's error instead.
+// - cons_err: a constraint ("computing the successors of a state: evaluating State::cons_div:
+//   division by zero"); constraints get no evaluation checks.
+// - assume_err: an assumption over constants ("division by zero"); assumptions get none.
+// Checking missing keys needs P1-L's fix first, or every invariant that indexes a map fails.
+const K: Int = 0;
+fn assume_div() -> Bool { 10 / K > 0 || true }
+struct State { m: Map<Int, Int>, d: Int, x: Int }
+impl State {
+    action init() -> State { State { m: {0 -> 5}, d: 2, x: 0 } }
+    action stay(self) -> State { self }
+    action down(self) -> State { require self.d > 0; State { ..self, d: self.d - 1 } }
+    action key_act(self) -> State { State { ..self, x: self.m[1] } }
+    fn yes(self) -> Bool { true }
+    fn key_eq(self) -> Bool { self.m[1] == self.m[1] }
+    fn key_or_true(self) -> Bool { self.m[1] > 0 || true }
+    fn key_plain(self) -> Bool { self.m[1] > 0 }
+    fn cons_div(self) -> Bool { 10 / self.d > 0 || true }
+}
+model key_eq { init = State::init; next = State::stay; deadlock = false; invariants = [State::key_eq]; }
+model key_or_true { init = State::init; next = State::stay; deadlock = false; invariants = [State::key_or_true]; }
+model key_act { init = State::init; next = State::key_act; deadlock = false; invariants = [State::yes]; }
+model key_plain { init = State::init; next = State::stay; deadlock = false; invariants = [State::key_plain]; }
+model cons_err { init = State::init; next = State::down; deadlock = false; invariants = [State::yes]; constraints = [State::cons_div]; }
+model assume_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::yes]; assumptions = [assume_div]; }

@@ -1,0 +1,39 @@
+// P1-M: the short-circuit guard of a quantifier with several binders is wrong when a later
+// domain depends on an earlier binder (check's nest(): "a later domain seeing the earlier
+// binders"). Two causes, both in spock_smt encode.rs:
+// - quant_short_circuit_guard computes each y_i's domain with the environment still mapping
+//   the earlier binders to the current tuple's x's, so it ranges over D2(x1), not D2(y1);
+// - the Quant arm emits the later domains' own evaluation checks in its binder loop, before
+//   the short-circuit guard exists, so check's early stop never covers them.
+// check evaluates the tuples (0, 0), then (1, 10), and stops at the first that decides.
+// - dep_ok, dep_dom_ok: check 0, --symbolic 150 ("division by zero" check never evaluates).
+// - dep_dom_all: check 12 (the all is false at x = 0), --symbolic 150.
+// - dep_miss, dep_miss_all: check 150 (index out of range at x = 1), --symbolic 0: the guard
+//   sees the phantom tuple (0, 10), which isn't in D2(0), decide the quantifier.
+// - dep_kind: check 150, --symbolic 12 ("violated", from the index's arbitrary SMT value).
+// nest_ok, nest_dom_ok and nest_miss are the same predicates as nested single-binder
+// quantifiers, which check evaluates in exactly the same order: --symbolic gets them right.
+// Since 74111a1 (d634d9f had no evaluation checks).
+struct State { sq: Seq<Int> }
+impl State {
+    action init() -> State { State { sq: [7, 8] } }
+    action stay(self) -> State { self }
+    fn dep_ok(self) -> Bool { any x in {0, 1}, y in {x * 10} { y == 0 || 10 / (x - 1) > 0 } }
+    fn dep_dom_ok(self) -> Bool { any x in {0, 1}, y in {10 / (1 - x)} { true } }
+    fn dep_dom_all(self) -> Bool { all x in {0, 1}, y in {10 / (1 - x)} { false } }
+    fn dep_miss(self) -> Bool { any x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1 } }
+    fn dep_miss_all(self) -> Bool { all x in {0, 1}, y in {x * 10} { !(x == 0 && y == 10) && (self.sq[2 * x + 1] > 0 || x == 1) } }
+    fn dep_kind(self) -> Bool { any x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 } }
+    fn nest_ok(self) -> Bool { any x in {0, 1} { any y in {x * 10} { y == 0 || 10 / (x - 1) > 0 } } }
+    fn nest_dom_ok(self) -> Bool { any x in {0, 1} { any y in {10 / (1 - x)} { true } } }
+    fn nest_miss(self) -> Bool { any x in {0, 1} { any y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1 } } }
+}
+model dep_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_ok]; }
+model dep_dom_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_dom_ok]; }
+model dep_dom_all { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_dom_all]; }
+model dep_miss { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_miss]; }
+model dep_miss_all { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_miss_all]; }
+model dep_kind { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_kind]; }
+model nest_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::nest_ok]; }
+model nest_dom_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::nest_dom_ok]; }
+model nest_miss { init = State::init; next = State::stay; deadlock = false; invariants = [State::nest_miss]; }

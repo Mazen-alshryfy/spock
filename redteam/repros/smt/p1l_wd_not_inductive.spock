@@ -1,0 +1,26 @@
+// P1-L: prove's well-definedness obligations aren't inductive. For a state predicate,
+// prove.rs (section 4) asks that every state satisfying the invariants *as SMT values* have
+// well-defined invariants, and the action obligations start from the same pre_block. In SMT a
+// partial operation is total (10 / 0 is some integer), so the state d = 0 "satisfies"
+// div_inv, and prove reports a counterexample to induction there; check stops with an error on
+// such a state instead, so it can never be a state where div_inv holds.
+// Every model is inductive in check's semantics. d634d9f proves all six; since 74111a1 prove
+// fails div_stay, seq_stay, max_stay and div_action (12), e.g.
+// "State::div_inv evaluation well-defined: division by zero", pre-state d = 0.
+// div_guarded and guarded_action, which guard the operation themselves, still prove.
+struct State { d: Int, x: Int, sq: Seq<Int>, es: Set<Int> }
+impl State {
+    action init() -> State { State { d: 1, x: 0, sq: [7], es: {1} } }
+    action stay(self) -> State { self }
+    action recompute(self) -> State { State { ..self, x: 10 / self.d } }
+    fn div_inv(self) -> Bool { 10 / self.d > 0 }
+    fn div_guarded(self) -> Bool { self.d != 0 && 10 / self.d > 0 }
+    fn seq_inv(self) -> Bool { self.sq[0] == 7 }
+    fn max_inv(self) -> Bool { self.es.max() >= 0 }
+}
+model div_stay { init = State::init; next = State::stay; deadlock = false; invariants = [State::div_inv]; }
+model div_guarded { init = State::init; next = State::stay; deadlock = false; invariants = [State::div_guarded]; }
+model seq_stay { init = State::init; next = State::stay; deadlock = false; invariants = [State::seq_inv]; }
+model max_stay { init = State::init; next = State::stay; deadlock = false; invariants = [State::max_inv]; }
+model div_action { init = State::init; next = State::recompute; deadlock = false; invariants = [State::div_inv]; }
+model guarded_action { init = State::init; next = State::recompute; deadlock = false; invariants = [State::div_guarded]; }

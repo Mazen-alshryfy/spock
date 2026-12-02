@@ -1,0 +1,112 @@
+// Regression guard for RFD0001's value order in SMT (smt_value_lt, c8722a3). check, prove and
+// --symbolic agree on every model at c8722a3; differential.py flags any model where they stop.
+// - sc_*: an any/all/choose whose first element in check's order decides it before a division
+//   by zero (check 0) or doesn't (check 150): variants, structs, tuples with negatives, Bools
+//   and nesting, several binders, and comprehension filters.
+// - cv_*: choose's value over literal sets and fields, asserted right (check 0) or wrong
+//   (check 12).
+type V = | A(0..=3) | B(Bool)
+struct P { a: Int, b: Int }
+struct State { s: Set<Int>, os2: Set<Option<Int>>, vs: Set<V>, ps: Set<P>, rn: Set<(Int, Int)>, bt: Set<(Bool, Int)>, nt: Set<((Int, Int), Int)>, zero: Int, d: Int, x: Int, os: Set<Option<0..=4>> }
+impl State {
+    action init() -> State { State { s: {0, 1}, os2: {Some(0), None}, vs: {V::B(false), V::A(2), V::A(1)}, ps: {P { a: 1, b: 0 }, P { a: 0, b: 5 }}, rn: {(0, 0), (-1, 3)}, bt: {(true, 0), (false, 9)}, nt: {((1, 0), 0), ((0, 9), 1)}, zero: 0, d: 2, x: 0, os: {Some(4), None, Some(0)} } }
+    action stay(self) -> State { self }
+    fn sc_opt_rev_ok(self) -> Bool { any o in self.os2 { o == None || 10 / self.zero > 0 } }
+    fn sc_opt_rev_err(self) -> Bool { any o in self.os2 { o != None || 10 / self.zero > 0 } }
+    fn sc_var_ok(self) -> Bool { any v in self.vs { v == V::A(1) || 10 / self.zero > 0 } }
+    fn sc_var_err(self) -> Bool { any v in self.vs { v == V::A(2) || 10 / self.zero > 0 } }
+    fn sc_var_b_err(self) -> Bool { any v in self.vs { v == V::B(false) || 10 / self.zero > 0 } }
+    fn sc_st_ok(self) -> Bool { any p in self.ps { p.b == 5 || 10 / self.zero > 0 } }
+    fn sc_st_err(self) -> Bool { any p in self.ps { p.a == 1 || 10 / self.zero > 0 } }
+    fn sc_neg_ok(self) -> Bool { any p in self.rn { p.0 < 0 || 10 / self.zero > 0 } }
+    fn sc_neg_err(self) -> Bool { any p in self.rn { p.0 == 0 || 10 / self.zero > 0 } }
+    fn sc_bt_ok(self) -> Bool { any p in self.bt { !p.0 || 10 / self.zero > 0 } }
+    fn sc_bt_err(self) -> Bool { any p in self.bt { p.0 || 10 / self.zero > 0 } }
+    fn sc_nt_ok(self) -> Bool { any p in self.nt { p.1 == 1 || 10 / self.zero > 0 } }
+    fn sc_nt_err(self) -> Bool { any p in self.nt { p.1 == 0 || 10 / self.zero > 0 } }
+    fn sc_all_err(self) -> Bool { all p in self.rn { p.0 < 0 && 10 / self.zero > 0 } }
+    fn sc_ch_var_ok(self) -> Bool { (choose v in self.vs { v == V::A(1) || 10 / self.zero > 0 }) == V::A(1) }
+    fn sc_ch_var_err(self) -> Bool { (choose v in self.vs { v == V::A(2) || 10 / self.zero > 0 }) == V::A(2) }
+    fn sc_ch_lit_ok(self) -> Bool { (choose p in {(1, 0), (0, 7)} { p.1 == 7 || 10 / self.zero > 0 }).1 == 7 }
+    fn sc_ch_lit_err(self) -> Bool { (choose p in {(1, 0), (0, 7)} { p.0 == 1 || 10 / self.zero > 0 }).0 == 1 }
+    fn sc_mb_ok(self) -> Bool { any x in {0, 1}, y in {5, 6} { (x == 0 && y == 5) || 10 / self.zero > 0 } }
+    fn sc_mb_err(self) -> Bool { any x in {0, 1}, y in {5, 6} { (x == 0 && y == 6) || 10 / self.zero > 0 } }
+    fn sc_mb_err2(self) -> Bool { any x in {0, 1}, y in {5, 6} { (x == 1 && y == 5) || 10 / self.zero > 0 } }
+    fn sc_comp_ok(self) -> Bool { { 10 / x for x in self.s if x != 0 }.len() == 1 }
+    fn cv_tup3(self) -> Bool { (choose p in {(1, 0), (0, 7), (0, 3)} { true }) == (0, 3) }
+    fn cv_tup3_w(self) -> Bool { (choose p in {(1, 0), (0, 7), (0, 3)} { true }) == (0, 7) }
+    fn cv_tup_pred(self) -> Bool { (choose p in {(1, 0), (0, 7), (0, 3)} { p.1 > 3 }) == (0, 7) }
+    fn cv_tup_pred_w(self) -> Bool { (choose p in {(1, 0), (0, 7), (0, 3)} { p.1 > 3 || p.0 == 1 }) == (1, 0) }
+    fn cv_var3(self) -> Bool { (choose v in {V::B(true), V::A(3), V::B(false)} { true }) == V::A(3) }
+    fn cv_var3_w(self) -> Bool { (choose v in {V::B(true), V::A(3), V::B(false)} { true }) == V::B(false) }
+    fn cv_varb(self) -> Bool { (choose v in {V::B(true), V::B(false)} { true }) == V::B(false) }
+    fn cv_varb_w(self) -> Bool { (choose v in {V::B(true), V::B(false)} { true }) == V::B(true) }
+    fn cv_st2(self) -> Bool { (choose p in {P { a: 1, b: 0 }, P { a: 0, b: 9 }} { true }) == P { a: 0, b: 9 } }
+    fn cv_st2_w(self) -> Bool { (choose p in {P { a: 1, b: 0 }, P { a: 0, b: 9 }} { true }) == P { a: 1, b: 0 } }
+    fn cv_neg(self) -> Bool { (choose p in {(0, -1), (-1, 5)} { true }) == (-1, 5) }
+    fn cv_neg_w(self) -> Bool { (choose p in {(0, -1), (-1, 5)} { true }) == (0, -1) }
+    fn cv_bools(self) -> Bool { (choose p in {(true, false), (false, true)} { true }) == (false, true) }
+    fn cv_bools_w(self) -> Bool { (choose p in {(true, false), (false, true)} { true }) == (true, false) }
+    fn cv_sym(self) -> Bool { (choose p in {(self.d, 0), (self.x, 1)} { true }) == (0, 1) }
+    fn cv_sym_w(self) -> Bool { (choose p in {(self.d, 0), (self.x, 1)} { true }) == (2, 0) }
+    fn cv_dup(self) -> Bool { (choose p in {(self.x, 1), (0, 1), (0, 2)} { true }) == (0, 1) }
+    fn cv_opt3(self) -> Bool { (choose o in {Some(1), None, Some(0)} { true }) == None }
+    fn cv_opt3_w(self) -> Bool { (choose o in {Some(1), None, Some(0)} { true }) == Some(0) }
+    fn cv_opt2(self) -> Bool { (choose o in {Some(1), Some(0)} { true }) == Some(0) }
+    fn cv_opt2_w(self) -> Bool { (choose o in {Some(1), Some(0)} { true }) == Some(1) }
+    fn cv_opt_tup(self) -> Bool { (choose o in {Some((1, 0)), Some((0, 5))} { true }) == Some((0, 5)) }
+    fn cv_opt_tup_w(self) -> Bool { (choose o in {Some((1, 0)), Some((0, 5))} { true }) == Some((1, 0)) }
+    fn cv_field_var(self) -> Bool { (choose v in self.vs { true }) == V::A(1) }
+    fn cv_field_var_w(self) -> Bool { (choose v in self.vs { true }) == V::A(2) }
+    fn cv_field_opt(self) -> Bool { (choose o in self.os { o != None }) == Some(0) }
+    fn cv_field_opt_w(self) -> Bool { (choose o in self.os { o != None }) == Some(4) }
+}
+model sc_opt_rev_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_opt_rev_ok]; }
+model sc_opt_rev_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_opt_rev_err]; }
+model sc_var_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_var_ok]; }
+model sc_var_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_var_err]; }
+model sc_var_b_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_var_b_err]; }
+model sc_st_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_st_ok]; }
+model sc_st_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_st_err]; }
+model sc_neg_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_neg_ok]; }
+model sc_neg_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_neg_err]; }
+model sc_bt_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_bt_ok]; }
+model sc_bt_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_bt_err]; }
+model sc_nt_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_nt_ok]; }
+model sc_nt_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_nt_err]; }
+model sc_all_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_all_err]; }
+model sc_ch_var_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_ch_var_ok]; }
+model sc_ch_var_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_ch_var_err]; }
+model sc_ch_lit_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_ch_lit_ok]; }
+model sc_ch_lit_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_ch_lit_err]; }
+model sc_mb_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_mb_ok]; }
+model sc_mb_err { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_mb_err]; }
+model sc_mb_err2 { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_mb_err2]; }
+model sc_comp_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_comp_ok]; }
+model cv_tup3 { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_tup3]; }
+model cv_tup3_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_tup3_w]; }
+model cv_tup_pred { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_tup_pred]; }
+model cv_tup_pred_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_tup_pred_w]; }
+model cv_var3 { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_var3]; }
+model cv_var3_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_var3_w]; }
+model cv_varb { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_varb]; }
+model cv_varb_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_varb_w]; }
+model cv_st2 { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_st2]; }
+model cv_st2_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_st2_w]; }
+model cv_neg { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_neg]; }
+model cv_neg_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_neg_w]; }
+model cv_bools { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_bools]; }
+model cv_bools_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_bools_w]; }
+model cv_sym { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_sym]; }
+model cv_sym_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_sym_w]; }
+model cv_dup { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_dup]; }
+model cv_opt3 { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_opt3]; }
+model cv_opt3_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_opt3_w]; }
+model cv_opt2 { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_opt2]; }
+model cv_opt2_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_opt2_w]; }
+model cv_opt_tup { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_opt_tup]; }
+model cv_opt_tup_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_opt_tup_w]; }
+model cv_field_var { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_field_var]; }
+model cv_field_var_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_field_var_w]; }
+model cv_field_opt { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_field_opt]; }
+model cv_field_opt_w { init = State::init; next = State::stay; deadlock = false; invariants = [State::cv_field_opt_w]; }

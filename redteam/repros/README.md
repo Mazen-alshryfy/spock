@@ -1,6 +1,6 @@
 # Repros
 
-There is one spec per bug. Status is as of 74111a1. Codes are check / prove / `check --symbolic` exit codes.
+There is one spec per bug. Status is as of c8722a3. Codes are check / prove / `check --symbolic` exit codes.
 
 | File (models) | Bug | Status |
 |---|---|---|
@@ -39,7 +39,10 @@ There is one spec per bug. Status is as of 74111a1. Codes are check / prove / `c
 | `smt/p2i_smt_constant_outside_type` (outside, inside) | prove and `--symbolic` don't check constants against their declared types, which check does (P2-I) | fixed aa7282c: outside gives 150/150/150 |
 | `smt/p2j_smt_constant_evaluation_error` (divzero, nochoose, overflow, keymiss; fine) | prove and `--symbolic` don't evaluate derived constants, so a constant that check can't evaluate (division by zero, no `choose` witness, overflow, missing key) still gets proved (P2-J) | fixed d634d9f (divzero, nochoose, overflow, keymiss) and 74111a1 (dupkey, modmin, slice): 150/150/150 |
 | `smt/p2m_const_check_short_circuit` (any_short, all_short; control) | d634d9f's constant checks demand every element of an `any`/`all` be well-defined, but check stops at the first deciding element (P2-M) | fixed 74111a1 for Int, Bool and atoms: 0/0/0 |
-| `smt/p1k_wd_short_circuit_order` (tup, tup2, sets, opt, first_match; ints, bools, atoms) | 74111a1's well-definedness checks follow check's short-circuit only where `smt_lt` orders the element type (Int, ranges, Bool, bound atoms); tuples, sets, variants and `choose` get none, so `--symbolic` reports a division by zero check never evaluates (P1-K) | **open**: 0/12/150 on the first five; the controls are 0 in check and `--symbolic` |
+| `smt/p1k_wd_short_circuit_order` (tup, tup2, sets, opt, first_match; ints, bools, atoms) | 74111a1's well-definedness checks follow check's short-circuit only where `smt_lt` orders the element type (Int, ranges, Bool, bound atoms); tuples, sets, variants and `choose` get none, so `--symbolic` reports a division by zero check never evaluates (P1-K) | fixed c8722a3 (`smt_value_lt`; unordered element types degrade to unknown): 0/12/0 on all eight |
+| `smt/p1l_wd_not_inductive` (div_stay, seq_stay, max_stay, div_action; div_guarded, guarded_action) | prove's well-definedness obligations assume the invariants only as SMT values, so a state where `10 / self.d > 0` "holds" with `d = 0` is a counterexample to induction; in check that state errors (P1-L) | **open** since 74111a1: 0/12/0 on the first four (d634d9f proves them); the guarded controls prove |
+| `smt/p1m_dependent_domain_guard` (dep_ok, dep_dom_ok, dep_dom_all, dep_miss, dep_miss_all, dep_kind; nest_ok, nest_dom_ok, nest_miss) | With several binders, the short-circuit guard reads a later domain at the current tuple's binders, and the later domains' own checks get no guard (P1-M) | **open** since 74111a1: dep_ok and dep_dom_ok 0/12/150, dep_dom_all 12/12/150, dep_miss and dep_miss_all 150/12/0, dep_kind 150/12/12; the nested controls are right |
+| `smt/p2n_unchecked_eval_errors` (key_eq, key_or_true, key_act, key_plain, cons_err, assume_err) | prove and `--symbolic` don't check missing map keys in invariants and actions, or evaluation errors in constraints and assumptions (P2-N) | **open**: 150/0/0, key_plain 150/12/12 |
 | `smt/p2l_smt_runtime_errors_ignored` (div_inv, mod_inv, div_guard, dup_action, slice_action, modmin_guard) | prove and `--symbolic` ignore evaluation errors in invariants and actions, which stop check on a reachable state (P2-L) | fixed 74111a1: 150/12/150 (prove fails the well-definedness obligation) |
 | `smt/p2_seq_update_solver_error` (small, tiny) | `Seq::update` is encoded with `seq.update`, which z3 5.4.1 doesn't have: a raw solver error on any spec that updates a sequence | fixed 74111a1 (`seq.++`/`seq.extract`) |
 | `p2_smt_*` | Unknown constants, skolems under binders, tuple sorts (P2-E) | fixed 8dceaea. `skolem_under_binder` c shows P1-J |

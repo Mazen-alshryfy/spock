@@ -25,6 +25,8 @@ or size1..size9 in the same file that check the same invariants and properties):
                            solver something it rejects.
   P2 TRACE-ERROR           X.behavior.txt next to X.spock: spock trace errors or panics.
   P2 SYMBOLIC-TRACE-INVALID  a --symbolic counterexample doesn't replay through spock trace
+  P2 SYMBOLIC-ERROR-TRACE-INVALID  a --symbolic evaluation error's trace doesn't replay to
+                           that error on its last state (or, for an action, as a behavior)
                            (on the model itself, or for an abstract model on a sibling of
                            the same size under some renaming of the decoded atoms; an
                            abstract counterexample with no sibling that big isn't judged).
@@ -105,6 +107,17 @@ def atoms_of(spec, model):
     """Atom names of the first `type T = {..}` binding in `model`'s declaration line."""
     m = re.search(rf"^\s*model\s+{model}\s*\{{[^\n]*?type\s+\w+\s*=\s*\{{([^}}]*)\}}", open(spec).read(), re.M)
     return [a.strip() for a in m.group(1).split(",")] if m else None
+
+def replay_outcome(S, spec, model, trace, timeout):
+    """spock trace's outcome on a decoded trace, as a dict ({} when it gives no JSON)."""
+    fd, path = tempfile.mkstemp(suffix=".jsonl")
+    with os.fdopen(fd, "w") as f:
+        for st in trace:
+            f.write(json.dumps({"action": st.get("action"), "args": st.get("args", []),
+                                "state": st.get("state")}) + "\n")
+    d, _, _ = run_json([S, "trace", spec, path, "--model", model, "--json"], timeout)
+    os.remove(path)
+    return (d or {}).get("outcome", {})
 
 def replays(S, spec, model, trace, kind, name, timeout, rename=None):
     def ren(v):
@@ -233,6 +246,18 @@ def main():
                             break
                 if not ok:
                     flags.append(f"P2 SYMBOLIC-TRACE-INVALID {name}: spock trace rejects the counterexample")
+            message = (d or {}).get("outcome", {}).get("message", "")
+            if sk == "error" and trace and not ex["abstract"] and message.startswith("in "):
+                # "in invariant X: .." must replay to the same evaluation error on the last state;
+                # "in action A: .." must replay as a behavior (spock trace doesn't step past it).
+                got = replay_outcome(S, spec, model, trace, a.timeout)
+                if message.startswith("in action "):
+                    ok = got.get("kind") in ("matches", "error")
+                else:
+                    ok = got.get("kind") == "error" and got.get("line") == len(trace)
+                if not ok:
+                    flags.append(f"P2 SYMBOLIC-ERROR-TRACE-INVALID ({message[:60]}): spock trace "
+                                 f"gives {got.get('kind')} {got.get('message', '')[:60]}")
         r["flags"] = flags
         return r
 

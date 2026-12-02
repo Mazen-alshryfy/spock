@@ -60,6 +60,7 @@ atoms is *abstract*. Its truth is the check of its siblings named `one`..`five` 
 - **P1 PANIC:** any run panics.
 - **P2 PROVED-BUT-ERRONEOUS:** check fails to evaluate the spec (overflow, division by zero, no `choose` witness, a missing map key, a constant outside its type, ...), and prove says proved or `--symbolic` says ok.
 - **P2 SYMBOLIC-TRACE-INVALID:** a `--symbolic` counterexample doesn't replay through `spock trace`.
+- **P2 SYMBOLIC-ERROR-TRACE-INVALID:** a `--symbolic` evaluation error's trace doesn't replay to that error on its last state, or, for an error in an action, doesn't replay as a behavior.
   - For a bound model, the counterexample is replayed on the model itself.
   - For an abstract model, it is replayed on each sibling with at least as many atoms as the trace mentions, under every renaming of the decoded atoms `n0, n1, ..`. It is flagged only if a sibling that large exists and none matches.
   - A type-invariant counterexample matches when check names the field (`State.p: ..`) or trace says "outside its type".
