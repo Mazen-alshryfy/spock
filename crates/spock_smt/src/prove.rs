@@ -16,7 +16,7 @@ use spock_ir::{ActionId, Program, Span};
 
 use crate::{
     decode::{DecodedState, decode_state},
-    encode::{Branch, Encoded, NamedPred, encode},
+    encode::{Branch, Encoded, NamedPred, Skolem, encode},
     sexp::{Sexp, parse_one},
     solver::{CheckSat, Session, Solver},
 };
@@ -412,8 +412,8 @@ fn prove_total_maps(
             for b in &enc.init_branches {
                 session.push()?;
                 let mut q = String::new();
-                for (n, s) in &b.skolems {
-                    writeln!(q, "(declare-const {n} {s})").unwrap();
+                for sk in &b.skolems {
+                    sk.declare(&mut q);
                 }
                 for ax in &b.axioms {
                     writeln!(q, "(assert {ax})").unwrap();
@@ -452,8 +452,8 @@ fn prove_total_maps(
                 for (_, afn, _) in &active {
                     writeln!(q, "(assert ({afn} s_cur))").unwrap();
                 }
-                for (n, s) in &b.skolems {
-                    writeln!(q, "(declare-const {n} {s})").unwrap();
+                for sk in &b.skolems {
+                    sk.declare(&mut q);
                 }
                 for ax in &b.axioms {
                     writeln!(q, "(assert {ax})").unwrap();
@@ -508,8 +508,8 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         writeln!(pre_block, "(assert ({d} s_cur))").unwrap();
     }
     for ind in &enc.inductive {
-        for (n, s) in &ind.skolems {
-            writeln!(pre_block, "(declare-const {n} {s})").unwrap();
+        for sk in &ind.skolems {
+            sk.declare(&mut pre_block);
         }
         for ax in &ind.axioms {
             writeln!(pre_block, "(assert {ax})").unwrap();
@@ -518,17 +518,24 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
     }
 
     // Rename `s_cur` -> `s_next` in state predicates when asserting the negated post-state goal.
-    let at_next = |pred: &NamedPred| -> (Vec<(String, String)>, Vec<String>, String) {
+    let at_next = |pred: &NamedPred| -> (Vec<Skolem>, Vec<String>, String) {
         let rename = |s: &str| replace_ident(s, "s_cur", "s_next");
-        let skolems =
-            pred.skolems.iter().map(|(n, s)| (format!("{n}_post"), s.clone())).collect::<Vec<_>>();
+        let skolems = pred
+            .skolems
+            .iter()
+            .map(|sk| Skolem {
+                name: format!("{}_post", sk.name),
+                args: sk.args.clone(),
+                ret: sk.ret.clone(),
+            })
+            .collect::<Vec<_>>();
         let mut smt = rename(&pred.smt);
         let mut axioms: Vec<String> = pred.axioms.iter().map(|a| rename(a)).collect();
-        for (old, _) in &pred.skolems {
-            let new = format!("{old}_post");
-            smt = replace_ident(&smt, old, &new);
+        for sk in &pred.skolems {
+            let new = format!("{}_post", sk.name);
+            smt = replace_ident(&smt, &sk.name, &new);
             for ax in &mut axioms {
-                *ax = replace_ident(ax, old, &new);
+                *ax = replace_ident(ax, &sk.name, &new);
             }
         }
         (skolems, axioms, smt)
@@ -556,8 +563,8 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         for ind in &enc.inductive {
             let (sk, ax, post_smt) = at_next(ind);
             let mut body = init_prefix.clone();
-            for (n, s) in sk {
-                writeln!(body, "(declare-const {n} {s})").unwrap();
+            for s in &sk {
+                s.declare(&mut body);
             }
             for a in ax {
                 writeln!(body, "(assert {a})").unwrap();
@@ -577,8 +584,8 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         for prop in &enc.initial_props {
             let (sk, ax, post_smt) = at_next(prop);
             let mut body = init_prefix.clone();
-            for (n, s) in sk {
-                writeln!(body, "(declare-const {n} {s})").unwrap();
+            for s in &sk {
+                s.declare(&mut body);
             }
             for a in ax {
                 writeln!(body, "(assert {a})").unwrap();
@@ -624,16 +631,14 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             }
         }
         for (ind, reads) in enc.inductive.iter().zip(&ind_reads) {
-            if let (Some(w), Some(r)) = (writes, *reads)
-                && (w & r) == 0
-            {
+            if is_stutter || matches!((writes, *reads), (Some(w), Some(r)) if (w & r) == 0) {
                 statically_proved += 1;
                 continue;
             }
             let (sk, ax, post_smt) = at_next(ind);
             let mut body = step_prefix.clone();
-            for (n, s) in sk {
-                writeln!(body, "(declare-const {n} {s})").unwrap();
+            for s in &sk {
+                s.declare(&mut body);
             }
             for a in ax {
                 writeln!(body, "(assert {a})").unwrap();
@@ -656,8 +661,8 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 continue;
             }
             let mut body = step_prefix.clone();
-            for (n, s) in &sp.skolems {
-                writeln!(body, "(declare-const {n} {s})").unwrap();
+            for sk in &sp.skolems {
+                sk.declare(&mut body);
             }
             for a in &sp.axioms {
                 writeln!(body, "(assert {a})").unwrap();
@@ -679,20 +684,27 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
     }
 
     // 3. Implication: `Ind(s_cur) => Inv(s_cur)` for every invariant not already identical to Ind.
+    let ind_from_invariants = enc.program.model.inductive.is_empty();
     for inv in &enc.invariants {
-        if inv.skolems.is_empty()
-            && inv.axioms.is_empty()
+        if (ind_from_invariants
             && enc
-                .inductive
+                .program
+                .model
+                .invariants
                 .iter()
-                .any(|ind| ind.skolems.is_empty() && ind.axioms.is_empty() && ind.smt == inv.smt)
+                .any(|&fid| enc.program.fns[fid.index()].name == inv.name))
+            || (inv.skolems.is_empty()
+                && inv.axioms.is_empty()
+                && enc.inductive.iter().any(|ind| {
+                    ind.skolems.is_empty() && ind.axioms.is_empty() && ind.smt == inv.smt
+                }))
         {
             statically_proved += 1;
             continue;
         }
         let mut body = pre_block.clone();
-        for (n, s) in &inv.skolems {
-            writeln!(body, "(declare-const {n} {s})").unwrap();
+        for sk in &inv.skolems {
+            sk.declare(&mut body);
         }
         for a in &inv.axioms {
             writeln!(body, "(assert {a})").unwrap();
@@ -793,8 +805,8 @@ fn collect_reads(sexp: &Sexp, prefix: &str, num_fields: usize, mask: &mut u64) -
 
 fn branch_smt(enc: &Encoded<'_>, b: &Branch, _has_pre: bool) -> String {
     let mut out = String::new();
-    for (n, s) in &b.skolems {
-        writeln!(out, "(declare-const {n} {s})").unwrap();
+    for sk in &b.skolems {
+        sk.declare(&mut out);
     }
     for ax in &b.axioms {
         writeln!(out, "(assert {ax})").unwrap();
@@ -966,7 +978,7 @@ mod tests {
         let sk = NamedPred {
             name: "p".into(),
             smt: "(= (f_2_0 s_cur) choose_1)".into(),
-            skolems: vec![("choose_1".into(), "Int".into())],
+            skolems: vec![Skolem::constant("choose_1".into(), "Int".into())],
             axioms: Vec::new(),
         };
         assert_eq!(read_fields(&sk, 2, 3), None);

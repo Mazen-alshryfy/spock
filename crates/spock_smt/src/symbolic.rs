@@ -165,6 +165,11 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
         Err(message) => return finish(0, SymbolicOutcome::Error { message, span: None }, &session),
     }
 
+    // Enforce state constraints on `s_0` before exploring successors (matches `spock_engine`).
+    if let Err(message) = assert_state_constraints(&enc, &mut session, 0) {
+        return finish(0, SymbolicOutcome::Error { message, span: None }, &session);
+    }
+
     // Unroll steps 1..=depth.
     for d in 1..=options.depth {
         if enc.next_branches.is_empty() {
@@ -179,7 +184,6 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
         };
         step_branch_args.push(args);
 
-        // Quick reachability check: if no trace of length `d` even exists, we're done early!
         match check_depth(&enc, &mut session, state_ty, d, &step_branch_args, false) {
             Ok(None) => {}
             Ok(Some(outcome)) => return finish(d, outcome, &session),
@@ -187,9 +191,78 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
                 return finish(d - 1, SymbolicOutcome::Error { message, span: None }, &session);
             }
         }
+
+        // Enforce state & step constraints on `(s_{d-1}, s_d)` before exploring depth `d + 1`.
+        if let Err(message) = assert_state_constraints(&enc, &mut session, d) {
+            return finish(d, SymbolicOutcome::Error { message, span: None }, &session);
+        }
+        if let Err(message) = assert_step_constraints(&enc, &mut session, d) {
+            return finish(d, SymbolicOutcome::Error { message, span: None }, &session);
+        }
     }
 
     finish(options.depth, SymbolicOutcome::Ok, &session)
+}
+
+fn assert_state_constraints(
+    enc: &Encoded<'_>,
+    session: &mut Session,
+    d: usize,
+) -> Result<(), String> {
+    if enc.constraints.is_empty() {
+        return Ok(());
+    }
+    let s_d = format!("s_{d}");
+    let mut cmd = String::new();
+    for (ci, c) in enc.constraints.iter().enumerate() {
+        let mut smt = replace_ident(&c.smt, "s_cur", &s_d);
+        for sk in &c.skolems {
+            let sk_d = format!("{}_c{d}_{ci}", sk.name);
+            sk.declare_as(&sk_d, &mut cmd);
+            smt = replace_ident(&smt, &sk.name, &sk_d);
+        }
+        for ax in &c.axioms {
+            let mut a = replace_ident(ax, "s_cur", &s_d);
+            for sk in &c.skolems {
+                a = replace_ident(&a, &sk.name, &format!("{}_c{d}_{ci}", sk.name));
+            }
+            writeln!(cmd, "(assert {a})").unwrap();
+        }
+        writeln!(cmd, "(assert {smt})").unwrap();
+    }
+    session.send(&cmd)
+}
+
+fn assert_step_constraints(
+    enc: &Encoded<'_>,
+    session: &mut Session,
+    d: usize,
+) -> Result<(), String> {
+    if enc.step_constraints.is_empty() {
+        return Ok(());
+    }
+    let s_prev = format!("s_{}", d - 1);
+    let s_d = format!("s_{d}");
+    let mut cmd = String::new();
+    for (ci, sc) in enc.step_constraints.iter().enumerate() {
+        let mut smt = replace_ident(&sc.smt, "s_cur", &s_prev);
+        smt = replace_ident(&smt, "s_next", &s_d);
+        for sk in &sc.skolems {
+            let sk_d = format!("{}_sc{d}_{ci}", sk.name);
+            sk.declare_as(&sk_d, &mut cmd);
+            smt = replace_ident(&smt, &sk.name, &sk_d);
+        }
+        for ax in &sc.axioms {
+            let mut a = replace_ident(ax, "s_cur", &s_prev);
+            a = replace_ident(&a, "s_next", &s_d);
+            for sk in &sc.skolems {
+                a = replace_ident(&a, &sk.name, &format!("{}_sc{d}_{ci}", sk.name));
+            }
+            writeln!(cmd, "(assert {a})").unwrap();
+        }
+        writeln!(cmd, "(assert {smt})").unwrap();
+    }
+    session.send(&cmd)
 }
 
 /// Declares `s_{d}` and `act_{d}` and asserts that `(s_{d-1} -> s_{d})` is one of `branches`.
@@ -213,13 +286,13 @@ fn assert_step(
             if let Some(prev) = prev_state {
                 s = replace_ident(&s, "s_cur", prev);
             }
-            for (sk, _) in &b.skolems {
-                s = replace_ident(&s, sk, &format!("{sk}_{tag}"));
+            for sk in &b.skolems {
+                s = replace_ident(&s, &sk.name, &format!("{}_{tag}", sk.name));
             }
             s
         };
-        for (sk, sort) in &b.skolems {
-            writeln!(cmd, "(declare-const {sk}_{tag} {sort})").unwrap();
+        for sk in &b.skolems {
+            sk.declare_as(&format!("{}_{tag}", sk.name), &mut cmd);
         }
         let mut parts = vec![format!("(= act_{d} {bi})")];
         for ax in &b.axioms {
@@ -299,16 +372,16 @@ fn check_depth(
             let mut cmd = String::new();
             let mut smt = replace_ident(&sp.smt, "s_cur", &s_prev);
             smt = replace_ident(&smt, "s_next", &s_d);
-            for (sk, sort) in &sp.skolems {
-                let sk_d = format!("{sk}_sp{d}");
-                writeln!(cmd, "(declare-const {sk_d} {sort})").unwrap();
-                smt = replace_ident(&smt, sk, &sk_d);
+            for sk in &sp.skolems {
+                let sk_d = format!("{}_sp{d}", sk.name);
+                sk.declare_as(&sk_d, &mut cmd);
+                smt = replace_ident(&smt, &sk.name, &sk_d);
             }
             for ax in &sp.axioms {
                 let mut a = replace_ident(ax, "s_cur", &s_prev);
                 a = replace_ident(&a, "s_next", &s_d);
-                for (sk, _) in &sp.skolems {
-                    a = replace_ident(&a, sk, &format!("{sk}_sp{d}"));
+                for sk in &sp.skolems {
+                    a = replace_ident(&a, &sk.name, &format!("{}_sp{d}", sk.name));
                 }
                 writeln!(cmd, "(assert {a})").unwrap();
             }
@@ -348,15 +421,15 @@ fn check_state_pred(
     session.push()?;
     let mut cmd = String::new();
     let mut smt = replace_ident(&pred.smt, "s_cur", &s_d);
-    for (sk, sort) in &pred.skolems {
-        let sk_d = format!("{sk}_p{d}");
-        writeln!(cmd, "(declare-const {sk_d} {sort})").unwrap();
-        smt = replace_ident(&smt, sk, &sk_d);
+    for sk in &pred.skolems {
+        let sk_d = format!("{}_p{d}", sk.name);
+        sk.declare_as(&sk_d, &mut cmd);
+        smt = replace_ident(&smt, &sk.name, &sk_d);
     }
     for ax in &pred.axioms {
         let mut a = replace_ident(ax, "s_cur", &s_d);
-        for (sk, _) in &pred.skolems {
-            a = replace_ident(&a, sk, &format!("{sk}_p{d}"));
+        for sk in &pred.skolems {
+            a = replace_ident(&a, &sk.name, &format!("{}_p{d}", sk.name));
         }
         writeln!(cmd, "(assert {a})").unwrap();
     }

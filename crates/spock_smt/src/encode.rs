@@ -22,6 +22,33 @@ impl EncodeError {
     }
 }
 
+/// A Skolem constant or function `(declare-const name ret)` / `(declare-fun name (args) ret)`.
+#[derive(Debug, Clone)]
+pub struct Skolem {
+    pub name: String,
+    pub args: Vec<String>,
+    pub ret: String,
+}
+
+impl Skolem {
+    pub fn constant(name: String, sort: String) -> Self {
+        Skolem { name, args: Vec::new(), ret: sort }
+    }
+
+    pub fn declare(&self, out: &mut String) {
+        self.declare_as(&self.name, out);
+    }
+
+    pub fn declare_as(&self, renamed: &str, out: &mut String) {
+        if self.args.is_empty() {
+            writeln!(out, "(declare-const {renamed} {})", self.ret).unwrap();
+        } else {
+            writeln!(out, "(declare-fun {renamed} ({}) {})", self.args.join(" "), self.ret)
+                .unwrap();
+        }
+    }
+}
+
 /// One symbolic transition branch of an action (a leaf of `Step::Any` / `Step::If` / `Step::Match`).
 #[derive(Debug, Clone)]
 pub struct Branch {
@@ -29,10 +56,13 @@ pub struct Branch {
     pub action: ActionId,
     /// Action arguments: `(name, ty, smt_expr)` for decoding counterexamples.
     pub args: Vec<(String, Ty, String)>,
-    /// Fresh Skolem constants `(smt_name, smt_sort)` introduced along this branch.
-    pub skolems: Vec<(String, String)>,
-    /// Additional axioms (e.g. from `choose`, `min`, `max`) required by this branch.
+    /// Fresh Skolem constants/functions introduced along this branch.
+    pub skolems: Vec<Skolem>,
+    /// Additional axioms (e.g. from `choose`, `min`, `max`, `len`) required by this branch.
     pub axioms: Vec<String>,
+    /// True if this branch used an unbounded `choose` (must not be existentially quantified in
+    /// `enabled(...)`, which would turn deterministic `choose` into angelic choice).
+    pub has_unbounded_choose: bool,
     /// Conjunction of all path guards (`require`, domain membership, pattern matches).
     pub guard: String,
     /// SMT expression for the resulting state.
@@ -45,8 +75,8 @@ pub struct NamedPred {
     pub name: String,
     /// SMT Bool formula over `s` (for state predicates) or `s` and `s_next` (for step predicates).
     pub smt: String,
-    /// Auxiliary constants/axioms required by the predicate.
-    pub skolems: Vec<(String, String)>,
+    /// Auxiliary constants/functions and axioms required by the predicate.
+    pub skolems: Vec<Skolem>,
     pub axioms: Vec<String>,
 }
 
@@ -78,6 +108,13 @@ pub struct Encoded<'p> {
     pub step_properties: Vec<NamedPred>,
     /// Inductive invariant conjuncts (when `model.inductive` is set, or split from `invariants`).
     pub inductive: Vec<NamedPred>,
+    /// State constraints (`constraints = [...]`), enforced during `--symbolic` exploration.
+    pub constraints: Vec<NamedPred>,
+    /// Step constraints (`step_constraints = [...]`), enforced during `--symbolic` exploration.
+    pub step_constraints: Vec<NamedPred>,
+    /// Canonical representative `Ty` for each `Ty` after erasing `Range { .. }` to `Int`, so
+    /// structurally identical SMT sorts share one `Tup_*` / `Opt_*` datatype.
+    pub canonical_tys: Vec<Ty>,
 }
 
 /// Encodes `program` into typed SMT-LIB2.
@@ -90,6 +127,7 @@ struct Encoder<'p> {
     p: &'p Program,
     preamble: String,
     const_ints: FxHashMap<ConstId, i64>,
+    canonical_tys: Vec<Ty>,
     opt_tys: FxHashSet<Ty>,
     tuple_tys: FxHashSet<Ty>,
     needs_typeok: FxHashMap<Ty, bool>,
@@ -104,18 +142,59 @@ enum DtNode {
     Opt(Ty),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ErasedTy {
+    Bool,
+    Int,
+    Def(TypeId),
+    Set(Box<ErasedTy>),
+    Map(Box<ErasedTy>, Box<ErasedTy>),
+    Seq(Box<ErasedTy>),
+    Tuple(Vec<ErasedTy>),
+}
+
+fn erase_ty(p: &Program, ty: Ty) -> ErasedTy {
+    match &p.tys[ty.index()] {
+        Type::Bool => ErasedTy::Bool,
+        Type::Int | Type::Range { .. } => ErasedTy::Int,
+        Type::Def(id) => ErasedTy::Def(*id),
+        Type::Set(e) => ErasedTy::Set(Box::new(erase_ty(p, *e))),
+        Type::Map(k, v) => ErasedTy::Map(Box::new(erase_ty(p, *k)), Box::new(erase_ty(p, *v))),
+        Type::Seq(e) => ErasedTy::Seq(Box::new(erase_ty(p, *e))),
+        Type::Tuple(es) => ErasedTy::Tuple(es.iter().map(|&e| erase_ty(p, e)).collect()),
+    }
+}
+
+fn compute_canonical_tys(p: &Program) -> Vec<Ty> {
+    let mut seen: FxHashMap<ErasedTy, Ty> = FxHashMap::default();
+    let mut out = Vec::with_capacity(p.tys.len());
+    for i in 0..p.tys.len() {
+        let ty = Ty(i as u32);
+        let key = erase_ty(p, ty);
+        let canon = *seen.entry(key).or_insert(ty);
+        out.push(canon);
+    }
+    out
+}
+
 impl<'p> Encoder<'p> {
     fn new(p: &'p Program) -> Self {
+        let canonical_tys = compute_canonical_tys(p);
         Encoder {
             p,
             preamble: String::new(),
             const_ints: FxHashMap::default(),
+            canonical_tys,
             opt_tys: FxHashSet::default(),
             tuple_tys: FxHashSet::default(),
             needs_typeok: FxHashMap::default(),
             fn_defined: FxHashSet::default(),
             fresh_id: 0,
         }
+    }
+
+    fn canon(&self, ty: Ty) -> Ty {
+        self.canonical_tys[ty.index()]
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -136,14 +215,14 @@ impl<'p> Encoder<'p> {
                (- a (* b (spock_div a b))))\n",
         );
 
-        // Collect all Option wrappers (for Map values) and Tuple types used anywhere.
-        for (i, ty) in self.p.tys.iter().enumerate() {
-            match ty {
+        // Collect all canonical Option wrappers (for Map values) and Tuple types used anywhere.
+        for i in 0..self.p.tys.len() {
+            match self.p.tys[i] {
                 Type::Map(_, v) => {
-                    self.opt_tys.insert(*v);
+                    self.opt_tys.insert(self.canon(v));
                 }
                 Type::Tuple(_) => {
-                    self.tuple_tys.insert(Ty(i as u32));
+                    self.tuple_tys.insert(self.canon(Ty(i as u32)));
                 }
                 _ => {}
             }
@@ -182,8 +261,8 @@ impl<'p> Encoder<'p> {
             let smt = ctx.expr(&f.body)?;
             let skolems = ctx.skolems;
             let axioms = ctx.axioms;
-            for (name, sort) in skolems {
-                writeln!(self.preamble, "(declare-const {name} {sort})").unwrap();
+            for sk in &skolems {
+                sk.declare(&mut self.preamble);
             }
             for ax in axioms {
                 writeln!(self.preamble, "(assert {ax})").unwrap();
@@ -208,6 +287,18 @@ impl<'p> Encoder<'p> {
         }
         let mut initial_props = Vec::new();
         self.extract_temporal_safety(&mut initial_props, &mut invariants, &mut step_properties)?;
+
+        // Encode constraints and step_constraints for `--symbolic`.
+        let mut constraints = Vec::new();
+        for &fid in &self.p.model.constraints {
+            let f = &self.p.fns[fid.index()];
+            constraints.push(self.encode_state_pred(&f.name, fid, "s_cur")?);
+        }
+        let mut step_constraints = Vec::new();
+        for &fid in &self.p.model.step_constraints {
+            let f = &self.p.fns[fid.index()];
+            step_constraints.push(self.encode_step_pred(&f.name, fid, "s_cur", "s_next")?);
+        }
 
         // Inductive conjuncts: prefer `model.inductive` when specified, otherwise fall back to
         // `model.invariants` (splitting top-level `&&` of each predicate for fine-grained CTIs).
@@ -235,6 +326,9 @@ impl<'p> Encoder<'p> {
             initial_props,
             step_properties,
             inductive,
+            constraints,
+            step_constraints,
+            canonical_tys: self.canonical_tys,
         })
     }
 
@@ -253,9 +347,9 @@ impl<'p> Encoder<'p> {
             Type::Int | Type::Range { .. } => "Int".to_owned(),
             Type::Def(id) => format!("T_{}", id.0),
             Type::Set(elem) => format!("(Array {} Bool)", self.sort(*elem)),
-            Type::Map(k, v) => format!("(Array {} Opt_{})", self.sort(*k), v.0),
+            Type::Map(k, v) => format!("(Array {} Opt_{})", self.sort(*k), self.canon(*v).0),
             Type::Seq(elem) => format!("(Seq {})", self.sort(*elem)),
-            Type::Tuple(_) => format!("Tup_{}", ty.0),
+            Type::Tuple(_) => format!("Tup_{}", self.canon(ty).0),
         }
     }
 
@@ -500,9 +594,9 @@ impl<'p> Encoder<'p> {
             Type::Set(e) | Type::Seq(e) => self.collect_dt_deps(*e, out),
             Type::Map(k, v) => {
                 self.collect_dt_deps(*k, out);
-                out.push(DtNode::Opt(*v));
+                out.push(DtNode::Opt(self.canon(*v)));
             }
-            Type::Tuple(_) => out.push(DtNode::Tuple(ty)),
+            Type::Tuple(_) => out.push(DtNode::Tuple(self.canon(ty))),
         }
     }
 
@@ -551,8 +645,8 @@ impl<'p> Encoder<'p> {
                 let val = ctx.expr(value)?;
                 let skolems = ctx.skolems;
                 let axioms = ctx.axioms;
-                for (name, s) in skolems {
-                    writeln!(self.preamble, "(declare-const {name} {s})").unwrap();
+                for sk in &skolems {
+                    sk.declare(&mut self.preamble);
                 }
                 for ax in axioms {
                     writeln!(self.preamble, "(assert {ax})").unwrap();
@@ -697,12 +791,13 @@ impl<'p> Encoder<'p> {
                 }
             }
             Type::Map(k, v) => {
+                let cv = self.canon(*v).0;
                 let mut parts = Vec::new();
                 if self.ty_needs_typeok(*k) {
                     parts.push(format!("(typeok_{} __k)", k.0));
                 }
                 if self.ty_needs_typeok(*v) {
-                    parts.push(format!("(typeok_{} (opt_val_{} (select {var} __k)))", v.0, v.0));
+                    parts.push(format!("(typeok_{} (opt_val_{cv} (select {var} __k)))", v.0));
                 }
                 if parts.is_empty() {
                     "true".to_owned()
@@ -710,16 +805,16 @@ impl<'p> Encoder<'p> {
                     let ks = self.sort(*k);
                     let rhs = smt_and(&parts);
                     format!(
-                        "(forall ((__k {ks})) (=> ((_ is OptSome_{}) (select {var} __k)) {rhs}))",
-                        v.0
+                        "(forall ((__k {ks})) (=> ((_ is OptSome_{cv}) (select {var} __k)) {rhs}))"
                     )
                 }
             }
             Type::Tuple(es) => {
+                let ct = self.canon(ty).0;
                 let mut parts = Vec::new();
                 for (i, &e) in es.iter().enumerate() {
                     if self.ty_needs_typeok(e) {
-                        parts.push(format!("(typeok_{} (tup_{}_{i} {var}))", e.0, ty.0));
+                        parts.push(format!("(typeok_{} (tup_{ct}_{i} {var}))", e.0));
                     }
                 }
                 smt_and(&parts)
@@ -773,11 +868,11 @@ impl<'p> Encoder<'p> {
                 };
                 let fn_name = format!("dom_f{fi}");
                 let accessor = format!("(T_{}_f{fi} s)", self.p.state.0);
+                let cv = self.canon(*v).0;
                 writeln!(
                     self.preamble,
                     "(define-fun {fn_name} ((s {state_sort})) Bool \
-                     (forall ((__k {ks})) (= ((_ is OptSome_{}) (select {accessor} __k)) {in_k})))",
-                    v.0
+                     (forall ((__k {ks})) (= ((_ is OptSome_{cv}) (select {accessor} __k)) {in_k})))"
                 )
                 .unwrap();
                 out.push((fi, field.name.clone(), fn_name));
@@ -933,6 +1028,7 @@ impl<'p> Encoder<'p> {
                             args,
                             "s_cur",
                             None,
+                            false,
                         )?;
                         initial.push(pred);
                     }
@@ -946,6 +1042,7 @@ impl<'p> Encoder<'p> {
                                 args,
                                 "s_cur",
                                 None,
+                                false,
                             )?;
                             invariants.push(pred);
                         }
@@ -958,11 +1055,30 @@ impl<'p> Encoder<'p> {
                                 args,
                                 "s_cur",
                                 Some("s_next"),
+                                false,
                             )?;
                             step_properties.push(pred);
                         }
                         _ => {}
                     },
+                    // `!eventually(state)` is equivalent to `always(!state)` (pure safety).
+                    Temporal::Not(inner) => {
+                        if let Temporal::Eventually(ev_inner) = inner.as_ref()
+                            && let Temporal::State(fid, args) = ev_inner.as_ref()
+                        {
+                            let pred = self.encode_temporal_part(
+                                &prop.name,
+                                &prop.locals,
+                                &binders,
+                                *fid,
+                                args,
+                                "s_cur",
+                                None,
+                                true,
+                            )?;
+                            invariants.push(pred);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -980,6 +1096,7 @@ impl<'p> Encoder<'p> {
         args: &[Expr],
         cur_var: &str,
         next_var: Option<&str>,
+        negate: bool,
     ) -> Result<NamedPred, EncodeError> {
         let mut ctx = ExprCtx::new(self, locals, FxHashMap::default());
         let mut binder_sorts = Vec::new();
@@ -1002,7 +1119,8 @@ impl<'p> Encoder<'p> {
         for a in args {
             call_args.push(ctx.expr(a)?);
         }
-        let call = ctx.call_fn(fid, call_args)?;
+        let raw_call = ctx.call_fn(fid, call_args)?;
+        let call = if negate { format!("(not {raw_call})") } else { raw_call };
         let smt = if binder_sorts.is_empty() {
             call
         } else {
@@ -1044,7 +1162,9 @@ impl<'p> Encoder<'p> {
             args: args_meta,
             skolems: Vec::new(),
             axioms: Vec::new(),
+            has_unbounded_choose: false,
             guards: Vec::new(),
+            typeok_locals: FxHashSet::default(),
         };
         self.expand_step(action, &act.body, &env, &mut state, prefix, &mut out)?;
         Ok(out)
@@ -1063,7 +1183,7 @@ impl<'p> Encoder<'p> {
         match step {
             Step::Stop => Ok(()),
             Step::Yield(expr) => {
-                let mut ctx = ExprCtx::new(self, locals, env.clone());
+                let mut ctx = ExprCtx::with_typeok(self, locals, env.clone(), &st.typeok_locals);
                 let next = ctx.expr(expr)?;
                 let mut skolems = st.skolems.clone();
                 skolems.extend(ctx.skolems);
@@ -1074,23 +1194,30 @@ impl<'p> Encoder<'p> {
                     args: st.args.clone(),
                     skolems,
                     axioms,
+                    has_unbounded_choose: st.has_unbounded_choose || ctx.has_unbounded_choose,
                     guard: smt_and(&st.guards),
                     next,
                 });
                 Ok(())
             }
             Step::Let { local, value, then } => {
-                let mut ctx = ExprCtx::new(self, locals, env.clone());
+                let mut ctx = ExprCtx::with_typeok(self, locals, env.clone(), &st.typeok_locals);
+                let val_typeok = ctx.expr_is_typeok(value);
                 let val = ctx.expr(value)?;
                 let skolems = ctx.skolems;
                 let axioms = ctx.axioms;
+                let has_uc = ctx.has_unbounded_choose;
                 let vname = self.fresh(&format!("{prefix}_let"));
                 let vsort = self.sort(value.ty);
                 let mut next_st = st.clone();
                 next_st.skolems.extend(skolems);
                 next_st.axioms.extend(axioms);
-                next_st.skolems.push((vname.clone(), vsort));
+                next_st.has_unbounded_choose |= has_uc;
+                next_st.skolems.push(Skolem::constant(vname.clone(), vsort));
                 next_st.guards.push(format!("(= {vname} {val})"));
+                if val_typeok {
+                    next_st.typeok_locals.insert(*local);
+                }
                 let mut next_env = env.clone();
                 next_env.insert(*local, vname);
                 self.expand_step(cur_action, then, &next_env, &mut next_st, prefix, out)
@@ -1099,14 +1226,19 @@ impl<'p> Encoder<'p> {
                 let lty = locals[local.index()].ty;
                 let vname = self.fresh(&format!("{prefix}_ch"));
                 let vsort = self.sort(lty);
-                let mut ctx = ExprCtx::new(self, locals, env.clone());
+                let mut ctx = ExprCtx::with_typeok(self, locals, env.clone(), &st.typeok_locals);
+                let dom_typeok = matches!(domain, Domain::Type(_));
                 let cond = ctx.in_domain(&vname, lty, domain)?;
                 let mut next_st = st.clone();
                 next_st.skolems.extend(ctx.skolems);
                 next_st.axioms.extend(ctx.axioms);
-                next_st.skolems.push((vname.clone(), vsort));
+                next_st.has_unbounded_choose |= ctx.has_unbounded_choose;
+                next_st.skolems.push(Skolem::constant(vname.clone(), vsort));
                 if cond != "true" {
                     next_st.guards.push(cond);
+                }
+                if dom_typeok {
+                    next_st.typeok_locals.insert(*local);
                 }
                 let mut next_env = env.clone();
                 next_env.insert(*local, vname);
@@ -1120,11 +1252,12 @@ impl<'p> Encoder<'p> {
                 Ok(())
             }
             Step::If { cond, then, otherwise } => {
-                let mut ctx = ExprCtx::new(self, locals, env.clone());
+                let mut ctx = ExprCtx::with_typeok(self, locals, env.clone(), &st.typeok_locals);
                 let c = ctx.expr(cond)?;
                 let mut base = st.clone();
                 base.skolems.extend(ctx.skolems);
                 base.axioms.extend(ctx.axioms);
+                base.has_unbounded_choose |= ctx.has_unbounded_choose;
                 if !matches!(then.as_ref(), Step::Stop) {
                     let mut t_st = base.clone();
                     t_st.guards.push(c.clone());
@@ -1138,16 +1271,18 @@ impl<'p> Encoder<'p> {
                 Ok(())
             }
             Step::Match { scrutinee, arms } => {
-                let mut ctx = ExprCtx::new(self, locals, env.clone());
+                let mut ctx = ExprCtx::with_typeok(self, locals, env.clone(), &st.typeok_locals);
                 let scr = ctx.expr(scrutinee)?;
                 let skolems = ctx.skolems;
                 let axioms = ctx.axioms;
+                let has_uc = ctx.has_unbounded_choose;
                 let sname = self.fresh(&format!("{prefix}_scr"));
                 let ssort = self.sort(scrutinee.ty);
                 let mut base = st.clone();
                 base.skolems.extend(skolems);
                 base.axioms.extend(axioms);
-                base.skolems.push((sname.clone(), ssort));
+                base.has_unbounded_choose |= has_uc;
+                base.skolems.push(Skolem::constant(sname.clone(), ssort));
                 base.guards.push(format!("(= {sname} {scr})"));
 
                 let mut prior_missed = Vec::new();
@@ -1172,14 +1307,19 @@ impl<'p> Encoder<'p> {
                 Ok(())
             }
             Step::Bind { local, action, args, then } => {
-                let mut ctx = ExprCtx::new(self, locals, env.clone());
+                let mut ctx = ExprCtx::with_typeok(self, locals, env.clone(), &st.typeok_locals);
                 let mut evaluated = Vec::with_capacity(args.len());
-                for a in args {
+                let mut callee_typeok = FxHashSet::default();
+                for (i, a) in args.iter().enumerate() {
+                    if ctx.expr_is_typeok(a) {
+                        callee_typeok.insert(LocalId(i as u32));
+                    }
                     evaluated.push(ctx.expr(a)?);
                 }
                 let mut base = st.clone();
                 base.skolems.extend(ctx.skolems);
                 base.axioms.extend(ctx.axioms);
+                base.has_unbounded_choose |= ctx.has_unbounded_choose;
 
                 let callee = &self.p.actions[action.index()];
                 let mut callee_env = FxHashMap::default();
@@ -1198,6 +1338,7 @@ impl<'p> Encoder<'p> {
                 if is_tail_yield {
                     base.action = *action;
                     base.args = callee_args;
+                    base.typeok_locals = callee_typeok;
                     return self.expand_step(
                         *action,
                         &callee.body,
@@ -1214,7 +1355,9 @@ impl<'p> Encoder<'p> {
                     args: callee_args,
                     skolems: Vec::new(),
                     axioms: Vec::new(),
+                    has_unbounded_choose: false,
                     guards: Vec::new(),
+                    typeok_locals: callee_typeok,
                 };
                 self.expand_step(
                     *action,
@@ -1228,6 +1371,7 @@ impl<'p> Encoder<'p> {
                     let mut cont_st = base.clone();
                     cont_st.skolems.extend(mb.skolems);
                     cont_st.axioms.extend(mb.axioms);
+                    cont_st.has_unbounded_choose |= mb.has_unbounded_choose;
                     if mb.guard != "true" {
                         cont_st.guards.push(mb.guard);
                     }
@@ -1273,9 +1417,10 @@ impl<'p> Encoder<'p> {
             }
             Pattern::Tuple(pats) => {
                 let Type::Tuple(elems) = &self.p.tys[ty.index()] else { unreachable!() };
+                let ct = self.canon(ty).0;
                 let mut conds = Vec::new();
                 for (i, (p, &et)) in pats.iter().zip(elems.iter()).enumerate() {
-                    let access = format!("(tup_{}_{i} {scr})", ty.0);
+                    let access = format!("(tup_{ct}_{i} {scr})");
                     let c = self.pattern_match(p, &access, et, bindings);
                     if c != "true" {
                         conds.push(c);
@@ -1307,13 +1452,28 @@ impl<'p> Encoder<'p> {
         }
     }
 
-    /// Finite enumeration of small concrete types (up to `limit` elements), for `.len()` on
-    /// finite sets/maps.
-    pub(crate) fn finite_elements(&self, ty: Ty, limit: usize) -> Option<Vec<String>> {
+    /// Enumerates all values of `ty` ONLY when they cover the entire SMT sort (i.e. NO `Range`
+    /// anywhere inside). Safe for extensional set/map operations (`==`, `<=`, `.len()`,
+    /// `.subsets()`), where intermediate values may contain integers outside a `Range` bound.
+    pub(crate) fn exact_sort_elements(&self, ty: Ty, limit: usize) -> Option<Vec<String>> {
+        self.enumerate_elements(ty, limit, false)
+    }
+
+    /// Enumerates all values of `ty` including finite `Range { lo, hi }` intervals. Safe ONLY
+    /// where spock's semantics explicitly iterate over `Domain::Type(ty)` (`SetOf`, `MapOf`), or
+    /// when guarded by `(forall x. x in s => typeok(x))`.
+    pub(crate) fn domain_type_elements(&self, ty: Ty, limit: usize) -> Option<Vec<String>> {
+        self.enumerate_elements(ty, limit, true)
+    }
+
+    fn enumerate_elements(&self, ty: Ty, limit: usize, allow_range: bool) -> Option<Vec<String>> {
         match &self.p.tys[ty.index()] {
             Type::Bool => Some(vec!["false".to_owned(), "true".to_owned()]),
             Type::Int | Type::Seq(_) => None,
             Type::Range { lo, hi } => {
+                if !allow_range {
+                    return None;
+                }
                 let (&lo, &hi) = (self.const_ints.get(lo)?, self.const_ints.get(hi)?);
                 if lo > hi {
                     return Some(Vec::new());
@@ -1335,7 +1495,7 @@ impl<'p> Encoder<'p> {
                 TypeDefKind::Struct(fields) => {
                     let mut acc = vec![Vec::new()];
                     for f in fields {
-                        let elems = self.finite_elements(f.ty, limit)?;
+                        let elems = self.enumerate_elements(f.ty, limit, allow_range)?;
                         if acc.len().saturating_mul(elems.len()) > limit {
                             return None;
                         }
@@ -1366,7 +1526,7 @@ impl<'p> Encoder<'p> {
                     for (ci, c) in ctors.iter().enumerate() {
                         let mut acc = vec![Vec::new()];
                         for f in &c.fields {
-                            let elems = self.finite_elements(f.ty, limit)?;
+                            let elems = self.enumerate_elements(f.ty, limit, allow_range)?;
                             if acc.len().saturating_mul(elems.len()) > limit {
                                 return None;
                             }
@@ -1395,9 +1555,10 @@ impl<'p> Encoder<'p> {
                 }
             },
             Type::Tuple(es) => {
+                let ct = self.canon(ty).0;
                 let mut acc = vec![Vec::new()];
                 for &et in es {
-                    let elems = self.finite_elements(et, limit)?;
+                    let elems = self.enumerate_elements(et, limit, allow_range)?;
                     if acc.len().saturating_mul(elems.len()) > limit {
                         return None;
                     }
@@ -1415,9 +1576,9 @@ impl<'p> Encoder<'p> {
                     acc.into_iter()
                         .map(|row| {
                             if row.is_empty() {
-                                format!("mk_Tup_{}", ty.0)
+                                format!("mk_Tup_{ct}")
                             } else {
-                                format!("(mk_Tup_{} {})", ty.0, row.join(" "))
+                                format!("(mk_Tup_{ct} {})", row.join(" "))
                             }
                         })
                         .collect(),
@@ -1432,17 +1593,28 @@ impl<'p> Encoder<'p> {
 struct StepState {
     action: ActionId,
     args: Vec<(String, Ty, String)>,
-    skolems: Vec<(String, String)>,
+    skolems: Vec<Skolem>,
     axioms: Vec<String>,
+    has_unbounded_choose: bool,
     guards: Vec<String>,
+    typeok_locals: FxHashSet<LocalId>,
+}
+
+#[derive(Clone)]
+enum ScopeFrame {
+    Bound(String, String),
+    Let(String, String),
 }
 
 struct ExprCtx<'a, 'p> {
     enc: &'a mut Encoder<'p>,
     locals: &'p [spock_ir::Local],
     env: FxHashMap<LocalId, String>,
-    skolems: Vec<(String, String)>,
+    scope: Vec<ScopeFrame>,
+    skolems: Vec<Skolem>,
     axioms: Vec<String>,
+    has_unbounded_choose: bool,
+    typeok_locals: FxHashSet<LocalId>,
 }
 
 impl<'a, 'p> ExprCtx<'a, 'p> {
@@ -1451,7 +1623,100 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         locals: &'p [spock_ir::Local],
         env: FxHashMap<LocalId, String>,
     ) -> Self {
-        ExprCtx { enc, locals, env, skolems: Vec::new(), axioms: Vec::new() }
+        ExprCtx {
+            enc,
+            locals,
+            env,
+            scope: Vec::new(),
+            skolems: Vec::new(),
+            axioms: Vec::new(),
+            has_unbounded_choose: false,
+            typeok_locals: FxHashSet::default(),
+        }
+    }
+
+    fn with_typeok(
+        enc: &'a mut Encoder<'p>,
+        locals: &'p [spock_ir::Local],
+        env: FxHashMap<LocalId, String>,
+        typeok_locals: &FxHashSet<LocalId>,
+    ) -> Self {
+        ExprCtx {
+            enc,
+            locals,
+            env,
+            scope: Vec::new(),
+            skolems: Vec::new(),
+            axioms: Vec::new(),
+            has_unbounded_choose: false,
+            typeok_locals: typeok_locals.clone(),
+        }
+    }
+
+    /// Declares a Skolem constant (or Skolem function over enclosing quantified/lambda binders)
+    /// and returns the SMT term referencing it in the current scope.
+    fn emit_skolem(&mut self, prefix: &str, ret_sort: String) -> String {
+        let name = self.enc.fresh(prefix);
+        let mut arg_names = Vec::new();
+        let mut arg_sorts = Vec::new();
+        for frame in &self.scope {
+            if let ScopeFrame::Bound(v, s) = frame {
+                arg_names.push(v.as_str());
+                arg_sorts.push(s.clone());
+            }
+        }
+        if arg_sorts.is_empty() {
+            self.skolems.push(Skolem::constant(name.clone(), ret_sort));
+            name
+        } else {
+            self.skolems.push(Skolem { name: name.clone(), args: arg_sorts, ret: ret_sort });
+            format!("({name} {})", arg_names.join(" "))
+        }
+    }
+
+    /// Records a top-level axiom, closing over any enclosing `let` bindings and quantified/lambda
+    /// binders so every referenced SMT variable remains in scope.
+    fn emit_axiom(&mut self, mut ax: String) {
+        for frame in self.scope.iter().rev() {
+            match frame {
+                ScopeFrame::Let(v, init) => {
+                    ax = format!("(let (({v} {init})) {ax})");
+                }
+                ScopeFrame::Bound(v, sort) => {
+                    ax = format!("(forall (({v} {sort})) {ax})");
+                }
+            }
+        }
+        self.axioms.push(ax);
+    }
+
+    /// True when `e` is syntactically guaranteed to satisfy `TypeOK` (a `State` value, a
+    /// field/component/element projected from one, or a subset/union of such values). Used ONLY
+    /// to select the quantifier-free `Min`/`Max`/`Len` fast path over finite `Range` types;
+    /// intermediate expressions like `self.s | {7}` or `self.m.update(9, 1)` return `false` and
+    /// fall back to the exact full-`Int` axioms.
+    fn expr_is_typeok(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Local(id) => {
+                self.typeok_locals.contains(id)
+                    || matches!(self.enc.p.tys[e.ty.index()], Type::Def(d) if d == self.enc.p.state)
+            }
+            ExprKind::Field(base, _) | ExprKind::Component(base, _) | ExprKind::Index(base, _) => {
+                self.expr_is_typeok(base)
+            }
+            ExprKind::Binary(BinOp::Intersect | BinOp::Diff, a, _) => self.expr_is_typeok(a),
+            ExprKind::Binary(BinOp::Union, a, b) => {
+                self.expr_is_typeok(a) && self.expr_is_typeok(b)
+            }
+            ExprKind::Set(elems) => elems.is_empty(),
+            ExprKind::SetOf { binders, value, .. } => {
+                matches!(
+                    (binders.as_slice(), &value.kind),
+                    ([(lid, Domain::Type(_))], ExprKind::Local(v)) if lid == v
+                )
+            }
+            _ => false,
+        }
     }
 
     fn expr(&mut self, e: &Expr) -> Result<String, EncodeError> {
@@ -1468,13 +1733,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             ExprKind::Component(base, ci) => {
                 let b = self.expr(base)?;
-                Ok(format!("(tup_{}_{ci} {b})", base.ty.0))
+                Ok(format!("(tup_{}_{ci} {b})", self.enc.canon(base.ty).0))
             }
             ExprKind::Index(base, key) => {
                 let b = self.expr(base)?;
                 let k = self.expr(key)?;
                 match &self.enc.p.tys[base.ty.index()] {
-                    Type::Map(_, v) => Ok(format!("(opt_val_{} (select {b} {k}))", v.0)),
+                    Type::Map(_, v) => {
+                        Ok(format!("(opt_val_{} (select {b} {k}))", self.enc.canon(*v).0))
+                    }
                     Type::Seq(_) => Ok(format!("(seq.nth {b} {k})")),
                     _ => unreachable!("index on non-map/seq"),
                 }
@@ -1495,8 +1762,12 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     BinOp::Implies => format!("(=> {sa} {sb})"),
                     BinOp::Eq | BinOp::Ne => {
                         let eq = if let Type::Set(et) = self.enc.p.tys[a.ty.index()]
-                            && let Some(elems) = self.enc.finite_elements(et, 16)
-                        {
+                            && let Some(elems) =
+                                self.enc.exact_sort_elements(et, 16).or_else(|| {
+                                    (self.expr_is_typeok(a) && self.expr_is_typeok(b))
+                                        .then(|| self.enc.domain_type_elements(et, 16))
+                                        .flatten()
+                                }) {
                             let conds: Vec<String> = elems
                                 .into_iter()
                                 .map(|el| format!("(= (select {sa} {el}) (select {sb} {el}))"))
@@ -1522,7 +1793,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     BinOp::In => format!("(select {sb} {sa})"),
                     BinOp::Subset => {
                         let Type::Set(et) = self.enc.p.tys[a.ty.index()] else { unreachable!() };
-                        if let Some(elems) = self.enc.finite_elements(et, 16) {
+                        if let Some(elems) = self.enc.exact_sort_elements(et, 16).or_else(|| {
+                            (self.expr_is_typeok(a) && self.expr_is_typeok(b))
+                                .then(|| self.enc.domain_type_elements(et, 16))
+                                .flatten()
+                        }) {
                             let conds: Vec<String> = elems
                                 .into_iter()
                                 .map(|el| format!("(=> (select {sa} {el}) (select {sb} {el}))"))
@@ -1556,26 +1831,41 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             ExprKind::Match { scrutinee, arms } => {
                 let scr = self.expr(scrutinee)?;
                 let sname = self.enc.fresh("m");
+                self.scope.push(ScopeFrame::Let(sname.clone(), scr.clone()));
                 let mut acc = None;
                 for (pat, body) in arms.iter().rev() {
                     let mut arm_env = self.env.clone();
                     let cond = self.enc.pattern_match(pat, &sname, scrutinee.ty, &mut arm_env);
                     let saved = std::mem::replace(&mut self.env, arm_env);
-                    let b = self.expr(body)?;
+                    let b = self.expr(body);
                     self.env = saved;
+                    let b = b?;
                     acc = Some(match acc {
                         None => b,
                         Some(_) if cond == "true" => b,
                         Some(rest) => format!("(ite {cond} {b} {rest})"),
                     });
                 }
+                self.scope.pop();
                 Ok(format!("(let (({sname} {scr})) {})", acc.unwrap()))
             }
             ExprKind::Let { local, value, body } => {
+                let val_typeok = self.expr_is_typeok(value);
                 let v = self.expr(value)?;
                 let vname = self.enc.fresh("l");
+                self.scope.push(ScopeFrame::Let(vname.clone(), v.clone()));
                 let prev = self.env.insert(*local, vname.clone());
-                let b = self.expr(body)?;
+                let had_tok = if val_typeok {
+                    !self.typeok_locals.insert(*local)
+                } else {
+                    self.typeok_locals.remove(local)
+                };
+                let b = self.expr(body);
+                if had_tok {
+                    self.typeok_locals.insert(*local);
+                } else {
+                    self.typeok_locals.remove(local);
+                }
                 match prev {
                     Some(old) => {
                         self.env.insert(*local, old);
@@ -1584,6 +1874,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         self.env.remove(local);
                     }
                 }
+                self.scope.pop();
+                let b = b?;
                 Ok(format!("(let (({vname} {v})) {b})"))
             }
             ExprKind::Struct(tid, fields) => {
@@ -1607,14 +1899,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(format!("(T_{}_c{ci} {})", tid.0, parts.join(" ")))
             }
             ExprKind::Tuple(elems) => {
+                let ct = self.enc.canon(e.ty).0;
                 if elems.is_empty() {
-                    return Ok(format!("mk_Tup_{}", e.ty.0));
+                    return Ok(format!("mk_Tup_{ct}"));
                 }
                 let mut parts = Vec::with_capacity(elems.len());
                 for el in elems {
                     parts.push(self.expr(el)?);
                 }
-                Ok(format!("(mk_Tup_{} {})", e.ty.0, parts.join(" ")))
+                Ok(format!("(mk_Tup_{ct} {})", parts.join(" ")))
             }
             ExprKind::Set(elems) => {
                 let sort = self.enc.sort(e.ty);
@@ -1643,12 +1936,13 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             ExprKind::Map(pairs) => {
                 let Type::Map(_, vty) = self.enc.p.tys[e.ty.index()] else { unreachable!() };
+                let cv = self.enc.canon(vty).0;
                 let sort = self.enc.sort(e.ty);
-                let mut acc = format!("((as const {sort}) OptNone_{})", vty.0);
+                let mut acc = format!("((as const {sort}) OptNone_{cv})");
                 for (k, v) in pairs {
                     let sk = self.expr(k)?;
                     let sv = self.expr(v)?;
-                    acc = format!("(store {acc} {sk} (OptSome_{} {sv}))", vty.0);
+                    acc = format!("(store {acc} {sk} (OptSome_{cv} {sv}))");
                 }
                 Ok(acc)
             }
@@ -1664,6 +1958,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let mut decls = Vec::with_capacity(binders.len());
                 let mut conds = Vec::new();
                 let mut saved = Vec::with_capacity(binders.len());
+                let scope_len = self.scope.len();
                 for (lid, dom) in binders {
                     let bname = self.enc.fresh("q");
                     let bty = self.locals[lid.index()].ty;
@@ -1673,9 +1968,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         conds.push(c);
                     }
                     decls.push(format!("({bname} {bsort})"));
+                    self.scope.push(ScopeFrame::Bound(bname.clone(), bsort));
                     saved.push((*lid, self.env.insert(*lid, bname)));
                 }
-                let b = self.expr(body)?;
+                let b = self.expr(body);
+                self.scope.truncate(scope_len);
                 for (lid, prev) in saved.into_iter().rev() {
                     match prev {
                         Some(old) => {
@@ -1686,6 +1983,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         }
                     }
                 }
+                let b = b?;
                 let q = if *exists { "exists" } else { "forall" };
                 let inner = if conds.is_empty() {
                     b
@@ -1698,10 +1996,46 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             ExprKind::Choose { local, domain, body } => {
                 let lty = self.locals[local.index()].ty;
-                let cname = self.enc.fresh("choose");
+                // Deterministic canonical choice for small finite concrete types (matches
+                // `spock_engine`'s least-element order, avoids angelic Skolemization inside
+                // `enabled(...)`, and stays quantifier-free).
+                let finite_elems = match domain.as_ref() {
+                    Domain::Type(dty) => self.enc.domain_type_elements(*dty, 64),
+                    Domain::Set(_) => self.enc.exact_sort_elements(lty, 64),
+                };
+                if let Some(elems) = finite_elems
+                    && !elems.is_empty()
+                {
+                    let mut conds = Vec::with_capacity(elems.len());
+                    for el in &elems {
+                        let in_d = self.in_domain(el, lty, domain)?;
+                        let prev = self.env.insert(*local, el.clone());
+                        let pred = self.expr(body);
+                        match prev {
+                            Some(old) => {
+                                self.env.insert(*local, old);
+                            }
+                            None => {
+                                self.env.remove(local);
+                            }
+                        }
+                        let pred = pred?;
+                        let cond =
+                            if in_d == "true" { pred } else { format!("(and {in_d} {pred})") };
+                        conds.push(cond);
+                    }
+                    let mut acc = elems.last().unwrap().clone();
+                    for i in (0..elems.len() - 1).rev() {
+                        acc = format!("(ite {} {} {acc})", conds[i], elems[i]);
+                    }
+                    return Ok(acc);
+                }
+
+                self.has_unbounded_choose = true;
                 let csort = self.enc.sort(lty);
-                let in_dom = self.in_domain(&cname, lty, domain)?;
-                let prev = self.env.insert(*local, cname.clone());
+                let cterm = self.emit_skolem("choose", csort.clone());
+                let in_dom = self.in_domain(&cterm, lty, domain)?;
+                let prev = self.env.insert(*local, cterm.clone());
                 let pred = self.expr(body)?;
                 match prev {
                     Some(old) => {
@@ -1713,8 +2047,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 }
                 let witness = self.enc.fresh("w");
                 let in_w = self.in_domain(&witness, lty, domain)?;
+                self.scope.push(ScopeFrame::Bound(witness.clone(), csort.clone()));
                 let prev = self.env.insert(*local, witness.clone());
-                let pred_w = self.expr(body)?;
+                let pred_w = self.expr(body);
                 match prev {
                     Some(old) => {
                         self.env.insert(*local, old);
@@ -1723,18 +2058,20 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         self.env.remove(local);
                     }
                 }
+                self.scope.pop();
+                let pred_w = pred_w?;
                 let exists_cond =
                     if in_w == "true" { pred_w } else { format!("(and {in_w} {pred_w})") };
                 let holds = if in_dom == "true" { pred } else { format!("(and {in_dom} {pred})") };
-                self.skolems.push((cname.clone(), csort.clone()));
                 // Guard by witness existence so `choose` on an unevaluated short-circuit branch
                 // (`||`, `&&`, `==>`, `if`) never makes the branch unsatisfiable.
                 let mut conclusion = vec![holds];
                 if matches!(self.enc.p.tys[lty.index()], Type::Int | Type::Range { .. }) {
                     let other = self.enc.fresh("o");
                     let in_o = self.in_domain(&other, lty, domain)?;
+                    self.scope.push(ScopeFrame::Bound(other.clone(), csort.clone()));
                     let prev = self.env.insert(*local, other.clone());
-                    let pred_o = self.expr(body)?;
+                    let pred_o = self.expr(body);
                     match prev {
                         Some(old) => {
                             self.env.insert(*local, old);
@@ -1743,17 +2080,19 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                             self.env.remove(local);
                         }
                     }
+                    self.scope.pop();
+                    let pred_o = pred_o?;
                     let cond =
                         if in_o == "true" { pred_o } else { format!("(and {in_o} {pred_o})") };
                     conclusion.push(format!(
-                        "(forall (({other} {csort})) (=> {cond} (<= {cname} {other})))"
+                        "(forall (({other} {csort})) (=> {cond} (<= {cterm} {other})))"
                     ));
                 }
-                self.axioms.push(format!(
+                self.emit_axiom(format!(
                     "(=> (exists (({witness} {csort})) {exists_cond}) {})",
                     smt_and(&conclusion)
                 ));
-                Ok(cname)
+                Ok(cterm)
             }
             ExprKind::SetOf { binders, filter, value } => {
                 let Type::Set(et) = self.enc.p.tys[e.ty.index()] else { unreachable!() };
@@ -1761,7 +2100,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 // and no filter (e.g. `{ d for d: Disk }`).
                 if let [(lid, Domain::Type(dty))] = binders.as_slice()
                     && filter.is_none()
-                    && let Some(elems) = self.enc.finite_elements(*dty, 32)
+                    && let Some(elems) = self.enc.domain_type_elements(*dty, 32)
                 {
                     let sort = self.enc.sort(e.ty);
                     let mut acc = format!("((as const {sort}) false)");
@@ -1785,6 +2124,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let mut decls = Vec::with_capacity(binders.len());
                 let mut conds = Vec::new();
                 let mut saved = Vec::with_capacity(binders.len());
+                let scope_len = self.scope.len();
                 for (lid, dom) in binders {
                     let bname = self.enc.fresh("sb");
                     let bty = self.locals[lid.index()].ty;
@@ -1794,13 +2134,18 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         conds.push(c);
                     }
                     decls.push(format!("({bname} {bsort})"));
+                    self.scope.push(ScopeFrame::Bound(bname.clone(), bsort));
                     saved.push((*lid, self.env.insert(*lid, bname)));
                 }
-                if let Some(f) = filter {
-                    conds.push(self.expr(f)?);
-                }
-                let val = self.expr(value)?;
-                conds.push(format!("(= {el} {val})"));
+                let body_res = (|| -> Result<(), EncodeError> {
+                    if let Some(f) = filter {
+                        conds.push(self.expr(f)?);
+                    }
+                    let val = self.expr(value)?;
+                    conds.push(format!("(= {el} {val})"));
+                    Ok(())
+                })();
+                self.scope.truncate(scope_len);
                 for (lid, prev) in saved.into_iter().rev() {
                     match prev {
                         Some(old) => {
@@ -1811,6 +2156,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         }
                     }
                 }
+                body_res?;
                 Ok(format!(
                     "(lambda (({el} {esort})) (exists ({}) {}))",
                     decls.join(" "),
@@ -1819,13 +2165,14 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             ExprKind::MapOf { local, domain, value } => {
                 let Type::Map(kt, vt) = self.enc.p.tys[e.ty.index()] else { unreachable!() };
+                let cv = self.enc.canon(vt).0;
                 // Fast quantifier-free store chain when the key domain is a small finite type
                 // (e.g. `{ t -> ... for t: Tower }`), avoiding nested array lambdas.
                 if let Domain::Type(dty) = domain.as_ref()
-                    && let Some(keys) = self.enc.finite_elements(*dty, 32)
+                    && let Some(keys) = self.enc.domain_type_elements(*dty, 32)
                 {
                     let sort = self.enc.sort(e.ty);
-                    let mut acc = format!("((as const {sort}) OptNone_{})", vt.0);
+                    let mut acc = format!("((as const {sort}) OptNone_{cv})");
                     for k_smt in keys {
                         let prev = self.env.insert(*local, k_smt.clone());
                         let val = self.expr(value)?;
@@ -1837,15 +2184,16 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                                 self.env.remove(local);
                             }
                         }
-                        acc = format!("(store {acc} {k_smt} (OptSome_{} {val}))", vt.0);
+                        acc = format!("(store {acc} {k_smt} (OptSome_{cv} {val}))");
                     }
                     return Ok(acc);
                 }
                 let ksort = self.enc.sort(kt);
                 let kvar = self.enc.fresh("mk");
                 let in_dom = self.in_domain(&kvar, kt, domain)?;
+                self.scope.push(ScopeFrame::Bound(kvar.clone(), ksort.clone()));
                 let prev = self.env.insert(*local, kvar.clone());
-                let val = self.expr(value)?;
+                let val = self.expr(value);
                 match prev {
                     Some(old) => {
                         self.env.insert(*local, old);
@@ -1854,12 +2202,13 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         self.env.remove(local);
                     }
                 }
+                self.scope.pop();
+                let val = val?;
                 if in_dom == "true" {
-                    Ok(format!("(lambda (({kvar} {ksort})) (OptSome_{} {val}))", vt.0))
+                    Ok(format!("(lambda (({kvar} {ksort})) (OptSome_{cv} {val}))"))
                 } else {
                     Ok(format!(
-                        "(lambda (({kvar} {ksort})) (ite {in_dom} (OptSome_{0} {val}) OptNone_{0}))",
-                        vt.0
+                        "(lambda (({kvar} {ksort})) (ite {in_dom} (OptSome_{cv} {val}) OptNone_{cv}))"
                     ))
                 }
             }
@@ -1874,6 +2223,18 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 }
                 let mut disj = Vec::with_capacity(branches.len());
                 for b in branches {
+                    if b.has_unbounded_choose {
+                        return Err(EncodeError::new(
+                            "enabled() on an action with unbounded `choose` is not supported in SMT",
+                            Some(e.span),
+                        ));
+                    }
+                    if b.skolems.iter().any(|sk| !sk.args.is_empty()) {
+                        return Err(EncodeError::new(
+                            "enabled() on an action with nested skolem functions is not supported in SMT",
+                            Some(e.span),
+                        ));
+                    }
                     let mut parts = Vec::new();
                     if b.guard != "true" {
                         parts.push(b.guard);
@@ -1886,7 +2247,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         let decls = b
                             .skolems
                             .iter()
-                            .map(|(n, s)| format!("({n} {s})"))
+                            .map(|sk| format!("({} {})", sk.name, sk.ret))
                             .collect::<Vec<_>>()
                             .join(" ");
                         disj.push(format!("(exists ({decls}) {body})"));
@@ -1911,38 +2272,104 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 match &self.enc.p.tys[target.ty.index()] {
                     Type::Seq(_) => Ok(format!("(seq.len {s})")),
                     Type::Set(et) => {
-                        let Some(elems) = self.enc.finite_elements(*et, 64) else {
+                        if let Some(elems) = self.enc.exact_sort_elements(*et, 64) {
+                            if elems.is_empty() {
+                                return Ok("0".to_owned());
+                            }
+                            let terms: Vec<String> = elems
+                                .into_iter()
+                                .map(|e| format!("(ite (select {s} {e}) 1 0)"))
+                                .collect();
+                            return Ok(format!("(+ 0 {})", terms.join(" ")));
+                        }
+                        let Some(elems) = self.enc.domain_type_elements(*et, 64) else {
                             return Err(EncodeError::new(
                                 "Set::len on an unbounded or large domain is not supported in SMT",
                                 Some(span),
                             ));
                         };
-                        if elems.is_empty() {
-                            return Ok("0".to_owned());
+                        // `et` contains a `Range`: elements of `s` inside `et`'s range count
+                        // exactly `in_range`, and any element outside `et`'s range makes `.len()`
+                        // strictly larger than `in_range` (sound over the full `Int` sort).
+                        let in_range = if elems.is_empty() {
+                            "0".to_owned()
+                        } else {
+                            let terms: Vec<String> = elems
+                                .into_iter()
+                                .map(|e| format!("(ite (select {s} {e}) 1 0)"))
+                                .collect();
+                            format!("(+ 0 {})", terms.join(" "))
+                        };
+                        if self.expr_is_typeok(target) {
+                            return Ok(in_range);
                         }
-                        let terms: Vec<String> = elems
-                            .into_iter()
-                            .map(|e| format!("(ite (select {s} {e}) 1 0)"))
-                            .collect();
-                        Ok(format!("(+ 0 {})", terms.join(" ")))
+                        let len_v = self.emit_skolem("len", "Int".to_owned());
+                        let es = self.enc.sort(*et);
+                        let x1 = self.enc.fresh("lx");
+                        let x2 = self.enc.fresh("lx");
+                        self.emit_axiom(format!("(>= {len_v} {in_range})"));
+                        self.emit_axiom(format!(
+                            "(=> (forall (({x1} {es})) (=> (select {s} {x1}) (typeok_{} {x1}))) \
+                                 (= {len_v} {in_range}))",
+                            et.0
+                        ));
+                        self.emit_axiom(format!(
+                            "(=> (exists (({x2} {es})) (and (select {s} {x2}) (not (typeok_{} {x2})))) \
+                                 (> {len_v} {in_range}))",
+                            et.0
+                        ));
+                        Ok(len_v)
                     }
                     Type::Map(kt, vt) => {
-                        let Some(keys) = self.enc.finite_elements(*kt, 64) else {
+                        let cv = self.enc.canon(*vt).0;
+                        if let Some(keys) = self.enc.exact_sort_elements(*kt, 64) {
+                            if keys.is_empty() {
+                                return Ok("0".to_owned());
+                            }
+                            let terms: Vec<String> = keys
+                                .into_iter()
+                                .map(|k| {
+                                    format!("(ite ((_ is OptSome_{cv}) (select {s} {k})) 1 0)")
+                                })
+                                .collect();
+                            return Ok(format!("(+ 0 {})", terms.join(" ")));
+                        }
+                        let Some(keys) = self.enc.domain_type_elements(*kt, 64) else {
                             return Err(EncodeError::new(
                                 "Map::len on an unbounded or large domain is not supported in SMT",
                                 Some(span),
                             ));
                         };
-                        if keys.is_empty() {
-                            return Ok("0".to_owned());
+                        let in_range = if keys.is_empty() {
+                            "0".to_owned()
+                        } else {
+                            let terms: Vec<String> = keys
+                                .into_iter()
+                                .map(|k| {
+                                    format!("(ite ((_ is OptSome_{cv}) (select {s} {k})) 1 0)")
+                                })
+                                .collect();
+                            format!("(+ 0 {})", terms.join(" "))
+                        };
+                        if self.expr_is_typeok(target) {
+                            return Ok(in_range);
                         }
-                        let terms: Vec<String> = keys
-                            .into_iter()
-                            .map(|k| {
-                                format!("(ite ((_ is OptSome_{}) (select {s} {k})) 1 0)", vt.0)
-                            })
-                            .collect();
-                        Ok(format!("(+ 0 {})", terms.join(" ")))
+                        let len_v = self.emit_skolem("len", "Int".to_owned());
+                        let ks = self.enc.sort(*kt);
+                        let k1 = self.enc.fresh("lk");
+                        let k2 = self.enc.fresh("lk");
+                        self.emit_axiom(format!("(>= {len_v} {in_range})"));
+                        self.emit_axiom(format!(
+                            "(=> (forall (({k1} {ks})) (=> ((_ is OptSome_{cv}) (select {s} {k1})) (typeok_{} {k1}))) \
+                                 (= {len_v} {in_range}))",
+                            kt.0
+                        ));
+                        self.emit_axiom(format!(
+                            "(=> (exists (({k2} {ks})) (and ((_ is OptSome_{cv}) (select {s} {k2})) (not (typeok_{} {k2})))) \
+                                 (> {len_v} {in_range}))",
+                            kt.0
+                        ));
+                        Ok(len_v)
                     }
                     _ => unreachable!("len on non-collection"),
                 }
@@ -1950,21 +2377,24 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             Builtin::Keys => {
                 let m = self.expr(&args[0])?;
                 let Type::Map(kt, vt) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
+                let cv = self.enc.canon(vt).0;
                 let ks = self.enc.sort(kt);
                 let v = self.enc.fresh("k");
-                Ok(format!("(lambda (({v} {ks})) ((_ is OptSome_{}) (select {m} {v})))", vt.0))
+                Ok(format!("(lambda (({v} {ks})) ((_ is OptSome_{cv}) (select {m} {v})))"))
             }
             Builtin::HasKey => {
                 let m = self.expr(&args[0])?;
                 let k = self.expr(&args[1])?;
                 let Type::Map(_, vt) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
-                Ok(format!("((_ is OptSome_{}) (select {m} {k}))", vt.0))
+                let cv = self.enc.canon(vt).0;
+                Ok(format!("((_ is OptSome_{cv}) (select {m} {k}))"))
             }
             Builtin::Remove => {
                 let m = self.expr(&args[0])?;
                 let k = self.expr(&args[1])?;
                 let Type::Map(_, vt) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
-                Ok(format!("(store {m} {k} OptNone_{})", vt.0))
+                let cv = self.enc.canon(vt).0;
+                Ok(format!("(store {m} {k} OptNone_{cv})"))
             }
             Builtin::RangeSet => {
                 let lo = self.expr(&args[0])?;
@@ -1999,15 +2429,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let cod = self.expr(&args[1])?;
                 let Type::Set(map_ty) = self.enc.p.tys[ret_ty.index()] else { unreachable!() };
                 let Type::Map(kt, vt) = self.enc.p.tys[map_ty.index()] else { unreachable!() };
+                let cv = self.enc.canon(vt).0;
                 let map_sort = self.enc.sort(map_ty);
                 let ks = self.enc.sort(kt);
                 let m = self.enc.fresh("m");
                 let k = self.enc.fresh("k");
                 Ok(format!(
                     "(lambda (({m} {map_sort})) (forall (({k} {ks})) \
-                     (and (= ((_ is OptSome_{0}) (select {m} {k})) (select {dom} {k})) \
-                          (=> ((_ is OptSome_{0}) (select {m} {k})) (select {cod} (opt_val_{0} (select {m} {k})))))))",
-                    vt.0
+                     (and (= ((_ is OptSome_{cv}) (select {m} {k})) (select {dom} {k})) \
+                          (=> ((_ is OptSome_{cv}) (select {m} {k})) (select {cod} (opt_val_{cv} (select {m} {k})))))))"
                 ))
             }
             Builtin::Push => {
@@ -2040,28 +2470,31 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 ))
             }
             Builtin::Min | Builtin::Max => {
-                let set = self.expr(&args[0])?;
-                let Type::Set(et) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
-                // Fast quantifier-free chain when the element type is a small finite integer range.
-                if let Some(elems) = self.enc.finite_elements(et, 64)
+                let target = &args[0];
+                let set = self.expr(target)?;
+                let Type::Set(et) = self.enc.p.tys[target.ty.index()] else { unreachable!() };
+                // Fast quantifier-free chain ONLY when `target` is syntactically guaranteed to
+                // contain only in-range elements (e.g. a `State` field like `self.towers[to]`).
+                if self.expr_is_typeok(target)
+                    && let Some(elems) = self.enc.domain_type_elements(et, 64)
                     && !elems.is_empty()
                 {
                     let ordered: Vec<String> =
                         if b == Builtin::Min { elems } else { elems.into_iter().rev().collect() };
-                    let mut acc = ordered.last().unwrap().clone();
+                    let mut chain = ordered.last().unwrap().clone();
                     for el in ordered[..ordered.len() - 1].iter().rev() {
-                        acc = format!("(ite (select {set} {el}) {el} {acc})");
+                        chain = format!("(ite (select {set} {el}) {el} {chain})");
                     }
-                    return Ok(acc);
+                    return Ok(chain);
                 }
-                let m = self.enc.fresh(if b == Builtin::Min { "min" } else { "max" });
+                let m = self
+                    .emit_skolem(if b == Builtin::Min { "min" } else { "max" }, "Int".to_owned());
                 let w = self.enc.fresh("w");
                 let x = self.enc.fresh("x");
                 let cmp = if b == Builtin::Min { "<=" } else { ">=" };
-                self.skolems.push((m.clone(), "Int".to_owned()));
                 // Guard by non-emptiness so `.min()` / `.max()` on an unevaluated short-circuit
                 // branch (`s.is_empty() || d < s.min()`) never forces `s` to be non-empty.
-                self.axioms.push(format!(
+                self.emit_axiom(format!(
                     "(=> (exists (({w} Int)) (select {set} {w})) \
                      (and (select {set} {m}) \
                           (forall (({x} Int)) (=> (select {set} {x}) ({cmp} {m} {x})))))"
@@ -2101,30 +2534,31 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             PathStep::Component(ci) => {
                 let Type::Tuple(elems) = &self.enc.p.tys[cur_ty.index()] else { unreachable!() };
+                let ct = self.enc.canon(cur_ty).0;
                 let bname = self.enc.fresh("u");
                 let mut rebuilt = Vec::with_capacity(elems.len());
                 for (i, &et) in elems.iter().enumerate() {
-                    let old = format!("(tup_{}_{i} {bname})", cur_ty.0);
+                    let old = format!("(tup_{ct}_{i} {bname})");
                     if i as u32 == *ci {
                         rebuilt.push(self.apply_update(old, et, rest, val.clone())?);
                     } else {
                         rebuilt.push(old);
                     }
                 }
-                Ok(format!("(let (({bname} {cur})) (mk_Tup_{} {}))", cur_ty.0, rebuilt.join(" ")))
+                Ok(format!("(let (({bname} {cur})) (mk_Tup_{ct} {}))", rebuilt.join(" ")))
             }
             PathStep::Index(key_expr) => {
                 let k = self.expr(key_expr)?;
                 match &self.enc.p.tys[cur_ty.index()] {
                     Type::Map(_, vt) => {
+                        let cv = self.enc.canon(*vt).0;
                         let bname = self.enc.fresh("u");
                         let kname = self.enc.fresh("uk");
-                        let old = format!("(opt_val_{} (select {bname} {kname}))", vt.0);
+                        let old = format!("(opt_val_{cv} (select {bname} {kname}))");
                         let new_v = self.apply_update(old, *vt, rest, val)?;
                         Ok(format!(
                             "(let (({bname} {cur}) ({kname} {k})) \
-                             (store {bname} {kname} (OptSome_{} {new_v})))",
-                            vt.0
+                             (store {bname} {kname} (OptSome_{cv} {new_v})))"
                         ))
                     }
                     Type::Seq(et) => {
@@ -2163,16 +2597,28 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             ));
         }
         let mut inner_env = FxHashMap::default();
+        let mut inner_scope = self.scope.clone();
         let mut bindings = Vec::with_capacity(args.len());
         for (i, arg) in args.into_iter().enumerate() {
             let v = self.enc.fresh("arg");
             bindings.push(format!("({v} {arg})"));
+            inner_scope.push(ScopeFrame::Let(v.clone(), arg));
             inner_env.insert(LocalId(i as u32), v);
         }
-        let mut inner = ExprCtx::new(self.enc, &f.locals, inner_env);
+        let mut inner = ExprCtx {
+            enc: self.enc,
+            locals: &f.locals,
+            env: inner_env,
+            scope: inner_scope,
+            skolems: Vec::new(),
+            axioms: Vec::new(),
+            has_unbounded_choose: false,
+            typeok_locals: FxHashSet::default(),
+        };
         let body = inner.expr(&f.body)?;
         self.skolems.extend(inner.skolems);
         self.axioms.extend(inner.axioms);
+        self.has_unbounded_choose |= inner.has_unbounded_choose;
         if bindings.is_empty() {
             Ok(body)
         } else {
@@ -2203,21 +2649,23 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     let dom_s = self.expr(&args[0])?;
                     let cod_s = self.expr(&args[1])?;
                     let Type::Map(kt, vt) = self.enc.p.tys[ty.index()] else { unreachable!() };
+                    let cv = self.enc.canon(vt).0;
                     let ks = self.enc.sort(kt);
                     let k = self.enc.fresh("k");
                     return Ok(format!(
                         "(forall (({k} {ks})) \
-                         (and (= ((_ is OptSome_{0}) (select {var} {k})) (select {dom_s} {k})) \
-                              (=> ((_ is OptSome_{0}) (select {var} {k})) \
-                                  (select {cod_s} (opt_val_{0} (select {var} {k}))))))",
-                        vt.0
+                         (and (= ((_ is OptSome_{cv}) (select {var} {k})) (select {dom_s} {k})) \
+                              (=> ((_ is OptSome_{cv}) (select {var} {k})) \
+                                  (select {cod_s} (opt_val_{cv} (select {var} {k}))))))"
                     ));
                 }
-                // Fast path: `Subsets(sup)` becomes subset condition directly.
+                // Fast path: `Subsets(sup)` becomes subset condition directly. Only enumerate when
+                // the element sort has no `Range` (otherwise elements outside the range would be
+                // left unconstrained).
                 if let ExprKind::Builtin(Builtin::Subsets, args) = &set_expr.kind {
                     let sup_s = self.expr(&args[0])?;
                     let Type::Set(et) = self.enc.p.tys[ty.index()] else { unreachable!() };
-                    if let Some(elems) = self.enc.finite_elements(et, 16) {
+                    if let Some(elems) = self.enc.exact_sort_elements(et, 16) {
                         let conds: Vec<String> = elems
                             .into_iter()
                             .map(|el| format!("(=> (select {var} {el}) (select {sup_s} {el}))"))
@@ -2287,7 +2735,7 @@ fn collect_conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
 fn expr_needs_skolem(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Choose { .. }
-        | ExprKind::Builtin(Builtin::Min | Builtin::Max, _)
+        | ExprKind::Builtin(Builtin::Min | Builtin::Max | Builtin::Len, _)
         | ExprKind::Enabled(..) => true,
         ExprKind::Bool(_)
         | ExprKind::Int(_)

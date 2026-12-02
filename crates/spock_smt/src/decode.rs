@@ -210,6 +210,8 @@ impl<'a, 'p> Decoder<'a, 'p> {
                         set.push(val_e);
                     }
                 }
+                set.sort_by(cmp_value);
+                set.dedup();
                 return Ok(Value::Set(set));
             }
             let mut present: Vec<(Value, bool)> = Vec::new();
@@ -222,21 +224,25 @@ impl<'a, 'p> Decoder<'a, 'p> {
                     present.push((kv, is_in));
                 }
             }
-            let items = present.into_iter().filter(|(_, b)| *b).map(|(v, _)| v).collect();
+            let mut items: Vec<Value> =
+                present.into_iter().filter(|(_, b)| *b).map(|(v, _)| v).collect();
+            items.sort_by(cmp_value);
             return Ok(Value::Set(items));
         }
-        // Fallback: if element type is small & finite, probe each element directly.
-        if let Some(dom) = self.finite_domain_values(elem) {
+        // Fallback: probe concrete candidate elements (finite domain, or small integer window
+        // when Z3 returns a lambda over `Int`).
+        if let Some(dom) = self.probe_domain_values(elem) {
             let arr = format_sexp(sexp);
             let queries: Vec<String> =
                 dom.iter().map(|(smt_e, _)| format!("(select {arr} {smt_e})")).collect();
             if let Ok(res) = self.session.get_values(&queries) {
-                let items = dom
+                let mut items: Vec<Value> = dom
                     .into_iter()
                     .zip(res)
                     .filter(|(_, r)| r.as_atom() == Some("true"))
                     .map(|((_, v), _)| v)
                     .collect();
+                items.sort_by(cmp_value);
                 return Ok(Value::Set(items));
             }
         }
@@ -247,10 +253,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
         let mut entries = Vec::new();
         let mut default_some = false;
         let parsed = self.collect_array_stores(sexp, &mut entries, &mut default_some, false)?;
-        // For finite key domains (e.g. Atoms, Bool, small Range), probing every key gives the
-        // cleanest, exact map regardless of whether Z3 returned `store` or `lambda`.
+        // For finite key domains (or lambda arrays over `Int`), probing candidate keys gives the
+        // cleanest decoded map regardless of whether Z3 returned `store` or `lambda`.
         if (!parsed || default_some)
-            && let Some(dom) = self.finite_domain_values(kty)
+            && let Some(dom) = self.probe_domain_values(kty)
         {
             let arr = format_sexp(sexp);
             let queries: Vec<String> =
@@ -263,6 +269,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
                         pairs.push((kv, val));
                     }
                 }
+                pairs.sort_by(|(a, _), (b, _)| cmp_value(a, b));
                 return Ok(Value::Map(pairs));
             }
         }
@@ -276,13 +283,16 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 pairs.push((kv, vv));
             }
         }
-        let out = pairs.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
+        let mut out: Vec<(Value, Value)> =
+            pairs.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
+        out.sort_by(|(a, _), (b, _)| cmp_value(a, b));
         Ok(Value::Map(out))
     }
 
     fn decode_opt(&mut self, sexp: &Sexp, vty: Ty) -> Result<Option<Value>, String> {
-        let none_name = format!("OptNone_{}", vty.0);
-        let some_name = format!("OptSome_{}", vty.0);
+        let cv = self.enc.canonical_tys[vty.index()].0;
+        let none_name = format!("OptNone_{cv}");
+        let some_name = format!("OptSome_{cv}");
         if sexp.as_atom() == Some(none_name.as_str()) {
             return Ok(None);
         }
@@ -292,7 +302,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
         {
             return Ok(Some(self.value(&items[1], vty)?));
         }
-        Err(format!("unexpected Option value for Opt_{}: {sexp:?}", vty.0))
+        Err(format!("unexpected Option value for Opt_{cv}: {sexp:?}"))
     }
 
     /// Unwinds nested `(store (store ((as const ...) default) k1 v1) k2 v2)` in chronological
@@ -328,6 +338,18 @@ impl<'a, 'p> Decoder<'a, 'p> {
         Ok(false)
     }
 
+    /// Like [`finite_domain_values`], plus a small integer probe window (`-8..=32`) when Z3
+    /// returns a `lambda` array over unbounded `Int` (e.g. `0..=5` comprehensions).
+    fn probe_domain_values(&mut self, ty: Ty) -> Option<Vec<(String, Value)>> {
+        if let Some(dom) = self.finite_domain_values(ty) {
+            return Some(dom);
+        }
+        if matches!(self.program().tys[ty.index()], Type::Int) {
+            return Some((-8..=32).map(|n| (crate::encode::smt_int(n), Value::Int(n))).collect());
+        }
+        None
+    }
+
     fn finite_domain_values(&mut self, ty: Ty) -> Option<Vec<(String, Value)>> {
         match &self.program().tys[ty.index()] {
             Type::Bool => Some(vec![
@@ -352,6 +374,57 @@ impl<'a, 'p> Decoder<'a, 'p> {
             _ => None,
         }
     }
+}
+
+fn cmp_value(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let rank = |v: &Value| -> u8 {
+        match v {
+            Value::Bool(_) => 0,
+            Value::Int(_) => 1,
+            Value::Atom(_, _) => 2,
+            Value::Struct(_, _) => 3,
+            Value::Ctor(_, _, _) => 4,
+            Value::Tuple(_) => 5,
+            Value::Set(_) => 6,
+            Value::Seq(_) => 7,
+            Value::Map(_) => 8,
+        }
+    };
+    match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Atom(t1, i1), Value::Atom(t2, i2)) => (t1, i1).cmp(&(t2, i2)),
+        (Value::Struct(t1, f1), Value::Struct(t2, f2)) => {
+            t1.cmp(t2).then_with(|| cmp_slice(f1, f2))
+        }
+        (Value::Ctor(t1, c1, f1), Value::Ctor(t2, c2, f2)) => {
+            (t1, c1).cmp(&(t2, c2)).then_with(|| cmp_slice(f1, f2))
+        }
+        (Value::Tuple(x), Value::Tuple(y))
+        | (Value::Set(x), Value::Set(y))
+        | (Value::Seq(x), Value::Seq(y)) => cmp_slice(x, y),
+        (Value::Map(x), Value::Map(y)) => {
+            for ((k1, v1), (k2, v2)) in x.iter().zip(y.iter()) {
+                let ord = cmp_value(k1, k2).then_with(|| cmp_value(v1, v2));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+fn cmp_slice(a: &[Value], b: &[Value]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = cmp_value(x, y);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 fn parse_int(sexp: &Sexp) -> Result<i64, String> {

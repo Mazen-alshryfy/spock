@@ -307,3 +307,264 @@ model m {
     assert_eq!(trace.len(), 6);
     assert_eq!(trace.last().unwrap().fields, vec![spock_ir::Value::Int(5_000_000)]);
 }
+
+#[test]
+fn rejects_out_of_range_intermediate_expressions_in_prove() {
+    let spec = r#"
+struct State { s: Set<0..=3>, m: Map<0..=3, Int> }
+impl State {
+    action init() -> State { State { s: {0}, m: {0 -> 0} } }
+    action next(self) -> State { self }
+    fn len_union(self) -> Bool { (self.s | {7}).len() == self.s.len() }
+    fn eq_union(self) -> Bool { (self.s | {7}) == self.s }
+    fn len_update(self) -> Bool { self.m.update(9, 1).len() == self.m.len() }
+    fn max_union(self) -> Bool { (self.s | {7}).max() <= 3 }
+    fn sub_union(self) -> Bool { (self.s | {7}) <= {0, 1, 2, 3} }
+}
+model len_union { init = State::init; next = State::next; invariants = [State::len_union]; }
+model eq_union { ..len_union; invariants = [State::eq_union]; }
+model len_update { ..len_union; invariants = [State::len_update]; }
+model max_union { ..len_union; invariants = [State::max_union]; }
+model sub_union { ..len_union; invariants = [State::sub_union]; }
+"#;
+    for model in ["len_union", "eq_union", "len_update", "max_union", "sub_union"] {
+        let program = load_inline(spec, Some(model));
+        let r = prove(&program, &ProveOptions::default());
+        assert!(
+            matches!(r.outcome, ProveOutcome::Failed { .. }),
+            "model {model} must fail, got {r:#?}"
+        );
+    }
+}
+
+#[test]
+fn subsets_fast_path_is_sound_on_range_types() {
+    let spec = r#"
+type Node = 0..=3;
+const NODES: Set<Node> = { n for n: Node };
+struct State { s: Set<Node> }
+impl State {
+    action init() -> State { State { s: {0, 1} } }
+    action init_any() -> State { any c in NODES.subsets() { require c.len() == 2; State { s: c } } }
+    action next(self) -> State { self }
+    fn has_seven(self) -> Bool { any c in self.s.subsets() { 7 in c } }
+    fn ok(self) -> Bool { true }
+}
+model m { init = State::init; next = State::next; invariants = [State::has_seven]; }
+model sym { init = State::init_any; next = State::next; invariants = [State::ok]; }
+"#;
+    let r = prove(&load_inline(spec, Some("m")), &ProveOptions::default());
+    assert!(matches!(r.outcome, ProveOutcome::Failed { .. }), "m must fail, got {r:#?}");
+
+    let r = check_symbolic(
+        &load_inline(spec, Some("sym")),
+        &SymbolicOptions { depth: 2, ..SymbolicOptions::default() },
+    );
+    assert_eq!(r.outcome, SymbolicOutcome::Ok, "sym must not emit spurious type violation");
+
+    let bcast = load_spec("bcast_byz.spock", Some("four"));
+    let r = check_symbolic(&bcast, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+    assert_eq!(r.outcome, SymbolicOutcome::Ok, "bcast_byz::four must not fail spuriously");
+}
+
+#[test]
+fn deterministic_choose_matches_engine_in_enabled_and_symbolic() {
+    let enabled_spec = r#"
+type Node;
+const FIRST: Node;
+struct State { s: Set<Node>, flag: Bool }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, flag: false } }
+    action act(self) -> State {
+        let n = choose x in self.s { true };
+        require n != FIRST;
+        Self { ..self, flag: true }
+    }
+    action next(self) -> State { any { self.act(), Self { ..self, flag: !self.flag } } }
+    fn can_act(self) -> Bool { enabled(self.act()) }
+}
+model m {
+    type Node = {n1, n2};
+    const FIRST = n1;
+    init = State::init;
+    next = State::next;
+    invariants = [State::can_act];
+}
+"#;
+    let r = prove(&load_inline(enabled_spec, None), &ProveOptions::default());
+    assert!(
+        matches!(r.outcome, ProveOutcome::Failed { .. }),
+        "enabled(act) must evaluate deterministic choose, got {r:#?}"
+    );
+
+    let sym_spec = r#"
+type Node;
+const FIRST: Node;
+struct State { s: Set<Node>, last: Option<Node> }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, last: None } }
+    action pick(self) -> State { Self { ..self, last: Some(choose x in self.s { true }) } }
+    fn picks_least(self) -> Bool { self.last == None || self.last == Some(FIRST) }
+}
+model m {
+    type Node = {n1, n2};
+    const FIRST = n1;
+    init = State::init;
+    next = State::pick;
+    invariants = [State::picks_least];
+}
+"#;
+    let r = check_symbolic(
+        &load_inline(sym_spec, None),
+        &SymbolicOptions { depth: 3, ..SymbolicOptions::default() },
+    );
+    assert_eq!(r.outcome, SymbolicOutcome::Ok);
+}
+
+#[test]
+fn symbolic_enforces_state_and_step_constraints() {
+    let spec = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { Self { x: self.x + 1 } }
+    fn lt5(self) -> Bool { self.x < 5 }
+    fn lt6(self) -> Bool { self.x < 6 }
+    fn small_step(self, next: State) -> Bool { next.x < 5 }
+}
+model c5 { init = State::init; next = State::next; constraints = [State::lt5]; invariants = [State::lt5]; }
+model c6 { ..c5; invariants = [State::lt6]; }
+model sc5 { init = State::init; next = State::next; step_constraints = [State::small_step]; invariants = [State::lt5]; }
+"#;
+    let r6 = check_symbolic(
+        &load_inline(spec, Some("c6")),
+        &SymbolicOptions { depth: 8, ..SymbolicOptions::default() },
+    );
+    assert_eq!(r6.outcome, SymbolicOutcome::Ok);
+
+    for model in ["c5", "sc5"] {
+        let r = check_symbolic(
+            &load_inline(spec, Some(model)),
+            &SymbolicOptions { depth: 8, ..SymbolicOptions::default() },
+        );
+        let SymbolicOutcome::InvariantViolated { name, trace } = r.outcome else {
+            panic!("{model}: expected InvariantViolated, got {:?}", r.outcome);
+        };
+        assert_eq!(name, "State::lt5");
+        assert_eq!(trace.len(), 6);
+    }
+}
+
+#[test]
+fn skolems_inside_helpers_lets_quantifiers_and_comprehensions_prove_cleanly() {
+    let helpers = r#"
+fn least(s: Set<Int>) -> Int { s.min() }
+fn pick(s: Set<Int>) -> Int { choose v in s { v > 0 } }
+struct State { s: Set<Int> }
+impl State {
+    action init() -> State { State { s: {1, 2} } }
+    action next(self) -> State { self }
+    fn a(self) -> Bool { least(self.s) >= 1 }
+    fn b(self) -> Bool { pick(self.s) >= 1 }
+}
+model a { init = State::init; next = State::next; invariants = [State::a]; }
+model b { ..a; invariants = [State::b]; }
+"#;
+    for model in ["a", "b"] {
+        let r = prove(&load_inline(helpers, Some(model)), &ProveOptions::default());
+        assert_eq!(r.outcome, ProveOutcome::Proved, "helper model {model}: {r:#?}");
+    }
+
+    let binders = r#"
+struct State { s: Set<Int> }
+impl State {
+    action init() -> State { State { s: {1, 2, 3} } }
+    action next(self) -> State { self }
+    fn in_quant(self) -> Bool { all x in self.s { (choose y in self.s { y >= x }) >= x } }
+    fn in_let(self) -> Bool { let k = 2; (choose y in self.s { y >= k }) >= k }
+    fn in_set(self) -> Bool { { (choose y in self.s { y >= x }) for x in self.s } == self.s }
+}
+model q { init = State::init; next = State::next; invariants = [State::in_quant]; }
+model l { init = State::init; next = State::next; invariants = [State::in_let]; }
+model c { init = State::init; next = State::next; invariants = [State::in_set]; }
+"#;
+    for model in ["q", "l", "c"] {
+        let r = prove(&load_inline(binders, Some(model)), &ProveOptions::default());
+        assert_eq!(r.outcome, ProveOutcome::Proved, "binder model {model}: {r:#?}");
+    }
+}
+
+#[test]
+fn erased_range_sorts_avoid_tuple_and_option_sort_mismatches() {
+    let spec = r#"
+struct State { t: (Bool, 0..=1), m: Map<Bool, 0..=3> }
+impl State {
+    action init() -> State { State { t: (true, 0), m: { true -> 1, false -> 2 } } }
+    action next(self) -> State { Self { t: (!self.t.0, 1 - self.t.1), m: self.m.update(true, 3) } }
+    fn ok(self) -> Bool { self.t.1 <= 1 }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; }
+"#;
+    let r = prove(&load_inline(spec, None), &ProveOptions::default());
+    assert_eq!(r.outcome, ProveOutcome::Proved, "{r:#?}");
+
+    for (file, model) in [("alternating_bit.spock", "two_data"), ("paxos.spock", "one_acceptor")] {
+        let r = check_symbolic(
+            &load_spec(file, Some(model)),
+            &SymbolicOptions { depth: 2, ..SymbolicOptions::default() },
+        );
+        assert_eq!(r.outcome, SymbolicOutcome::Ok, "{file} ({model})");
+    }
+}
+
+#[test]
+fn decodes_lambda_arrays_and_sorts_sets_and_maps_deterministically() {
+    use spock_ir::Value;
+
+    let spec = r#"
+struct State { s: Set<Int>, m: Map<Int, Int>, n: Int }
+impl State {
+    action init() -> State { State { s: 0..=5, m: { k -> k * 2 for k in 0..=3 }, n: 0 } }
+    action next(self) -> State { self }
+    fn never(self) -> Bool { self.n == 1 }
+}
+model m { init = State::init; next = State::next; invariants = [State::never]; deadlock = false; }
+"#;
+    let r = prove(&load_inline(spec, None), &ProveOptions::default());
+    let ProveOutcome::Failed { failures } = r.outcome else {
+        panic!("expected Failed, got {r:#?}");
+    };
+    let post = failures[0].cti.post.as_ref().expect("decoded initial state");
+    assert_eq!(
+        post.fields[0],
+        Value::Set((0..=5).map(Value::Int).collect()),
+        "lambda Set<Int> must decode non-empty and sorted"
+    );
+    assert_eq!(
+        post.fields[1],
+        Value::Map((0..=3).map(|k| (Value::Int(k), Value::Int(k * 2))).collect()),
+        "lambda Map<Int, Int> must decode non-empty and sorted"
+    );
+}
+
+#[test]
+fn not_eventually_state_property_is_disproved() {
+    let spec = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { require self.x < 3; Self { x: self.x + 1 } }
+    fn never_two() -> Temporal { !eventually(|s: State| s.x == 2) }
+}
+model m { init = State::init; next = State::next; deadlock = false; properties = [State::never_two]; }
+"#;
+    let program = load_inline(spec, None);
+    let r = prove(&program, &ProveOptions::default());
+    assert!(matches!(r.outcome, ProveOutcome::Failed { .. }), "prove must fail: {r:#?}");
+
+    let r = check_symbolic(&program, &SymbolicOptions { depth: 4, ..SymbolicOptions::default() });
+    assert!(
+        matches!(r.outcome, SymbolicOutcome::InvariantViolated { .. }),
+        "symbolic must find violation: {r:#?}"
+    );
+}
