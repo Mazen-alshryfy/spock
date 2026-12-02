@@ -602,7 +602,12 @@ fn prove_total_maps(
     }
 
     let fns = active.iter().map(|(_, f, _)| f.clone()).collect();
-    let names = active.into_iter().map(|(_, _, n)| n).collect();
+    let mut names = Vec::new();
+    for (_, _, n) in active {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
     Ok((fns, names))
 }
 
@@ -616,17 +621,16 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
     let typeok_call = |var: &str| format!("(typeok_{state_ty} {var})");
     let ind_reads: Vec<Option<u64>> =
         enc.inductive.iter().map(|ind| read_fields(ind, state_def_id, num_fields)).collect();
-    let proved_field_indices: rustc_hash::FxHashSet<u32> = enc
-        .total_map_candidates
-        .iter()
-        .filter(|(_, _, fn_name)| proved_dom_fns.contains(fn_name))
-        .map(|(fi, _, _)| *fi as u32)
-        .collect();
+    let proved_dom_set: rustc_hash::FxHashSet<&str> =
+        proved_dom_fns.iter().map(String::as_str).collect();
     let ev_proved_total = |ev: &crate::encode::EvalCheck| {
-        ev.map_field.is_some_and(|fi| proved_field_indices.contains(&fi))
+        ev.map_dom_fn.as_deref().is_some_and(|d| proved_dom_set.contains(d))
     };
 
     // Pre-state assumptions for consecution and implication: `TypeOK(s_cur) /\ doms(s_cur) /\ Ind(s_cur)`.
+    // `pre_block_with_wd` additionally assumes `wd(Ind)(s_cur)` and is used only for the
+    // inductive `wd(Ind)(s_next)` and separate `wd(Inv)(s_cur)` tasks so heavy short-circuit
+    // quantifiers do not pollute unrelated `TypeOK`/invariant/refinement queries.
     let mut pre_block = String::new();
     writeln!(pre_block, "(declare-const s_cur {})", enc.state_sort).unwrap();
     if enc.state_typeok {
@@ -635,6 +639,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
     for d in proved_dom_fns {
         writeln!(pre_block, "(assert ({d} s_cur))").unwrap();
     }
+    let mut pre_wd_asserts = String::new();
     for ind in &enc.inductive {
         for sk in &ind.skolems {
             sk.declare(&mut pre_block);
@@ -644,11 +649,12 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         }
         for ev in &ind.eval_checks {
             if !ev.uncertain_order && !ev_proved_total(ev) {
-                writeln!(pre_block, "(assert {})", ev.smt).unwrap();
+                writeln!(pre_wd_asserts, "(assert {})", ev.smt).unwrap();
             }
         }
         writeln!(pre_block, "(assert {})", ind.smt).unwrap();
     }
+    let pre_block_with_wd = format!("{pre_block}{pre_wd_asserts}");
 
     // Rename `s_cur` -> `s_next` in state predicates when asserting the negated post-state goal.
     let at_next =
@@ -674,7 +680,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     simple_smt: ev.simple_smt.as_deref().map(rename),
                     span: ev.span,
                     uncertain_order: ev.uncertain_order,
-                    map_field: ev.map_field,
+                    map_dom_fn: ev.map_dom_fn.clone(),
                 })
                 .collect();
             for sk in &pred.skolems {
@@ -871,7 +877,13 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         let act_name = &enc.program.actions[b.action.index()].name;
         let writes = written_fields(&b.next, state_def_id, num_fields);
         let is_stutter = writes == Some(0);
-        let step_prefix = format!("{pre_block}{}", branch_smt(enc, b, true));
+        let branch_str = branch_smt(enc, b, true);
+        let step_prefix = format!("{pre_block}{branch_str}");
+        let step_prefix_with_wd = if pre_wd_asserts.is_empty() {
+            step_prefix.clone()
+        } else {
+            format!("{pre_block_with_wd}{branch_str}")
+        };
 
         if !b.choose_defined.is_empty() {
             let mut body = step_prefix.clone();
@@ -891,7 +903,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         }
 
         if !b.eval_checks.is_empty() {
-            let mut eval_prefix = pre_block.clone();
+            let mut eval_prefix = pre_block_with_wd.clone();
             for sk in &b.skolems {
                 sk.declare(&mut eval_prefix);
             }
@@ -971,11 +983,14 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             }
             let (sk, ax, post_smt, post_evals) = at_next(ind);
             let mut prefix = step_prefix.clone();
+            let mut wd_prefix = step_prefix_with_wd.clone();
             for s in &sk {
                 s.declare(&mut prefix);
+                s.declare(&mut wd_prefix);
             }
             for a in ax {
                 writeln!(prefix, "(assert {a})").unwrap();
+                writeln!(wd_prefix, "(assert {a})").unwrap();
             }
             for ev in &post_evals {
                 if ev_proved_total(ev) {
@@ -983,8 +998,8 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                     continue;
                 }
                 let fast_body =
-                    ev.simple_smt.as_ref().map(|s| format!("{prefix}(assert (not {s}))\n"));
-                let mut body = prefix.clone();
+                    ev.simple_smt.as_ref().map(|s| format!("{wd_prefix}(assert (not {s}))\n"));
+                let mut body = wd_prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
                     kind: ObligationKind::StepInductive,
@@ -1111,7 +1126,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         {
             continue;
         }
-        let mut prefix = pre_block.clone();
+        let mut prefix = pre_block_with_wd.clone();
         for sk in &inv.skolems {
             sk.declare(&mut prefix);
         }

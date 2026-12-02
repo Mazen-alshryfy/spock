@@ -63,9 +63,11 @@ pub struct EvalCheck {
     /// iteration order matching `spock_engine` (e.g. `Set<Set<T>>` or abstract sort). A counter-
     /// example degrades to `Unknown` ("evaluation order") instead of a definite evaluation error.
     pub uncertain_order: bool,
-    /// When this check is map-key presence on a `State` map field (`self.<fi>[k]`), records `fi`
-    /// so `prove` can discharge it statically whenever `dom_f<fi>` is proved inductively total.
-    pub map_field: Option<u32>,
+    /// When this check is map-key presence on a top-level (1D or 2D) `State` map field
+    /// (`self.f[k]` or `self.f[k1][k2]` with keys provably within the declared key types), records
+    /// the corresponding totality predicate (`dom_f<fi>` / `dom2_f<fi>`) so `prove` can discharge
+    /// it statically whenever that predicate is proved inductively total.
+    pub map_dom_fn: Option<String>,
 }
 
 /// One symbolic transition branch of an action (a leaf of `Step::Any` / `Step::If` / `Step::Match`).
@@ -1173,6 +1175,62 @@ impl<'p> Encoder<'p> {
                 writeln!(self.preamble, "(define-fun {fn_name} ((s {state_sort})) Bool {body})")
                     .unwrap();
                 out.push((fi, field.name.clone(), fn_name));
+
+                if let Type::Map(k2, v2) = &self.p.tys[v.index()] {
+                    let fn2_name = format!("dom2_f{fi}");
+                    let cv2 = self.canon(*v2).0;
+                    let inner_body = if !self.standard_smt
+                        && let Some(keys1) = self.domain_type_elements(*k, 16)
+                        && let Some(keys2) = self.domain_type_elements(*k2, 16)
+                        && keys1.len().saturating_mul(keys2.len()) <= 32
+                    {
+                        let mut clauses = Vec::with_capacity(keys1.len() * (keys2.len() + 1) + 1);
+                        clauses.push(format!("(dom_f{fi} s)"));
+                        let inner_sort = self.sort(*v);
+                        for k1 in &keys1 {
+                            let inner_acc = format!("(opt_val_{cv} (select {accessor} {k1}))");
+                            if self.ty_needs_typeok(*k2) {
+                                let mut acc = format!("((as const {inner_sort}) OptNone_{cv2})");
+                                for key2 in &keys2 {
+                                    acc =
+                                        format!("(store {acc} {key2} (select {inner_acc} {key2}))");
+                                }
+                                clauses.push(format!("(= {inner_acc} {acc})"));
+                            }
+                            for key2 in &keys2 {
+                                clauses.push(format!(
+                                    "((_ is OptSome_{cv2}) (select {inner_acc} {key2}))"
+                                ));
+                            }
+                        }
+                        smt_and(&clauses)
+                    } else {
+                        let ks1 = self.sort(*k);
+                        let ks2 = self.sort(*k2);
+                        let in_k1 = if self.ty_needs_typeok(*k) {
+                            format!("(typeok_{} __k1)", k.0)
+                        } else {
+                            "true".to_owned()
+                        };
+                        let in_k2 = if self.ty_needs_typeok(*k2) {
+                            format!("(typeok_{} __k2)", k2.0)
+                        } else {
+                            "true".to_owned()
+                        };
+                        let inner_acc = format!("(opt_val_{cv} (select {accessor} __k1))");
+                        let quant = format!(
+                            "(forall ((__k1 {ks1}) (__k2 {ks2})) \
+                             (=> {in_k1} (= ((_ is OptSome_{cv2}) (select {inner_acc} __k2)) {in_k2})))"
+                        );
+                        format!("(and (dom_f{fi} s) {quant})")
+                    };
+                    writeln!(
+                        self.preamble,
+                        "(define-fun {fn2_name} ((s {state_sort})) Bool {inner_body})"
+                    )
+                    .unwrap();
+                    out.push((fi, field.name.clone(), fn2_name));
+                }
             }
         }
         out
@@ -2219,7 +2277,7 @@ fn guard_eval_checks(prior_guards: &[String], checks: Vec<EvalCheck>, out: &mut 
             simple_smt,
             span: ev.span,
             uncertain_order: ev.uncertain_order,
-            map_field: ev.map_field,
+            map_dom_fn: ev.map_dom_fn,
         });
     }
 }
@@ -2253,6 +2311,8 @@ enum ValOrigin {
     StateParam,
     /// Top-level field `fi` of the verified `State` parameter (`s_cur.<fi>` or `s_next.<fi>`).
     StateField(u32),
+    /// Inner map obtained by indexing top-level 2D `State` map field `fi` with an in-range key.
+    StateField2D(u32),
     /// A struct value whose fields carry known origins (e.g. `as_lock(self)`).
     StructFields(Vec<Option<ValOrigin>>),
     /// A map comprehension `{ k -> v for k: Type(dty) }` total on `dty`.
@@ -2409,50 +2469,33 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     }
 
     /// Computes the abstract origin of `e` (whether it refers to `s_cur`/`s_next`, a top-level
-    /// field of it, a struct carrying such fields, or a total map comprehension).
+    /// field of it, a 2D map slice of it, a struct carrying such fields, or a total map
+    /// comprehension).
     fn val_origin(&self, e: &Expr) -> Option<ValOrigin> {
-        val_origin_in(self.enc.p, e, &self.origins, 0)
+        val_origin_in(self.enc, self.locals, &self.typeok_locals, e, &self.origins, 0)
     }
 
     /// Returns the declared key type of top-level `State` field `fi` if it is a `Map`.
     fn state_map_field_key_ty(&self, fi: u32) -> Option<Ty> {
+        state_map_field_key_ty_in(self.enc.p, fi)
+    }
+
+    /// Returns the inner key type of top-level 2D `State` field `fi` (`Map<K1, Map<K2, _>>`).
+    fn state_map_field_inner_key_ty(&self, fi: u32) -> Option<Ty> {
         let TypeDefKind::Struct(fields) = &self.enc.p.types[self.enc.p.state.index()].kind else {
             return None;
         };
         let field = fields.get(fi as usize)?;
-        match self.enc.p.tys[field.ty.index()] {
-            Type::Map(kty, _) => Some(kty),
+        let Type::Map(_, vty) = self.enc.p.tys[field.ty.index()] else { return None };
+        match self.enc.p.tys[vty.index()] {
+            Type::Map(k2, _) => Some(k2),
             _ => None,
         }
     }
 
     /// Returns true if `e` is guaranteed to denote a value satisfying `typeok(dst)`.
     fn expr_within_ty(&self, e: &Expr, dst: Ty) -> bool {
-        let p = self.enc.p;
-        let const_ints = &self.enc.const_ints;
-        if !self.enc.ty_needs_typeok(dst) && ty_within(p, const_ints, e.ty, dst) {
-            return true;
-        }
-        match &e.kind {
-            ExprKind::Int(n) => match &p.tys[dst.index()] {
-                Type::Int => true,
-                Type::Range { lo, hi } => matches!(
-                    (const_ints.get(lo), const_ints.get(hi)),
-                    (Some(&a), Some(&b)) if a <= *n && *n <= b
-                ),
-                _ => false,
-            },
-            ExprKind::Const(cid) => {
-                if let Type::Range { lo, hi } = &p.tys[dst.index()]
-                    && let (Some(&n), Some(&a), Some(&b)) =
-                        (const_ints.get(cid), const_ints.get(lo), const_ints.get(hi))
-                {
-                    return a <= n && n <= b;
-                }
-                ty_within(p, const_ints, p.consts[cid.index()].ty, dst)
-            }
-            _ => self.expr_is_typeok(e) && ty_within(p, const_ints, e.ty, dst),
-        }
+        expr_within_ty_in(self.enc, self.locals, &self.typeok_locals, e, dst)
     }
 
     /// Records a `choose` witness-existence obligation, guarded by enclosing short-circuiting
@@ -2466,10 +2509,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     /// `MIN / -1`, `MIN % -1`, duplicate map keys, slice/index/update bounds, empty
     /// `head`/`tail`/`min`/`max`, map key presence).
     fn emit_eval_check(&mut self, reason: &str, cond: String) {
-        self.emit_eval_check_with_field(reason, cond, None);
+        self.emit_eval_check_with_dom(reason, cond, None);
     }
 
-    fn emit_eval_check_with_field(&mut self, reason: &str, cond: String, map_field: Option<u32>) {
+    fn emit_eval_check_with_dom(&mut self, reason: &str, cond: String, map_dom_fn: Option<String>) {
         if self.eval_mode != EvalCheckMode::None {
             let has_sc = self.scope.iter().any(|f| matches!(f, ScopeFrame::ShortCircuitGuard(_)));
             let simple_smt = (has_sc || self.in_unordered_short_circuit)
@@ -2481,7 +2524,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 simple_smt,
                 span: self.cur_span,
                 uncertain_order: self.in_unordered_short_circuit,
-                map_field,
+                map_dom_fn,
             });
         }
     }
@@ -2500,7 +2543,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 simple_smt,
                 span: self.cur_span,
                 uncertain_order: self.in_unordered_short_circuit,
-                map_field: None,
+                map_dom_fn: None,
             });
         }
     }
@@ -2815,10 +2858,21 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                                     .state_map_field_key_ty(fi)
                                     .is_some_and(|kty| self.expr_within_ty(key, kty)) =>
                             {
-                                self.emit_eval_check_with_field(
+                                self.emit_eval_check_with_dom(
                                     "the key isn't in the map",
                                     format!("((_ is OptSome_{cv}) (select {b} {k}))"),
-                                    Some(fi),
+                                    Some(format!("dom_f{fi}")),
+                                );
+                            }
+                            Some(ValOrigin::StateField2D(fi))
+                                if self
+                                    .state_map_field_inner_key_ty(fi)
+                                    .is_some_and(|kty| self.expr_within_ty(key, kty)) =>
+                            {
+                                self.emit_eval_check_with_dom(
+                                    "the key isn't in the map",
+                                    format!("((_ is OptSome_{cv}) (select {b} {k}))"),
+                                    Some(format!("dom2_f{fi}")),
                                 );
                             }
                             _ => {
@@ -4957,8 +5011,57 @@ pub fn smt_or(parts: &[String]) -> String {
 
 /// True when every runtime value satisfying `typeok(src)` is guaranteed to satisfy `typeok(dst)`.
 ///
+fn state_map_field_key_ty_in(p: &Program, fi: u32) -> Option<Ty> {
+    let TypeDefKind::Struct(fields) = &p.types[p.state.index()].kind else {
+        return None;
+    };
+    let field = fields.get(fi as usize)?;
+    match p.tys[field.ty.index()] {
+        Type::Map(kty, _) => Some(kty),
+        _ => None,
+    }
+}
+
+fn expr_within_ty_in(
+    enc: &Encoder<'_>,
+    locals: &[spock_ir::Local],
+    tok: &FxHashSet<LocalId>,
+    e: &Expr,
+    dst: Ty,
+) -> bool {
+    let p = enc.p;
+    let const_ints = &enc.const_ints;
+    if !enc.ty_needs_typeok(dst) && ty_within(p, const_ints, e.ty, dst) {
+        return true;
+    }
+    match &e.kind {
+        ExprKind::Int(n) => match &p.tys[dst.index()] {
+            Type::Int => true,
+            Type::Range { lo, hi } => matches!(
+                (const_ints.get(lo), const_ints.get(hi)),
+                (Some(&a), Some(&b)) if a <= *n && *n <= b
+            ),
+            _ => false,
+        },
+        ExprKind::Const(cid) => {
+            if let Type::Range { lo, hi } = &p.tys[dst.index()]
+                && let (Some(&n), Some(&a), Some(&b)) =
+                    (const_ints.get(cid), const_ints.get(lo), const_ints.get(hi))
+            {
+                return a <= n && n <= b;
+            }
+            ty_within(p, const_ints, p.consts[cid.index()].ty, dst)
+        }
+        _ => {
+            expr_is_typeok_in(p, const_ints, locals, e, tok) && ty_within(p, const_ints, e.ty, dst)
+        }
+    }
+}
+
 fn val_origin_in(
-    p: &Program,
+    enc: &Encoder<'_>,
+    locals: &[spock_ir::Local],
+    tok: &FxHashSet<LocalId>,
     e: &Expr,
     origins: &FxHashMap<LocalId, ValOrigin>,
     depth: usize,
@@ -4966,44 +5069,72 @@ fn val_origin_in(
     if depth >= 8 {
         return None;
     }
+    let p = enc.p;
     match &e.kind {
         ExprKind::Local(lid) => origins.get(lid).cloned(),
-        ExprKind::Field(base, fi) => match val_origin_in(p, base, origins, depth + 1)? {
-            ValOrigin::StateParam => Some(ValOrigin::StateField(*fi)),
-            ValOrigin::StructFields(fields) => fields.get(*fi as usize).cloned().flatten(),
-            _ => None,
-        },
+        ExprKind::Field(base, fi) => {
+            match val_origin_in(enc, locals, tok, base, origins, depth + 1)? {
+                ValOrigin::StateParam => Some(ValOrigin::StateField(*fi)),
+                ValOrigin::StructFields(fields) => fields.get(*fi as usize).cloned().flatten(),
+                _ => None,
+            }
+        }
+        ExprKind::Index(base, key) => {
+            match val_origin_in(enc, locals, tok, base, origins, depth + 1)? {
+                ValOrigin::StateField(fi)
+                    if state_map_field_key_ty_in(p, fi)
+                        .is_some_and(|kty| expr_within_ty_in(enc, locals, tok, key, kty)) =>
+                {
+                    Some(ValOrigin::StateField2D(fi))
+                }
+                _ => None,
+            }
+        }
         ExprKind::Struct(_, fields) => Some(ValOrigin::StructFields(
-            fields.iter().map(|f| val_origin_in(p, f, origins, depth + 1)).collect(),
+            fields.iter().map(|f| val_origin_in(enc, locals, tok, f, origins, depth + 1)).collect(),
         )),
         ExprKind::MapOf { domain, .. } => match domain.as_ref() {
             Domain::Type(dty) => Some(ValOrigin::TotalMapOnType(*dty)),
             Domain::Set(_) => None,
         },
         ExprKind::Let { local, value, body } => {
-            let mut inner = origins.clone();
-            match val_origin_in(p, value, origins, depth + 1) {
+            let mut inner_origins = origins.clone();
+            match val_origin_in(enc, locals, tok, value, origins, depth + 1) {
                 Some(o) => {
-                    inner.insert(*local, o);
+                    inner_origins.insert(*local, o);
                 }
                 None => {
-                    inner.remove(local);
+                    inner_origins.remove(local);
                 }
             }
-            val_origin_in(p, body, &inner, depth + 1)
+            let mut inner_tok = tok.clone();
+            if expr_is_typeok_in(p, &enc.const_ints, locals, value, tok)
+                && ty_within(p, &enc.const_ints, value.ty, locals[local.index()].ty)
+            {
+                inner_tok.insert(*local);
+            } else {
+                inner_tok.remove(local);
+            }
+            val_origin_in(enc, locals, &inner_tok, body, &inner_origins, depth + 1)
         }
         ExprKind::Call(fid, args) => {
             let f = &p.fns[fid.index()];
             if f.recursive {
                 return None;
             }
-            let mut inner = FxHashMap::default();
+            let mut inner_origins = FxHashMap::default();
+            let mut inner_tok = FxHashSet::default();
             for (i, a) in args.iter().enumerate() {
-                if let Some(o) = val_origin_in(p, a, origins, depth + 1) {
-                    inner.insert(LocalId(i as u32), o);
+                if let Some(o) = val_origin_in(enc, locals, tok, a, origins, depth + 1) {
+                    inner_origins.insert(LocalId(i as u32), o);
+                }
+                if expr_is_typeok_in(p, &enc.const_ints, locals, a, tok)
+                    && ty_within(p, &enc.const_ints, a.ty, f.locals[i].ty)
+                {
+                    inner_tok.insert(LocalId(i as u32));
                 }
             }
-            val_origin_in(p, &f.body, &inner, depth + 1)
+            val_origin_in(enc, &f.locals, &inner_tok, &f.body, &inner_origins, depth + 1)
         }
         _ => None,
     }

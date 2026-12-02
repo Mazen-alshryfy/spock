@@ -2270,11 +2270,46 @@ model via_helper { type Node = {n1, n2}; init = State::init; next = State::stay;
         );
     }
 
-    // 4. Performance regression guard: specs/lock_hs.spock --model two_procs must prove cleanly.
+    // 4. Performance regression guards + 2D total-map soundness:
+    //    - specs/lock_hs.spock --model two_procs and specs/crdt.spock --model mc must prove cleanly.
+    //    - Out-of-range outer or inner key on a proved-total 2D map must NOT be discharged.
     let lock_hs = load_spec("lock_hs.spock", Some("two_procs"));
     let pr = prove(&lock_hs, &ProveOptions::default());
     assert!(
         matches!(pr.outcome, ProveOutcome::Proved),
         "lock_hs two_procs must prove cleanly and fast: {pr:#?}"
     );
+    let crdt = load_spec("crdt.spock", Some("mc"));
+    let pr = prove(&crdt, &ProveOptions::default());
+    assert!(
+        matches!(pr.outcome, ProveOutcome::Proved),
+        "crdt mc must prove cleanly and fast via 2D total maps: {pr:#?}"
+    );
+    let map2d_oob = r#"
+struct State { m: Map<0..=1, Map<0..=1, Int>> }
+impl State {
+    action init() -> State { State { m: { p -> { q -> 0 for q: 0..=1 } for p: 0..=1 } } }
+    action stay(self) -> State { self }
+    fn inner_oob(self) -> Bool { self.m[0][5] == self.m[0][5] }
+    fn outer_oob(self) -> Bool { self.m[5][0] == self.m[5][0] }
+    fn ok_2d(self) -> Bool { all p: 0..=1 { all q: 0..=1 { self.m[p][q] == 0 } } }
+}
+model inner_oob { init = State::init; next = State::stay; deadlock = false; invariants = [State::inner_oob]; }
+model outer_oob { init = State::init; next = State::stay; deadlock = false; invariants = [State::outer_oob]; }
+model ok_2d { init = State::init; next = State::stay; deadlock = false; invariants = [State::ok_2d]; }
+"#;
+    for m in ["inner_oob", "outer_oob"] {
+        let p = load_inline(map2d_oob, Some(m));
+        assert!(
+            matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Failed { .. }),
+            "2D total map must not discharge out-of-range key in {m}"
+        );
+    }
+    {
+        let p = load_inline(map2d_oob, Some("ok_2d"));
+        assert!(
+            matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Proved),
+            "ok_2d must prove via dom2_f"
+        );
+    }
 }
