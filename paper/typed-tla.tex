@@ -586,10 +586,10 @@ structure StutterMap (f : Nat -> Nat) : Prop where
   step      : forall i, f (i + 1) = f i \/ f (i + 1) = f i + 1
   unbounded : forall n, exists i, n <= f i
 
-def StutterRefines (s1 s2 : Behavior S) : Prop :=
+def StutterRefines {S : Type} (s1 s2 : Behavior S) : Prop :=
   exists f, StutterMap f /\ forall i, s1 i = s2 (f i)
 
-def StutterEquiv (s1 s2 : Behavior S) : Prop :=
+def StutterEquiv {S : Type} (s1 s2 : Behavior S) : Prop :=
   exists tau, StutterRefines s1 tau /\ StutterRefines s2 tau
 \end{lstlisting}
 \end{minipage}
@@ -802,7 +802,7 @@ Rather than backtracking exponentially over nondeterministic choices, we maintai
 
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[language=Lean4]
-def stepAllowed (M : LabeledSystem S L) : Option L -> S -> S -> Prop
+def stepAllowed {S L : Type} (M : LabeledSystem S L) : Option L -> S -> S -> Prop
   | none,   s, s' => M.nextLabel none s s' \/ s' = s
   | some l, s, s' => M.nextLabel (some l) s s'
 
@@ -888,7 +888,7 @@ We mechanized the core meta-theory of \ttla{} in \textbf{2,745 lines of pure Lea
 \paragraph{Exact scope and boundaries of the mechanization.}
 To keep the mechanization transparent and honest about what is proved mechanically vs.\ on paper:
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
-  \item \textbf{End-to-end mechanized over the expression and transition-system ASTs:} static typing, canonical total ordering (\leanid{Val.cmp}, \leanid{well\ub order\ub fin}, \leanid{chooseMin\ub ext}), quantifier order independence (\leanid{forall\ub order\ub indep}), big-step partial operational semantics with short-circuiting $\cho$, truncating division, and canonical deduplicated comprehensions (\leanid{type\ub soundness}, \leanid{comprehension\ub filter\ub counterexample}, \leanid{short\ub circuit\ub choose\ub example}, \leanid{tdiv\ub neg\ub example}), $\wdop$ adequacy directly linking $\wdop$, \leanid{eval}, and \leanid{sem} (\leanid{wd\ub adequacy}), full temporal/fairness stuttering invariance (\leanid{stuttering\ub invariance}), and action-labeled frontier trace conformance (\leanid{frontier\ub sound\ub and\ub complete}, \leanid{frontier\ub empty\ub monotone}, \leanid{unenabled\ub label\ub cannot\ub step}).
+  \item \textbf{End-to-end mechanized over the expression and transition-system ASTs:} static typing, canonical total ordering (\leanid{Val.cmp}, \leanid{well\ub order\ub fin}, \leanid{chooseMin\ub ext}), quantifier order independence (\leanid{forall\ub order\ub indep}), big-step partial operational semantics with short-circuiting $\cho$, truncating division, and canonical deduplicated comprehensions (\leanid{type\ub soundness}, \leanid{comprehension\ub filter\ub counterexample}, \leanid{short\ub circuit\ub choose\ub example}, \leanid{tdiv\ub neg\ub example}; note that \leanid{HasValType} does not enforce sortedness on pre-existing \leanid{Val.set} lists in $\rho$, only comprehension outputs via \leanid{canonSet}), $\wdop$ adequacy directly linking $\wdop$, \leanid{eval}, and \leanid{sem} (\leanid{wd\ub adequacy}), full temporal/fairness stuttering invariance (\leanid{stuttering\ub invariance}), and action-labeled frontier trace conformance (\leanid{frontier\ub sound\ub and\ub complete}, \leanid{frontier\ub empty\ub monotone}, \leanid{unenabled\ub label\ub cannot\ub step}).
   \item \textbf{Mechanized as parameterized meta-lemmas:} \leanid{wd\ub inv\ub sound}, \leanid{two\ub stage\ub strengthening\ub sound}, \leanid{total\ub map\ub interval\ub discharge\ub sound}, and \leanid{math\ub int\ub refines\ub i64} are proved over arbitrary state predicates and transition relations (taking interval soundness and $\mathbb{I}_{64}/\mathbb{Z}$ step agreement as explicit hypotheses), rather than embedding the full action AST (\kw{require}/\kw{any}/\kw{one\_of}) or linking \leanid{wdNext} directly to action evaluation.
   \item \textbf{Proved on paper:} Proposition~\ref{prop:epr} (EPR decidability) is a classical Herbrand-universe argument and is not mechanized in Lean~4.
 \end{itemize}
