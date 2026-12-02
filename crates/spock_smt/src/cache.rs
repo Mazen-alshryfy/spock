@@ -80,17 +80,23 @@ pub struct VcCache {
 }
 
 impl VcCache {
-    /// Opens the default SMT VC cache unless caching is disabled.
-    pub fn open_default(
+    /// Opens the SMT VC cache respecting explicit `no_cache` and `cache_dir` overrides
+    /// (storing VCs under `<cache_dir>/smt` when a cache directory is provided).
+    pub fn open_with(
+        no_cache: bool,
+        cache_dir: Option<&Path>,
         solver: Solver,
         has_abstract_sorts: bool,
         preamble: &str,
         assumptions: &str,
     ) -> Option<Self> {
-        if env_disabled() {
+        if no_cache || env_disabled() {
             return None;
         }
-        let root = default_cache_root()?;
+        let root = match cache_dir {
+            Some(dir) => dir.join("smt"),
+            None => default_cache_root()?,
+        };
         Self::open_at(&root, solver, has_abstract_sorts, preamble, assumptions)
     }
 

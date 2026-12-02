@@ -2498,4 +2498,50 @@ fn audit15_part6_p1_p_filtered_comp_binders_and_p2_u_symbolic_step_choose() {
         }
         other => panic!("P3 #2 expected Failed(WellDefined), got {other:#?}"),
     }
+
+    // 4. P2-V: comprehension membership shortcuts must emit filter evaluation checks over the
+    //    entire domain, not only at the tested element.
+    let p2v =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../redteam/repros/smt/p2v_comprehension_membership_skips_other_elements.spock",
+        ))
+        .expect("read p2v_comprehension_membership_skips_other_elements.spock");
+    for m in
+        ["m_filter", "m_filter_not", "m_union", "m_tuple", "act_member", "m_value", "m_all_dom"]
+    {
+        let p = load_inline(&p2v, Some(m));
+        let pr = prove(&p, &ProveOptions { no_cache: true, ..ProveOptions::default() });
+        assert!(
+            matches!(pr.outcome, ProveOutcome::Failed { .. }),
+            "P2-V {m}: prove must catch filter eval error on other domain elements: {pr:#?}"
+        );
+        let sym = check_symbolic(&p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        assert!(
+            matches!(sym.outcome, SymbolicOutcome::Error { .. }),
+            "P2-V {m}: symbolic must catch filter eval error on other domain elements: {sym:#?}"
+        );
+    }
+    for m in ["ok_filter", "ok_tuple"] {
+        let p = load_inline(&p2v, Some(m));
+        let pr = prove(&p, &ProveOptions { no_cache: true, ..ProveOptions::default() });
+        assert!(matches!(pr.outcome, ProveOutcome::Proved), "P2-V {m} must prove: {pr:#?}");
+    }
+
+    // 5. ProveOptions `no_cache` & `cache_dir` isolation.
+    let tmp = std::env::temp_dir().join(format!("spock-smt-cache-opts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let lock = load_spec("lock_hs.spock", Some("two_procs"));
+    let pr1 = prove(
+        &lock,
+        &ProveOptions { no_cache: true, cache_dir: Some(tmp.clone()), ..Default::default() },
+    );
+    assert!(matches!(pr1.outcome, ProveOutcome::Proved), "lock_hs no_cache must prove: {pr1:#?}");
+    assert!(!tmp.join("smt").exists(), "no_cache must not create smt cache dir");
+    let pr2 = prove(
+        &lock,
+        &ProveOptions { no_cache: false, cache_dir: Some(tmp.clone()), ..Default::default() },
+    );
+    assert!(matches!(pr2.outcome, ProveOutcome::Proved), "lock_hs cache_dir must prove: {pr2:#?}");
+    assert!(tmp.join("smt/v1/store").is_file(), "cache_dir must populate smt/v1/store");
+    let _ = std::fs::remove_dir_all(&tmp);
 }

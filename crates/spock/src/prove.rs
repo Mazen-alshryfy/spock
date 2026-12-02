@@ -1,6 +1,6 @@
 //! `spock prove` and `spock check --symbolic` (RFD0009).
 
-use std::{process::ExitCode, time::Duration};
+use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use spock_ir::Program;
 use spock_report::Sources;
@@ -49,6 +49,12 @@ pub struct ProveArgs {
     /// Print the SMT-LIB2 transcript for failed or unknown obligations.
     #[arg(long)]
     pub dump_smt: bool,
+    /// Ignore the proof cache and do not write to it.
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Store proof cache entries in DIR instead of the default cache location.
+    #[arg(long, value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
     /// Print the proof report as JSON.
     #[arg(long)]
     pub json: bool,
@@ -74,6 +80,8 @@ pub fn run(args: ProveArgs) -> ExitCode {
         workers: args.workers.map_or(0, |n| n as usize),
         check_vacuity: !args.no_vacuity,
         dump_smt: args.dump_smt,
+        no_cache: args.no_cache,
+        cache_dir: args.cache_dir,
     };
     let report = prove(&program, &options);
     let color = in_color(&std::io::stdout());

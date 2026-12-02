@@ -124,7 +124,9 @@ pub fn run(args: TestArgs) -> ExitCode {
     let jobs = tasks.len().min(total_workers);
     let per_model = (total_workers / jobs).max(1);
     let options = Options { workers: per_model, progress: false, max_distinct: args.max_distinct };
-    let cache_path = if args.no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
+    let no_cache = args.no_cache;
+    let cache_dir = args.cache_dir.clone();
+    let cache_path = if no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
     let cache = cache_path.as_deref().and_then(Cache::open);
 
     let next = AtomicUsize::new(0);
@@ -138,7 +140,14 @@ pub fn run(args: TestArgs) -> ExitCode {
                     if i >= tasks.len() {
                         break;
                     }
-                    let res = run_task(&tasks[i], &options, cache.as_ref(), color);
+                    let res = run_task(
+                        &tasks[i],
+                        &options,
+                        cache.as_ref(),
+                        no_cache,
+                        cache_dir.as_deref(),
+                        color,
+                    );
                     *results[i].lock().expect("slot lock") = Some(res);
                 }
             });
@@ -307,7 +316,14 @@ fn has_proof_obligations(program: &Program) -> bool {
     m.properties.iter().any(|p| !unchecked.contains(&p.name))
 }
 
-fn run_task(task: &Task, options: &Options, cache: Option<&Cache>, color: bool) -> CaseResult {
+fn run_task(
+    task: &Task,
+    options: &Options,
+    cache: Option<&Cache>,
+    no_cache: bool,
+    cache_dir: Option<&Path>,
+    color: bool,
+) -> CaseResult {
     match task {
         Task::FileError { spec, message, detail } => {
             load_error(spec, "", message.clone(), detail.clone())
@@ -323,7 +339,16 @@ fn run_task(task: &Task, options: &Options, cache: Option<&Cache>, color: bool) 
             };
             if is_abstract(&loaded.program) {
                 if has_proof_obligations(&loaded.program) {
-                    return run_prove_task(spec, source, model, &loaded, options.workers, color);
+                    return run_prove_task(
+                        spec,
+                        source,
+                        model,
+                        &loaded,
+                        options.workers,
+                        no_cache,
+                        cache_dir,
+                        color,
+                    );
                 }
                 if let Err(diagnostics) = spock_types::load_with_expect(spec, source, Some(model)) {
                     let message = diagnostics[0].message.clone();
@@ -361,15 +386,23 @@ fn run_task(task: &Task, options: &Options, cache: Option<&Cache>, color: bool) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_prove_task(
     spec: &str,
     source: &str,
     model: &str,
     loaded: &Loaded,
     workers: usize,
+    no_cache: bool,
+    cache_dir: Option<&Path>,
     color: bool,
 ) -> CaseResult {
-    let prove_opts = ProveOptions { workers, ..ProveOptions::default() };
+    let prove_opts = ProveOptions {
+        workers,
+        no_cache,
+        cache_dir: cache_dir.map(Path::to_path_buf),
+        ..ProveOptions::default()
+    };
     let report = spock_smt::prove(&loaded.program, &prove_opts);
     let unchecked = spock_report::smt_unchecked(&loaded.program);
     let passed = matches_prove_expect(&loaded.expect, &report.outcome, &unchecked);
