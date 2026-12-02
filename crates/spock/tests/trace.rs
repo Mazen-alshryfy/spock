@@ -483,3 +483,76 @@ fn trace_coverage_gates_and_json_report() {
     );
     assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
 }
+
+#[test]
+fn trace_coverage_uses_engine_step_actions_for_nontail_and_inline_next() {
+    let spec = r#"
+struct State { x: 0..=3, y: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0, y: 0 } }
+    action incr(self) -> State { require self.x < 3; State { ..self, x: self.x + 1 } }
+    action bump(self) -> State { require self.y < 3; State { ..self, y: self.y + 1 } }
+    action mid(self) -> State { any { self.incr(), self.bump() } }
+    action direct(self) -> State { require self.x == 0; State { ..self, x: 3 } }
+    action next_inline(self) -> State { any { self.mid(), self.direct(), State { ..self, y: 0 } } }
+    action wrap(self) -> State {
+        let s = self.incr();
+        State { ..s, y: 1 }
+    }
+    action next_nontail(self) -> State { any { self.wrap(), State { ..self, y: 0 } } }
+}
+model inline { init = State::init; next = State::next_inline; deadlock = false; }
+model nontail { init = State::init; next = State::next_nontail; deadlock = false; }
+"#;
+    let d = dir(&[
+        ("p2z.spock", spec),
+        (
+            "nontail.jsonl",
+            "{\"action\":\"State::init\",\"state\":{\"x\":0,\"y\":0}}\n\
+             {\"action\":\"State::wrap\",\"state\":{\"x\":1,\"y\":1}}\n\
+             {\"action\":\"State::next_nontail\",\"state\":{\"x\":1,\"y\":0}}\n",
+        ),
+        (
+            "inline_partial.jsonl",
+            "{\"action\":\"State::init\",\"state\":{\"x\":0,\"y\":0}}\n\
+             {\"action\":\"State::incr\",\"state\":{\"x\":1,\"y\":0}}\n\
+             {\"action\":\"State::bump\",\"state\":{\"x\":1,\"y\":1}}\n",
+        ),
+    ]);
+
+    // `nontail`: step actions are `[State::wrap, State::next_nontail]`, NOT `State::incr`.
+    let (code, v) = json(
+        d.path(),
+        &["trace", "p2z.spock", "nontail.jsonl", "--model", "nontail", "--require-all-actions"],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["outcome"]["kind"], "matches");
+    assert_eq!(
+        v["coverage"]["leaf_actions"],
+        serde_json::json!(["State::wrap", "State::next_nontail"])
+    );
+    assert_eq!(v["coverage"]["missing_actions"], serde_json::json!([]));
+
+    // `inline`: `State::next_inline` yields directly on one branch so it is a step action too.
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "p2z.spock",
+            "inline_partial.jsonl",
+            "--model",
+            "inline",
+            "--require-all-actions",
+        ],
+    );
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["outcome"]["kind"], "coverage");
+    assert_eq!(
+        v["coverage"]["leaf_actions"],
+        serde_json::json!(["State::incr", "State::bump", "State::direct", "State::next_inline"])
+    );
+    assert_eq!(
+        v["coverage"]["missing_actions"],
+        serde_json::json!(["State::direct", "State::next_inline"])
+    );
+}
