@@ -829,3 +829,210 @@ model every { init = State::init; next = State::next; deadlock = false; invarian
         "symbolic depth 0 must find 1-node violation, got {sr:#?}"
     );
 }
+
+#[test]
+fn audit6_p0_h_state_typed_let_and_helper_never_trust_typeok() {
+    let spec = r#"
+struct State { s: Set<0..=3> }
+impl State {
+    action init() -> State { State { s: {0} } }
+    action next(self) -> State { self }
+    fn same_len(self) -> Bool { let t = Self { s: self.s | {7} }; t.s.len() == self.s.len() }
+    fn same_set(self) -> Bool { let t = Self { s: self.s | {7} }; t.s == self.s }
+    fn small_max(self) -> Bool { let t = Self { s: self.s | {7} }; t.s.max() <= 3 }
+}
+fn count(t: State) -> Int { t.s.len() }
+impl State {
+    fn via_helper(self) -> Bool { count(Self { s: self.s | {7} }) == self.s.len() }
+}
+model len { init = State::init; next = State::next; invariants = [State::same_len]; }
+model eq { init = State::init; next = State::next; invariants = [State::same_set]; }
+model max { init = State::init; next = State::next; invariants = [State::small_max]; }
+model helper { init = State::init; next = State::next; invariants = [State::via_helper]; }
+"#;
+    for model in ["len", "eq", "max", "helper"] {
+        let prog = load_inline(spec, Some(model));
+        let pr = prove(&prog, &ProveOptions::default());
+        assert_ne!(pr.outcome, ProveOutcome::Proved, "model {model}: must not falsely prove");
+        let sr = check_symbolic(&prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() });
+        assert_ne!(sr.outcome, SymbolicOutcome::Ok, "model {model}: symbolic must not say ok");
+    }
+}
+
+#[test]
+fn audit6_p0_i_and_p1_g_exact_len_in_enabled_and_guards() {
+    let en_spec = r#"
+struct State { s: Set<0..=3>, n: 0..=1 }
+impl State {
+    action init() -> State { State { s: {0}, n: 0 } }
+    action act_set(self) -> State { require (self.s | {7}).len() > 10; Self { ..self, n: 1 } }
+    action act_map(self) -> State { require (self.m2()).len() > 10; Self { ..self, n: 1 } }
+    fn m2(self) -> Map<0..=3, Bool> { { k -> true for k in self.s | {7} } }
+    action grow(self) -> State { any v: 0..=3 { Self { ..self, s: self.s | {v} } } }
+    action next(self) -> State { any { self.act_set(), self.act_map(), self.grow() } }
+    fn can_set(self) -> Bool { enabled(self.act_set()) }
+    fn can_map(self) -> Bool { enabled(self.act_map()) }
+    fn stays_zero(self) -> Bool { self.n == 0 }
+    fn small_len(self) -> Bool { (self.s | {7}).len() <= 5 }
+}
+model bad_set { init = State::init; next = State::next; deadlock = false; invariants = [State::can_set]; }
+model bad_map { init = State::init; next = State::next; deadlock = false; invariants = [State::can_map]; }
+model ok_zero { init = State::init; next = State::next; deadlock = false; invariants = [State::stays_zero]; }
+model ok_small { init = State::init; next = State::next; deadlock = false; invariants = [State::small_len]; }
+"#;
+    for bad in ["bad_set", "bad_map"] {
+        let prog = load_inline(en_spec, Some(bad));
+        let pr = prove(&prog, &ProveOptions::default());
+        assert!(matches!(pr.outcome, ProveOutcome::Failed { .. }), "{bad}: {pr:#?}");
+        let sr = check_symbolic(&prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() });
+        assert!(matches!(sr.outcome, SymbolicOutcome::InvariantViolated { .. }), "{bad}: {sr:#?}");
+    }
+    for ok in ["ok_zero", "ok_small"] {
+        let prog = load_inline(en_spec, Some(ok));
+        let pr = prove(&prog, &ProveOptions::default());
+        assert_eq!(pr.outcome, ProveOutcome::Proved, "{ok}: {pr:#?}");
+        let sr = check_symbolic(&prog, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() });
+        assert_eq!(sr.outcome, SymbolicOutcome::Ok, "{ok}: {sr:#?}");
+    }
+}
+
+#[test]
+fn audit6_p0_j_abstract_sort_decide_all_caught_in_bmc_and_prove() {
+    // Regression for Z3 5.4.1 wrong-unsat on disjunctive constructor equalities over abstract
+    // sorts with no `(push)`/`(pop)`.
+    let spec = r#"
+type Node;
+struct State { heard: Set<Node>, decided: Bool }
+impl State {
+    action init() -> State { State { heard: {}, decided: false } }
+    action hear(self) -> State { any n: Node { Self { ..self, heard: self.heard | {n} } } }
+    action decide(self) -> State { require self.heard == { n for n: Node }; Self { ..self, decided: true } }
+    action next(self) -> State { any { self.hear(), self.decide() } }
+    fn undecided(self) -> Bool { !self.decided }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::undecided]; }
+"#;
+    let prog = load_inline_abstract(spec, Some("every"));
+    let pr = prove(&prog, &ProveOptions::default());
+    assert!(matches!(pr.outcome, ProveOutcome::Failed { .. }), "prove: {pr:#?}");
+    let sr = check_symbolic(&prog, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+    assert!(
+        matches!(sr.outcome, SymbolicOutcome::InvariantViolated { ref trace, .. } if trace.len() == 3),
+        "symbolic depth 2 must catch 1-node 2-step decide violation, got {sr:#?}"
+    );
+}
+
+#[test]
+fn audit6_p1_f_and_p2_g_deterministic_choose_order_and_empty_witness() {
+    let spec = r#"
+struct State { last: (Bool, Int), s: Set<(0..=1, Bool)>, t: Set<Option<0..=2>> }
+impl State {
+    action init() -> State {
+        State {
+            last: choose x in {(true, 0), (false, 2)} { true },
+            s: {(1, false), (0, true)},
+            t: {Some(2), None},
+        }
+    }
+    action next(self) -> State { self }
+    fn checks(self) -> Bool {
+        self.last == (false, 2)
+            && (choose x in self.s { true }) == (0, true)
+            && (choose x in self.t { true }) == None
+            && (choose u: Set<0..=2> { 2 in u || (0 in u && 1 in u) }) == {2}
+            && (choose u: Set<0..=2> { u.len() == 2 && 2 in u }) == {0, 2}
+            && (choose m: Map<0..=1, Bool> { m.len() >= 1 }) == { 0 -> false }
+            && (choose o: Option<Set<0..=1>> { o != None }) == Some({})
+    }
+}
+model ok { init = State::init; next = State::next; deadlock = false; invariants = [State::checks]; }
+"#;
+    let prog = load_inline(spec, Some("ok"));
+    assert_eq!(prove(&prog, &ProveOptions::default()).outcome, ProveOutcome::Proved);
+    assert_eq!(
+        check_symbolic(&prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() }).outcome,
+        SymbolicOutcome::Ok
+    );
+
+    let no_witness = r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: choose v: 0..=3 { v > 5 } } }
+    action next(self) -> State { self }
+    fn three(self) -> Bool { self.x == 3 }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::three]; }
+"#;
+    let prog_nw = load_inline(no_witness, Some("m"));
+    assert!(matches!(
+        prove(&prog_nw, &ProveOptions::default()).outcome,
+        ProveOutcome::Failed { .. }
+    ));
+    assert!(matches!(
+        check_symbolic(&prog_nw, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() })
+            .outcome,
+        SymbolicOutcome::Error { .. }
+    ));
+}
+
+#[test]
+fn audit6_p2_and_p3_decode_big_is_empty_and_nested_types() {
+    // P2: CTI decoding probes program/model integers outside `-8..=32`.
+    let big = r#"
+struct State { s: Set<Int>, m: Map<Int, Int>, n: Int }
+impl State {
+    action init() -> State { State { s: { x for x in -3..=200 }, m: { k -> k * 2 for k in 150..=152 }, n: 0 } }
+    action next(self) -> State { self }
+    fn no150(self) -> Bool { !(150 in self.s) }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::no150]; }
+"#;
+    let prog_big = load_inline(big, Some("m"));
+    let sr = check_symbolic(&prog_big, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() });
+    let SymbolicOutcome::InvariantViolated { trace, .. } = sr.outcome else {
+        panic!("expected violation on decode_big, got {sr:#?}");
+    };
+    let spock_ir::Value::Set(ref s_vals) = trace[0].fields[0] else { panic!("expected set") };
+    assert!(s_vals.contains(&spock_ir::Value::Int(150)), "s must include 150: {s_vals:?}");
+    let spock_ir::Value::Map(ref m_vals) = trace[0].fields[1] else { panic!("expected map") };
+    assert_eq!(
+        m_vals,
+        &vec![
+            (spock_ir::Value::Int(150), spock_ir::Value::Int(300)),
+            (spock_ir::Value::Int(151), spock_ir::Value::Int(302)),
+            (spock_ir::Value::Int(152), spock_ir::Value::Int(304)),
+        ]
+    );
+
+    // P3: `.is_empty()` works on unbounded `Set<Int>`.
+    let is_empty = r#"
+struct State { s: Set<Int> }
+impl State {
+    action init() -> State { State { s: {1} } }
+    action next(self) -> State { self }
+    fn nonempty(self) -> Bool { !self.s.is_empty() }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::nonempty]; }
+"#;
+    let prog_ie = load_inline(is_empty, Some("m"));
+    assert_eq!(prove(&prog_ie, &ProveOptions::default()).outcome, ProveOutcome::Proved);
+
+    // P3: nested Range types fail fast in `prove` instead of timing out.
+    let nested = r#"
+type V = | A { x: 0..=1 } | B
+struct State { p: (0..=1, Bool), o: Option<0..=2>, m: Map<0..=1, 0..=2>, v: V, s: Set<(0..=1, Bool)>, q: Seq<0..=2>, n: 0..=9 }
+impl State {
+    action init() -> State { State { p: (0, true), o: None, m: { k -> 0 for k: 0..=1 }, v: V::B, s: {}, q: [], n: 0 } }
+    action bad_p(self) -> State { Self { ..self, p: (self.n + 2, true) } }
+    action bad_m(self) -> State { Self { ..self, m: self.m.update(0, self.n + 3) } }
+    fn ok(self) -> Bool { true }
+}
+model p { init = State::init; next = State::bad_p; deadlock = false; invariants = [State::ok]; }
+model m { init = State::init; next = State::bad_m; deadlock = false; invariants = [State::ok]; }
+"#;
+    for model in ["p", "m"] {
+        let prog_n = load_inline(nested, Some(model));
+        let pr = prove(&prog_n, &ProveOptions::default());
+        assert!(matches!(pr.outcome, ProveOutcome::Failed { .. }), "nested {model}: {pr:#?}");
+    }
+}

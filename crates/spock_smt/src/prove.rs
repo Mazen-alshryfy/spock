@@ -424,7 +424,12 @@ fn prove_total_maps(
                 }
                 writeln!(q, "(assert {})", b.guard).unwrap();
                 writeln!(q, "(declare-const s_next {})", enc.state_sort).unwrap();
-                writeln!(q, "(assert (= s_next {}))", b.next).unwrap();
+                writeln!(
+                    q,
+                    "(assert {})",
+                    enc.branch_state_eq("s_next", &b.next, b.next_fields.as_deref())
+                )
+                .unwrap();
                 writeln!(q, "(assert (not ({fn_name} s_next)))").unwrap();
                 let sat = attach_transcript_on_err(
                     session
@@ -469,7 +474,12 @@ fn prove_total_maps(
                 }
                 writeln!(q, "(assert {})", b.guard).unwrap();
                 writeln!(q, "(declare-const s_next {})", enc.state_sort).unwrap();
-                writeln!(q, "(assert (= s_next {}))", b.next).unwrap();
+                writeln!(
+                    q,
+                    "(assert {})",
+                    enc.branch_state_eq("s_next", &b.next, b.next_fields.as_deref())
+                )
+                .unwrap();
                 writeln!(q, "(assert (not ({fn_name} s_next)))").unwrap();
                 let sat = attach_transcript_on_err(
                     session
@@ -555,10 +565,26 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         (skolems, axioms, smt)
     };
 
-    // 1. Initiation: for each `init` branch, check TypeOK, each inductive conjunct, and initial_props.
+    // 1. Initiation: for each `init` branch, check choose witnesses, TypeOK, each inductive
+    //    conjunct, and initial_props.
     for (bi, b) in enc.init_branches.iter().enumerate() {
         let branch_name = format!("{}#{}", enc.program.actions[b.action.index()].name, bi + 1);
         let init_prefix = branch_smt(enc, b, false);
+
+        if !b.choose_defined.is_empty() {
+            let mut body = init_prefix.clone();
+            writeln!(body, "(assert (not {}))", crate::encode::smt_and(&b.choose_defined)).unwrap();
+            tasks.push(VcTask {
+                kind: ObligationKind::InitType,
+                label: format!("{branch_name} satisfies choose witness"),
+                action: Some(b.action),
+                target: "choose witness".to_owned(),
+                body,
+                has_pre: false,
+                has_post: true,
+                step_args: b.args.clone(),
+            });
+        }
 
         if enc.state_typeok {
             let mut body = init_prefix.clone();
@@ -618,16 +644,52 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         }
     }
 
-    // 2. Consecution: for each `next` branch, check TypeOK, each inductive conjunct, and
-    //    step_properties, statically pruning obligations untouched by the branch's write set.
+    // 2. Consecution: for each `next` branch, check choose witnesses, per-field TypeOK, each
+    //    inductive conjunct, and step_properties, statically pruning obligations untouched by the
+    //    branch's write set.
     for b in &enc.next_branches {
         let act_name = &enc.program.actions[b.action.index()].name;
         let writes = written_fields(&b.next, state_def_id, num_fields);
         let is_stutter = writes == Some(0);
         let step_prefix = format!("{pre_block}{}", branch_smt(enc, b, true));
 
+        if !b.choose_defined.is_empty() {
+            let mut body = step_prefix.clone();
+            writeln!(body, "(assert (not {}))", crate::encode::smt_and(&b.choose_defined)).unwrap();
+            tasks.push(VcTask {
+                kind: ObligationKind::StepType,
+                label: format!("{act_name} satisfies choose witness"),
+                action: Some(b.action),
+                target: "choose witness".to_owned(),
+                body,
+                has_pre: true,
+                has_post: true,
+                step_args: b.args.clone(),
+            });
+        }
+
         if enc.state_typeok {
-            if is_stutter {
+            if !enc.state_field_typeoks.is_empty() {
+                for &(fi, ref _fname, ref typeok_fn) in &enc.state_field_typeoks {
+                    if is_stutter || writes.is_some_and(|w| (w & (1u64 << fi)) == 0) {
+                        statically_proved += 1;
+                        continue;
+                    }
+                    let mut body = step_prefix.clone();
+                    writeln!(body, "(assert (not ({typeok_fn} (T_{state_def_id}_f{fi} s_next))))")
+                        .unwrap();
+                    tasks.push(VcTask {
+                        kind: ObligationKind::StepType,
+                        label: format!("{act_name} preserves State types"),
+                        action: Some(b.action),
+                        target: "State types".to_owned(),
+                        body,
+                        has_pre: true,
+                        has_post: true,
+                        step_args: b.args.clone(),
+                    });
+                }
+            } else if is_stutter {
                 statically_proved += 1;
             } else {
                 let mut body = step_prefix.clone();
@@ -829,7 +891,8 @@ fn branch_smt(enc: &Encoded<'_>, b: &Branch, _has_pre: bool) -> String {
         writeln!(out, "(assert {})", b.guard).unwrap();
     }
     writeln!(out, "(declare-const s_next {})", enc.state_sort).unwrap();
-    writeln!(out, "(assert (= s_next {}))", b.next).unwrap();
+    writeln!(out, "(assert {})", enc.branch_state_eq("s_next", &b.next, b.next_fields.as_deref()))
+        .unwrap();
     out
 }
 
@@ -848,6 +911,7 @@ fn run_task_fresh(
         .and_then(|()| session.send(assumptions))
         .and_then(|()| session.send(&task.body))
         .and_then(|()| session.check_sat());
+    let sat = crosscheck_abstract_unsat(enc, &mut session, assumptions, &task.body, sat, options);
     finish_task(enc, &mut session, task, sat)
 }
 
@@ -874,12 +938,46 @@ fn run_task_pooled(
         .and_then(|()| session.send(assumptions))
         .and_then(|()| session.send(&task.body))
         .and_then(|()| session.check_sat());
+    let query = crosscheck_abstract_unsat(enc, session, assumptions, &task.body, query, options);
     let res = finish_task(enc, session, task, query);
     // Drop the worker on solver error so the next task on this thread gets a fresh process.
     if matches!(res, VcResult::Error(_)) {
         *slot = None;
     }
     res
+}
+
+/// Defense-in-depth against Z3 wrong-`unsat` bugs on `declare-sort` + arrays: when an abstract-sort
+/// query comes back `Unsat` from Z3, re-check with every `declare-sort` instantiated to finite
+/// cardinalities 1..=2. Any `Sat` model of size 1 or 2 is a genuine counterexample of the abstract
+/// query (sound with zero false positives).
+fn crosscheck_abstract_unsat(
+    enc: &Encoded<'_>,
+    session: &mut Session,
+    assumptions: &str,
+    body: &str,
+    sat: Result<CheckSat, String>,
+    options: &ProveOptions,
+) -> Result<CheckSat, String> {
+    if !matches!(sat, Ok(CheckSat::Unsat))
+        || enc.abstract_sorts.is_empty()
+        || options.solver != Solver::Z3
+    {
+        return sat;
+    }
+    for card in [1usize, 2usize] {
+        let inst_preamble = enc.instantiate_abstract(&enc.preamble, card);
+        let check = session
+            .reset()
+            .and_then(|()| session.send(&inst_preamble))
+            .and_then(|()| session.send(assumptions))
+            .and_then(|()| session.send(body))
+            .and_then(|()| session.check_sat());
+        if matches!(check, Ok(CheckSat::Sat)) {
+            return check;
+        }
+    }
+    sat
 }
 
 fn finish_task(
@@ -983,6 +1081,7 @@ mod tests {
             smt: "(and (= (T_2_f0 s_cur) 1) (> (T_2_f2 s_cur) 0))".into(),
             skolems: Vec::new(),
             axioms: Vec::new(),
+            choose_defined: Vec::new(),
         };
         assert_eq!(read_fields(&pred, 2, 3), Some(0b101));
 
@@ -992,6 +1091,7 @@ mod tests {
             smt: "(fn_7 s_cur)".into(),
             skolems: Vec::new(),
             axioms: Vec::new(),
+            choose_defined: Vec::new(),
         };
         assert_eq!(read_fields(&raw, 2, 3), None);
 
@@ -1001,6 +1101,7 @@ mod tests {
             smt: "(= (T_2_f0 s_cur) choose_1)".into(),
             skolems: vec![Skolem::constant("choose_1".into(), "Int".into())],
             axioms: Vec::new(),
+            choose_defined: Vec::new(),
         };
         assert_eq!(read_fields(&sk, 2, 3), None);
     }

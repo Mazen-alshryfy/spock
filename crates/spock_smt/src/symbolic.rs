@@ -110,7 +110,13 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
 
     // Check each assumption first (non-incremental `(reset)` query per check).
     for (name, smt) in &enc.assumptions {
-        match run_query(&mut session, &base_script, &format!("(assert (not {smt}))\n")) {
+        match run_query(
+            &enc,
+            options.solver,
+            &mut session,
+            &base_script,
+            &format!("(assert (not {smt}))\n"),
+        ) {
             Ok(CheckSat::Unsat) => {
                 writeln!(base_script, "(assert {smt})").unwrap();
             }
@@ -139,11 +145,34 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
         enc.program.tys.iter().position(|t| *t == spock_ir::Type::Def(enc.program.state)).unwrap();
 
     // Unroll step 0 (`s_0` from `init`).
-    let init_step_skolems = append_step(&enc, &mut base_script, &enc.init_branches, None, 0);
+    let (init_step_skolems, init_choose_defs) =
+        append_step(&enc, &mut base_script, &enc.init_branches, None, 0);
     let mut step_branch_args: Vec<StepBranchArgs> = vec![init_step_skolems];
 
+    match check_branch_choose_defined(
+        &enc,
+        options.solver,
+        &mut session,
+        &base_script,
+        &init_choose_defs,
+        0,
+    ) {
+        Ok(None) => {}
+        Ok(Some(outcome)) => return finish(0, outcome, &session),
+        Err(message) => return finish(0, SymbolicOutcome::Error { message, span: None }, &session),
+    }
+
     // Check depth 0 (State types, invariants, initial_props).
-    match check_depth(&enc, &mut session, &base_script, state_ty, 0, &step_branch_args, true) {
+    match check_depth(
+        &enc,
+        options.solver,
+        &mut session,
+        &base_script,
+        state_ty,
+        0,
+        &step_branch_args,
+        true,
+    ) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
         Err(message) => return finish(0, SymbolicOutcome::Error { message, span: None }, &session),
@@ -158,10 +187,35 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
             return finish(options.depth, SymbolicOutcome::Ok, &session);
         }
         let prev = format!("s_{}", d - 1);
-        let args = append_step(&enc, &mut base_script, &enc.next_branches, Some(&prev), d);
+        let (args, step_choose_defs) =
+            append_step(&enc, &mut base_script, &enc.next_branches, Some(&prev), d);
         step_branch_args.push(args);
 
-        match check_depth(&enc, &mut session, &base_script, state_ty, d, &step_branch_args, false) {
+        match check_branch_choose_defined(
+            &enc,
+            options.solver,
+            &mut session,
+            &base_script,
+            &step_choose_defs,
+            d,
+        ) {
+            Ok(None) => {}
+            Ok(Some(outcome)) => return finish(d, outcome, &session),
+            Err(message) => {
+                return finish(d - 1, SymbolicOutcome::Error { message, span: None }, &session);
+            }
+        }
+
+        match check_depth(
+            &enc,
+            options.solver,
+            &mut session,
+            &base_script,
+            state_ty,
+            d,
+            &step_branch_args,
+            false,
+        ) {
             Ok(None) => {}
             Ok(Some(outcome)) => return finish(d, outcome, &session),
             Err(message) => {
@@ -177,11 +231,31 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
     finish(options.depth, SymbolicOutcome::Ok, &session)
 }
 
-fn run_query(session: &mut Session, base_script: &str, extra: &str) -> Result<CheckSat, String> {
+fn run_query(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    base_script: &str,
+    extra: &str,
+) -> Result<CheckSat, String> {
     session.reset()?;
     session.send(base_script)?;
     session.send(extra)?;
-    session.check_sat()
+    let sat = session.check_sat()?;
+    if sat == CheckSat::Unsat && !enc.abstract_sorts.is_empty() && solver == Solver::Z3 {
+        // Defense-in-depth against Z3 wrong-`unsat` bugs on `declare-sort` + arrays: check
+        // finite cardinalities 1..=2. Any `Sat` model is a real counterexample of that size.
+        for card in [1usize, 2usize] {
+            let inst_base = enc.instantiate_abstract(base_script, card);
+            session.reset()?;
+            session.send(&inst_base)?;
+            session.send(extra)?;
+            if session.check_sat()? == CheckSat::Sat {
+                return Ok(CheckSat::Sat);
+            }
+        }
+    }
+    Ok(sat)
 }
 
 fn append_state_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
@@ -234,18 +308,20 @@ fn append_step_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
 }
 
 /// Declares `s_{d}` and `act_{d}` and asserts that `(s_{d-1} -> s_{d})` is one of `branches`.
-/// Returns, per branch, the renamed argument `(name, ty, smt_expr)` for decoding.
+/// Returns, per branch, the renamed argument `(name, ty, smt_expr)` for decoding, plus any
+/// `choose` witness-existence obligations guarded by `(= act_{d} bi)`.
 fn append_step(
     enc: &Encoded<'_>,
     script: &mut String,
     branches: &[Branch],
     prev_state: Option<&str>,
     d: usize,
-) -> StepBranchArgs {
+) -> (StepBranchArgs, Vec<String>) {
     writeln!(script, "(declare-const s_{d} {})", enc.state_sort).unwrap();
     writeln!(script, "(declare-const act_{d} Int)").unwrap();
     let mut disj = Vec::with_capacity(branches.len());
     let mut per_branch_args = Vec::with_capacity(branches.len());
+    let mut choose_defs = Vec::new();
 
     for (bi, b) in branches.iter().enumerate() {
         let tag = format!("d{d}_b{bi}");
@@ -270,8 +346,16 @@ fn append_step(
             parts.push(guard);
         }
         let next = rename_all(b.next.clone());
-        parts.push(format!("(= s_{d} {next})"));
+        let renamed_fields: Option<Vec<String>> =
+            b.next_fields.as_ref().map(|fs| fs.iter().map(|f| rename_all(f.clone())).collect());
+        parts.push(enc.branch_state_eq(&format!("s_{d}"), &next, renamed_fields.as_deref()));
         disj.push(smt_and(&parts));
+
+        if !b.choose_defined.is_empty() {
+            let renamed_defs: Vec<String> =
+                b.choose_defined.iter().map(|c| rename_all(c.clone())).collect();
+            choose_defs.push(format!("(=> (= act_{d} {bi}) {})", smt_and(&renamed_defs)));
+        }
 
         let renamed_args =
             b.args.iter().map(|(n, ty, expr)| (n.clone(), *ty, rename_all(expr.clone()))).collect();
@@ -279,11 +363,35 @@ fn append_step(
     }
 
     writeln!(script, "(assert {})", smt_or(&disj)).unwrap();
-    per_branch_args
+    (per_branch_args, choose_defs)
 }
 
+fn check_branch_choose_defined(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    base_script: &str,
+    choose_defs: &[String],
+    d: usize,
+) -> Result<Option<SymbolicOutcome>, String> {
+    if choose_defs.is_empty() {
+        return Ok(None);
+    }
+    let extra = format!("(assert (not {}))\n", smt_and(choose_defs));
+    match run_query(enc, solver, session, base_script, &extra)? {
+        CheckSat::Unsat => Ok(None),
+        CheckSat::Sat => Ok(Some(SymbolicOutcome::Error {
+            message: "choose found no element".to_owned(),
+            span: None,
+        })),
+        CheckSat::Unknown(reason) => Ok(Some(SymbolicOutcome::Unknown { depth: d, reason })),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_depth(
     enc: &Encoded<'_>,
+    solver: Solver,
     session: &mut Session,
     base_script: &str,
     state_ty: usize,
@@ -296,6 +404,8 @@ fn check_depth(
     // 1. Check state range types (`TypeOK`) first (RFD0001 order).
     if enc.state_typeok {
         match run_query(
+            enc,
+            solver,
             session,
             base_script,
             &format!("(assert (not (typeok_{state_ty} {s_d})))\n"),
@@ -317,7 +427,7 @@ fn check_depth(
     // 2. Check invariants in declaration order.
     for inv in &enc.invariants {
         if let Some(outcome) =
-            check_state_pred(enc, session, base_script, inv, d, step_branch_args, false)?
+            check_state_pred(enc, solver, session, base_script, inv, d, step_branch_args, false)?
         {
             return Ok(Some(outcome));
         }
@@ -326,9 +436,16 @@ fn check_depth(
     // 3. On depth 0, check initial properties.
     if is_init {
         for prop in &enc.initial_props {
-            if let Some(outcome) =
-                check_state_pred(enc, session, base_script, prop, d, step_branch_args, true)?
-            {
+            if let Some(outcome) = check_state_pred(
+                enc,
+                solver,
+                session,
+                base_script,
+                prop,
+                d,
+                step_branch_args,
+                true,
+            )? {
                 return Ok(Some(outcome));
             }
         }
@@ -356,7 +473,7 @@ fn check_depth(
             }
             writeln!(cmd, "(assert (not (= {s_prev} {s_d})))").unwrap();
             writeln!(cmd, "(assert (not {smt}))").unwrap();
-            match run_query(session, base_script, &cmd)? {
+            match run_query(enc, solver, session, base_script, &cmd)? {
                 CheckSat::Unsat => {}
                 CheckSat::Sat => {
                     let trace = decode_trace(enc, session, d, step_branch_args)?;
@@ -375,8 +492,10 @@ fn check_depth(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_state_pred(
     enc: &Encoded<'_>,
+    solver: Solver,
     session: &mut Session,
     base_script: &str,
     pred: &NamedPred,
@@ -385,11 +504,11 @@ fn check_state_pred(
     as_property: bool,
 ) -> Result<Option<SymbolicOutcome>, String> {
     let s_d = format!("s_{d}");
-    let mut cmd = String::new();
+    let mut prefix = String::new();
     let mut smt = replace_ident(&pred.smt, "s_cur", &s_d);
     for sk in &pred.skolems {
         let sk_d = format!("{}_p{d}", sk.name);
-        sk.declare_as(&sk_d, &mut cmd);
+        sk.declare_as(&sk_d, &mut prefix);
         smt = replace_ident(&smt, &sk.name, &sk_d);
     }
     for ax in &pred.axioms {
@@ -397,10 +516,36 @@ fn check_state_pred(
         for sk in &pred.skolems {
             a = replace_ident(&a, &sk.name, &format!("{}_p{d}", sk.name));
         }
-        writeln!(cmd, "(assert {a})").unwrap();
+        writeln!(prefix, "(assert {a})").unwrap();
     }
-    writeln!(cmd, "(assert (not {smt}))").unwrap();
-    match run_query(session, base_script, &cmd)? {
+    if !pred.choose_defined.is_empty() {
+        let defs: Vec<String> = pred
+            .choose_defined
+            .iter()
+            .map(|c| {
+                let mut r = replace_ident(c, "s_cur", &s_d);
+                for sk in &pred.skolems {
+                    r = replace_ident(&r, &sk.name, &format!("{}_p{d}", sk.name));
+                }
+                r
+            })
+            .collect();
+        let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
+        match run_query(enc, solver, session, base_script, &def_cmd)? {
+            CheckSat::Unsat => {}
+            CheckSat::Sat => {
+                return Ok(Some(SymbolicOutcome::Error {
+                    message: "choose found no element".to_owned(),
+                    span: None,
+                }));
+            }
+            CheckSat::Unknown(reason) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+            }
+        }
+    }
+    let cmd = format!("{prefix}(assert (not {smt}))\n");
+    match run_query(enc, solver, session, base_script, &cmd)? {
         CheckSat::Unsat => Ok(None),
         CheckSat::Sat => {
             let trace = decode_trace(enc, session, d, step_branch_args)?;

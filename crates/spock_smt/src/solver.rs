@@ -109,9 +109,6 @@ impl Session {
         if !self.dirty {
             return Ok(());
         }
-        if let Some(log) = &mut self.transcript {
-            log.clear();
-        }
         self.send("(reset)\n")?;
         self.dirty = false;
         self.configure_options()

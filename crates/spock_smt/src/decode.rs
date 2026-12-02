@@ -232,7 +232,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
         }
         // Probe candidate elements using `smt_path` (always in scope in the solver, unlike Z3's
         // internal `(_ as-array k!N)` symbols) when the array is a lambda, complement, or `as-array`.
-        if let Some(dom) = self.probe_domain_values(elem) {
+        if let Some(dom) = self.probe_domain_values(elem, sexp) {
             let arr_owned;
             let arr = match smt_path {
                 Some(p) => p,
@@ -272,7 +272,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
         // For finite key domains (or lambda/`as-array` maps over `Int`), probing via `smt_path`
         // gives the exact map and preserves live SMT paths into nested values (like `Map<Tower, Set<Disk>>`).
         if (!parsed || default_some || smt_path.is_some())
-            && let Some(dom) = self.probe_domain_values(kty)
+            && let Some(dom) = self.probe_domain_values(kty, sexp)
         {
             let arr_owned;
             let arr = match smt_path {
@@ -369,14 +369,47 @@ impl<'a, 'p> Decoder<'a, 'p> {
         Ok(false)
     }
 
-    /// Like [`finite_domain_values`], plus a small integer probe window (`-8..=32`) when Z3
-    /// returns a `lambda` array over unbounded `Int` (e.g. `0..=5` comprehensions).
-    fn probe_domain_values(&mut self, ty: Ty) -> Option<Vec<(String, Value)>> {
+    /// Like [`finite_domain_values`], plus a probe set for unbounded `Int` combining `-8..=32`
+    /// with integer literals appearing in the program and in the solver's model S-expression
+    /// (plus neighbors `n - 1, n, n + 1`), so large values like `150..=152` decode cleanly.
+    fn probe_domain_values(&mut self, ty: Ty, hint_sexp: &Sexp) -> Option<Vec<(String, Value)>> {
         if let Some(dom) = self.finite_domain_values(ty) {
             return Some(dom);
         }
         if matches!(self.program().tys[ty.index()], Type::Int) {
-            return Some((-8..=32).map(|n| (crate::encode::smt_int(n), Value::Int(n))).collect());
+            let mut pts = std::collections::BTreeSet::new();
+            for n in -8..=32_i64 {
+                pts.insert(n);
+            }
+            let mut add_near = |n: i64| {
+                pts.insert(n.saturating_sub(1));
+                pts.insert(n);
+                pts.insert(n.saturating_add(1));
+            };
+            for &n in self.enc.const_ints.values() {
+                add_near(n);
+            }
+            let mut prog_ints = Vec::new();
+            collect_program_ints(self.program(), &mut prog_ints);
+            for n in prog_ints {
+                add_near(n);
+            }
+            let mut sexp_ints = Vec::new();
+            collect_sexp_ints(hint_sexp, &mut sexp_ints);
+            for n in sexp_ints {
+                add_near(n);
+            }
+            let sorted_hints: Vec<i64> = pts.iter().copied().collect();
+            for win in sorted_hints.windows(2) {
+                if win[1] > win[0] && win[1].saturating_sub(win[0]) <= 8 {
+                    for k in win[0]..=win[1] {
+                        pts.insert(k);
+                    }
+                }
+            }
+            return Some(
+                pts.into_iter().map(|n| (crate::encode::smt_int(n), Value::Int(n))).collect(),
+            );
         }
         None
     }
@@ -480,6 +513,151 @@ impl<'a, 'p> Decoder<'a, 'p> {
             acc = extend_cartesian(&acc, &elems);
         }
         Some(acc)
+    }
+}
+
+fn collect_sexp_ints(sexp: &Sexp, out: &mut Vec<i64>) {
+    if let Ok(n) = parse_int(sexp) {
+        out.push(n);
+        return;
+    }
+    if let Some(items) = sexp.as_list() {
+        for item in items {
+            collect_sexp_ints(item, out);
+        }
+    }
+}
+
+fn collect_program_ints(p: &Program, out: &mut Vec<i64>) {
+    for f in &p.fns {
+        collect_expr_ints(&f.body, out);
+    }
+    for a in &p.actions {
+        collect_step_ints(&a.body, out);
+    }
+}
+
+fn collect_expr_ints(e: &spock_ir::Expr, out: &mut Vec<i64>) {
+    use spock_ir::{Domain, ExprKind, PathStep};
+    match &e.kind {
+        ExprKind::Int(n) => out.push(*n),
+        ExprKind::Bool(_) | ExprKind::Atom(..) | ExprKind::Const(_) | ExprKind::Local(_) => {}
+        ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
+            collect_expr_ints(x, out);
+        }
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+            collect_expr_ints(a, out);
+            collect_expr_ints(b, out);
+        }
+        ExprKind::Builtin(_, xs)
+        | ExprKind::Call(_, xs)
+        | ExprKind::Enabled(_, xs)
+        | ExprKind::Struct(_, xs)
+        | ExprKind::Ctor(_, _, xs)
+        | ExprKind::Tuple(xs)
+        | ExprKind::Set(xs)
+        | ExprKind::Seq(xs) => {
+            for x in xs {
+                collect_expr_ints(x, out);
+            }
+        }
+        ExprKind::Map(ps) => {
+            for (k, v) in ps {
+                collect_expr_ints(k, out);
+                collect_expr_ints(v, out);
+            }
+        }
+        ExprKind::If { cond, then, otherwise } => {
+            collect_expr_ints(cond, out);
+            collect_expr_ints(then, out);
+            collect_expr_ints(otherwise, out);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_expr_ints(scrutinee, out);
+            for (_, b) in arms {
+                collect_expr_ints(b, out);
+            }
+        }
+        ExprKind::Let { value, body, .. } => {
+            collect_expr_ints(value, out);
+            collect_expr_ints(body, out);
+        }
+        ExprKind::Update { base, updates } => {
+            collect_expr_ints(base, out);
+            for (path, v) in updates {
+                for step in path {
+                    if let PathStep::Index(idx) = step {
+                        collect_expr_ints(idx, out);
+                    }
+                }
+                collect_expr_ints(v, out);
+            }
+        }
+        ExprKind::Quant { binders, body, .. } => {
+            for (_, d) in binders {
+                if let Domain::Set(s) = d {
+                    collect_expr_ints(s, out);
+                }
+            }
+            collect_expr_ints(body, out);
+        }
+        ExprKind::Choose { domain, body, .. } | ExprKind::MapOf { domain, value: body, .. } => {
+            if let Domain::Set(s) = domain.as_ref() {
+                collect_expr_ints(s, out);
+            }
+            collect_expr_ints(body, out);
+        }
+        ExprKind::SetOf { binders, filter, value } => {
+            for (_, d) in binders {
+                if let Domain::Set(s) = d {
+                    collect_expr_ints(s, out);
+                }
+            }
+            if let Some(f) = filter {
+                collect_expr_ints(f, out);
+            }
+            collect_expr_ints(value, out);
+        }
+    }
+}
+
+fn collect_step_ints(s: &spock_ir::Step, out: &mut Vec<i64>) {
+    use spock_ir::{Domain, Step};
+    match s {
+        Step::Stop => {}
+        Step::Yield(e) => collect_expr_ints(e, out),
+        Step::Let { value, then, .. } => {
+            collect_expr_ints(value, out);
+            collect_step_ints(then, out);
+        }
+        Step::OneOf { domain, then, .. } => {
+            if let Domain::Set(e) = domain {
+                collect_expr_ints(e, out);
+            }
+            collect_step_ints(then, out);
+        }
+        Step::Any(xs) => {
+            for x in xs {
+                collect_step_ints(x, out);
+            }
+        }
+        Step::If { cond, then, otherwise } => {
+            collect_expr_ints(cond, out);
+            collect_step_ints(then, out);
+            collect_step_ints(otherwise, out);
+        }
+        Step::Match { scrutinee, arms } => {
+            collect_expr_ints(scrutinee, out);
+            for (_, b) in arms {
+                collect_step_ints(b, out);
+            }
+        }
+        Step::Bind { args, then, .. } => {
+            for a in args {
+                collect_expr_ints(a, out);
+            }
+            collect_step_ints(then, out);
+        }
     }
 }
 
