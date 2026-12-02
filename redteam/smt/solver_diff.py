@@ -19,7 +19,8 @@ and replays each disputed failure's CTI through spock trace (as cti_replay.py do
 An unknown on either side is incompleteness or a timeout, not a finding; so is a model the
 encoder refuses for both. The two runs may count different obligations (cvc5 gets its own
 encoding, and total maps z3 proves can discharge key checks statically), so obligations are
-compared by label only. Only findings are kept, in results.jsonl.
+compared by label; an obligation counts as proved by the other solver only if that run asked
+as many obligations or proved all of its own. Only findings are kept, in results.jsonl.
 
   python3 redteam/smt/solver_diff.py specs redteam/repros/smt --jobs 2
 """
@@ -87,6 +88,12 @@ def one_model(a, spec, model):
     for s, other in (("z3", "cvc5"), ("cvc5", "z3")):
         failed, _ = status[s]
         o_failed, o_unknown = status[other]
+        # The JSON lists failures and unknowns, not proved obligations: an obligation the other
+        # run doesn't list is proved there only if that run asked it, i.e. it asked as many
+        # obligations, or proved all of its own (a run can stop early, e.g. at a constant).
+        o = answered[other]
+        if o["obligations"] != answered[s]["obligations"] and o.get("kind") != "proved":
+            continue
         for n, f in enumerate(answered[s]["failures"]):
             label = f.get("label")
             if o_failed[label] or o_unknown[label]:
