@@ -864,9 +864,13 @@ impl<'p> Encoder<'p> {
             Type::Set(e) => {
                 if !self.ty_needs_typeok(*e) {
                     "true".to_owned()
-                } else if let Some(elems) = self.domain_type_elements(*e, 16) {
-                    // Exact quantifier-free finite-support encoding: `x` equals the array built
-                    // from `const false` by preserving only its entries on `elems`.
+                } else if !self.standard_smt
+                    && let Some(elems) = self.domain_type_elements(*e, 16)
+                {
+                    // Exact quantifier-free finite-support encoding for Z3: `x` equals the
+                    // array built from `const false` by preserving only its entries on `elems`.
+                    // Skipped for cvc5 because `--arrays-exp` rejects write-chains connecting
+                    // two different constant arrays.
                     let sort = self.sort(ty);
                     let mut acc = format!("((as const {sort}) false)");
                     for el in elems {
@@ -899,7 +903,9 @@ impl<'p> Encoder<'p> {
                 let mut clauses = Vec::new();
                 let finite_keys = self.domain_type_elements(*k, 16);
                 if k_need {
-                    if let Some(keys) = &finite_keys {
+                    if !self.standard_smt
+                        && let Some(keys) = &finite_keys
+                    {
                         let sort = self.sort(ty);
                         let mut acc = format!("((as const {sort}) OptNone_{cv})");
                         for key in keys {
@@ -986,7 +992,9 @@ impl<'p> Encoder<'p> {
                 let fn_name = format!("dom_f{fi}");
                 let accessor = format!("(T_{}_f{fi} s)", self.p.state.0);
                 let cv = self.canon(*v).0;
-                let body = if let Some(keys) = self.domain_type_elements(*k, 16) {
+                let body = if !self.standard_smt
+                    && let Some(keys) = self.domain_type_elements(*k, 16)
+                {
                     let mut clauses = Vec::with_capacity(keys.len() + 1);
                     if self.ty_needs_typeok(*k) {
                         let sort = self.sort(field.ty);
@@ -2132,7 +2140,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         }
         let arr_sort = format!("(Array {key_sort} {val_sort})");
         let arr = self.emit_skolem("arr", arr_sort);
-        self.emit_axiom(format!("(forall (({var} {key_sort})) (= (select {arr} {var}) {body}))"));
+        self.emit_axiom(format!(
+            "(forall (({var} {key_sort})) (! (= (select {arr} {var}) {body}) :pattern ((select {arr} {var}))))"
+        ));
         arr
     }
 

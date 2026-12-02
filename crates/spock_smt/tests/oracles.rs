@@ -299,6 +299,33 @@ model m {
         );
         assert_eq!(z3_set.outcome, ProveOutcome::Proved, "set ops: Z3");
         assert_eq!(cvc5_set.outcome, ProveOutcome::Proved, "set ops: cvc5");
+
+        // 4. Int-quantified cursor invariant + let-bound ite set union (`--pre-skolem-quant=on`
+        //    + `:pattern ((select ...))`) and finite-range Set/Map `typeok` (no cvc5 constant-
+        //    array write-chain collision).
+        let cvc5_quant_spec = r#"
+struct State { cursor: Int, delivered: Set<Int>, pending: Set<0..=1>, retries: Map<0..=1, 0..=3> }
+impl State {
+    action init() -> State {
+        State { cursor: 0, delivered: {}, pending: {0, 1}, retries: { k -> 0 for k: 0..=1 } }
+    }
+    action finish(self) -> State {
+        let added = if self.cursor == 0 { {1, 2} } else if self.cursor == 1 { {2} } else { {} };
+        Self { ..self, cursor: 2, delivered: self.delivered | added }
+    }
+    action next(self) -> State { self.finish() }
+    fn cursor_ok(self) -> Bool {
+        self.cursor >= 0 && self.cursor <= 2
+            && all i in 1..(self.cursor + 1) { i in self.delivered }
+    }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::cursor_ok]; }
+"#;
+        let cq_prog = load_inline(cvc5_quant_spec, Some("m"));
+        for solver in [Solver::Z3, Solver::Cvc5] {
+            let r = prove(&cq_prog, &ProveOptions { solver, ..ProveOptions::default() });
+            assert_eq!(r.outcome, ProveOutcome::Proved, "cvc5 quant/typeok ({solver:?}): {r:#?}");
+        }
     }
 }
 
