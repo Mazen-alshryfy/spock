@@ -1,0 +1,2 @@
+{"state":{"x":0,"p":{}}}
+{"action":"State::set","args":[2],"state":{"x":2,"p":{}}}

@@ -1,0 +1,30 @@
+// P2-AC: a struct-typed state field whose JSON is `{}` is "observed" for coverage, and says
+// nothing to the checker. vitest-spock 0.10.0's `validateTraceLine` (P0-O's fix) accepts values
+// JSON.stringify can't write faithfully: a class instance whose state is in private fields or
+// getters, a JS Map or Set, all written as `{}`, and an object whose `toJSON` returns undefined
+// (the key is dropped). spock trace reads `"p": {}` as a P with every field unknown, so the step
+// matches whatever the implementation held, and `--require-all-fields` (CLI crates/spock/src/
+// trace.rs 157-169; spock_trace check.rs `collect_observed_fields` 697-717; vitest-spock's
+// `requireAllFields`, which uses the CLI's list) counts p as observed, since only a field whose
+// Seen is `Seen::Unknown` counts as unobserved and `{}` is `Seen::Fields([Unknown, Unknown])`
+// (spock_types trace.rs `settle_struct` 943). Also p.b is "covered" by a line that only has p.a.
+//
+//   VITEST_SPOCK=<vitest-spock>/dist/trace.js node p2ac_opaque_struct_unobserved.mjs > t.jsonl
+//   spock trace p2ac_opaque_struct_unobserved.spock t.jsonl --require-all-fields
+//     -> "m: ok, a behavior matches all 2 states", exit 0, though the implementation set
+//        p = (3, 3) and the spec's step gives p = (2, 2) (p2ac_opaque_struct_wrong.jsonl, the
+//        same line with p written out, is rejected: "no behavior of m matches line 2").
+//   p2ac_empty_struct.jsonl: p = {} on every line passes --require-all-fields (coverage lists p).
+//
+// Fix: vitest-spock rejects (or converts: Map -> [[k, v], ...], Set -> [...]) objects that aren't
+// plain objects or arrays, and objects with toJSON; spock trace treats a struct with no field
+// seen as unobserved for coverage (or rejects `{}` for a struct, as e9dd17b rejects null:
+// "leave the field out"), and coverage counts a struct's fields, not just the top-level key.
+struct P { a: 0..=3, b: 0..=3 }
+struct State { x: 0..=3, p: P }
+impl State {
+    action init() -> State { State { x: 0, p: P { a: 0, b: 0 } } }
+    action set(self, v: 0..=3) -> State { State { x: v, p: P { a: v, b: v } } }
+    action next(self) -> State { any v in 0..=3 { self.set(v) } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }

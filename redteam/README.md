@@ -29,6 +29,7 @@ python3 redteam/smt/decode_fuzz.py --seeds 0:200 --jobs 2  # decoded states agai
 python3 redteam/smt/solver_diff.py specs --jobs 2         # z3 against cvc5 (needs cvc5)
 python3 redteam/smt/triage_fuzz.py --seeds 0:100 --jobs 2 # prove's CTI triage at a known depth
 python3 redteam/engine/expr_fuzz.py 0 500 --jobs 4        # evaluator against a reference
+node redteam/trace/vitest_serialize_fuzz.mjs --seeds 0:600 # vitest-spock writes values faithfully or throws
 ```
 
 ## Tools
@@ -42,6 +43,7 @@ python3 redteam/engine/expr_fuzz.py 0 500 --jobs 4        # evaluator against a 
 | `engine/symmetry_fuzz.py FROM TO` | With and without `symmetry = [..]`: same verdict, same shortest trace length, never more states. | (clean) |
 | `engine/workers_diff.py SPEC_OR_DIR..` | `check --json` is identical at 1, 3 and 8 workers. | (clean on 184 models) |
 | `engine/trace_roundtrip.py SPEC_OR_DIR.. [--open]` | Every counterexample replayed through `spock trace` gives the same outcome. With `--open`, every model also gets a one-line trace that observes nothing, which must match: P1 TRACE-ENGINE-FAILED ("the engine failed" or a panic), P2 TRACE-NO-INITIAL. | P1-Q (specs/bakery.spock two_procs: the value store fills up) |
+| `trace/vitest_serialize_fuzz.mjs [--vitest-spock DIR] [--seeds A:B]` | vitest-spock's serializers (`createTrace().toNdjson()`, the Cloudflare `emitSpock` and `createTraceSink`, with a fake binding) on random state and argument values, faithful and not (NaN, undefined, functions, BigInt, holes, Map, Set, Date, RegExp, Error, typed arrays, class instances with private fields or getters, toJSON, symbol keys): each value must reach the trace as JSON that reads back as the same value, or the serializer must throw. P2 SERIALIZE-WILDCARD (an unfaithful value comes out as `{}` or a missing key, which spock trace reads as unknown), P2 SERIALIZE-DIFFERS, P3 SERIALIZE-LOSSY, P3 SERIALIZE-REJECTS-FAITHFUL. Needs node and a built package (`npm run build`, or the npm tarball's package/) | P0-O (NaN, undefined), P2-AC (Map, Set, private state as `{}`): 0.10.0 gives 336 WILDCARD and 114 LOSSY of 1,800 serializations (seeds 0:600); 0 of 6,000 at 608a0ec |
 | `engine/tableau_blowup.py` | Timing of k `weakly_fair` conjuncts inside a property versus in `fairness`. | k=6 38 s, k=7 >10 min (P2) |
 | `frontend/parser_mutate.py SEED COUNT` | Token-level mutants of `specs/`: `spock test` must exit 0/1 cleanly, with no panic or hang. | (clean on ~4,850 mutants) |
 | `smt/abstract_fuzz.py FROM TO [--max-size 4]` | Random `type Node;` specs: `prove every` / `--symbolic` against `check` at sizes 1..4, with `--symbolic` at the shortest violation's depth. Actions bind nodes (`any v: Node`) and pairs (`any v in self.r`), so the cross-check's atom bound is exercised. Predicates compare `.len()` with 0, 1 or 2, either way round. Finds are tagged `Z3-LIE` by crosscheck. | the z3 push/pop unsat (97f2e92); the z3 non-incremental unsat (P0-J) |
