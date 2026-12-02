@@ -1,6 +1,6 @@
 # Repros
 
-There is one spec per bug. Status is as of d634d9f. Codes are check / prove / `check --symbolic` exit codes.
+There is one spec per bug. Status is as of 74111a1. Codes are check / prove / `check --symbolic` exit codes.
 
 | File (models) | Bug | Status |
 |---|---|---|
@@ -37,10 +37,11 @@ There is one spec per bug. Status is as of d634d9f. Codes are check / prove / `c
 | `smt/p2_cti_decode_int_shapes` (hole, evens, big; two_intervals, far, neg_gap) | Int sets that aren't intervals or unions of intervals still decode as a silently incomplete set | fixed bd5d011: hole 600 of 600, evens 301 of 301; big is reported as not fully decoded (2da6ce8) |
 | `smt/p2h_decode_universe_two_atoms` (every, two; t, m, r_every) | For an uninstantiated abstract model, co-finite sets and maps decode over the atoms named in the model, or just `n0` (P2-H, rest) | fixed bd5d011 (decoded at the smallest finite size): `s = {n0, n1}` |
 | `smt/p2i_smt_constant_outside_type` (outside, inside) | prove and `--symbolic` don't check constants against their declared types, which check does (P2-I) | fixed aa7282c: outside gives 150/150/150 |
-| `smt/p2j_smt_constant_evaluation_error` (divzero, nochoose, overflow, keymiss; fine) | prove and `--symbolic` don't evaluate derived constants, so a constant that check can't evaluate (division by zero, no `choose` witness, overflow, missing key) still gets proved (P2-J) | fixed d634d9f for divzero, nochoose, overflow, keymiss (150/150/150); **open** for dupkey, modmin, slice (150/0/0) |
-| `smt/p2m_const_check_short_circuit` (any_short, all_short; control) | d634d9f's constant checks demand every element of an `any`/`all` be well-defined, but check stops at the first deciding element (P2-M) | **open**: any_short and all_short give 0/150/150 |
-| `smt/p2l_smt_runtime_errors_ignored` (div_inv, mod_inv, div_guard, dup_action, slice_action, modmin_guard) | prove and `--symbolic` ignore evaluation errors in invariants and actions, which stop check on a reachable state (P2-L) | **open** since at least ce88429: 150/0/0 |
-| `smt/p2_seq_update_solver_error` (small, tiny) | `Seq::update` is encoded with `seq.update`, which z3 5.4.1 doesn't have: a raw solver error on any spec that updates a sequence | **open**: small 0/150/150, tiny 12/150/150 |
+| `smt/p2j_smt_constant_evaluation_error` (divzero, nochoose, overflow, keymiss; fine) | prove and `--symbolic` don't evaluate derived constants, so a constant that check can't evaluate (division by zero, no `choose` witness, overflow, missing key) still gets proved (P2-J) | fixed d634d9f (divzero, nochoose, overflow, keymiss) and 74111a1 (dupkey, modmin, slice): 150/150/150 |
+| `smt/p2m_const_check_short_circuit` (any_short, all_short; control) | d634d9f's constant checks demand every element of an `any`/`all` be well-defined, but check stops at the first deciding element (P2-M) | fixed 74111a1 for Int, Bool and atoms: 0/0/0 |
+| `smt/p1k_wd_short_circuit_order` (tup, tup2, sets, opt, first_match; ints, bools, atoms) | 74111a1's well-definedness checks follow check's short-circuit only where `smt_lt` orders the element type (Int, ranges, Bool, bound atoms); tuples, sets, variants and `choose` get none, so `--symbolic` reports a division by zero check never evaluates (P1-K) | **open**: 0/12/150 on the first five; the controls are 0 in check and `--symbolic` |
+| `smt/p2l_smt_runtime_errors_ignored` (div_inv, mod_inv, div_guard, dup_action, slice_action, modmin_guard) | prove and `--symbolic` ignore evaluation errors in invariants and actions, which stop check on a reachable state (P2-L) | fixed 74111a1: 150/12/150 (prove fails the well-definedness obligation) |
+| `smt/p2_seq_update_solver_error` (small, tiny) | `Seq::update` is encoded with `seq.update`, which z3 5.4.1 doesn't have: a raw solver error on any spec that updates a sequence | fixed 74111a1 (`seq.++`/`seq.extract`) |
 | `p2_smt_*` | Unknown constants, skolems under binders, tuple sorts (P2-E) | fixed 8dceaea. `skolem_under_binder` c shows P1-J |
 | `smt/p2g_choose_no_witness` | No `choose` witness is an error in check, but SMT took the last candidate | fixed 4cbb7a4, 150/12/150 |
 | `p3_exclusive_range_min` | `lo..hi` with `hi = i64::MIN` reported overflow (`spock_types` lower.rs) | fixed 5758f4d (`RangeSetExcl`) |

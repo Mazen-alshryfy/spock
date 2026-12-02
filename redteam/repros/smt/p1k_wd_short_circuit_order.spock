@@ -1,0 +1,38 @@
+// P1-K: 74111a1 checks that invariants evaluate without error, and, to match check, needs an
+// element's body to be well-defined only if no earlier element (in check's order, RFD0001
+// "Values and their order") already decided the any/all. smt_lt (spock_smt encode.rs:2330)
+// orders only Int, ranges, Bool and bound atoms; for tuples, structs, variants (Option),
+// sets, maps and sequences quant_short_circuit_guard gives no guard, so every element's body
+// must be well-defined. choose, which check also stops at its first match, has no guard.
+// check accepts every model (it never evaluates the division by zero), but --symbolic says
+// "error: division by zero" (exit 150) on tup, tup2, sets, opt and first_match: an evaluation
+// error on a reachable state that does not exist. prove fails them too (12). ints, bools and
+// atoms are the controls: 0 in check and --symbolic.
+type Node;
+const A: Node;
+struct State { s: Set<Int>, r: Set<(Int, Int)>, r2: Set<(Int, Int)>, bs: Set<Bool>, ss: Set<Set<Int>>, os: Set<Option<Int>>, zero: Int, ns: Set<Node> }
+impl State {
+    action init() -> State { State { s: {0, 1}, r: {(0, 5), (1, 1)}, r2: {(0, 9), (1, 1)}, bs: {true, false}, ss: {{1}, {0, 1}}, os: {None, Some(0)}, zero: 0, ns: { n for n: Node } } }
+    action stay(self) -> State { self }
+    // (0, 5) comes first, and decides it.
+    fn sc_tup(self) -> Bool { any p in self.r { p.1 == 5 || 10 / (p.1 - 1) > 0 } }
+    // (0, 9) comes first: tuples compare their first fields first.
+    fn sc_tup2(self) -> Bool { any p in self.r2 { p.0 == 0 || 10 / (p.1 - 1) > 0 } }
+    // {1} comes first: shorter sets first.
+    fn sc_sets(self) -> Bool { any t in self.ss { t.len() == 1 || 10 / self.zero > 0 } }
+    // None comes first: constructors in declaration order.
+    fn sc_opt(self) -> Bool { any o in self.os { o == None || 10 / self.zero > 0 } }
+    // choose stops at 0, the least element that satisfies it.
+    fn sc_choose(self) -> Bool { (choose x in self.s { x == 0 || 10 / (x - 1) > 0 }) == 0 }
+    fn sc_int(self) -> Bool { any x in self.s { x == 0 || 10 / (x - 1) > 0 } }
+    fn sc_bool(self) -> Bool { any b in self.bs { !b || 10 / self.zero > 0 } }
+    fn sc_atom(self) -> Bool { any n in self.ns { n == A || 10 / self.zero > 0 } }
+}
+model tup { type Node = {n1, n2}; const A = n1; init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_tup]; }
+model tup2 { type Node = {n1, n2}; const A = n1; init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_tup2]; }
+model sets { type Node = {n1, n2}; const A = n1; init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_sets]; }
+model opt { type Node = {n1, n2}; const A = n1; init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_opt]; }
+model first_match { type Node = {n1, n2}; const A = n1; init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_choose]; }
+model ints { type Node = {n1, n2}; const A = n1; init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_int]; }
+model bools { type Node = {n1, n2}; const A = n1; init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_bool]; }
+model atoms { type Node = {n1, n2}; const A = n1; init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_atom]; }

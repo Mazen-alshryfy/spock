@@ -17,6 +17,7 @@ everyday development:
 - **`--out DIR`** chooses the output directory. The default is `target/redteam/<tool>/`.
   - Only failing cases are kept.
 - **Cache:** each run gets its own `SPOCK_CACHE_DIR`, unless you set one.
+- **Timeouts:** each spock run gets a process group of its own, killed whole on a timeout (`common.run`). z3 can run past its own `:timeout`, and killing spock alone would leave z3 spinning at full CPU.
 - **Output:** one line per finding. The corpus tools exit 1 when they find anything.
 
 ```sh
@@ -62,7 +63,8 @@ atoms is *abstract*. Its truth is the check of its siblings named `one`..`five` 
   - For a bound model, the counterexample is replayed on the model itself.
   - For an abstract model, it is replayed on each sibling with at least as many atoms as the trace mentions, under every renaming of the decoded atoms `n0, n1, ..`. It is flagged only if a sibling that large exists and none matches.
   - A type-invariant counterexample matches when check names the field (`State.p: ..`) or trace says "outside its type".
-- **P2 PROVE-FALSE-EVAL-ERROR:** check accepts a bound model, and prove or `--symbolic` refuses it with an evaluation error (division by zero, overflow, ...).
+- **P1 SYMBOLIC-SPURIOUS-EVAL-ERROR:** check explores every state without an evaluation error, and `--symbolic` reports one on a state (division by zero, overflow, ...).
+- **P2 PROVE-FALSE-EVAL-ERROR:** check accepts a bound model, and prove or `--symbolic` refuses it with an evaluation error in a constant (or prove with any).
 - **P2 SMT-SOLVER-ERROR:** prove or `--symbolic` stops with `solver error`: the encoder sent the solver something it rejects.
 - **P2 TRACE-ERROR:** `X.behavior.txt` next to `X.spock` makes `spock trace` error or panic.
 

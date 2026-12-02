@@ -4,7 +4,7 @@ spock with a timeout and parse its JSON, and pick an output directory.
 Every tool takes --spock BIN (default: $SPOCK, else <repo>/target/release/spock) and
 --out DIR (default: <repo>/target/redteam/<tool>). Each run gets its own SPOCK_CACHE_DIR
 unless you set one, so fuzzing never reads or fills your cache."""
-import argparse, json, os, shutil, subprocess, tempfile
+import argparse, json, os, shutil, signal, subprocess, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -46,11 +46,21 @@ def add_common_args(ap, tool):
     ap.add_argument("--out", default=None, help=f"output directory (default: target/redteam/{tool})")
 
 def run(cmd, timeout, env=None):
-    """Runs cmd; returns (exit code or 'timeout', stdout, stderr)."""
+    """Runs cmd in a process group of its own; returns (exit code or 'timeout', stdout, stderr).
+
+    On a timeout the whole group is killed, so the z3 processes spock started die with it: z3
+    can run past its own :timeout, and killing spock alone leaves it spinning at full CPU."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                         start_new_session=True)
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-        return p.returncode, p.stdout, p.stderr
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode, out, err
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.communicate()
         return "timeout", "", ""
 
 def run_json(cmd, timeout, env=None):

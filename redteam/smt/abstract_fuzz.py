@@ -23,7 +23,6 @@ import json
 import os
 import random
 import shutil
-import subprocess
 import sys
 import tempfile
 
@@ -31,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
 from common import add_common_args, isolate_cache, out_dir  # noqa: E402
+from common import run as run_group  # noqa: E402
 import crosscheck  # noqa: E402
 
 S = None
@@ -319,19 +319,15 @@ MAX_SIZE = 4
 
 
 def run(args, timeout):
-    try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, p.stdout + p.stderr
-    except subprocess.TimeoutExpired:
-        return "timeout", ""
+    code, out, err = run_group(args, timeout)
+    return code, out + err
 
 
 def check_json(path, model):
     try:
-        p = subprocess.run([S, "check", path, "--model", model, "--no-cache", "--workers", "1",
-                            "--max-distinct", "200000", "--json"], capture_output=True, text=True,
-                           timeout=60)
-        d = json.loads(p.stdout)
+        _, out, _ = run_group([S, "check", path, "--model", model, "--no-cache", "--workers", "1",
+                               "--max-distinct", "200000", "--json"], 60)
+        d = json.loads(out)
         o = d["outcome"]
         return o["kind"], len(d.get("trace", [])), o.get("name", o.get("message", ""))
     except Exception as e:  # noqa: BLE001
@@ -343,10 +339,7 @@ def z3_lies(cmd):
     tap = tempfile.mkdtemp(prefix="z3tap-")
     env = dict(os.environ, PATH=os.path.join(HERE, "bin") + os.pathsep + os.environ["PATH"],
                Z3TAP_DIR=tap)
-    try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
-    except subprocess.TimeoutExpired:
-        pass
+    run_group(cmd, 300, env)
     lies = 0
     for log in glob.glob(f"{tap}/*.smt2"):
         for q in crosscheck.queries(log):

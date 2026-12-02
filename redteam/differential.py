@@ -17,8 +17,10 @@ or size1..size9 in the same file that check the same invariants and properties):
   P2 PROVED-BUT-ERRONEOUS  check fails evaluating the spec (overflow, division by zero, no
                            `choose` witness, a constant outside its type, ...), prove says
                            proved or --symbolic says ok.
+  P1 SYMBOLIC-SPURIOUS-EVAL-ERROR  check explores every state without an evaluation error,
+                           and --symbolic reports one on a state (division by zero, ...).
   P2 PROVE-FALSE-EVAL-ERROR  check accepts a bound model, and prove or --symbolic refuses it
-                           with an evaluation error (division by zero, overflow, ...).
+                           with an evaluation error in a constant (or prove with any).
   P2 SMT-SOLVER-ERROR      prove or --symbolic stops with "solver error": the encoder sent the
                            solver something it rejects.
   P2 TRACE-ERROR           X.behavior.txt next to X.spock: spock trace errors or panics.
@@ -47,15 +49,20 @@ EVAL_ERRORS = ("overflow", "division by zero", "no element", "not in the map", "
                "out of range", "index", "no value", "empty", "outside its type", "key twice")
 
 def smt_error_flags(cmd, kind, message, truth):
-    """The P2 rules on an SMT run that stopped with an error."""
+    """The rules on an SMT run that stopped with an error."""
     if kind != "error":
         return []
-    flags = []
     if "solver error" in message:
-        flags.append(f"P2 SMT-SOLVER-ERROR in {cmd} ({message[:80]})")
-    elif truth["kind"] == "ok" and any(w in message for w in EVAL_ERRORS):
-        flags.append(f"P2 PROVE-FALSE-EVAL-ERROR in {cmd} ({message[:80]})")
-    return flags
+        return [f"P2 SMT-SOLVER-ERROR in {cmd} ({message[:80]})"]
+    if truth["kind"] != "ok" or not any(w in message for w in EVAL_ERRORS):
+        return []
+    if cmd == "--symbolic" and not message.startswith("evaluating the constant"):
+        # An evaluation error on a state claims a reachable path; check rules it out only when
+        # it explored every state.
+        if truth.get("complete"):
+            return [f"P1 SYMBOLIC-SPURIOUS-EVAL-ERROR ({message[:80]}): check reaches no such error"]
+        return []
+    return [f"P2 PROVE-FALSE-EVAL-ERROR in {cmd} ({message[:80]})"]
 
 def models_of(spec):
     return re.findall(r"^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)", open(spec).read(), re.M)
