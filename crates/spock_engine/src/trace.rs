@@ -146,6 +146,114 @@ const ROOT: u32 = u32::MAX;
 const NAMES_NO_STEP: &str = "names no step of next: spock names a step by the innermost \
                              action it calls on `self` in tail position";
 
+/// Returns the sorted, deduplicated names of every action that can name a step of
+/// `program.model.next` — matching the exact tail-call step sites (`compiled.code.sites`)
+/// that `spock trace` uses to label transitions and validate `hidden` / trace labels.
+pub fn step_actions(program: &Program) -> Vec<String> {
+    use spock_ir::{ActionId, Expr, ExprKind, LocalId, Step};
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        program: &Program,
+        step: &Step,
+        namer: ActionId,
+        cur_names: bool,
+        self_locals: &[LocalId],
+        visiting: &mut Vec<(ActionId, ActionId, bool)>,
+        out: &mut Vec<ActionId>,
+    ) {
+        match step {
+            Step::Yield(_) => {
+                if !out.contains(&namer) {
+                    out.push(namer);
+                }
+            }
+            Step::Stop => {}
+            Step::Let { local, value, then } => {
+                let mut next_self = self_locals.to_vec();
+                if matches!(value.kind, ExprKind::Local(l) if self_locals.contains(&l)) {
+                    next_self.push(*local);
+                } else {
+                    next_self.retain(|l| l != local);
+                }
+                walk(program, then, namer, cur_names, &next_self, visiting, out);
+            }
+            Step::OneOf { local, then, .. } => {
+                let mut next_self = self_locals.to_vec();
+                next_self.retain(|l| l != local);
+                walk(program, then, namer, cur_names, &next_self, visiting, out);
+            }
+            Step::Any(branches) => {
+                for b in branches {
+                    walk(program, b, namer, cur_names, self_locals, visiting, out);
+                }
+            }
+            Step::If { then, otherwise, .. } => {
+                walk(program, then, namer, cur_names, self_locals, visiting, out);
+                walk(program, otherwise, namer, cur_names, self_locals, visiting, out);
+            }
+            Step::Match { arms, .. } => {
+                for (_, body) in arms {
+                    walk(program, body, namer, cur_names, self_locals, visiting, out);
+                }
+            }
+            Step::Bind { local, action, args, then } => {
+                let tail = matches!(
+                    then.as_ref(),
+                    Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == *local
+                );
+                if tail {
+                    let callee = &program.actions[action.index()];
+                    let has_self = callee.locals.first().is_some_and(|l| l.name == "self");
+                    let on_self = if has_self {
+                        args.first().is_some_and(
+                            |e| matches!(e.kind, ExprKind::Local(l) if self_locals.contains(&l)),
+                        )
+                    } else {
+                        true
+                    };
+                    let callee_names = on_self && cur_names;
+                    let next_namer = if callee_names { *action } else { namer };
+                    let key = (*action, next_namer, callee_names);
+                    if !visiting.contains(&key) {
+                        visiting.push(key);
+                        let callee_self: Vec<LocalId> =
+                            if has_self && on_self { vec![LocalId(0)] } else { Vec::new() };
+                        walk(
+                            program,
+                            &callee.body,
+                            next_namer,
+                            callee_names,
+                            &callee_self,
+                            visiting,
+                            out,
+                        );
+                        visiting.pop();
+                    }
+                } else {
+                    let mut next_self = self_locals.to_vec();
+                    next_self.retain(|l| l != local);
+                    walk(program, then, namer, cur_names, &next_self, visiting, out);
+                }
+            }
+        }
+    }
+
+    let next_id = program.model.next;
+    let next_action = &program.actions[next_id.index()];
+    let init_self: Vec<LocalId> = if next_action.locals.first().is_some_and(|l| l.name == "self") {
+        vec![LocalId(0)]
+    } else {
+        Vec::new()
+    };
+    let mut ids = Vec::new();
+    let mut visiting = vec![(next_id, next_id, true)];
+    walk(program, &next_action.body, next_id, true, &init_self, &mut visiting, &mut ids);
+    ids.sort_unstable_by_key(|id| id.0);
+    ids.dedup();
+    ids.into_iter().map(|id| program.actions[id.index()].name.clone()).collect()
+}
+
 /// Checks `trace` against `program`'s model: whether some behavior of the model matches it.
 pub(crate) fn validate(program: &Program, trace: &Trace, options: &Options) -> Report {
     let started = Instant::now();

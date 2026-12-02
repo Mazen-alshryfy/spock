@@ -20,7 +20,7 @@ import argparse, json, os, random, re, shutil, sys, tempfile
 import concurrent.futures as cf
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import add_common_args, out_dir, run  # noqa: E402
+from common import add_common_args, no_triage, out_dir, run  # noqa: E402
 
 OPS = {"<=": "<", ">=": ">", "==": "!=", "!=": "==", "&&": "||", "||": "&&"}
 TOKEN = re.compile(r"==>|\.\.=|<=|>=|==|!=|&&|\|\||\b\d+\b")
@@ -53,7 +53,7 @@ def replacement(tok, rng):
 
 def prove(a, spec, model, env):
     code, out, err = run([a.spock, "prove", spec, "--model", model, "--timeout", str(a.timeout),
-                          "--json"], a.cap, env)
+                          "--json"] + no_triage(a.spock), a.cap, env)
     if code == "timeout":
         return {"code": "timeout"}
     try:

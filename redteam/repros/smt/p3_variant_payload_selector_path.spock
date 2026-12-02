@@ -1,0 +1,40 @@
+// P3 (regression in 11cafdb): a set inside a variant payload loses the whole counterexample.
+// decode.rs 233 builds the payload's probe path with the selector `T_<id>_c<ci>_<fi>`, but the
+// encoder declares it `T_<id>_c<ci>_f<fi>` (encode.rs 743), so z3 rejects the probe: "unknown
+// constant T_1_c1_0 (T_1)". Before 11cafdb the probe's error was ignored (`if let Ok`) and the
+// set decoded as {}, silently wrong (P2-W); since 11cafdb it propagates (decode.rs 320 `?`) and
+// fails the state.
+// Results:
+//   59c6177  prove's CTI shows "step: State::grow n = 2" with t left Many({}) (should be
+//            Many({n1, n2})); --symbolic's trace shows the same wrong last state
+//            (differential.py: SYMBOLIC-TRACE-INVALID).
+//   11cafdb  prove prints only the pre-state ("counterexample state:"), and --symbolic prints
+//            "(counterexample trace could not be decoded completely)" (exit 12 both).
+// Seen in specs/ dijkstra_mutex (`Many(Set<Proc>)`): three and four lost both states of
+// "State::li4b preserves State::mutual_exclusion", which 59c6177 decoded and cti_replay replayed.
+// It is half of decode_fuzz.py's undecoded cases (20 of 40 in seeds 0..80).
+// Expected: t = Many({n1, n2}) in both. Fix: `T_{}_c{ci}_f{fi}` in decode.rs 233.
+type Node;
+type Tag = | Empty | Many(Set<Node>)
+
+struct State {
+    t: Tag,
+    n: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { t: Empty, n: 0 }
+    }
+
+    action grow(self) -> State {
+        require self.n < 2;
+        State { t: Many({ x for x: Node if self.n == 1 }), n: self.n + 1 }
+    }
+
+    fn small(self) -> Bool {
+        self.n < 2
+    }
+}
+
+model main { type Node = {n1, n2}; init = State::init; next = State::grow; invariants = [State::small]; deadlock = false; }

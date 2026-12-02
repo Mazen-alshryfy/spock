@@ -33,7 +33,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
-from common import add_common_args, check_only_error, isolate_cache, out_dir  # noqa: E402
+from common import add_common_args, check_only_error, isolate_cache, no_triage, out_dir  # noqa: E402
 from common import run as run_group  # noqa: E402
 import crosscheck  # noqa: E402
 
@@ -365,7 +365,7 @@ def one(seed):
     path = f"{OUT}/f_{seed}.spock"
     with open(path, "w") as f:
         f.write(src)
-    code, out = run([S, "prove", path, "--model", "every", "--timeout", "2", "--workers", "1"], 60)
+    code, out = run([S, "prove", path, "--model", "every", "--timeout", "2", "--workers", "1"] + no_triage(S), 60)
     stats[f"prove{code}"] = 1
     found = []
     if "solver error" in out:
@@ -391,7 +391,7 @@ def one(seed):
             found.append(("SYMBOLIC" + (f" Z3-LIE x{lies}" if lies else ""), short))
     if code == 0:
         dc, do = run([S, "prove", path, "--model", "every", "--timeout", "5", "--workers", "1",
-                      "--dump-smt"], 90)
+                      "--dump-smt"] + no_triage(S), 90)
         if dc == 12:
             found.append(("EPR-vs-SMT", dc))
     if not found:

@@ -1,0 +1,33 @@
+// P1-Q: the engine panics with "the value store is full" when one evaluation interns more
+// values than its table has room for: the store starts at 2^20 slots (search.rs:411,
+// trace.rs:178) and grows only between states (search.rs:1092, every 64 emitted states), but
+// the runtime builds up to MAX_ELEMENTS = 2^24 values at once (rt.rs:55), and `subsets()` up to
+// 2^20 (rt.rs:57). The insert loop asserts (store.rs:324), every worker panics, and check
+// stops with "error: computing the initial states: the engine failed: the value store is full"
+// (exit 150), after the panic messages of all 12 worker threads.
+// Results (check; the same at 98c053f, 4cbb7a4, 59c6177 = v0.8.0 and 11cafdb):
+//   maps_init      init = one_of(maps(0..=6, 0..=7)): 8^7 = 2,097,152 maps, under the 2^24 cap
+//   comprehension  { [x] for x in 0..=1500000 }.len(): 1.5M sequences
+//   subsets20      (0..=19).subsets(): exactly 2^20, which MAX_SUBSETS_OF allows
+//   small          the comprehension with 400,000: ok
+// Expected: ok (or a clean "more than spock builds" error, as for 21 subsets). See also
+// trace/p1q_trace_value_store_full.spock: spock trace never grows inside a step, so it fails on
+// any trace of specs/bakery.spock two_procs.
+// Fix: grow the store when an insert finds it more than half full (the check is single-
+// threaded in trace mode; under the search, park the workers as at an emit), or start it at a
+// size MAX_ELEMENTS fits in, or cap MAX_ELEMENTS and subsets at what the store holds.
+struct State { n: Int }
+impl State {
+    action init_maps() -> State {
+        let m = one_of(maps(0..=6, 0..=7));
+        State { n: m[0] }
+    }
+    action init_comprehension() -> State { State { n: { [x] for x in 0..=1500000 }.len() } }
+    action init_subsets20() -> State { State { n: (0..=19).subsets().len() } }
+    action init_small() -> State { State { n: { [x] for x in 0..=400000 }.len() } }
+    action next(self) -> State { self }
+}
+model maps_init { init = State::init_maps; next = State::next; deadlock = false; }
+model comprehension { init = State::init_comprehension; next = State::next; deadlock = false; }
+model subsets20 { init = State::init_subsets20; next = State::next; deadlock = false; }
+model small { init = State::init_small; next = State::next; deadlock = false; }

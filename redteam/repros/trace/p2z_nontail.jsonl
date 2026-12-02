@@ -1,0 +1,3 @@
+{"state":{"x":0,"y":0}}
+{"action":"wrap","state":{"x":1,"y":1}}
+{"action":"next_nontail","state":{"x":1,"y":0}}

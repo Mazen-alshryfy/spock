@@ -422,3 +422,37 @@ not even json — ignored cleanly
         &Coverage::new().require_all_actions().require_all_fields().max_stutters(0),
     );
 }
+
+#[test]
+fn p2z_coverage_uses_compiled_tail_step_sites() {
+    use std::path::Path;
+
+    use spock_trace::{Coverage, check_dir, check_file};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let spec = root.join("redteam/repros/trace/p2z_coverage_leaf_actions.spock");
+
+    // `nontail`: `wrap` calls `incr` in non-tail position, so the real step actions are
+    // `State::wrap` and `State::next_nontail` (never `State::incr`).
+    let matched =
+        check_file(&spec, Some("nontail"), root.join("redteam/repros/trace/p2z_nontail.jsonl"))
+            .expect("nontail trace must conform");
+    assert_eq!(matched.leaf_actions, vec!["State::wrap", "State::next_nontail"]);
+    matched.assert_coverage(&Coverage::new().require_all_actions());
+
+    // `inline`: `next_inline` both dispatches and yields a branch of its own, so all 4
+    // step actions are required; missing `State::next_inline` must fail the gate.
+    let dir = check_dir(&spec, Some("inline"), root.join("redteam/repros/trace/p2z_inline"))
+        .expect("inline dir must conform");
+    assert_eq!(
+        dir.leaf_actions,
+        vec!["State::incr", "State::bump", "State::direct", "State::next_inline"]
+    );
+    let err = dir
+        .check_coverage(&Coverage::new().require_all_actions())
+        .expect_err("missing next_inline's own branch must fail coverage gate");
+    assert!(
+        err.missing_actions.iter().any(|a| a == "State::next_inline"),
+        "expected State::next_inline in missing_actions: {err:?}"
+    );
+}

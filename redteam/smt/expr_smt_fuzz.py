@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "engine"))
 sys.setrecursionlimit(10000)
-from common import add_common_args, check_only_error, isolate_cache, out_dir, run  # noqa: E402
+from common import add_common_args, check_only_error, isolate_cache, no_triage, out_dir, run  # noqa: E402
 from gen import Gen, SpockErr, TYPES  # noqa: E402
 from expr_fuzz import FIELDS, rand_state, state_lit, cmp_lit  # noqa: E402
 
@@ -130,7 +130,7 @@ def first_line_of_fns(text):
             if (m := re.match(r"\s*fn e(\d+)\(self\)", l))}
 
 def prove(path, model):
-    return run([A.spock, "prove", path, "--model", model, "--timeout", str(A.solver_timeout), "--workers", "1"], 120)
+    return run([A.spock, "prove", path, "--model", model, "--timeout", str(A.solver_timeout), "--workers", "1"] + no_triage(A.spock), 120)
 
 def symbolic(path, model):
     return run([A.spock, "check", path, "--model", model, "--symbolic", "--depth", "0", "--timeout", str(A.solver_timeout)], 120)

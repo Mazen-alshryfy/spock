@@ -79,3 +79,14 @@ def check_only_error(message):
 
 def panicked(stderr):
     return "panicked" in stderr or "RUST_BACKTRACE" in stderr
+
+_TRIAGE = {}
+
+def no_triage(spock):
+    """`--triage-depth 0` when this spock's prove triages CTIs (since 04741d3), else nothing.
+    The triage searches for each failure's pre-state from init, which can take seconds per
+    failure; only differential.py, which judges it, keeps it on."""
+    if spock not in _TRIAGE:
+        _, out, _ = run([spock, "prove", "--help"], 30)
+        _TRIAGE[spock] = ["--triage-depth", "0"] if "--triage-depth" in out else []
+    return _TRIAGE[spock]

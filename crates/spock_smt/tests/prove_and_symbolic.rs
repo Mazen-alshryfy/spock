@@ -2718,3 +2718,71 @@ model m { init = State::init; next = State::step; deadlock = false; invariants =
         "unreachable CTI pre-state must be classified Unreachable: {weak_triage:#?}"
     );
 }
+
+#[test]
+fn audit_16_part2_p1r_p2y_p3_regressions() {
+    use spock_ir::{TypeDefKind, Value};
+    use spock_smt::{CtiReachability, TriageOptions, triage_failure_ctis};
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // P1-R: none of the three correct models may have a CTI triaged as `Reachable`.
+    for (rel, model) in [
+        ("redteam/repros/smt/p1r_triage_false_real_bug.spock", Some("every")),
+        ("redteam/repros/smt/p1r_triage_false_real_bug_const.spock", Some("every")),
+        ("redteam/repros/smt/p1r_triage_false_real_bug_constraint.spock", Some("m")),
+    ] {
+        let path = root.join(rel);
+        let src = std::fs::read_to_string(&path).unwrap();
+        let prog = load_inline_abstract(&src, model);
+        let rep = prove(&prog, &ProveOptions { no_cache: true, ..Default::default() });
+        let triaged = triage_failure_ctis(&prog, &rep, &TriageOptions::default());
+        assert!(
+            triaged.iter().all(|r| !matches!(r, Some(CtiReachability::Reachable { .. }))),
+            "{rel} ({model:?}) must NEVER triage as Reachable: {triaged:?}"
+        );
+    }
+
+    // P2-Y: computed Int sets/maps outside probe window decode completely (never `{}`).
+    let p2y_src = std::fs::read_to_string(
+        root.join("redteam/repros/smt/p2y_int_set_decode_fails_open.spock"),
+    )
+    .unwrap();
+    for (model, field, expected_val) in [
+        ("set_proj", "s", Value::Set(vec![Value::Int(126), Value::Int(140)])),
+        (
+            "map_proj",
+            "m",
+            Value::Map(vec![
+                (Value::Int(126), Value::Int(126)),
+                (Value::Int(140), Value::Int(140)),
+            ]),
+        ),
+    ] {
+        let prog = spock_types::load_all("p2y.spock", &p2y_src, Some(model)).unwrap();
+        let rep =
+            check_symbolic(&prog, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        let SymbolicOutcome::InvariantViolated { trace, .. } = rep.outcome else {
+            panic!("p2y {model} expected InvariantViolated, got {:?}", rep.outcome);
+        };
+        let last = trace.last().unwrap();
+        let TypeDefKind::Struct(fields) = &prog.types[prog.state.index()].kind else {
+            unreachable!();
+        };
+        let fi = fields.iter().position(|f| f.name == field).unwrap();
+        assert_eq!(last.fields[fi], expected_val, "p2y {model}.{field} wrong decode");
+    }
+
+    // P3: variant payload selector path (`T_1_c2_f0`, not `T_1_c2_0`) decodes `Many({n1, n2})`.
+    let p3_src = std::fs::read_to_string(
+        root.join("redteam/repros/smt/p3_variant_payload_selector_path.spock"),
+    )
+    .unwrap();
+    let p3_prog = spock_types::load_all("p3.spock", &p3_src, Some("main")).unwrap();
+    let p3_rep =
+        check_symbolic(&p3_prog, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+    let SymbolicOutcome::InvariantViolated { trace, .. } = p3_rep.outcome else {
+        panic!("p3 expected InvariantViolated, got {:?}", p3_rep.outcome);
+    };
+    assert_eq!(trace.len(), 3, "p3 trace must decode all 3 states cleanly");
+}

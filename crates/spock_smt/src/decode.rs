@@ -230,7 +230,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 let field_tys: Vec<Ty> = ctors[ci as usize].fields.iter().map(|f| f.ty).collect();
                 let mut out = Vec::with_capacity(field_tys.len());
                 for (fi, (sub, fty)) in args.iter().zip(field_tys).enumerate() {
-                    let sub_path = smt_path.map(|p| format!("(T_{}_c{ci}_{fi} {p})", id.0));
+                    let sub_path = smt_path.map(|p| format!("(T_{}_c{ci}_f{fi} {p})", id.0));
                     out.push(self.value(sub, fty, sub_path.as_deref())?);
                 }
                 Ok(Value::Ctor(id, ci, out))
@@ -325,43 +325,30 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 .filter(|(_, is_in)| *is_in)
                 .map(|(pair, _)| pair)
                 .collect();
-            // For unbounded `Int` sets, verify with the solver that our finite probe captured
-            // the entire set (`(= arr (store ... false ...))`) and that no un-bridged gap
-            // midpoint belongs to `arr`, rather than silently printing a truncated subset.
-            if matches!(self.program().tys[elem.index()], Type::Int) && smt_path.is_some() {
+            // For unbounded `Int` sets (whether or not an SMT path exists), verify strictly
+            // that the finite probe captured the entire set (`(= arr recon)` evaluates to literal
+            // `true`). When the solver answers `false` or an unevaluated quantifier (e.g. a
+            // lambda with computed elements outside the probe window), enumerate missing elements
+            // in a fresh solver session and fail closed if completeness cannot be proved.
+            if matches!(self.program().tys[elem.index()], Type::Int) {
                 let mut recon = "((as const (Array Int Bool)) false)".to_owned();
                 for (smt_e, _) in &pairs {
                     recon = format!("(store {recon} {smt_e} true)");
                 }
-                let mut check_queries = vec![format!("(= {arr} {recon})")];
-                let ints: Vec<i64> = pairs
-                    .iter()
-                    .filter_map(|(_, v)| match v {
-                        Value::Int(n) => Some(*n),
-                        _ => None,
-                    })
-                    .collect();
-                let mut sorted_ints = ints;
-                sorted_ints.sort_unstable();
-                sorted_ints.dedup();
-                for win in sorted_ints.windows(2) {
-                    if win[1].saturating_sub(win[0]) > 1024 {
-                        let mid = win[0] + (win[1] - win[0]) / 2;
-                        check_queries
-                            .push(format!("(select {arr} {})", crate::encode::smt_int(mid)));
-                        check_queries.push(format!(
-                            "(select {arr} {})",
-                            crate::encode::smt_int(mid.saturating_add(1))
-                        ));
+                let checks = self.session.get_values(&[format!("(= {arr} {recon})")])?;
+                let complete = checks.first().and_then(Sexp::as_atom) == Some("true");
+                if !complete {
+                    let known: Vec<i64> = pairs
+                        .iter()
+                        .filter_map(|(_, v)| match v {
+                            Value::Int(n) => Some(*n),
+                            _ => None,
+                        })
+                        .collect();
+                    let extra = self.enumerate_int_keys(sexp, None, &known)?;
+                    for k in extra {
+                        pairs.push((crate::encode::smt_int(k), Value::Int(k)));
                     }
-                }
-                if let Ok(checks) = self.session.get_values(&check_queries)
-                    && (checks.first().and_then(Sexp::as_atom) == Some("false")
-                        || checks[1..].iter().any(|r| r.as_atom() == Some("true")))
-                {
-                    return Err(
-                        "integer set is too large or symbolic to decode completely".to_owned()
-                    );
                 }
             }
             pairs.sort_by(|(_, a), (_, b)| cmp_value(a, b));
@@ -572,18 +559,58 @@ impl<'a, 'p> Decoder<'a, 'p> {
             };
             let queries: Vec<String> =
                 dom.iter().map(|(smt_k, _)| format!("(select {arr} {smt_k})")).collect();
-            if let Ok(res) = self.session.get_values(&queries) {
-                let mut pairs = Vec::new();
-                for ((smt_k, kv), opt_sexp) in dom.into_iter().zip(res) {
-                    let opt_sexp = expand_lets(&opt_sexp, &FxHashMap::default());
-                    let val_path = format!("(opt_val_{cv} (select {arr} {smt_k}))");
-                    if let Some(val) = self.decode_opt(&opt_sexp, vty, Some(&val_path))? {
-                        pairs.push((kv, val));
+            let res = self.session.get_values(&queries)?;
+            let mut pairs = Vec::new();
+            let mut matched_smt_keys = Vec::new();
+            let mut matched_ints = Vec::new();
+            for ((smt_k, kv), opt_sexp) in dom.into_iter().zip(res) {
+                let opt_sexp = expand_lets(&opt_sexp, &FxHashMap::default());
+                let val_path = format!("(opt_val_{cv} (select {arr} {smt_k}))");
+                if let Some(val) = self.decode_opt(&opt_sexp, vty, Some(&val_path))? {
+                    if let Value::Int(n) = kv {
+                        matched_ints.push(n);
+                    }
+                    matched_smt_keys.push(smt_k);
+                    pairs.push((kv, val));
+                }
+            }
+            if matches!(self.program().tys[kty.index()], Type::Int) {
+                let mut recon =
+                    format!("((as const (Array Int Opt_{cv})) (as OptNone_{cv} Opt_{cv}))");
+                for smt_k in &matched_smt_keys {
+                    recon = format!("(store {recon} {smt_k} (select {arr} {smt_k}))");
+                }
+                let checks = self.session.get_values(&[format!("(= {arr} {recon})")])?;
+                let complete = checks.first().and_then(Sexp::as_atom) == Some("true");
+                if !complete {
+                    let extra = self.enumerate_int_keys(sexp, Some(cv), &matched_ints)?;
+                    if !extra.is_empty() {
+                        let extra_queries: Vec<String> = extra
+                            .iter()
+                            .map(|k| format!("(select {arr} {})", crate::encode::smt_int(*k)))
+                            .collect();
+                        let extra_res = self.session.get_values(&extra_queries)?;
+                        for (k, opt_sexp) in extra.into_iter().zip(extra_res) {
+                            let smt_k = crate::encode::smt_int(k);
+                            let opt_sexp = expand_lets(&opt_sexp, &FxHashMap::default());
+                            let val_path = format!("(opt_val_{cv} (select {arr} {smt_k}))");
+                            let val = self
+                                .decode_opt(&opt_sexp, vty, Some(&val_path))?
+                                .ok_or_else(|| {
+                                    "integer-keyed map entry could not be decoded completely"
+                                        .to_owned()
+                                })?;
+                            pairs.push((Value::Int(k), val));
+                        }
                     }
                 }
-                pairs.sort_by(|(a, _), (b, _)| cmp_value(a, b));
-                return Ok(Value::Map(pairs));
             }
+            pairs.sort_by(|(a, _), (b, _)| cmp_value(a, b));
+            pairs.dedup_by(|(a, _), (b, _)| a == b);
+            return Ok(Value::Map(pairs));
+        }
+        if parsed && default_some && matches!(self.program().tys[kty.index()], Type::Int) {
+            return Err("infinite integer-keyed map cannot be decoded completely".to_owned());
         }
         let mut pairs: Vec<(Value, Option<Value>)> = Vec::new();
         // Co-finite total map over an un-instantiated abstract sort (`((as const ...) (OptSome v))`):
@@ -621,6 +648,70 @@ impl<'a, 'p> Decoder<'a, 'p> {
             pairs.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
         out.sort_by(|(a, _), (b, _)| cmp_value(a, b));
         Ok(Value::Map(out))
+    }
+
+    /// Enumerates all `Int` members (when `opt_cv` is `None`) or `Int` map keys (when
+    /// `opt_cv` is `Some(cv)`) of a closed model array term `sexp` that were not already in
+    /// `known`, using a fresh short-lived solver session. Succeeds only when the solver proves
+    /// `unsat` (no further elements exist); fails closed on cap, `unknown`, or solver error.
+    fn enumerate_int_keys(
+        &self,
+        sexp: &Sexp,
+        opt_cv: Option<u32>,
+        known: &[i64],
+    ) -> Result<Vec<i64>, String> {
+        use std::fmt::Write as _;
+        const MAX_EXTRA_INT_KEYS: usize = 64;
+        let arr_term = format_sexp(sexp);
+        let membership = match opt_cv {
+            None => format!("(select {arr_term} __spock_enum_el)"),
+            Some(cv) => format!("((_ is OptSome_{cv}) (select {arr_term} __spock_enum_el))"),
+        };
+        let mut helper =
+            Session::start(self.session.solver(), std::time::Duration::from_secs(2), false)
+                .map_err(|_| "integer set/map could not be decoded completely".to_owned())?;
+        let mut blocked: Vec<i64> = known.to_vec();
+        blocked.sort_unstable();
+        blocked.dedup();
+        let mut found = Vec::new();
+        loop {
+            let mut script = String::with_capacity(self.enc.preamble.len() + 512);
+            script.push_str(&self.enc.preamble);
+            script.push_str("(declare-const __spock_enum_el Int)\n");
+            let _ = writeln!(script, "(assert {membership})");
+            for &k in &blocked {
+                let _ = writeln!(
+                    script,
+                    "(assert (not (= __spock_enum_el {})))",
+                    crate::encode::smt_int(k)
+                );
+            }
+            helper
+                .send(&script)
+                .map_err(|_| "integer set/map could not be decoded completely".to_owned())?;
+            match helper.check_sat() {
+                Ok(crate::solver::CheckSat::Unsat) => return Ok(found),
+                Ok(crate::solver::CheckSat::Sat) => {
+                    if found.len() >= MAX_EXTRA_INT_KEYS {
+                        return Err("integer set/map is too large to decode completely".to_owned());
+                    }
+                    let k = decode_int(&mut helper, "__spock_enum_el").map_err(|_| {
+                        "integer set/map could not be decoded completely".to_owned()
+                    })?;
+                    if blocked.contains(&k) {
+                        return Err("integer set/map could not be decoded completely".to_owned());
+                    }
+                    blocked.push(k);
+                    found.push(k);
+                    helper.reset().map_err(|_| {
+                        "integer set/map could not be decoded completely".to_owned()
+                    })?;
+                }
+                Ok(crate::solver::CheckSat::Unknown(_)) | Err(_) => {
+                    return Err("integer set/map could not be decoded completely".to_owned());
+                }
+            }
+        }
     }
 
     fn decode_opt(

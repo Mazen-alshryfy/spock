@@ -1273,35 +1273,187 @@ pub enum CtiReachability {
 }
 
 /// Checks whether a CTI pre-state `pre` is reachable from `init` within `options.max_depth`
-/// steps of `program`.
+/// steps of `program`, respecting all model `assumptions`, `constraints`, and `step_constraints`.
 ///
-/// For models with abstract (`declare-sort`) types, instantiates each abstract sort to the
-/// smallest finite cardinality covering every atom index appearing in `pre` (at least 1,
-/// capped at 8). Returns `None` if encoding fails or depth 0 times out / returns `unknown`.
+/// Note: for models with abstract sorts or constants, prefer [`triage_failure_ctis`] which also
+/// verifies that the CTI's failing step and property violation occur in the **same** model
+/// instance as the reaching trace (preventing cross-instance false positives).
 pub fn triage_cti_reachability(
     program: &Program,
     pre: &DecodedState,
     options: &TriageOptions,
 ) -> Option<CtiReachability> {
     let enc = encode_for(program, options.solver).ok()?;
+    let mut session = Session::start(options.solver, options.timeout, false).ok()?;
+    triage_single_cti(&enc, &mut session, pre, None, None, None, options, None)
+}
+
+/// Runs bounded CTI reachability triage on every failure in `report` that carries a decoded
+/// `pre` state, returning one `Option<CtiReachability>` per failure in order.
+///
+/// Soundness guarantees:
+/// - Instantiates abstract sorts to cover every atom appearing in `pre` and `post` (including
+///   action arguments).
+/// - Asserts `assumptions`, `state_constraints`, and `step_constraints` at every depth `0..=d`.
+/// - For step obligations (`Preserve`, `StepProperty`), jointly asserts that the CTI's failing
+///   step `s_d -> s_post == post` AND the negated target property hold in the **same** model
+///   instance (same sort cardinalities and same abstract constant values), so `Reachable` is a
+///   constructive proof of a genuine bug in a single valid model instance.
+/// - Reuses a single encoding and solver session across failures with a bounded total wall-clock
+///   budget (`max(options.timeout * 2, 3s)`) so multi-failure models do not suffer large
+///   slowdowns.
+pub fn triage_failure_ctis(
+    program: &Program,
+    report: &crate::prove::ProveReport,
+    options: &TriageOptions,
+) -> Vec<Option<CtiReachability>> {
+    let crate::prove::ProveOutcome::Failed { failures } = &report.outcome else {
+        return Vec::new();
+    };
+    if options.max_depth == 0 {
+        return vec![None; failures.len()];
+    }
+    let Ok(enc) = encode_for(program, options.solver) else {
+        return vec![None; failures.len()];
+    };
+    let per_query = options.timeout.min(Duration::from_millis(750));
+    let Ok(mut session) = Session::start(options.solver, per_query, false) else {
+        return vec![None; failures.len()];
+    };
+    let total_budget = options.timeout.saturating_mul(2).max(Duration::from_secs(3));
+    let deadline = Instant::now() + total_budget;
+    let bounded_opts =
+        TriageOptions { solver: options.solver, max_depth: options.max_depth, timeout: per_query };
+    failures
+        .iter()
+        .map(|f| {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let pre = f.cti.pre.as_ref()?;
+            // For step obligations, require a decoded post-state and the failing target predicate
+            // so we never report "real bug" across incompatible abstract instances.
+            match f.kind {
+                crate::prove::ObligationKind::StepInductive => {
+                    let post = f.cti.post.as_ref()?;
+                    let target_pred = enc
+                        .invariants
+                        .iter()
+                        .chain(&enc.inductive)
+                        .chain(&enc.inductive_invariants)
+                        .find(|p| p.name == f.target)?;
+                    triage_single_cti(
+                        &enc,
+                        &mut session,
+                        pre,
+                        Some(post),
+                        f.action,
+                        Some(TriageTarget::StatePred(target_pred)),
+                        &bounded_opts,
+                        Some(deadline),
+                    )
+                }
+                crate::prove::ObligationKind::StepProperty => {
+                    let post = f.cti.post.as_ref()?;
+                    let target_pred = enc.step_properties.iter().find(|p| p.name == f.target)?;
+                    triage_single_cti(
+                        &enc,
+                        &mut session,
+                        pre,
+                        Some(post),
+                        f.action,
+                        Some(TriageTarget::StepPred(target_pred)),
+                        &bounded_opts,
+                        Some(deadline),
+                    )
+                }
+                crate::prove::ObligationKind::StepType => {
+                    let post = f.cti.post.as_ref()?;
+                    triage_single_cti(
+                        &enc,
+                        &mut session,
+                        pre,
+                        Some(post),
+                        f.action,
+                        Some(TriageTarget::StateTypeOk),
+                        &bounded_opts,
+                        Some(deadline),
+                    )
+                }
+                crate::prove::ObligationKind::SafetyInvariant => {
+                    let target_pred = enc
+                        .invariants
+                        .iter()
+                        .chain(&enc.inductive)
+                        .chain(&enc.inductive_invariants)
+                        .find(|p| p.name == f.target)?;
+                    triage_single_cti(
+                        &enc,
+                        &mut session,
+                        pre,
+                        None,
+                        None,
+                        Some(TriageTarget::StatePred(target_pred)),
+                        &bounded_opts,
+                        Some(deadline),
+                    )
+                }
+                crate::prove::ObligationKind::Vacuity
+                | crate::prove::ObligationKind::InitType
+                | crate::prove::ObligationKind::InitInductive
+                | crate::prove::ObligationKind::InitProperty
+                | crate::prove::ObligationKind::WellDefined => None,
+            }
+        })
+        .collect()
+}
+
+enum TriageTarget<'a> {
+    StatePred(&'a crate::encode::NamedPred),
+    StepPred(&'a crate::encode::NamedPred),
+    StateTypeOk,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn triage_single_cti(
+    enc: &Encoded<'_>,
+    session: &mut Session,
+    pre: &DecodedState,
+    post: Option<&DecodedState>,
+    failing_action: Option<spock_ir::ActionId>,
+    target: Option<TriageTarget<'_>>,
+    options: &TriageOptions,
+    deadline: Option<Instant>,
+) -> Option<CtiReachability> {
     if enc.init_branches.is_empty() {
         return Some(CtiReachability::Unreachable { depth: options.max_depth });
     }
+    let program = enc.program;
     let TypeDefKind::Struct(state_fields) = &program.types[program.state.index()].kind else {
         return None;
     };
     if pre.fields.len() != state_fields.len() {
         return None;
     }
+    if let Some(p) = post
+        && p.fields.len() != state_fields.len()
+    {
+        return None;
+    }
 
     // For abstract models, instantiate abstract sorts to the smallest cardinality containing
-    // every atom index that occurs in `pre`.
+    // every atom index that occurs anywhere in `pre` or `post` (fields AND step arguments).
     let abstract_card = if enc.abstract_sorts.is_empty() {
         None
     } else {
         let mut max_atom: Option<u32> = None;
-        for val in &pre.fields {
+        for val in pre.fields.iter().chain(&pre.args) {
             collect_max_abstract_atom(val, &enc.abstract_sorts, &mut max_atom);
+        }
+        if let Some(p) = post {
+            for val in p.fields.iter().chain(&p.args) {
+                collect_max_abstract_atom(val, &enc.abstract_sorts, &mut max_atom);
+            }
         }
         let card = max_atom.map_or(1, |m| (m as usize) + 1);
         if card > 8 {
@@ -1310,12 +1462,21 @@ pub fn triage_cti_reachability(
         Some(card)
     };
 
-    let mut target_field_smts = Vec::with_capacity(state_fields.len());
+    let mut pre_field_smts = Vec::with_capacity(state_fields.len());
     for (field, val) in state_fields.iter().zip(&pre.fields) {
-        target_field_smts.push(encode_value_smt(&enc, field.ty, val)?);
+        pre_field_smts.push(encode_value_smt(enc, field.ty, val)?);
     }
+    let post_field_smts = match post {
+        Some(p) => {
+            let mut smts = Vec::with_capacity(state_fields.len());
+            for (field, val) in state_fields.iter().zip(&p.fields) {
+                smts.push(encode_value_smt(enc, field.ty, val)?);
+            }
+            Some(smts)
+        }
+        None => None,
+    };
 
-    let mut session = Session::start(options.solver, options.timeout, false).ok()?;
     let mut base_script = match abstract_card {
         Some(card) => enc.instantiate_abstract(&enc.preamble, card),
         None => enc.preamble.clone(),
@@ -1327,43 +1488,95 @@ pub fn triage_cti_reachability(
     let state_ty_idx =
         enc.program.tys.iter().position(|t| *t == spock_ir::Type::Def(enc.program.state))?;
 
-    let (init_skolems, _) = append_step(&enc, &mut base_script, &enc.init_branches, None, 0);
+    let (init_skolems, _) = append_step(enc, &mut base_script, &enc.init_branches, None, 0);
     if enc.state_typeok {
         writeln!(base_script, "(assert (typeok_{state_ty_idx} s_0))").unwrap();
     }
+    append_state_constraints(enc, &mut base_script, 0);
     let mut step_branch_args: Vec<StepBranchArgs> = vec![init_skolems];
+
+    // Branches allowed for the CTI's failing transition `s_d -> s_post`.
+    let post_branches: Vec<crate::encode::Branch> = match failing_action {
+        Some(act) => enc.next_branches.iter().filter(|b| b.action == act).cloned().collect(),
+        None => enc.next_branches.clone(),
+    };
+    if post.is_some() && post_branches.is_empty() {
+        return None;
+    }
 
     let mut last_unsat_depth: Option<usize> = None;
     for d in 0..=options.max_depth {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return last_unsat_depth.map(|depth| CtiReachability::Unreachable { depth });
+        }
         if d > 0 {
             if enc.next_branches.is_empty() {
                 return Some(CtiReachability::Unreachable { depth: options.max_depth });
             }
             let prev = format!("s_{}", d - 1);
             let (skolems, _) =
-                append_step(&enc, &mut base_script, &enc.next_branches, Some(&prev), d);
+                append_step(enc, &mut base_script, &enc.next_branches, Some(&prev), d);
             if enc.state_typeok {
                 writeln!(base_script, "(assert (typeok_{state_ty_idx} s_{d}))").unwrap();
             }
-            append_step_constraints(&enc, &mut base_script, d);
+            append_step_constraints(enc, &mut base_script, d);
+            append_state_constraints(enc, &mut base_script, d);
             step_branch_args.push(skolems);
         }
 
-        let mut eq_clauses = Vec::with_capacity(target_field_smts.len());
-        for (fi, val_smt) in target_field_smts.iter().enumerate() {
-            eq_clauses.push(format!("(= (T_{}_f{fi} s_{d}) {val_smt})", program.state.0));
+        let mut query_tail = String::new();
+        let mut pre_eqs = Vec::with_capacity(pre_field_smts.len());
+        for (fi, val_smt) in pre_field_smts.iter().enumerate() {
+            pre_eqs.push(format!("(= (T_{}_f{fi} s_{d}) {val_smt})", program.state.0));
         }
-        let target_assert = format!("(assert {})\n", smt_and(&eq_clauses));
+        writeln!(query_tail, "(assert {})", smt_and(&pre_eqs)).unwrap();
+
+        let s_d = format!("s_{d}");
+        if let Some(post_smts) = &post_field_smts {
+            let post_step = d + 1;
+            let _ = append_step(enc, &mut query_tail, &post_branches, Some(&s_d), post_step);
+            let checking_typeok = matches!(target, Some(TriageTarget::StateTypeOk));
+            if enc.state_typeok && !checking_typeok {
+                writeln!(query_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))").unwrap();
+            }
+            append_step_constraints(enc, &mut query_tail, post_step);
+            let mut post_eqs = Vec::with_capacity(post_smts.len());
+            for (fi, val_smt) in post_smts.iter().enumerate() {
+                post_eqs.push(format!("(= (T_{}_f{fi} s_{post_step}) {val_smt})", program.state.0));
+            }
+            writeln!(query_tail, "(assert {})", smt_and(&post_eqs)).unwrap();
+            let s_post = format!("s_{post_step}");
+            match target {
+                Some(TriageTarget::StepPred(pred)) => {
+                    let smt =
+                        replace_ident(&replace_ident(&pred.smt, "s_cur", &s_d), "s_next", &s_post);
+                    writeln!(query_tail, "(assert (and (not (= {s_d} {s_post})) (not {smt})))")
+                        .unwrap();
+                }
+                Some(TriageTarget::StatePred(pred)) => {
+                    let smt = replace_ident(&pred.smt, "s_cur", &s_post);
+                    writeln!(query_tail, "(assert (not {smt}))").unwrap();
+                }
+                Some(TriageTarget::StateTypeOk) if enc.state_typeok => {
+                    writeln!(query_tail, "(assert (not (typeok_{state_ty_idx} {s_post})))")
+                        .unwrap();
+                }
+                Some(TriageTarget::StateTypeOk) | None => {}
+            }
+        } else if let Some(TriageTarget::StatePred(pred)) = target {
+            let smt = replace_ident(&pred.smt, "s_cur", &s_d);
+            writeln!(query_tail, "(assert (not {smt}))").unwrap();
+        }
 
         let check = session
             .reset()
             .and_then(|()| session.send(&base_script))
-            .and_then(|()| session.send(&target_assert))
+            .and_then(|()| session.send(&query_tail))
             .and_then(|()| session.check_sat());
         match check {
             Ok(CheckSat::Sat) => {
                 let witness =
-                    decode_trace(&enc, &mut session, d, &step_branch_args, abstract_card).ok()?;
+                    decode_trace(enc, session, d, &step_branch_args, abstract_card).ok()?;
                 return Some(CtiReachability::Reachable { witness });
             }
             Ok(CheckSat::Unsat) => {
@@ -1376,22 +1589,6 @@ pub fn triage_cti_reachability(
     }
 
     Some(CtiReachability::Unreachable { depth: options.max_depth })
-}
-
-/// Runs [`triage_cti_reachability`] on every failure in `report` that carries a decoded `pre`
-/// state, returning one `Option<CtiReachability>` per failure in order.
-pub fn triage_failure_ctis(
-    program: &Program,
-    report: &crate::prove::ProveReport,
-    options: &TriageOptions,
-) -> Vec<Option<CtiReachability>> {
-    let crate::prove::ProveOutcome::Failed { failures } = &report.outcome else {
-        return Vec::new();
-    };
-    failures
-        .iter()
-        .map(|f| f.cti.pre.as_ref().and_then(|pre| triage_cti_reachability(program, pre, options)))
-        .collect()
 }
 
 fn collect_max_abstract_atom(

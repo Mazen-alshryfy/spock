@@ -1,0 +1,44 @@
+// P1-R: `spock prove`'s CTI triage (04741d3, 6a63619) tells the user a correct model has a
+// "real bug", with a witness: it asks whether the CTI's pre-state is reachable, but in a
+// different instance from the one the CTI lives in.
+//  - sorts: triage_cti_reachability (symbolic.rs, dc640d3) sizes each abstract sort by the
+//    atoms the *pre-state* mentions (`collect_max_abstract_atom` over `pre.fields`), not by
+//    the CTI's universe: here the pre-state {cnt: 0, flag: true} has no atoms, so it is
+//    searched with one node, where set_flag is enabled; the CTI's step pair(n1, n0) needs two.
+//  - constants: abstract constants aren't pinned to the CTI's values either; see
+//    p1r_triage_false_real_bug_const.spock.
+//  - constraints: the search leaves out the model's state constraints; see
+//    p1r_triage_false_real_bug_constraint.spock (a concrete model).
+// The model is correct for every size: flag is set only with one node, cnt becomes 1 only with
+// two distinct nodes. check ok on one, two, three; prove fails `safe` on every (it isn't
+// inductive), and prints:
+//   error: State::pair doesn't preserve State::safe
+//   counterexample to induction:  pre-state: cnt = 0, flag = true  step: State::pair(n1, n0)
+//   triage: pre-state is reachable in 1 step (real bug):
+//     1  State::init  cnt = 0, flag = false     2  State::set_flag  flag = true
+// `--json` has "reachability": {"kind": "reachable", "steps": 1, ...} on it, with the step's
+// args ["n1", "n0"] in "post". differential.py: P1 TRIAGE-FALSE-REAL-BUG.
+// Expected: "unreachable" (or no verdict). Fix: pin the triage to the CTI: its universe size
+// (the card the CTI was decoded at, not the atoms of `pre`) and its constants' values; assert
+// the state constraints at every depth, as check_symbolic does; and call it a real bug only
+// when the CTI's step from the reached state is taken in the same instance, i.e. when check
+// (or a pinned --symbolic run) would report the violation.
+type Node;
+struct State { cnt: 0..=1, flag: Bool }
+impl State {
+    action init() -> State { State { cnt: 0, flag: false } }
+    action set_flag(self) -> State {
+        require !self.flag && (all x: Node, y: Node { x == y });
+        State { ..self, flag: true }
+    }
+    action pair(self, x: Node, y: Node) -> State {
+        require x != y && self.cnt == 0;
+        State { ..self, cnt: 1 }
+    }
+    action next(self) -> State { any { self.set_flag(), any x: Node, y: Node { self.pair(x, y) } } }
+    fn safe(self) -> Bool { self.cnt == 1 ==> !self.flag }
+}
+model every { init = State::init; next = State::next; invariants = [State::safe]; deadlock = false; }
+model one { type Node = {n1}; init = State::init; next = State::next; invariants = [State::safe]; deadlock = false; }
+model two { type Node = {n1, n2}; init = State::init; next = State::next; invariants = [State::safe]; deadlock = false; }
+model three { type Node = {n1, n2, n3}; init = State::init; next = State::next; invariants = [State::safe]; deadlock = false; }

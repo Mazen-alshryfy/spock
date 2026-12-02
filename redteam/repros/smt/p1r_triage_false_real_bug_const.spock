@@ -1,0 +1,25 @@
+// P1-R, constants: `spock prove`'s CTI triage (04741d3) doesn't pin abstract constants to the
+// CTI's values. In model every, "pair preserves safe" has the pre-state {cnt: 0, flag: true}
+// and a step that needs N >= 2; the triage reaches that pre-state with N = 1 (set_flag) and
+// prints "triage: pre-state is reachable in 1 step (real bug)". "set_flag preserves safe" gets
+// the same with N >= 2. The model is correct for every N: flag is set only when N == 1, cnt
+// becomes 1 only when N >= 2 (check ok on one and two). See p1r_triage_false_real_bug.spock
+// for the abstract-sort half, and its header for the fix.
+const N: Int;
+struct State { cnt: 0..=1, flag: Bool }
+impl State {
+    action init() -> State { State { cnt: 0, flag: false } }
+    action set_flag(self) -> State {
+        require !self.flag && N == 1;
+        State { ..self, flag: true }
+    }
+    action pair(self) -> State {
+        require N >= 2 && self.cnt == 0;
+        State { ..self, cnt: 1 }
+    }
+    action next(self) -> State { any { self.set_flag(), self.pair() } }
+    fn safe(self) -> Bool { self.cnt == 1 ==> !self.flag }
+}
+model every { init = State::init; next = State::next; invariants = [State::safe]; deadlock = false; }
+model one { const N = 1; init = State::init; next = State::next; invariants = [State::safe]; deadlock = false; }
+model two { const N = 2; init = State::init; next = State::next; invariants = [State::safe]; deadlock = false; }

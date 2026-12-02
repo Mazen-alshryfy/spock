@@ -1,0 +1,29 @@
+// P1-Q (spock trace): spock trace can't check any trace of a model whose initial states, or
+// one state's successors, intern more than about 2^20 values, like specs/bakery.spock two_procs
+// (1.68M candidate states, 655,200 initial ones). check grows its value store as init emits
+// states (search.rs:1092); spock trace grows it only before each run of init or next
+// (trace.rs:820 and 909), so the 2^20-slot table (trace.rs:178) fills up during the run, the
+// insert loop's assert fires (store.rs:324) and the trace check stops with
+// "error: the engine failed: the value store is full" (exit 150).
+// Results (the same at 4cbb7a4, 59c6177 = v0.8.0 and 11cafdb):
+//   check m                                   ok, 699,050 distinct states
+//   spock trace m p1q_trace_value_store_full.jsonl   the engine failed (exit 150)
+//   spock trace on specs/bakery.spock --model two_procs with any trace, even one whose first
+//   line gives the whole initial state (num, flag, unchecked, max, nxt all zero/empty, pc Ncs)
+// engine/trace_roundtrip.py --open flags both (P1 TRACE-ENGINE-FAILED): a one-line trace that
+// observes nothing.
+// Expected: matches. Fix: grow the store in the emit callbacks of `initial` and `step`
+// (trace.rs:821, 910), as the search does; spock trace is single-threaded, so it can grow there.
+struct State { m: Map<0..=2, 0..=127> }
+impl State {
+    action init() -> State {
+        let a = one_of(0..=127);
+        let b = one_of(0..=127);
+        let c = one_of(0..=127);
+        let m = {0 -> a, 1 -> b, 2 -> c};
+        require (a + b + c) % 3 == 0;
+        State { m }
+    }
+    action next(self) -> State { self }
+}
+model m { init = State::init; next = State::next; deadlock = false; }

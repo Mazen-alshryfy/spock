@@ -14,6 +14,11 @@ or size1..size9 in the same file that check the same invariants and properties):
   P1 SYMBOLIC-ASSUMPTION-SPURIOUS  --symbolic says an assumption is false, but check finds it
                            true (on the model, or for an abstract model on some sibling).
   P1 PANIC                 any run panics.
+  P1 TRIAGE-FALSE-REAL-BUG  prove's CTI triage (since 04741d3) says a failure's pre-state is
+                           reachable ("real bug"), but check explores every state of the model
+                           without a violation; for a model with abstract types or constants,
+                           every sibling big enough for the atoms of the failure and its
+                           witness does.
   P2 PROVED-BUT-ERRONEOUS  check fails evaluating the spec (overflow, division by zero, no
                            `choose` witness, a constant outside its type, ...), prove says
                            proved or --symbolic says ok. Integer overflow counts only in a
@@ -176,6 +181,25 @@ def main():
                 "complete": o["kind"] == "ok" and d.get("distinct", 0) < int(a.max_distinct),
                 "abstract": o["kind"] == "error" and "needs atoms" in msg, "panic": panicked(err)}
 
+    def triage_flags(spec, model, ex, truth, failures):
+        real = [f for f in failures if (f.get("reachability") or {}).get("kind") == "reachable"]
+        if not real:
+            return []
+        label = real[0].get("label")
+        if ex.get("complete"):
+            return [f"P1 TRIAGE-FALSE-REAL-BUG {label}: check explores every state, no violation"]
+        message = ex.get("message") or ""
+        if ex["kind"] != "error" or not ("needs atoms" in message or "needs a value for" in message):
+            return []
+        used = len(set(re.findall(r'"(n\d+)"', json.dumps(real[0]))))
+        mine = checks_of(spec, model)
+        sibs = [m for m in truth if SIZE.match(m) and checks_of(spec, m) == mine
+                and len(atoms_of(spec, m) or [None] * used) >= used]
+        if sibs and all(truth[m].get("complete") for m in sibs):
+            return [f"P1 TRIAGE-FALSE-REAL-BUG {label}: every sibling ({', '.join(sorted(sibs))}) "
+                    "explores every state, no violation"]
+        return []
+
     def one(spec, model, truth):
         flags = []
         ex = truth[model]
@@ -194,6 +218,7 @@ def main():
         flags += smt_error_flags("prove", pk, (d or {}).get("outcome", {}).get("message", ""), ex)
         if panicked(err):
             flags.append("P1 PANIC in prove")
+        flags += triage_flags(spec, model, ex, truth, (d or {}).get("failures") or [])
         names = {t["name"] for t in viol.values()}
         if pk == "proved" and names - set(unchecked):
             flags.append(f"P0 PROVED-BUT-VIOLATED {sorted(names - set(unchecked))}")

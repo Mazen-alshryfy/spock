@@ -16,7 +16,10 @@
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use crate::word::{Tag, Word};
@@ -75,15 +78,21 @@ struct Arena {
     /// Entries this arena's writer published.
     count: AtomicUsize,
     claimed: AtomicBool,
+    /// `true` while this writer is probing `Store::slots` inside `StoreWriter::intern`.
+    in_intern: AtomicBool,
 }
 
 pub struct Store {
-    /// Replaced only by `grow`, which no other thread may run beside.
+    /// Replaced only by `grow` (or `grow_live`, which quiesces all `in_intern` writers first).
     slots: UnsafeCell<Box<[AtomicU64]>>,
     arenas: Box<[Arena]>,
     /// Each arena's table of chunks, by writer, for machine code to read entries without a
     /// call: the tables never move.
     tables: Box<[*const AtomicPtr<u64>]>,
+    /// Set while `grow_live` is quiescing writers and rehashing `slots`.
+    growing: AtomicBool,
+    grow_mu: Mutex<()>,
+    grow_cv: Condvar,
 }
 
 // SAFETY: every field but `slots` and `tables` is Sync. `slots` is read through shared
@@ -115,10 +124,18 @@ impl Store {
                 sizes: (0..CHUNKS).map(|_| AtomicUsize::new(0)).collect(),
                 count: AtomicUsize::new(0),
                 claimed: AtomicBool::new(false),
+                in_intern: AtomicBool::new(false),
             })
             .collect::<Box<[Arena]>>();
         let tables = arenas.iter().map(|a| a.chunks.as_ptr()).collect();
-        Store { slots: UnsafeCell::new(zeroed_slots(log2)), arenas, tables }
+        Store {
+            slots: UnsafeCell::new(zeroed_slots(log2)),
+            arenas,
+            tables,
+            growing: AtomicBool::new(false),
+            grow_mu: Mutex::new(()),
+            grow_cv: Condvar::new(),
+        }
     }
 
     /// Each writer's table of chunks: an entry with id `id` has its header at word
@@ -208,6 +225,36 @@ impl Store {
         // SAFETY: the caller guarantees nothing else reads the slots meanwhile.
         unsafe { *self.slots.get() = new };
     }
+
+    /// Blocks while another thread is running [`Self::grow_live`].
+    fn wait_for_grow(&self) {
+        let mut guard = self.grow_mu.lock().expect("store grow lock");
+        while self.growing.load(Ordering::Acquire) {
+            guard = self.grow_cv.wait(guard).expect("store grow lock");
+        }
+    }
+
+    /// Safely grows the slot table on demand from inside `StoreWriter::intern`, even while
+    /// other writers are actively computing in parallel. Quiesces only active `in_intern`
+    /// probes (bounded hash lookups, never VM loops or barriers), so this cannot deadlock.
+    fn grow_live(&self, target_log2: u32) {
+        let _guard = self.grow_mu.lock().expect("store grow lock");
+        if self.slots().len() >= (1usize << target_log2) {
+            return;
+        }
+        self.growing.store(true, Ordering::SeqCst);
+        for arena in &self.arenas {
+            while arena.in_intern.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+        }
+        let threads = self.arenas.len().min(8);
+        // SAFETY: `growing` is true (blocking new entries into `intern`) and every arena has
+        // `in_intern == false`, so no other thread can access `self.slots`.
+        unsafe { self.grow(target_log2, threads) };
+        self.growing.store(false, Ordering::Release);
+        self.grow_cv.notify_all();
+    }
 }
 
 impl Drop for Store {
@@ -283,45 +330,78 @@ impl<'s> StoreWriter<'s> {
 
     /// The word of the value `kind` and `words` make, stored once.
     pub fn intern(&mut self, kind: Kind, words: &[Word]) -> Word {
-        let store = self.store;
-        let slots = store.slots();
-        let mask = slots.len() - 1;
         let hash = entry_hash(kind, words);
         let tag = (hash >> ID_BITS) | 1;
-        let mut i = hash as usize & mask;
+        let store = self.store;
+        let arena = &store.arenas[self.writer];
         let mut staged: Option<u64> = None;
-        let mut probes = 0;
+
         loop {
-            let mut slot = slots[i].load(Ordering::Acquire);
-            if slot == 0 {
-                let id = *staged.get_or_insert_with(|| self.stage(kind, words));
-                match slots[i].compare_exchange(
-                    0,
-                    (tag << ID_BITS) | id,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        self.commit(words.len());
-                        store.arenas[self.writer].count.fetch_add(1, Ordering::Relaxed);
-                        return Word::compound(kind.tag(), id);
-                    }
-                    Err(winner) => slot = winner,
-                }
+            if store.growing.load(Ordering::Acquire) {
+                store.wait_for_grow();
             }
-            if slot >> ID_BITS == tag {
-                let id = slot & ID_MASK;
-                let (k, w) = store.entry(id);
-                if k == kind && w == words {
-                    if let Some(staged) = staged {
-                        self.abandon(staged);
-                    }
-                    return Word::compound(kind.tag(), id);
-                }
+            arena.in_intern.store(true, Ordering::SeqCst);
+            if store.growing.load(Ordering::SeqCst) {
+                arena.in_intern.store(false, Ordering::Release);
+                store.wait_for_grow();
+                continue;
             }
-            i = (i + 1) & mask;
-            probes += 1;
-            assert!(probes <= mask, "the value store is full");
+
+            let slots = store.slots();
+            let mask = slots.len() - 1;
+            let mut i = hash as usize & mask;
+            let mut probes = 0usize;
+            let mut need_grow = false;
+
+            let result = loop {
+                let mut slot = slots[i].load(Ordering::Acquire);
+                if slot == 0 {
+                    let id = *staged.get_or_insert_with(|| self.stage(kind, words));
+                    match slots[i].compare_exchange(
+                        0,
+                        (tag << ID_BITS) | id,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.commit(words.len());
+                            let prev = arena.count.fetch_add(1, Ordering::Relaxed);
+                            if (prev & 0xfff) == 0xfff && store.len() * 2 > slots.len() {
+                                need_grow = true;
+                            }
+                            break Some(Word::compound(kind.tag(), id));
+                        }
+                        Err(winner) => slot = winner,
+                    }
+                }
+                if slot >> ID_BITS == tag {
+                    let id = slot & ID_MASK;
+                    let (k, w) = store.entry(id);
+                    if k == kind && w == words {
+                        if let Some(staged) = staged.take() {
+                            self.abandon(staged);
+                        }
+                        break Some(Word::compound(kind.tag(), id));
+                    }
+                }
+                i = (i + 1) & mask;
+                probes += 1;
+                if probes >= (mask >> 1).max(1) || (probes >= 256 && store.len() * 2 > slots.len())
+                {
+                    need_grow = true;
+                    break None;
+                }
+            };
+
+            let target_log2 = slots.len().trailing_zeros() + 1;
+            arena.in_intern.store(false, Ordering::Release);
+
+            if need_grow {
+                store.grow_live(target_log2);
+            }
+            if let Some(word) = result {
+                return word;
+            }
         }
     }
 

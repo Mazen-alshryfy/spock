@@ -12,15 +12,20 @@ init and only the failing target checked. Then `spock trace` replays [pre, post]
   CTI-STEP-UNDEFINED (P3) check can't take the step: evaluating it from the pre-state fails
                           (prove's consecution doesn't assume the action is well-defined,
                           which its own obligation proves)
+  CTI-PRE-UNDEFINED (P3)  evaluating the target (or the types) at the pre-state fails, so check
+                          could never reach it (since 896dacf prove assumes wd(Ind)(s_cur) only
+                          in its well-definedness tasks, not in consecution)
+CTI-REPLAY-ERROR (TOOL) means spock trace couldn't load the replay copy: a bug of this tool.
 A failure prove calls "doesn't preserve State types" must replay to a type error, a step
-property to that step property. Evaluation (well-definedness) failures, refinement and
-abstract atoms aren't replayed: a spec can't name a model's atoms.
+property to that step property. Evaluation (well-definedness) failures and refinement aren't
+replayed. A spec can't name a model's atoms, so a state with atoms is built under one `any`
+binder per atom, pairwise distinct within a type; spock trace picks the branch that matches.
 
 usage: cti_replay.py SPEC|DIR... [--model M] [--timeout 10] [--spock BIN] [--out DIR]"""
 import argparse, json, os, re, shutil, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
-from common import add_common_args, isolate_cache, out_dir, run  # noqa: E402
+from common import add_common_args, isolate_cache, no_triage, out_dir, run  # noqa: E402
 
 
 class Skip(Exception):
@@ -109,7 +114,7 @@ class Types:
             if m.group(2) == ";":
                 self.defs[name] = ("abstract",)
                 continue
-            rhs = src[m.end():src.index(";", m.end())].strip()
+            rhs = decl_rhs(src, m.end())
             if rhs.startswith("{"):
                 self.defs[name] = ("atoms",)
             elif rhs.startswith("|"):
@@ -149,6 +154,26 @@ class Types:
         raise Skip(f"unknown type {name}")
 
 
+def decl_rhs(src, start):
+    """The right-hand side of `type X = ...` from `start`: up to `;`, or, since a variant may
+    omit it, up to the end of the first line (outside brackets) not followed by a `|` line."""
+    depth, i = 0, start
+    while i < len(src):
+        ch = src[i]
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>" and depth:
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            break
+        elif ch == "\n" and depth == 0:
+            nxt = src[i + 1:].lstrip()
+            if not nxt.startswith("|"):
+                break
+        i += 1
+    return src[start:i].strip()
+
+
 def balanced(src, open_at):
     depth = 0
     for j in range(open_at, len(src)):
@@ -161,12 +186,15 @@ def balanced(src, open_at):
     raise Skip("unbalanced braces")
 
 
-def split_top(s, sep):
+def split_top(s, sep, angles=True):
+    """Splits s at sep outside brackets; angles=False for expressions, where `<`, `>` and
+    `->` are operators, not brackets."""
     out, depth, cur = [], 0, ""
+    opens, closes = ("{([<", "})]>") if angles else ("{([", "})]")
     for ch in s:
-        if ch in "{([<":
+        if ch in opens:
             depth += 1
-        elif ch in "})]>":
+        elif ch in closes:
             depth -= 1
         if ch == sep and depth == 0:
             out.append(cur)
@@ -205,7 +233,9 @@ def render(types, prefix, ty, v):
     if d[0] == "alias":
         return render(types, d[1], d[2], v)
     if d[0] in ("atoms", "abstract"):
-        raise Skip(f"a value of atom type {full}")
+        if ATOMS is None or not isinstance(v, str):
+            raise Skip(f"a value of atom type {full}")
+        return ATOMS.setdefault((full, v), f"__atom{len(ATOMS)}")
     if d[0] == "struct":
         return f"{full} {{ " + ", ".join(f"{f}: {render(types, p, t, v[f])}" for f, (p, t) in d[2]) + " }"
     if d[0] == "variant":
@@ -220,10 +250,29 @@ def render(types, prefix, ty, v):
     raise Skip(f"can't render {full}")
 
 
+ATOMS = None  # while state_literal renders: {(atom type, atom name): binder}
+
+
 def state_literal(types, state):
+    """The state as a step: a literal, under `any` binders for the atoms it mentions."""
+    global ATOMS
     if "State" not in types.defs:
         raise Skip("no State struct")
-    return render(types, "", ("name", "State", []), state)
+    ATOMS = {}
+    try:
+        lit = render(types, "", ("name", "State", []), state)
+        atoms = ATOMS
+    finally:
+        ATOMS = None
+    by_type = {}
+    for (full, _), b in atoms.items():
+        by_type.setdefault(full, []).append(b)
+    distinct = [f"require {x} != {y}; " for bs in by_type.values()
+                for i, x in enumerate(bs) for y in bs[i + 1:]]
+    body = "".join(distinct) + lit
+    for (full, _), b in reversed(list(atoms.items())):
+        body = f"any {b}: {full} {{ {body} }}"
+    return body
 
 
 # ---- models ---------------------------------------------------------------------------------
@@ -237,7 +286,8 @@ def model_entries(src, model):
     m = re.search(r"\bmodel\s+" + re.escape(model) + r"\s*\{", src)
     if not m:
         raise Skip(f"no model {model}")
-    entries = [e.strip() for e in split_top(balanced(src, m.end() - 1), ";") if e.strip()]
+    entries = [e.strip() for e in split_top(balanced(src, m.end() - 1), ";", angles=False)
+               if e.strip()]
     if any(e.startswith("spec") for e in entries):
         raise Skip("model with `spec =`")
     return [e for e in entries if e.split("=")[0].strip().split()[0] not in DROP
@@ -272,6 +322,8 @@ def replay(a, spec, model, f, n, outdir):
     first = pre if pre else post
     if not first:
         return None
+    if pre and not post and f.get("kind") not in ("init_type", "init_inductive", "safety_invariant"):
+        return None  # a step whose post-state prove couldn't decode: nothing to judge
     lit = state_literal(types, first["state"])
     entries = model_entries(strip_comments(src), model)
     field, name = tgt
@@ -309,9 +361,10 @@ def judge(a, path, tr, base, lines, field, name):
         lines[1] = {"action": None, "args": [], "state": lines[1]["state"]}
         open(tr, "w").write("".join(json.dumps(x) + "\n" for x in lines))
         code, o, text = trace()
-    if o is None:
+    if o is None or (o.get("kind") == "error" and o.get("line") is None):
+        # spock trace couldn't load the replay copy: a bug of this tool, not of prove
         shutil.move(path, base + ".spock")
-        return ("CTI-REPLAY-ERROR", text.strip()[:200], base + ".spock")
+        return ("CTI-REPLAY-ERROR", (o or {}).get("message") or text.strip()[:200], base + ".spock")
     want_line = len(lines)
     msg = o.get("message", "") + str(o.get("name", ""))
     is_types = o.get("kind") == "invariant" and (o.get("name") or "").startswith("State.") or \
@@ -322,9 +375,11 @@ def judge(a, path, tr, base, lines, field, name):
     finding = None
     EVAL = ("overflow", "division by zero", "no element", "isn't in the map", "out of range",
             "empty", "key twice")
-    if o.get("kind") == "error" and any(k in o.get("message", "") for k in EVAL) and \
-            o.get("line") == want_line and want_line == 2:
+    undefined = o.get("kind") == "error" and any(k in o.get("message", "") for k in EVAL)
+    if undefined and o.get("line") == want_line and want_line == 2:
         finding = ("CTI-STEP-UNDEFINED", o)
+    elif undefined and o.get("line") == 1 and want_line == 2:
+        finding = ("CTI-PRE-UNDEFINED", o)
     elif o.get("kind") == "divergence" or o.get("kind") == "diverges" or code == 14:
         finding = ("CTI-NOT-A-STEP", o)
     elif hit and o.get("line") == want_line:
@@ -366,7 +421,8 @@ def main():
         models = [a.model] if a.model else re.findall(r"^\s*model\s+(\w+)", open(spec).read(), re.M)
         for model in models:
             code, out, err = run([a.spock, "prove", spec, "--model", model, "--json",
-                                  "--timeout", str(a.timeout), "--workers", "1"], a.timeout * 30)
+                                  "--timeout", str(a.timeout), "--workers", "1"] + no_triage(a.spock),
+                                 a.timeout * 30)
             try:
                 fails = json.loads(out).get("failures") or []
             except Exception:  # noqa: BLE001
@@ -383,7 +439,8 @@ def main():
                 tally["replayed"] += 1
                 if r:
                     tally["findings"] += 1
-                    sev = "P3" if r[0] == "CTI-STEP-UNDEFINED" else "P2"
+                    sev = {"CTI-STEP-UNDEFINED": "P3", "CTI-PRE-UNDEFINED": "P3",
+                           "CTI-REPLAY-ERROR": "TOOL"}.get(r[0], "P2")
                     print(f"{sev} {r[0]}: {spec} --model {model}: {f['label']}: "
                           f"{json.dumps(r[1])[:200]} ({r[2]})", flush=True)
     print(json.dumps(tally))

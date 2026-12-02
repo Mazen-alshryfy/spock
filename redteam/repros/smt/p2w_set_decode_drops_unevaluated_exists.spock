@@ -1,0 +1,44 @@
+// P2-W: prove's CTIs and `--symbolic` traces silently drop the elements of a set when z3
+// gives their membership as an unevaluated quantifier.
+// `{ self.ps[p].dest for p in g }` is the lambda
+// `(lambda ((el Int)) (exists ((sb Person)) (and (select g sb) (= el (dest (ps sb))))))`.
+// On it, `(get-value ((select buttons' 1) (select buttons' 2)))` answers
+// `(exists ((__sb_3 T_0)) ...)` for each element, not `true` or `false`.
+// Cause: decode.rs `decode_set` (~304-321 at 59c6177) keeps a probed element only when its
+// value is the atom `true`. A quantified answer is dropped silently, and the decoder falls
+// back to `Ok(Value::Set(Vec::new()))` (~392).
+// Seen in specs/: elevator (enter_elevator: `buttons_pressed` isn't updated in the post-state)
+// and slush (query_sample_set: `queries` decodes as {}). cti_replay flags both as CTI-NOT-A-STEP.
+// Since 4cbb7a4 at least. Results at 59c6177 (= v0.8.0):
+//   board, board_direct   check 12, prove 12, --symbolic 12.
+//     The CTI is "step: State::board  n = 1", with buttons left {}, which satisfies
+//     none_pressed. --symbolic's trace has `buttons: []` at the violating state, and
+//     spock trace rejects it (differential.py: P2 SYMBOLIC-TRACE-INVALID).
+//   ident (control)       a filtered identity comprehension: `b` decodes right (e.g. `b = {2}`)
+// Expected: buttons = {1} (or {2}) in the post-state.
+// Fixed in 11cafdb: `resolve_bool_answers` expands `exists`/`forall` over finite sorts into
+// `let` instances and asks again, and an answer it can't evaluate fails the decode. board and
+// board_direct now show buttons = {2} / {1}, and their CTIs and traces replay. Int-element
+// sets and Int-keyed maps still fail open: see p2y_int_set_decode_fails_open.spock.
+type Person;
+struct PS { dest: 1..=2, waiting: Bool }
+struct State { ps: Map<Person, PS>, buttons: Set<1..=2>, a: Set<0..=3>, b: Set<0..=3>, n: 0..=1 }
+impl State {
+    action init() -> State {
+        State { ps: { p -> PS { dest: 2, waiting: true } for p: Person }, buttons: {}, a: {1, 2}, b: {}, n: 0 }
+    }
+    action board(self) -> State {
+        let g = { p for p: Person if self.ps[p].waiting };
+        require !g.is_empty();
+        State { ..self, buttons: self.buttons | { self.ps[p].dest for p in g }, n: 1 }
+    }
+    action board_direct(self) -> State {
+        State { ..self, buttons: self.buttons | { self.ps[p].dest for p: Person if self.ps[p].waiting }, n: 1 }
+    }
+    action ident(self) -> State { State { ..self, b: { x for x in self.a if x > 0 } } }
+    fn none_pressed(self) -> Bool { self.buttons.is_empty() }
+    fn empty_b(self) -> Bool { self.b.is_empty() }
+}
+model board { type Person = {p1, p2}; init = State::init; next = State::board; deadlock = false; invariants = [State::none_pressed]; }
+model board_direct { type Person = {p1, p2}; init = State::init; next = State::board_direct; deadlock = false; invariants = [State::none_pressed]; }
+model ident { type Person = {p1, p2}; init = State::init; next = State::ident; deadlock = false; invariants = [State::empty_b]; }

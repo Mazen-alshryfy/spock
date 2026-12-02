@@ -13,7 +13,7 @@ use spock_engine::{
     Outcome as CheckOutcome,
     trace::{Options, Outcome},
 };
-use spock_ir::{ActionId, Program, Seen, Step, TypeDefKind};
+use spock_ir::{Program, Seen, TypeDefKind};
 use spock_report::{Sources, TraceFile};
 
 use crate::{AsTrace, Trace};
@@ -531,7 +531,7 @@ pub fn check_dir(
         Rejected::error(spock_report::diagnostics(&errors, &path_str, &source, false))
     })?;
     let spec_actions: Vec<String> = program.actions.iter().map(|a| a.name.clone()).collect();
-    let leaf_actions = leaf_spec_actions(&program);
+    let leaf_actions = spock_engine::trace::step_actions(&program);
     let spec_fields = state_field_names(&program);
 
     let sources = Sources { spec: &path_str, source: &source, program: &program, color: false };
@@ -665,7 +665,7 @@ fn check_loaded(sources: &Sources<'_>, trace_label: &str, text: &str) -> Result<
                 }
             }
             let spec_actions = program.actions.iter().map(|a| a.name.clone()).collect();
-            let leaf_actions = leaf_spec_actions(program);
+            let leaf_actions = spock_engine::trace::step_actions(program);
             let spec_fields = state_field_names(program);
             let observed_fields = collect_observed_fields(&read, &spec_fields);
             return Ok(Matched {
@@ -714,62 +714,6 @@ fn collect_observed_fields(trace: &spock_ir::Trace, spec_fields: &[String]) -> B
         }
     }
     out
-}
-
-/// Collects leaf actions reachable from `program.model.next` in declaration order.
-/// When `next` delegates to sub-actions via `Step::Bind`, only the leaf actions are returned;
-/// when `next` yields directly without delegating, `next` itself is returned.
-fn leaf_spec_actions(program: &Program) -> Vec<String> {
-    fn walk_binds(step: &Step, out: &mut Vec<ActionId>) {
-        match step {
-            Step::Yield(_) | Step::Stop => {}
-            Step::Let { then, .. } | Step::OneOf { then, .. } => walk_binds(then, out),
-            Step::Any(branches) => {
-                for b in branches {
-                    walk_binds(b, out);
-                }
-            }
-            Step::If { then, otherwise, .. } => {
-                walk_binds(then, out);
-                walk_binds(otherwise, out);
-            }
-            Step::Match { arms, .. } => {
-                for (_, arm) in arms {
-                    walk_binds(arm, out);
-                }
-            }
-            Step::Bind { action, then, .. } => {
-                out.push(*action);
-                walk_binds(then, out);
-            }
-        }
-    }
-
-    fn collect_leaves(
-        program: &Program,
-        id: ActionId,
-        visiting: &mut BTreeSet<u32>,
-        leaves: &mut BTreeSet<u32>,
-    ) {
-        if !visiting.insert(id.0) {
-            return;
-        }
-        let mut children = Vec::new();
-        walk_binds(&program.actions[id.index()].body, &mut children);
-        if children.is_empty() {
-            leaves.insert(id.0);
-        } else {
-            for child in children {
-                collect_leaves(program, child, visiting, leaves);
-            }
-        }
-        visiting.remove(&id.0);
-    }
-
-    let mut visiting = BTreeSet::new();
-    let mut leaves = BTreeSet::new();
-    collect_leaves(program, program.model.next, &mut visiting, &mut leaves);
-    leaves.into_iter().map(|id| program.actions[id as usize].name.clone()).collect()
 }
 
 fn missing_from(expected: &[String], observed: &BTreeSet<String>) -> Vec<String> {

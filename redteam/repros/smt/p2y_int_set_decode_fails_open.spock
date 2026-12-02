@@ -1,0 +1,89 @@
+// P2-Y: `spock check --symbolic` traces and `spock prove` counterexamples silently drop the
+// elements of an `Int` set, or the keys of an `Int`-keyed map, that are computed rather than
+// written in the spec. `far()` is {126, 140}; neither number appears in the spec or in the
+// solver's model term, so the decoder's probe misses both (decode.rs `probe_domain_values`,
+// 683: -8..=32 plus the literals in the spec and the model term, filled in between).
+// Two checks should catch it, and neither does:
+//  - sets: the completeness check (decode.rs 331-364) asks `(= arr recon)` and fails the
+//    decode only when the answer is the atom `false` (358-359); z3 answers with an unevaluated
+//    `(forall ((__el_0 Int)) (! (let ((a!1 (exists ((__sb_1 Int)) (and (or (= 77 __sb_1)
+//    (= 63 __sb_1)) (= __el_0 (+ 63 __sb_1)))))) (not a!1)) :skolemid generated))`, which passes
+//    as complete. A get-value error passes too (`if let Ok`), and the check runs only when the
+//    set has an SMT path (331), so sets inside sequences or set elements are never checked.
+//  - maps: `decode_map`'s probe (575) has no completeness check at all.
+// Results at 11cafdb (= 1d6d7a5's crates):
+//   model       check (state after the step)  prove CTI post-state  --symbolic last state
+//   set_proj    s = {126, 140}                 s = {}                s = {}
+//   map_proj    m = {126 -> 126, 140 -> 140}   m = {}                m = {}
+//   nested      ms[0] = {126, 140}             ms[0] = {}            ms[0] = {}
+//   ctl_update  s = {126}, m = {126 -> 126}    right                 right
+// The pinned invariant fixes prove's pre-state to the initial one, so the CTI's post-state is
+// known exactly; "preserves State::pinned#1" is even shown with a post-state that satisfies
+// pinned. differential.py flags SYMBOLIC-TRACE-INVALID on the three, cti_replay.py
+// CTI-NOT-A-STEP on their six CTIs; decode_fuzz.py finds 18 such cases in seeds 0..200 (Int
+// sets, Int-keyed maps, Set<Int> in a map or a sequence), some with only part of the set
+// shown (si = {4, 24, 56} for {4, 24, 56, 192, 240}). Present since 4cbb7a4 at least.
+// Expected: the state check reaches, or "could not be decoded completely".
+// Fix: fail closed. Treat the completeness answer as complete only when it is the atom `true`
+// (after resolve_bool_answers), fail on a get-value error, check sets without an SMT path
+// against their own term, and give Int-keyed maps the same check on their key set, e.g.
+// `(= (lambda ((k Int)) ((_ is OptSome) (select m k))) recon)`. To decode such sets instead of
+// failing: the model's value is a closed lambda (here `(lambda ((__el_0 Int)) (exists ((__sb_1
+// Int)) ...))`), so enumerate its solutions in a fresh solver: assert the body for a fresh
+// `el`, check-sat, read el, block it, repeat up to the element cap.
+struct State {
+    n: Int,
+    s: Set<Int>,
+    m: Map<Int, Int>,
+    ms: Map<0..=1, Set<Int>>,
+}
+
+impl State {
+    action init() -> State {
+        State { n: 0, s: {}, m: {}, ms: {0 -> {}, 1 -> {}} }
+    }
+
+    fn base(self) -> Set<Int> {
+        { (self.n + 7) * (self.n + 9), (self.n + 7) * (self.n + 11) }
+    }
+
+    fn far(self) -> Set<Int> {
+        { k + (self.n + 7) * (self.n + 9) for k in self.base() }
+    }
+
+    action set_proj(self) -> State {
+        require self.n == 0;
+        State { ..self, n: 1, s: self.far() }
+    }
+
+    action map_proj(self) -> State {
+        require self.n == 0;
+        State { ..self, n: 1, m: { k -> k for k in self.far() } }
+    }
+
+    action nested(self) -> State {
+        require self.n == 0;
+        State { ..self, n: 1, ms: self.ms.update(0, self.far()) }
+    }
+
+    // Control: a computed key through plain updates decodes right.
+    action ctl_update(self) -> State {
+        require self.n == 0;
+        let k = (self.n + 7) * (self.n + 9) * 2;
+        State { ..self, n: 1, s: self.s | {k}, m: self.m.update(k, k) }
+    }
+
+    fn zero(self) -> Bool {
+        self.n == 0
+    }
+
+    // Pins prove's pre-state to the initial one, so only the post-state is in question.
+    fn pinned(self) -> Bool {
+        self.s == {} && self.m == {} && self.ms == {0 -> {}, 1 -> {}}
+    }
+}
+
+model set_proj { init = State::init; next = State::set_proj; invariants = [State::zero, State::pinned]; deadlock = false; }
+model map_proj { init = State::init; next = State::map_proj; invariants = [State::zero, State::pinned]; deadlock = false; }
+model nested { init = State::init; next = State::nested; invariants = [State::zero, State::pinned]; deadlock = false; }
+model ctl_update { init = State::init; next = State::ctl_update; invariants = [State::zero, State::pinned]; deadlock = false; }

@@ -1,0 +1,45 @@
+// P2-Z: the trace coverage gate (spock_trace eb69435, spock trace 6a63619) counts the wrong
+// actions. `Matched::leaf_actions`, which `Coverage::require_all_actions()` checks, is
+// computed from the `Step::Bind` tree of `next` (spock_trace check.rs:722
+// `leaf_spec_actions`: an action is a leaf when it binds no other), while
+// spock trace names a step by the innermost action `next` reaches through calls on `self` in
+// tail position (spock_engine trace.rs:186-191, `compiled.code.sites`). They differ both ways:
+//  - model nontail: `wrap` calls `incr` in non-tail position (`let s = self.incr(); ...`), so
+//    the steps are `wrap` and `next_nontail` (its own branch), but leaf_actions = [incr].
+//    The trace p2z_nontail.jsonl exercises both steps, and require_all_actions() fails with
+//    "actions covered 0/1: missing State::incr", a name spock trace refuses as a label
+//    ("State::incr names no step of next"): the gate can't be met.
+//  - model inline: `next_inline` both dispatches (`self.mid()`, `self.direct()`) and yields a
+//    state of its own (`State { ..self, y: 0 }`), so it isn't a leaf: check_dir over p2z_inline/
+//    (incr, bump and direct, never next_inline's own branch) passes require_all_actions().
+// In specs/ 26 of 175 models differ: 19 list leaves that name no step (crdt mc: `reduction`;
+// replicated_log x8, bcast_byz, bcast_folklore, bosco, nbacc_ray97, prisoner x4,
+// inner_sequential), and 26 have steps it never requires (crdt: increment_and_reduction,
+// gossip_and_reduction; aba_asyn_byz, cf1s_folklore, nbacg_guer01, spanning: next; ...).
+// Since 6a63619 the CLI has the gate too, with a copy of the function (crates/spock/src/trace.rs
+// :185), and vitest-spock's requireAllActions reads its JSON (dc640d3):
+//   spock trace p2z_coverage_leaf_actions.spock p2z_nontail.jsonl --model nontail
+//     --require-all-actions  ->  "error: trace coverage failed: actions covered 0/1: missing
+//     State::incr", exit 16; `--json` on p2z_inline/*.jsonl lists leaf_actions without
+//     next_inline.
+// In Rust: spock_trace::check_file(SPEC, Some("nontail"), "p2z_nontail.jsonl")?
+//   .check_coverage(&Coverage::new().require_all_actions()) fails the same way, and
+//   check_dir(SPEC, Some("inline"), "p2z_inline")?.check_coverage(..) passes.
+// Expected: leaf_actions = the actions with a step site, as spock trace computes them:
+//   nontail [wrap, next_nontail], inline [incr, bump, direct, next_inline].
+struct State { x: 0..=3, y: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0, y: 0 } }
+    action incr(self) -> State { require self.x < 3; State { ..self, x: self.x + 1 } }
+    action bump(self) -> State { require self.y < 3; State { ..self, y: self.y + 1 } }
+    action mid(self) -> State { any { self.incr(), self.bump() } }
+    action direct(self) -> State { require self.x == 0; State { ..self, x: 3 } }
+    action next_inline(self) -> State { any { self.mid(), self.direct(), State { ..self, y: 0 } } }
+    action wrap(self) -> State {
+        let s = self.incr();
+        State { ..s, y: 1 }
+    }
+    action next_nontail(self) -> State { any { self.wrap(), State { ..self, y: 0 } } }
+}
+model inline { init = State::init; next = State::next_inline; deadlock = false; }
+model nontail { init = State::init; next = State::next_nontail; deadlock = false; }

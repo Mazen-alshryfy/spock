@@ -261,6 +261,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// Returns the underlying solver backend (`Z3` or `Cvc5`).
+    pub(crate) fn solver(&self) -> Solver {
+        self.solver
+    }
+
     /// Spawns `solver` in SMT-LIB2 mode with a per-query timeout (`Duration::ZERO` = no limit).
     pub fn start(solver: Solver, timeout: Duration, record: bool) -> Result<Self, String> {
         #[cfg(unix)]
