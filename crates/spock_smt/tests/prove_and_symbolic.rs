@@ -1573,3 +1573,58 @@ model m { init = State::init; next = State::next; deadlock = false; invariants =
         "symbolic must reject derived out-of-range constant: {sym:#?}"
     );
 }
+
+#[test]
+fn unbounded_set_len_small_cardinality_comparisons_prove_and_disprove() {
+    let spec = r#"
+type Client;
+struct State { checking: Map<Client, Bool>, nums: Set<Int> }
+impl State {
+    action init() -> State {
+        State { checking: { c -> false for c: Client }, nums: {42} }
+    }
+    action start_safe(self) -> State {
+        require { c for c: Client if self.checking[c] }.len() == 0;
+        any c: Client {
+            Self { ..self, checking: self.checking.update(c, true) }
+        }
+    }
+    action start_buggy(self) -> State {
+        any c: Client {
+            Self { ..self, checking: self.checking.update(c, true) }
+        }
+    }
+    action finish(self) -> State {
+        any c: Client {
+            require self.checking[c];
+            Self { ..self, checking: self.checking.update(c, false) }
+        }
+    }
+    action next_safe(self) -> State { any { self.start_safe(), self.finish() } }
+    action next_buggy(self) -> State { any { self.start_buggy(), self.finish() } }
+    fn single_checker(self) -> Bool {
+        { c for c: Client if self.checking[c] }.len() <= 1 && self.nums.len() == 1
+    }
+}
+model safe { init = State::init; next = State::next_safe; deadlock = false; invariants = [State::single_checker]; }
+model buggy { init = State::init; next = State::next_buggy; deadlock = false; invariants = [State::single_checker]; }
+"#;
+    let safe_prog = load_inline_abstract(spec, Some("safe"));
+    assert_eq!(prove(&safe_prog, &ProveOptions::default()).outcome, ProveOutcome::Proved);
+    assert_eq!(
+        check_symbolic(&safe_prog, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() })
+            .outcome,
+        SymbolicOutcome::Ok
+    );
+
+    let buggy_prog = load_inline_abstract(spec, Some("buggy"));
+    assert!(matches!(
+        prove(&buggy_prog, &ProveOptions::default()).outcome,
+        ProveOutcome::Failed { .. }
+    ));
+    assert!(matches!(
+        check_symbolic(&buggy_prog, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() })
+            .outcome,
+        SymbolicOutcome::InvariantViolated { .. }
+    ));
+}

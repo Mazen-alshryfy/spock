@@ -3538,15 +3538,25 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         }
     }
 
-    /// Recognizes emptiness checks (`coll.len() == 0`, `coll.len() != 0`, `coll.len() > 0`,
-    /// `coll.len() <= 0`, `coll.len() >= 1`, `coll.len() < 1`, and swapped operands), lowering
-    /// them directly to exact array equality so `Set<Int>::is_empty()` works without `.len()`.
+    /// Recognizes small exact cardinality comparisons (`== 0`, `!= 0`, `> 0`, `<= 0`, `>= 1`,
+    /// `< 1`, and — for unbounded sets/maps where finite summation is unavailable — `<= 1`,
+    /// `< 2`, `>= 2`, `> 1`, `== 1`, `!= 1` and swapped operands), lowering them directly to
+    /// exact array equality or first-order quantifiers.
     fn try_encode_len_zero_cmp(
         &mut self,
         op: BinOp,
         a: &Expr,
         b: &Expr,
     ) -> Result<Option<String>, EncodeError> {
+        #[derive(Clone, Copy)]
+        enum LenCmp {
+            Empty,
+            NonEmpty,
+            AtMostOne,
+            AtLeastTwo,
+            ExactlyOne,
+            NotOne,
+        }
         fn extract<'e>(lhs: &'e Expr, rhs: &Expr) -> Option<(&'e Expr, i64)> {
             if let (ExprKind::Builtin(Builtin::Len, args), ExprKind::Int(n)) =
                 (&lhs.kind, &rhs.kind)
@@ -3556,36 +3566,155 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 None
             }
         }
-        let (coll, is_empty_test) = if let Some((c, n)) = extract(a, b) {
+        let (coll, cmp) = if let Some((c, n)) = extract(a, b) {
             match (op, n) {
-                (BinOp::Eq | BinOp::Le, 0) | (BinOp::Lt, 1) => (c, true),
-                (BinOp::Ne | BinOp::Gt, 0) | (BinOp::Ge, 1) => (c, false),
+                (BinOp::Eq | BinOp::Le, 0) | (BinOp::Lt, 1) => (c, LenCmp::Empty),
+                (BinOp::Ne | BinOp::Gt, 0) | (BinOp::Ge, 1) => (c, LenCmp::NonEmpty),
+                (BinOp::Le, 1) | (BinOp::Lt, 2) => (c, LenCmp::AtMostOne),
+                (BinOp::Ge, 2) | (BinOp::Gt, 1) => (c, LenCmp::AtLeastTwo),
+                (BinOp::Eq, 1) => (c, LenCmp::ExactlyOne),
+                (BinOp::Ne, 1) => (c, LenCmp::NotOne),
                 _ => return Ok(None),
             }
         } else if let Some((c, n)) = extract(b, a) {
             match (op, n) {
-                (BinOp::Eq | BinOp::Ge, 0) | (BinOp::Gt, 1) => (c, true),
-                (BinOp::Ne | BinOp::Lt, 0) | (BinOp::Le, 1) => (c, false),
+                (BinOp::Eq | BinOp::Ge, 0) | (BinOp::Gt, 1) => (c, LenCmp::Empty),
+                (BinOp::Ne | BinOp::Lt, 0) | (BinOp::Le, 1) => (c, LenCmp::NonEmpty),
+                (BinOp::Ge, 1) | (BinOp::Gt, 2) => (c, LenCmp::AtMostOne),
+                (BinOp::Le, 2) | (BinOp::Lt, 1) => (c, LenCmp::AtLeastTwo),
+                (BinOp::Eq, 1) => (c, LenCmp::ExactlyOne),
+                (BinOp::Ne, 1) => (c, LenCmp::NotOne),
                 _ => return Ok(None),
             }
         } else {
             return Ok(None);
         };
+        // Keep quantifier-free exact summation when a small finite domain is already available
+        // for `1`/`2` comparisons; only lower to first-order quantifiers when unbounded.
+        if !matches!(cmp, LenCmp::Empty | LenCmp::NonEmpty) {
+            match &self.enc.p.tys[coll.ty.index()] {
+                Type::Set(et) => {
+                    let has_finite = self.enc.exact_sort_elements(*et, 64).is_some()
+                        || (self.expr_is_typeok(coll)
+                            && self.enc.domain_type_elements(*et, 64).is_some());
+                    if has_finite {
+                        return Ok(None);
+                    }
+                }
+                Type::Map(kt, _) => {
+                    let has_finite = self.enc.exact_sort_elements(*kt, 64).is_some()
+                        || (self.expr_is_typeok(coll)
+                            && self.enc.domain_type_elements(*kt, 64).is_some());
+                    if has_finite {
+                        return Ok(None);
+                    }
+                }
+                Type::Seq(_) => return Ok(None),
+                _ => return Ok(None),
+            }
+        }
         let sc = self.expr(coll)?;
-        let empty = match &self.enc.p.tys[coll.ty.index()] {
-            Type::Set(_) => {
+        let ty = self.enc.p.tys[coll.ty.index()].clone();
+        match ty {
+            Type::Set(et) => {
                 let sort = self.enc.sort(coll.ty);
-                format!("(= {sc} ((as const {sort}) false))")
+                let empty = format!("(= {sc} ((as const {sort}) false))");
+                let es = self.enc.sort(et);
+                let res = match cmp {
+                    LenCmp::Empty => empty,
+                    LenCmp::NonEmpty => format!("(not {empty})"),
+                    LenCmp::AtMostOne => {
+                        let x1 = self.enc.fresh("u1");
+                        let x2 = self.enc.fresh("u2");
+                        format!(
+                            "(forall (({x1} {es}) ({x2} {es})) (=> (and (select {sc} {x1}) (select {sc} {x2})) (= {x1} {x2})))"
+                        )
+                    }
+                    LenCmp::AtLeastTwo => {
+                        let x1 = self.enc.fresh("u1");
+                        let x2 = self.enc.fresh("u2");
+                        format!(
+                            "(exists (({x1} {es}) ({x2} {es})) (and (select {sc} {x1}) (select {sc} {x2}) (not (= {x1} {x2}))))"
+                        )
+                    }
+                    LenCmp::ExactlyOne => {
+                        let x0 = self.enc.fresh("u0");
+                        let x1 = self.enc.fresh("u1");
+                        let x2 = self.enc.fresh("u2");
+                        format!(
+                            "(and (exists (({x0} {es})) (select {sc} {x0})) (forall (({x1} {es}) ({x2} {es})) (=> (and (select {sc} {x1}) (select {sc} {x2})) (= {x1} {x2}))))"
+                        )
+                    }
+                    LenCmp::NotOne => {
+                        let x1 = self.enc.fresh("u1");
+                        let x2 = self.enc.fresh("u2");
+                        format!(
+                            "(or {empty} (exists (({x1} {es}) ({x2} {es})) (and (select {sc} {x1}) (select {sc} {x2}) (not (= {x1} {x2})))))"
+                        )
+                    }
+                };
+                Ok(Some(res))
             }
-            Type::Map(_, vt) => {
-                let cv = self.enc.canon(*vt).0;
+            Type::Map(kt, vt) => {
+                let cv = self.enc.canon(vt).0;
                 let sort = self.enc.sort(coll.ty);
-                format!("(= {sc} ((as const {sort}) OptNone_{cv}))")
+                let empty = format!("(= {sc} ((as const {sort}) OptNone_{cv}))");
+                let ks = self.enc.sort(kt);
+                let has = |k: &str| format!("((_ is OptSome_{cv}) (select {sc} {k}))");
+                let res = match cmp {
+                    LenCmp::Empty => empty,
+                    LenCmp::NonEmpty => format!("(not {empty})"),
+                    LenCmp::AtMostOne => {
+                        let k1 = self.enc.fresh("k1");
+                        let k2 = self.enc.fresh("k2");
+                        format!(
+                            "(forall (({k1} {ks}) ({k2} {ks})) (=> (and {} {}) (= {k1} {k2})))",
+                            has(&k1),
+                            has(&k2),
+                        )
+                    }
+                    LenCmp::AtLeastTwo => {
+                        let k1 = self.enc.fresh("k1");
+                        let k2 = self.enc.fresh("k2");
+                        format!(
+                            "(exists (({k1} {ks}) ({k2} {ks})) (and {} {} (not (= {k1} {k2}))))",
+                            has(&k1),
+                            has(&k2),
+                        )
+                    }
+                    LenCmp::ExactlyOne => {
+                        let k0 = self.enc.fresh("k0");
+                        let k1 = self.enc.fresh("k1");
+                        let k2 = self.enc.fresh("k2");
+                        format!(
+                            "(and (exists (({k0} {ks})) {}) (forall (({k1} {ks}) ({k2} {ks})) (=> (and {} {}) (= {k1} {k2}))))",
+                            has(&k0),
+                            has(&k1),
+                            has(&k2),
+                        )
+                    }
+                    LenCmp::NotOne => {
+                        let k1 = self.enc.fresh("k1");
+                        let k2 = self.enc.fresh("k2");
+                        format!(
+                            "(or {empty} (exists (({k1} {ks}) ({k2} {ks})) (and {} {} (not (= {k1} {k2})))))",
+                            has(&k1),
+                            has(&k2),
+                        )
+                    }
+                };
+                Ok(Some(res))
             }
-            Type::Seq(_) => format!("(= (seq.len {sc}) 0)"),
-            _ => return Ok(None),
-        };
-        Ok(Some(if is_empty_test { empty } else { format!("(not {empty})") }))
+            Type::Seq(_) => {
+                let empty = format!("(= (seq.len {sc}) 0)");
+                Ok(Some(match cmp {
+                    LenCmp::Empty => empty,
+                    LenCmp::NonEmpty => format!("(not {empty})"),
+                    _ => unreachable!(),
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Exact cardinality of a `Set<T>` expression. Never emits an approximate one-sided Skolem
@@ -3654,7 +3783,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         });
         let Some(elems) = elems else {
             return Err(EncodeError::new(
-                "Set::len on an unbounded or out-of-range set is not supported in SMT",
+                "Set::len on an unbounded or out-of-range set is not supported in SMT \
+                 (hint: `len() == 0`, `<= 1`, `== 1`, `>= 2` work directly; other cardinalities \
+                 can be written with `all`/`any` quantifiers)",
                 Some(span),
             ));
         };
