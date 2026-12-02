@@ -441,9 +441,12 @@ spock_trace::check("jobs.spock", Some("finishes"), &trace).unwrap();
 ```
 
 `check` fails with what `spock trace` prints. `args` is one value, a list, or `()`.
-`Trace::to_file(path)` also writes the lines to a file for `spock trace`. To record outside
-tests without spock's compiler and engine, depend on `spock_trace` with
-`default-features = false`.
+`Trace::to_file(path)` and `Trace::for_test(name)` (with `SPOCK_TRACE_DIR`) also write
+`.jsonl` files for `spock trace`. To capture traces directly from `tracing` events or `log`
+records in `cargo test` without changing production code, enable `features = ["tracing"]`
+(`spock_trace::tracing::{Layer, capture}`) or `features = ["log"]`
+(`spock_trace::log::{Logger, capture}`). To record outside tests without spock's compiler
+and engine, depend on `spock_trace` with `default-features = false`.
 
 ## Mistakes to avoid
 

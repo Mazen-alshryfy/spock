@@ -221,6 +221,10 @@ two_procs: a behavior matches 4 of 5 states of run.jsonl (at most 1 candidate st
 A line without an action is any step, or none. A behavior `spock check` prints is a trace
 too. When the code takes steps it can't log, such as a lost message, list their actions in
 the model, `hidden = [State::lose];`, and any number of them may come between two lines.
+In Rust tests, the `spock_trace` crate records traces directly (`Trace::init`/`step`) or
+captures them from `tracing` (`features = ["tracing"]`) and `log` (`features = ["log"]`)
+events, checking them in-process or writing `<test>.jsonl` files via `SPOCK_TRACE_DIR` for
+`spock trace`.
 
 ## Coming from TLA+
 
