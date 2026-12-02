@@ -1318,8 +1318,7 @@ impl<'p> Encoder<'p> {
             let bname = ctx.enc.fresh("qb");
             let bty = locals[lid.index()].ty;
             let bsort = ctx.enc.sort(bty);
-            let dom_tok = matches!(dom, Domain::Type(_))
-                || matches!(dom, Domain::Set(s) if ctx.expr_is_typeok(s));
+            let dom_tok = ctx.domain_binds_typeok(lid, dom);
             let cond = ctx.in_domain(&bname, bty, dom)?;
             if cond != "true" {
                 dom_conds.push(cond);
@@ -1337,7 +1336,9 @@ impl<'p> Encoder<'p> {
             arg_tok.push(true);
         }
         for a in args {
-            arg_tok.push(ctx.expr_is_typeok(a));
+            let p_idx = arg_tok.len();
+            let param_ty = ctx.enc.p.fns[fid.index()].locals[p_idx].ty;
+            arg_tok.push(ctx.expr_is_typeok(a) && ty_within(ctx.enc.p, a.ty, param_ty));
             call_args.push(ctx.expr(a)?);
         }
         let raw_call = ctx.call_fn(fid, call_args, &arg_tok)?;
@@ -1438,7 +1439,8 @@ impl<'p> Encoder<'p> {
             }
             Step::Let { local, value, then } => {
                 let mut ctx = ExprCtx::with_typeok(self, locals, env.clone(), &st.typeok_locals);
-                let val_typeok = ctx.expr_is_typeok(value);
+                let val_typeok = ctx.expr_is_typeok(value)
+                    && ty_within(ctx.enc.p, value.ty, locals[local.index()].ty);
                 let val = ctx.expr(value)?;
                 let skolems = ctx.skolems;
                 let axioms = ctx.axioms;
@@ -1465,8 +1467,7 @@ impl<'p> Encoder<'p> {
                 let vname = self.fresh(&format!("{prefix}_ch"));
                 let vsort = self.sort(lty);
                 let mut ctx = ExprCtx::with_typeok(self, locals, env.clone(), &st.typeok_locals);
-                let dom_typeok = matches!(domain, Domain::Type(_))
-                    || matches!(domain, Domain::Set(s) if ctx.expr_is_typeok(s));
+                let dom_typeok = ctx.domain_binds_typeok(*local, domain);
                 let cond = ctx.in_domain(&vname, lty, domain)?;
                 let mut next_st = st.clone();
                 next_st.skolems.extend(ctx.skolems);
@@ -1554,7 +1555,8 @@ impl<'p> Encoder<'p> {
                 let mut evaluated = Vec::with_capacity(args.len());
                 let mut callee_typeok = FxHashSet::default();
                 for (i, a) in args.iter().enumerate() {
-                    if ctx.expr_is_typeok(a) {
+                    let param_ty = ctx.enc.p.actions[action.index()].locals[i].ty;
+                    if ctx.expr_is_typeok(a) && ty_within(ctx.enc.p, a.ty, param_ty) {
                         callee_typeok.insert(LocalId(i as u32));
                     }
                     evaluated.push(ctx.expr(a)?);
@@ -2204,73 +2206,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         self.emit_array_lambda(&es, "Bool", &x, body)
     }
 
-    /// True when `e` is syntactically guaranteed to satisfy `TypeOK` (a reachable `State`
-    /// parameter `s_cur`/`s_next`, a binder from `Domain::Type`, a field/component/element
-    /// projected from one, or a subset/union of such values). NEVER trusts an arbitrary
-    /// `State`-typed `let` or helper parameter unless `typeok_locals` explicitly proves it.
+    /// Conservative check that `e` is provably `TypeOK` for its own static type `e.ty` under
+    /// `self.typeok_locals` — never trusting unverified `State`-typed bindings or narrowing
+    /// coercions (e.g. `Int -> 0..=2`, `Set<Int> -> Set<0..=2>`).
     fn expr_is_typeok(&self, e: &Expr) -> bool {
-        match &e.kind {
-            ExprKind::Local(id) => self.typeok_locals.contains(id),
-            ExprKind::Const(_) => true,
-            ExprKind::Field(base, _) | ExprKind::Component(base, _) | ExprKind::Index(base, _) => {
-                self.expr_is_typeok(base)
-            }
-            ExprKind::Builtin(Builtin::Subsets | Builtin::UnionAll | Builtin::Keys, args) => {
-                self.expr_is_typeok(&args[0])
-            }
-            ExprKind::Builtin(Builtin::Maps, args) => {
-                self.expr_is_typeok(&args[0]) && self.expr_is_typeok(&args[1])
-            }
-            ExprKind::Binary(BinOp::Intersect | BinOp::Diff, a, _) => self.expr_is_typeok(a),
-            ExprKind::Binary(BinOp::Union, a, b) => {
-                self.expr_is_typeok(a) && self.expr_is_typeok(b)
-            }
-            ExprKind::If { then, otherwise, .. } => {
-                self.expr_is_typeok(then) && self.expr_is_typeok(otherwise)
-            }
-            ExprKind::Struct(_, fields) => fields.iter().all(|f| self.expr_is_typeok(f)),
-            ExprKind::Update { base, updates } => {
-                self.expr_is_typeok(base)
-                    && updates.iter().all(|(path, val)| {
-                        self.expr_is_typeok(val)
-                            && path.iter().all(|step| match step {
-                                PathStep::Field(_) | PathStep::Component(_) => true,
-                                PathStep::Index(idx) => self.expr_is_typeok(idx),
-                            })
-                    })
-            }
-            ExprKind::Call(fid, args) => {
-                let f = &self.enc.p.fns[fid.index()];
-                if f.recursive {
-                    return false;
-                }
-                let mut callee_tok = FxHashSet::default();
-                for (i, a) in args.iter().enumerate() {
-                    if self.expr_is_typeok(a) {
-                        callee_tok.insert(LocalId(i as u32));
-                    }
-                }
-                expr_is_typeok_in(&f.body, &callee_tok)
-            }
-            ExprKind::Tuple(elems) => elems.iter().all(|el| self.expr_is_typeok(el)),
-            ExprKind::Ctor(_, _, fields) => fields.iter().all(|f| self.expr_is_typeok(f)),
-            ExprKind::Set(elems) => elems.is_empty(),
-            ExprKind::SetOf { binders, value, .. } => {
-                let mut tok = self.typeok_locals.clone();
-                for (lid, dom) in binders {
-                    let dom_ok = match dom {
-                        Domain::Type(_) => true,
-                        Domain::Set(s) => expr_is_typeok_in(s, &tok),
-                    };
-                    if !dom_ok {
-                        return false;
-                    }
-                    tok.insert(*lid);
-                }
-                expr_is_typeok_in(value, &tok)
-            }
-            _ => false,
-        }
+        expr_is_typeok_in(self.enc.p, self.locals, e, &self.typeok_locals)
+    }
+
+    fn domain_binds_typeok(&self, lid: LocalId, dom: &Domain) -> bool {
+        domain_binds_typeok_in(self.enc.p, self.locals, lid, dom, &self.typeok_locals)
     }
 
     /// Encodes a `Step::Yield(expr)` as both a full `State` term (for `written_fields` /
@@ -2444,9 +2388,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         let eq = if let Type::Set(et) = self.enc.p.tys[a.ty.index()]
                             && let Some(elems) =
                                 self.enc.exact_sort_elements(et, 16).or_else(|| {
-                                    (self.expr_is_typeok(a) && self.expr_is_typeok(b))
-                                        .then(|| self.enc.domain_type_elements(et, 16))
-                                        .flatten()
+                                    (self.expr_is_typeok(a)
+                                        && self.expr_is_typeok(b)
+                                        && ty_within(self.enc.p, b.ty, a.ty))
+                                    .then(|| self.enc.domain_type_elements(et, 16))
+                                    .flatten()
                                 }) {
                             let conds: Vec<String> = elems
                                 .into_iter()
@@ -2505,10 +2451,12 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             ExprKind::Builtin(b, args) => self.builtin(*b, args, e.ty, e.span),
             ExprKind::Call(fid, args) => {
+                let callee = &self.enc.p.fns[fid.index()];
                 let mut evaled = Vec::with_capacity(args.len());
                 let mut arg_tok = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_tok.push(self.expr_is_typeok(a));
+                for (i, a) in args.iter().enumerate() {
+                    let param_ty = callee.locals[i].ty;
+                    arg_tok.push(self.expr_is_typeok(a) && ty_within(self.enc.p, a.ty, param_ty));
                     evaled.push(self.expr(a)?);
                 }
                 self.call_fn(*fid, evaled, &arg_tok)
@@ -2568,7 +2516,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(format!("(let (({sname} {scr})) {})", acc.unwrap()))
             }
             ExprKind::Let { local, value, body } => {
-                let val_typeok = self.expr_is_typeok(value);
+                let val_typeok = self.expr_is_typeok(value)
+                    && ty_within(self.enc.p, value.ty, self.locals[local.index()].ty);
                 let v = self.expr(value)?;
                 let vname = self.enc.fresh("l");
                 self.scope.push(ScopeFrame::Let(vname.clone(), v.clone()));
@@ -2682,8 +2631,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     let bname = self.enc.fresh("q");
                     let bty = self.locals[lid.index()].ty;
                     let bsort = self.enc.sort(bty);
-                    let dom_tok = matches!(dom, Domain::Type(_))
-                        || matches!(dom, Domain::Set(s) if self.expr_is_typeok(s));
+                    let dom_tok = self.domain_binds_typeok(*lid, dom);
                     let c = self.in_domain(&bname, bty, dom)?;
                     if c != "true" {
                         conds.push(c.clone());
@@ -2750,7 +2698,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     let mut vals = Vec::with_capacity(lit_elems.len());
                     let mut preds = Vec::with_capacity(lit_elems.len());
                     for el_expr in lit_elems {
-                        let el_tok = self.expr_is_typeok(el_expr);
+                        let el_tok =
+                            self.expr_is_typeok(el_expr) && ty_within(self.enc.p, el_expr.ty, lty);
                         let el_smt = self.expr(el_expr)?;
                         let vname = self.enc.fresh("chv");
                         self.scope.push(ScopeFrame::Let(vname.clone(), el_smt.clone()));
@@ -2824,9 +2773,12 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let finite_elems = match domain.as_ref() {
                     Domain::Type(dty) => self.enc.domain_type_elements(*dty, 64),
                     Domain::Set(s) => self.enc.exact_sort_elements(lty, 64).or_else(|| {
-                        self.expr_is_typeok(s)
-                            .then(|| self.enc.domain_type_elements(lty, 64))
-                            .flatten()
+                        let fits = self.expr_is_typeok(s)
+                            && matches!(
+                                self.enc.p.tys[s.ty.index()],
+                                Type::Set(et) if ty_within(self.enc.p, et, lty)
+                            );
+                        fits.then(|| self.enc.domain_type_elements(lty, 64)).flatten()
                     }),
                 };
                 if let Some(elems) = finite_elems {
@@ -2837,13 +2789,20 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                             Some(e.span),
                         ));
                     }
+                    let dom_tok = self.domain_binds_typeok(*local, domain);
                     let mut conds = Vec::with_capacity(elems.len());
                     for el in &elems {
                         let in_d = self.in_domain(el, lty, domain)?;
                         let prev = self.env.insert(*local, el.clone());
-                        let had_tok = !self.typeok_locals.insert(*local);
+                        let had_tok = if dom_tok {
+                            !self.typeok_locals.insert(*local)
+                        } else {
+                            self.typeok_locals.remove(local)
+                        };
                         let pred = self.expr(body);
-                        if !had_tok {
+                        if had_tok {
+                            self.typeok_locals.insert(*local);
+                        } else {
                             self.typeok_locals.remove(local);
                         }
                         match prev {
@@ -3104,8 +3063,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             && matches!(&value.kind, ExprKind::Local(v) if v == lid)
         {
             let bty = self.locals[lid.index()].ty;
-            let dom_tok = matches!(dom, Domain::Type(_))
-                || matches!(dom, Domain::Set(s) if self.expr_is_typeok(s));
+            let dom_tok = self.domain_binds_typeok(*lid, dom);
             let c = self.in_domain(el_smt, bty, dom)?;
             let mut conds = Vec::new();
             if c != "true" {
@@ -3169,8 +3127,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 for (i, (lid, dom)) in binders.iter().enumerate() {
                     let proj = format!("(tup_{ct}_{i} {el_smt})");
                     let bty = self.locals[lid.index()].ty;
-                    let dom_tok = matches!(dom, Domain::Type(_))
-                        || matches!(dom, Domain::Set(s) if self.expr_is_typeok(s));
+                    let dom_tok = self.domain_binds_typeok(*lid, dom);
                     let c = self.in_domain(&proj, bty, dom)?;
                     if c != "true" {
                         conds.push(c.clone());
@@ -3810,13 +3767,14 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     where
         F: FnOnce(&mut ExprCtx<'_, 'p>, &'p Expr) -> Result<String, EncodeError>,
     {
+        let f = &self.enc.p.fns[fid.index()];
         let mut evaled = Vec::with_capacity(args.len());
         let mut arg_tok = Vec::with_capacity(args.len());
-        for a in args {
-            arg_tok.push(self.expr_is_typeok(a));
+        for (i, a) in args.iter().enumerate() {
+            let param_ty = f.locals[i].ty;
+            arg_tok.push(self.expr_is_typeok(a) && ty_within(self.enc.p, a.ty, param_ty));
             evaled.push(self.expr(a)?);
         }
-        let f = &self.enc.p.fns[fid.index()];
         let mut inner_env = FxHashMap::default();
         let mut inner_scope = self.scope.clone();
         let mut inner_tok = FxHashSet::default();
@@ -4047,38 +4005,217 @@ pub fn smt_or(parts: &[String]) -> String {
     }
 }
 
-fn expr_is_typeok_in(e: &Expr, tok: &FxHashSet<LocalId>) -> bool {
-    match &e.kind {
-        ExprKind::Local(id) => tok.contains(id),
-        ExprKind::Const(_) => true,
-        ExprKind::Field(base, _) | ExprKind::Component(base, _) | ExprKind::Index(base, _) => {
-            expr_is_typeok_in(base, tok)
+/// True when every runtime value satisfying `typeok(src)` is guaranteed to satisfy `typeok(dst)`.
+///
+/// Outside state fields, Spock accepts widening/narrowing range coercions (e.g. `Int -> 0..=2`,
+/// `Set<Int> -> Set<0..=2>`) without runtime range checks (RFD0001). Propagating `TypeOK` across
+/// any assignment, field/ctor initialization, comprehension, or call boundary MUST check
+/// `ty_within(p, src, dst)` first so out-of-range values are never laundered into a narrower type.
+fn ty_within(p: &Program, src: Ty, dst: Ty) -> bool {
+    if src == dst {
+        return true;
+    }
+    match (&p.tys[src.index()], &p.tys[dst.index()]) {
+        (Type::Bool, Type::Bool) | (Type::Int, Type::Int) => true,
+        (Type::Range { .. }, Type::Int) => true,
+        (Type::Range { lo: a, hi: b }, Type::Range { lo: c, hi: d }) => c <= a && b <= d,
+        (Type::Int, Type::Range { .. }) => false,
+        (Type::Def(a), Type::Def(b)) => a == b,
+        (Type::Tuple(xs), Type::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| ty_within(p, x, y))
         }
-        ExprKind::Binary(BinOp::Intersect | BinOp::Diff, a, _) => expr_is_typeok_in(a, tok),
+        (Type::Set(a), Type::Set(b)) | (Type::Seq(a), Type::Seq(b)) => ty_within(p, *a, *b),
+        (Type::Map(k1, v1), Type::Map(k2, v2)) => ty_within(p, *k1, *k2) && ty_within(p, *v1, *v2),
+        _ => false,
+    }
+}
+
+fn domain_binds_typeok_in(
+    p: &Program,
+    locals: &[spock_ir::Local],
+    lid: LocalId,
+    dom: &Domain,
+    tok: &FxHashSet<LocalId>,
+) -> bool {
+    let lty = locals[lid.index()].ty;
+    match dom {
+        Domain::Type(dty) => ty_within(p, *dty, lty),
+        Domain::Set(s) => {
+            expr_is_typeok_in(p, locals, s, tok)
+                && matches!(p.tys[s.ty.index()], Type::Set(et) if ty_within(p, et, lty))
+        }
+    }
+}
+
+fn expr_is_typeok_in(
+    p: &Program,
+    locals: &[spock_ir::Local],
+    e: &Expr,
+    tok: &FxHashSet<LocalId>,
+) -> bool {
+    match &e.kind {
+        ExprKind::Local(id) => tok.contains(id) && ty_within(p, locals[id.index()].ty, e.ty),
+        ExprKind::Const(cid) => ty_within(p, p.consts[cid.index()].ty, e.ty),
+        ExprKind::Field(base, fi) => {
+            expr_is_typeok_in(p, locals, base, tok)
+                && matches!(
+                    &p.tys[base.ty.index()],
+                    Type::Def(tid) if matches!(
+                        &p.types[tid.index()].kind,
+                        TypeDefKind::Struct(fields) if fields.get(*fi as usize).is_some_and(|f| ty_within(p, f.ty, e.ty))
+                    )
+                )
+        }
+        ExprKind::Component(base, ci) => {
+            expr_is_typeok_in(p, locals, base, tok)
+                && matches!(
+                    &p.tys[base.ty.index()],
+                    Type::Tuple(elems) if elems.get(*ci as usize).is_some_and(|&ct| ty_within(p, ct, e.ty))
+                )
+        }
+        ExprKind::Index(base, _) => {
+            expr_is_typeok_in(p, locals, base, tok)
+                && match &p.tys[base.ty.index()] {
+                    Type::Map(_, vt) | Type::Seq(vt) => ty_within(p, *vt, e.ty),
+                    _ => false,
+                }
+        }
+        ExprKind::Builtin(Builtin::Subsets, args) => {
+            expr_is_typeok_in(p, locals, &args[0], tok)
+                && matches!(p.tys[e.ty.index()], Type::Set(inner) if ty_within(p, args[0].ty, inner))
+        }
+        ExprKind::Builtin(Builtin::UnionAll, args) => {
+            expr_is_typeok_in(p, locals, &args[0], tok)
+                && matches!(p.tys[args[0].ty.index()], Type::Set(inner) if ty_within(p, inner, e.ty))
+        }
+        ExprKind::Builtin(Builtin::Keys, args) => {
+            expr_is_typeok_in(p, locals, &args[0], tok)
+                && matches!(
+                    (&p.tys[args[0].ty.index()], &p.tys[e.ty.index()]),
+                    (Type::Map(k, _), Type::Set(dk)) if ty_within(p, *k, *dk)
+                )
+        }
+        ExprKind::Builtin(Builtin::Maps, args) => {
+            expr_is_typeok_in(p, locals, &args[0], tok)
+                && expr_is_typeok_in(p, locals, &args[1], tok)
+                && matches!(
+                    (&p.tys[args[0].ty.index()], &p.tys[args[1].ty.index()], &p.tys[e.ty.index()]),
+                    (Type::Set(k), Type::Set(v), Type::Set(mt))
+                        if matches!(p.tys[mt.index()], Type::Map(dk, dv) if ty_within(p, *k, dk) && ty_within(p, *v, dv))
+                )
+        }
+        ExprKind::Binary(BinOp::Intersect | BinOp::Diff, a, _) => {
+            expr_is_typeok_in(p, locals, a, tok) && ty_within(p, a.ty, e.ty)
+        }
         ExprKind::Binary(BinOp::Union, a, b) => {
-            expr_is_typeok_in(a, tok) && expr_is_typeok_in(b, tok)
+            expr_is_typeok_in(p, locals, a, tok)
+                && ty_within(p, a.ty, e.ty)
+                && expr_is_typeok_in(p, locals, b, tok)
+                && ty_within(p, b.ty, e.ty)
         }
         ExprKind::If { then, otherwise, .. } => {
-            expr_is_typeok_in(then, tok) && expr_is_typeok_in(otherwise, tok)
+            expr_is_typeok_in(p, locals, then, tok)
+                && ty_within(p, then.ty, e.ty)
+                && expr_is_typeok_in(p, locals, otherwise, tok)
+                && ty_within(p, otherwise.ty, e.ty)
         }
-        ExprKind::Tuple(elems) => elems.iter().all(|el| expr_is_typeok_in(el, tok)),
-        ExprKind::Struct(_, fields) | ExprKind::Ctor(_, _, fields) => {
-            fields.iter().all(|f| expr_is_typeok_in(f, tok))
+        ExprKind::Tuple(elems) => {
+            let Type::Tuple(dst_tys) = &p.tys[e.ty.index()] else { return false };
+            elems.len() == dst_tys.len()
+                && elems.iter().zip(dst_tys).all(|(el, &dty)| {
+                    expr_is_typeok_in(p, locals, el, tok) && ty_within(p, el.ty, dty)
+                })
+        }
+        ExprKind::Struct(tid, fields) => {
+            if p.tys[e.ty.index()] != Type::Def(*tid) {
+                return false;
+            }
+            let TypeDefKind::Struct(defs) = &p.types[tid.index()].kind else { return false };
+            fields.len() == defs.len()
+                && fields.iter().zip(defs).all(|(f, def)| {
+                    expr_is_typeok_in(p, locals, f, tok) && ty_within(p, f.ty, def.ty)
+                })
+        }
+        ExprKind::Ctor(tid, ci, args) => {
+            if p.tys[e.ty.index()] != Type::Def(*tid) {
+                return false;
+            }
+            let TypeDefKind::Variant(ctors) = &p.types[tid.index()].kind else { return false };
+            let Some(ctor) = ctors.get(*ci as usize) else { return false };
+            args.len() == ctor.fields.len()
+                && args.iter().zip(&ctor.fields).all(|(a, def)| {
+                    expr_is_typeok_in(p, locals, a, tok) && ty_within(p, a.ty, def.ty)
+                })
+        }
+        ExprKind::Update { base, updates } => {
+            if !expr_is_typeok_in(p, locals, base, tok) || !ty_within(p, base.ty, e.ty) {
+                return false;
+            }
+            updates.iter().all(|(path, val)| {
+                let mut cur_ty = e.ty;
+                for step in path {
+                    match step {
+                        PathStep::Field(fi) => {
+                            let Type::Def(tid) = p.tys[cur_ty.index()] else { return false };
+                            let TypeDefKind::Struct(defs) = &p.types[tid.index()].kind else {
+                                return false;
+                            };
+                            let Some(def) = defs.get(*fi as usize) else { return false };
+                            cur_ty = def.ty;
+                        }
+                        PathStep::Component(ci) => {
+                            let Type::Tuple(elems) = &p.tys[cur_ty.index()] else { return false };
+                            let Some(&ct) = elems.get(*ci as usize) else { return false };
+                            cur_ty = ct;
+                        }
+                        PathStep::Index(idx) => {
+                            if !expr_is_typeok_in(p, locals, idx, tok) {
+                                return false;
+                            }
+                            match p.tys[cur_ty.index()] {
+                                Type::Map(kt, vt) => {
+                                    if !ty_within(p, idx.ty, kt) {
+                                        return false;
+                                    }
+                                    cur_ty = vt;
+                                }
+                                Type::Seq(vt) => {
+                                    cur_ty = vt;
+                                }
+                                _ => return false,
+                            }
+                        }
+                    }
+                }
+                expr_is_typeok_in(p, locals, val, tok) && ty_within(p, val.ty, cur_ty)
+            })
+        }
+        ExprKind::Call(fid, args) => {
+            let f = &p.fns[fid.index()];
+            if f.recursive || !ty_within(p, f.body.ty, f.ret) || !ty_within(p, f.ret, e.ty) {
+                return false;
+            }
+            let mut callee_tok = FxHashSet::default();
+            for (i, a) in args.iter().enumerate() {
+                if expr_is_typeok_in(p, locals, a, tok) && ty_within(p, a.ty, f.locals[i].ty) {
+                    callee_tok.insert(LocalId(i as u32));
+                }
+            }
+            expr_is_typeok_in(p, &f.locals, &f.body, &callee_tok)
         }
         ExprKind::Set(elems) => elems.is_empty(),
+        ExprKind::Map(pairs) => pairs.is_empty(),
+        ExprKind::Seq(elems) => elems.is_empty(),
         ExprKind::SetOf { binders, value, .. } => {
+            let Type::Set(dst_et) = p.tys[e.ty.index()] else { return false };
             let mut inner = tok.clone();
             for (lid, dom) in binders {
-                let dom_ok = match dom {
-                    Domain::Type(_) => true,
-                    Domain::Set(s) => expr_is_typeok_in(s, &inner),
-                };
-                if !dom_ok {
+                if !domain_binds_typeok_in(p, locals, *lid, dom, &inner) {
                     return false;
                 }
                 inner.insert(*lid);
             }
-            expr_is_typeok_in(value, &inner)
+            expr_is_typeok_in(p, locals, value, &inner) && ty_within(p, value.ty, dst_et)
         }
         _ => false,
     }

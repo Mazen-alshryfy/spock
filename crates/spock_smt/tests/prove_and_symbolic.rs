@@ -1430,3 +1430,86 @@ model m { init = State::init; next = State::next; deadlock = false; invariants =
         SymbolicOutcome::Ok
     );
 }
+
+#[test]
+fn audit10_p0_m_typeok_narrowing_across_all_constructs() {
+    let spec = r#"
+struct P { a: 0..=2, b: 0..=2 }
+struct Q { s: Set<0..=2> }
+type Boxed = S(Set<0..=2>) | Empty;
+struct State { k: Int, s: Set<Int>, small: Set<0..=2>, mid: Set<0..=5> }
+fn hlen(t: Set<0..=2>) -> Int { t.len() }
+fn hmax(t: Set<0..=2>) -> Int { t.max() }
+fn hchoose(t: Set<0..=2>) -> Int { choose y in t { true } }
+fn narrow_ret(t: Set<Int>) -> Set<0..=2> { t }
+impl State {
+    action init() -> State { State { k: 5, s: {5}, small: {}, mid: {5} } }
+    action next(self) -> State { self }
+    fn field_max(self) -> Bool { let q = Q { s: self.s }; q.s.max() <= 2 }
+    fn call_len(self) -> Bool { hlen(self.s) == 0 }
+    fn call_max(self) -> Bool { hmax(self.s) <= 2 }
+    fn call_choose(self) -> Bool { hchoose(self.s) <= 2 }
+    fn set_len(self) -> Bool { { P { a: x, b: self.k } for x: 0..=2 }.len() != 3 }
+    fn set_max(self) -> Bool { { p.b for p in { P { a: x, b: self.k } for x: 0..=2 } }.max() <= 2 }
+    fn set_choose(self) -> Bool { (choose y in { p.b for p in { P { a: x, b: self.k } for x: 0..=2 } } { true }) <= 2 }
+    fn ctor_max(self) -> Bool {
+        match Boxed::S(self.s) {
+            Boxed::S(xs) => xs.max() <= 2,
+            Boxed::Empty => true,
+        }
+    }
+    fn ret_max(self) -> Bool { narrow_ret(self.s).max() <= 2 }
+    fn update_max(self) -> Bool {
+        let q = Q { s: {} };
+        let q2 = Q { ..q, s: self.s };
+        q2.s.max() <= 2
+    }
+    fn cross_eq(self) -> Bool { self.small == self.s }
+    fn range_narrow_max(self) -> Bool { hmax(self.mid) <= 2 }
+}
+model field { init = State::init; next = State::next; deadlock = false; invariants = [State::field_max]; }
+model call_len { init = State::init; next = State::next; deadlock = false; invariants = [State::call_len]; }
+model call_max { init = State::init; next = State::next; deadlock = false; invariants = [State::call_max]; }
+model call_choose { init = State::init; next = State::next; deadlock = false; invariants = [State::call_choose]; }
+model set_len { init = State::init; next = State::next; deadlock = false; invariants = [State::set_len]; }
+model set_max { init = State::init; next = State::next; deadlock = false; invariants = [State::set_max]; }
+model set_choose { init = State::init; next = State::next; deadlock = false; invariants = [State::set_choose]; }
+model ctor_max { init = State::init; next = State::next; deadlock = false; invariants = [State::ctor_max]; }
+model ret_max { init = State::init; next = State::next; deadlock = false; invariants = [State::ret_max]; }
+model update_max { init = State::init; next = State::next; deadlock = false; invariants = [State::update_max]; }
+model cross_eq { init = State::init; next = State::next; deadlock = false; invariants = [State::cross_eq]; }
+model range_narrow_max { init = State::init; next = State::next; deadlock = false; invariants = [State::range_narrow_max]; }
+"#;
+    for model in [
+        "field",
+        "call_len",
+        "call_max",
+        "call_choose",
+        "set_len",
+        "set_max",
+        "set_choose",
+        "ctor_max",
+        "ret_max",
+        "update_max",
+        "cross_eq",
+        "range_narrow_max",
+    ] {
+        let prog = load_inline(spec, Some(model));
+        let eng = engine_check(&prog, &EngineOptions::default());
+        assert!(
+            matches!(eng.outcome, EngineOutcome::InvariantViolated { .. }),
+            "{model}: engine must catch violation: {eng:#?}"
+        );
+        let pr = prove(&prog, &ProveOptions::default());
+        assert!(
+            !matches!(pr.outcome, ProveOutcome::Proved),
+            "{model}: prove MUST NOT say Proved on violated narrowing spec: {pr:#?}"
+        );
+        let sym =
+            check_symbolic(&prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() });
+        assert!(
+            !matches!(sym.outcome, SymbolicOutcome::Ok),
+            "{model}: symbolic MUST NOT say Ok on violated narrowing spec: {sym:#?}"
+        );
+    }
+}
