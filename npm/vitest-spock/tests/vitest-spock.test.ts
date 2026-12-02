@@ -1,0 +1,202 @@
+import { resolve } from "node:path";
+import { Readable } from "node:stream";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { beforeAll, describe, expect, test } from "vitest";
+import { createSpockHandler, spockServiceBinding } from "../dist/cloudflare/binding.js";
+import { createTraceSink, emitSpock } from "../dist/cloudflare/emitter.js";
+import {
+  checkTrace,
+  createTrace,
+  formatConformanceFailure,
+  registerSpockMatchers,
+  registerSpockTransport,
+  type TraceReport,
+} from "../dist/index.js";
+import {
+  findSpockBinary,
+  runSpockCheck,
+  runSpockProve,
+  setupNodeSpock,
+} from "../dist/node/index.js";
+
+const REPO_ROOT = resolve(import.meta.dirname, "../../..");
+const SPOCK_BIN = resolve(REPO_ROOT, "target/release/spock");
+const COUNTER_SPEC = "crates/spock_trace/tests/counter.spock";
+
+beforeAll(() => {
+  setupNodeSpock({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+});
+
+describe("vitest-spock (Node transport)", () => {
+  test("finds the spock binary", () => {
+    expect(findSpockBinary({ spockBin: SPOCK_BIN, rootDir: REPO_ROOT })).toBe(SPOCK_BIN);
+  });
+
+  test("matches a conforming trace created with createTrace() (with and without args)", async () => {
+    const trace = createTrace({ x: 0, done: [] });
+    trace.step("incr", ["a"], { x: 1, done: ["a"] });
+    trace.step("incr", { x: 2 });
+    await expect(trace).toConformTo(COUNTER_SPEC, { model: "two" });
+  });
+
+  test("supports raw TraceLine[] and NDJSON strings", async () => {
+    await expect([{ state: { x: 0 } }, { action: "incr", state: { x: 1 } }]).toConformTo(
+      COUNTER_SPEC,
+      { model: "two" },
+    );
+    await expect('{"state":{"x":0}}\n{"action":"incr","args":["b"],"state":{"x":1}}\n').toConformTo(
+      COUNTER_SPEC,
+      { model: "two" },
+    );
+  });
+
+  test("rejects a diverging trace with rich failure details and supports .not.toConformTo", async () => {
+    const bad = createTrace({ x: 0 }).step("incr", ["a"], { x: 5 });
+    await expect(bad).not.toConformTo(COUNTER_SPEC, { model: "two" });
+
+    const report = await checkTrace(bad, COUNTER_SPEC, { model: "two" });
+    expect(report.outcome.kind).toBe("diverges");
+    const formatted = formatConformanceFailure(report, bad.lines(), false);
+    expect(formatted).toContain("diverged");
+    expect(formatted).toContain("line 2");
+    expect(formatted).toContain("observed 5 != spec 1");
+  });
+
+  test("runSpockCheck and runSpockProve return structured JSON reports", async () => {
+    const checked = await runSpockCheck(COUNTER_SPEC, {
+      model: "two",
+      rootDir: REPO_ROOT,
+      spockBin: SPOCK_BIN,
+    });
+    expect(checked.status).toBe(0);
+    expect(checked.report?.outcome.kind).toBe("ok");
+
+    const proved = await runSpockProve(COUNTER_SPEC, {
+      model: "two",
+      rootDir: REPO_ROOT,
+      spockBin: SPOCK_BIN,
+    });
+    expect(proved.status).toBe(0);
+    expect(proved.report?.outcome.kind).toBe("proved");
+  });
+});
+
+describe("vitest-spock/cloudflare (service binding & emitter)", () => {
+  test("spockServiceBinding returns a Miniflare node handler that validates traces", async () => {
+    const bindings = spockServiceBinding({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+    const entry = bindings["SPOCK_TRACE"];
+    expect(entry?.node).toBeTypeOf("function");
+
+    const req = Readable.from([
+      JSON.stringify({
+        spec: COUNTER_SPEC,
+        model: "two",
+        lines: [{ state: { x: 0 } }, { action: "incr", args: ["a"], state: { x: 1 } }],
+      }),
+    ]) as unknown as IncomingMessage;
+    req.method = "POST";
+    req.url = "/trace";
+
+    let statusCode = 0;
+    let responseBody = "";
+    const res = {
+      writeHead(status: number) {
+        statusCode = status;
+        return res;
+      },
+      end(chunk?: string) {
+        if (chunk) responseBody += chunk;
+        return res;
+      },
+    } as unknown as ServerResponse;
+
+    await entry!.node(req, res);
+    expect(statusCode).toBe(200);
+    const parsed = JSON.parse(responseBody) as TraceReport;
+    expect(parsed.outcome.kind).toBe("matches");
+    expect(parsed.matched).toBe(2);
+  });
+
+  test("createSpockHandler handles /health, /trace, and live /emit + /session/check", async () => {
+    const handler = createSpockHandler({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+
+    const fetcher = {
+      fetch(input: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) {
+        return handler({
+          url: input,
+          method: init?.method ?? "GET",
+          async text() {
+            return init?.body ?? "";
+          },
+        });
+      },
+    };
+
+    // 1. Health check
+    const healthRes = await fetcher.fetch("https://spock.internal/health");
+    expect(healthRes.status).toBe(200);
+    expect(JSON.parse(await healthRes.text())).toEqual({ ok: true, binary: SPOCK_BIN });
+
+    // 2. Direct /trace validation
+    const traceRes = await fetcher.fetch("https://spock.internal/trace", {
+      method: "POST",
+      body: JSON.stringify({
+        spec: COUNTER_SPEC,
+        model: "two",
+        lines: [{ state: { x: 0 } }, { action: "incr", args: ["a"], state: { x: 1 } }],
+      }),
+    });
+    expect(traceRes.status).toBe(200);
+    const traceReport = JSON.parse(await traceRes.text()) as TraceReport;
+    expect(traceReport.outcome.kind).toBe("matches");
+    expect(traceReport.matched).toBe(2);
+
+    // 3. Live DO/Worker emission + host session check
+    await fetcher.fetch("https://spock.internal/session/start", {
+      method: "POST",
+      body: JSON.stringify({ session: "do-counter" }),
+    });
+    const fakeEnv = { SPOCK_TRACE: fetcher };
+    const sink = createTraceSink(fakeEnv, "do-counter");
+    expect(sink.enabled).toBe(true);
+    await sink.init({ x: 0 });
+    await sink.step("incr", ["a"], { x: 1 });
+    await emitSpock(fakeEnv, "do-counter", { action: "incr", args: ["b"], state: { x: 2 } });
+
+    const checkRes = await fetcher.fetch("https://spock.internal/session/check", {
+      method: "POST",
+      body: JSON.stringify({
+        session: "do-counter",
+        spec: COUNTER_SPEC,
+        model: "two",
+        clear: true,
+      }),
+    });
+    const sessionReport = JSON.parse(await checkRes.text()) as TraceReport;
+    expect(sessionReport.outcome.kind).toBe("matches");
+    expect(sessionReport.matched).toBe(3);
+
+    // 4. Production no-op when SPOCK_TRACE is unbound
+    const prodSink = createTraceSink({}, "prod-session");
+    expect(prodSink.enabled).toBe(false);
+    await prodSink.init({ x: 0 });
+    await prodSink.step("incr", ["a"], { x: 1 });
+    await emitSpock(undefined, "prod-session", { action: "incr" });
+
+    // 5. Transport swap works via globalThis symbol
+    registerSpockTransport({
+      name: "cloudflare-mock",
+      async checkTrace(req) {
+        const res = await fetcher.fetch("https://spock.internal/trace", {
+          method: "POST",
+          body: JSON.stringify(req),
+        });
+        return JSON.parse(await res.text()) as TraceReport;
+      },
+    });
+    registerSpockMatchers();
+    await expect(createTrace({ x: 0 }).step("incr", ["a"], { x: 1 })).toConformTo(COUNTER_SPEC, {
+      model: "two",
+    });
+  });
+});
