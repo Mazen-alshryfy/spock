@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 88 88" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="76" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e6b7b"/>
+      <stop offset="100%" stop-color="#0f3d4c"/>
+    </linearGradient>
+    <linearGradient id="sigil" x1="22" y1="18" x2="66" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f7fbfc"/>
+      <stop offset="100%" stop-color="#b8e3ec"/>
+    </linearGradient>
+  </defs>
+  <rect width="88" height="88" rx="22" fill="url(#bg)"/>
+  <rect x="2" y="2" width="84" height="84" rx="20" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.5"/>
+  <!-- Geometric turnstile + temporal diamond (⊢ ◇): proof & model checking -->
+  <path d="M23 23V65M23 44H42" stroke="url(#sigil)" stroke-width="6.5" stroke-linecap="round"/>
+  <path d="M56 26L70 44L56 62L42 44Z" stroke="url(#sigil)" stroke-width="5.5" stroke-linejoin="round"/>
+  <circle cx="56" cy="44" r="4.2" fill="#7be0f0"/>
+</svg>

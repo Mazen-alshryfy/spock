@@ -1,0 +1,97 @@
+/**
+ * /llms.txt: what an agent reads when someone pastes the onboarding prompt. Installs spock,
+ * prints the built-in language reference (`spock skill`), and walks through checking, proving,
+ * and validating real execution traces.
+ */
+export const ORIGIN = 'https://spock.leostera.dev';
+
+export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/llms.txt to set up spock in this project.`;
+
+export const onboarding = `# spock: statically typed, natively compiled model checking and proofs
+
+spock is a modern, statically typed, natively compiled model checking and proof language
+combining Rust-like syntax with TLA+'s logic of actions. One \`.spock\` spec drives four
+verification modes:
+
+1. \`spock check\` — exhaustive explicit-state model checking compiled to native code via Cranelift
+   (exact states, parallel BFS, temporal liveness & weak/strong fairness, symmetry reduction).
+2. \`spock prove\` — automatic unbounded inductive invariant proofs over all N using a built-in
+   pure-Rust EPR prover + Z3/cvc5 SMT-LIB2 fallback, with per-VC BLAKE3 caching.
+3. \`spock check --symbolic --depth k\` — bounded symbolic model checking via SMT.
+4. \`spock trace\` — runtime trace conformance linking real Rust (\`spock_trace\`) and TypeScript /
+   Vitest / Cloudflare Workers (\`vitest-spock\`) executions back to the spec.
+
+## Install
+
+First check whether it is installed: \`spock --version\`. If that prints a version, skip to
+Learn the language.
+
+Install a prebuilt binary (macOS arm64/x64, Linux musl x64/arm64):
+
+\`\`\`sh
+curl -fsSL https://spock.leostera.dev/install.sh | sh
+\`\`\`
+
+Or install via Cargo or npm (single bundled package with all 5 platform binaries, zero postinstall):
+
+\`\`\`sh
+cargo install spock-cli
+# or: npm install -g spock-cli
+# or: npx spock-cli check spec.spock
+\`\`\`
+
+For \`spock prove\` and \`--symbolic\` beyond the built-in EPR fragment, install Z3 (or cvc5):
+
+\`\`\`sh
+brew install z3    # macOS
+# or: apt-get install z3
+\`\`\`
+
+## Learn the language
+
+spock ships its full, authoritative language and workflow reference inside the binary:
+
+\`\`\`sh
+spock skill
+\`\`\`
+
+Read the output of \`spock skill\` before writing your first \`.spock\` file. It covers types,
+structs, tagged sums, sets/maps/sequences, actions, invariants, liveness/fairness, inductive
+proofs, and trace validation in full.
+
+## Workflow in a project
+
+1. Put specs in \`specs/<protocol>.spock\` with concrete models for \`spock check\` and abstract
+   (open \`type\`/\`const\`) models for \`spock prove\`, with \`expect = ok;\` or
+   \`expect = invariant(State::foo);\` expectations.
+2. Run every spec and model in one command:
+
+\`\`\`sh
+spock test specs/
+\`\`\`
+
+   \`spock test\` runs concrete models through the compiled model checker and abstract models
+   through \`spock prove\`, caching unchanged results automatically.
+
+3. Check a single model explicitly or symbolically:
+
+\`\`\`sh
+spock check specs/protocol.spock --model small
+spock prove specs/protocol.spock --model any_n
+spock check specs/protocol.spock --model any_n --symbolic --depth 8
+\`\`\`
+
+4. Tie the spec to your real implementation's tests:
+
+- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.8", features = ["tracing"] }\`
+  under \`[dev-dependencies]\` (zero production dependency). Capture \`tracing\` or \`log\` events
+  and call \`spock_trace::check_trace(spec, model, &events)\`.
+- **TypeScript / Vitest / Cloudflare Workers:** install \`vitest-spock\` and \`spock-cli\` as
+  devDependencies and assert \`await expect(trace).toConformTo("specs/protocol.spock", { model })\`.
+
+## Keep verifying
+
+Run \`spock test specs/\` whenever a protocol, state machine, or implementation changes. If a
+trace diverges from the spec, fix the code or update and re-prove the spec first—never weaken
+an invariant to hide a bug. Add this rule to the project's \`AGENTS.md\`.
+`;
