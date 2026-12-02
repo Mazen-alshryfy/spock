@@ -209,7 +209,13 @@ pub(crate) fn compile(
             .collect()
     };
     let assumptions = checks(&model.assumptions, &[])?;
-    let invariants = checks(&model.invariants, &[Src::Cur])?;
+    let mut inv_ids = model.invariants.clone();
+    for &fid in &model.inductive {
+        if !inv_ids.contains(&fid) {
+            inv_ids.push(fid);
+        }
+    }
+    let invariants = checks(&inv_ids, &[Src::Cur])?;
     let initial = checks(initial, &[Src::Cur])?;
     let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
     let constraints = checks(&model.constraints, &[Src::Cur])?;

@@ -471,8 +471,8 @@ fn check_depth(
         }
     }
 
-    // 2. Check invariants in declaration order.
-    for inv in &enc.invariants {
+    // 2. Check invariants (and `inductive` predicates not already listed) in declaration order.
+    for inv in enc.invariants.iter().chain(&enc.inductive_invariants) {
         if let Some(outcome) =
             check_state_pred(enc, solver, session, base_script, inv, d, step_branch_args, false)?
         {

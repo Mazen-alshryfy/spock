@@ -1243,3 +1243,27 @@ model both { init = State::init; next = State::next; deadlock = false; constrain
     assert!(report.unknown >= 1, "expected unknown >= 1 alongside failure: {report:#?}");
     assert_eq!(report.unknown, report.unknowns.len());
 }
+
+#[test]
+fn audit7_p3_inductive_checked_by_engine_and_symbolic() {
+    let spec = r#"
+struct State { x: 0..=10 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { require self.x < 10; Self { x: self.x + 1 } }
+    fn tiny(self) -> Bool { self.x < 5 }
+}
+model lemma_only { init = State::init; next = State::next; deadlock = false; inductive = [State::tiny]; }
+"#;
+    let prog = load_inline(spec, Some("lemma_only"));
+    let eng = engine_check(&prog, &EngineOptions::default());
+    assert!(
+        matches!(eng.outcome, EngineOutcome::InvariantViolated { ref name, .. } if name == "State::tiny"),
+        "spock_engine must check inductive predicates: {eng:#?}"
+    );
+    let sym = check_symbolic(&prog, &SymbolicOptions { depth: 6, ..SymbolicOptions::default() });
+    assert!(
+        matches!(sym.outcome, SymbolicOutcome::InvariantViolated { ref name, ref trace } if name == "State::tiny" && trace.len() == 6),
+        "spock_smt::check_symbolic must check inductive predicates: {sym:#?}"
+    );
+}

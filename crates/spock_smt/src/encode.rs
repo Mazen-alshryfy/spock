@@ -115,6 +115,9 @@ pub struct Encoded<'p> {
     pub next_branches: Vec<Branch>,
     /// Model invariants (and `always(state)` safety parts of `properties`).
     pub invariants: Vec<NamedPred>,
+    /// Whole predicates declared in `model.inductive` that are not already in `model.invariants`,
+    /// checked as reachable state invariants by `--symbolic`.
+    pub inductive_invariants: Vec<NamedPred>,
     /// Initial-state safety parts of `properties`.
     pub initial_props: Vec<NamedPred>,
     /// Step properties (and `always(step)` safety parts of `properties`).
@@ -384,6 +387,13 @@ impl<'p> Encoder<'p> {
             let f = &self.p.fns[fid.index()];
             invariants.push(self.encode_state_pred(&f.name, fid, "s_cur")?);
         }
+        let mut inductive_invariants = Vec::new();
+        for &fid in &self.p.model.inductive {
+            if !self.p.model.invariants.contains(&fid) {
+                let f = &self.p.fns[fid.index()];
+                inductive_invariants.push(self.encode_state_pred(&f.name, fid, "s_cur")?);
+            }
+        }
         let mut step_properties = Vec::new();
         for &fid in &self.p.model.step_properties {
             let f = &self.p.fns[fid.index()];
@@ -445,6 +455,7 @@ impl<'p> Encoder<'p> {
             init_branches,
             next_branches,
             invariants,
+            inductive_invariants,
             initial_props,
             step_properties,
             inductive,
