@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
 """Compares `spock prove` under z3 and cvc5, obligation by obligation.
 
-Both solvers answer the same verification conditions (cvc5 gets standard SMT-LIB in place of
-z3's lambdas and `(_ map ...)`), so an obligation one proves and the other fails means that one
-of them, or spock's reading of its answer, is wrong. For each model it runs
+Both solvers answer nearly the same verification conditions (cvc5 gets standard SMT-LIB in
+place of z3's lambdas and `(_ map ...)`, and z3 alone gets the total maps it proves as extra
+lemmas), so an obligation one proves and the other fails needs a look. For each model it runs
 `spock prove --json` with `--solver z3` and with `--solver cvc5`, matches obligations by label,
-and replays each disputed failure's CTI through spock trace (as cti_replay.py does):
+replays each disputed failure's CTI through spock trace (as cti_replay.py does, evaluation
+failures included), and asks `spock check` whether the target fails in a reachable state:
 
-  P0 SOLVERS-DISAGREE            one solver proves an obligation the other fails, and the CTI
-                                 replays: a real step from a state satisfying the invariants to
-                                 one violating the target, so the proof is false
-  P1 SOLVERS-DISAGREE-UNCONFIRMED one solver proves an obligation the other fails, and the CTI
-                                 doesn't replay or wasn't decoded: the failure may be spurious
-                                 (or the decoder is wrong; the replay's verdict is attached)
+  P0 SOLVERS-DISAGREE            one solver proves an obligation the other fails, and check
+                                 violates its target (or stops on an evaluation error, for an
+                                 evaluation failure): the proof is false
+  P1 SOLVERS-DISAGREE-UNCONFIRMED one solver proves an obligation the other fails, the CTI
+                                 replays (or wasn't decoded), and check doesn't finish: no
+                                 verdict either way
+  P2 SOLVERS-CTI-WRONG           the failing solver's CTI doesn't replay (the replay's verdict
+                                 is attached): its failure stands, but its counterexample is wrong
   P2 SOLVER-ERROR                a run fails with a raw solver error ("solver error", "solver
                                  exited unexpectedly") or a panic
+
+A disputed obligation whose CTI replays while check explores every state without failing it is
+a counterexample outside the reachable states, which one solver's lemmas or completeness rule
+out: tallied, not flagged.
 
 An unknown on either side is incompleteness or a timeout, not a finding; so is a model the
 encoder refuses for both. The two runs may count different obligations (cvc5 gets its own
@@ -74,6 +81,7 @@ def summary(r):
 def one_model(a, spec, model):
     runs = {s: prove(a, spec, model, s) for s in SOLVERS}
     findings = []
+    checks = {}
     for s, r in runs.items():
         if solver_error(r):
             findings.append({"finding": "P2 SOLVER-ERROR", "solver": s, "run": summary(r)})
@@ -99,13 +107,49 @@ def one_model(a, spec, model):
             if o_failed[label] or o_unknown[label]:
                 continue  # the other solver fails it too, or gives up: no disagreement
             verdict = replay(a, spec, model, f, f"{s}{n}")
-            confirmed = verdict == ()
-            findings.append({
-                "finding": "P0 SOLVERS-DISAGREE" if confirmed else "P1 SOLVERS-DISAGREE-UNCONFIRMED",
-                "label": label, "fails_with": s, "proves_with": other,
-                "replay": "replays" if confirmed else verdict,
-                "failure": {k: f.get(k) for k in ("kind", "label", "pre", "post")}})
+            item = {"label": label, "fails_with": s, "proves_with": other,
+                    "replay": "replays" if verdict == () else verdict,
+                    "failure": {k: f.get(k) for k in ("kind", "label", "pre", "post")}}
+            if isinstance(verdict, list):
+                findings.append({"finding": "P2 SOLVERS-CTI-WRONG"} | item)
+                continue
+            truth = checked(a, spec, model, checks)
+            item["check"] = truth.get("summary")
+            if truth.get("complete") and not fails_target(truth, f):
+                runs["_outside"] = runs.get("_outside", 0) + 1
+                continue
+            findings.append({"finding": "P0 SOLVERS-DISAGREE" if fails_target(truth, f)
+                             else "P1 SOLVERS-DISAGREE-UNCONFIRMED"} | item)
     return runs, findings
+
+
+def checked(a, spec, model, cache):
+    """`spock check` on the model, once per model: complete, and what it reported."""
+    if "result" not in cache:
+        code, out, err = run([a.spock, "check", spec, "--model", model, "--json", "--no-cache"],
+                             a.cap)
+        try:
+            d = json.loads(out)
+        except ValueError:
+            cache["result"] = {"complete": False, "summary": f"check: {code}"}
+            return cache["result"]
+        o = d.get("outcome") or {}
+        cache["result"] = {"complete": o.get("kind") in ("ok", "invariant", "step_property",
+                                                          "error", "deadlock", "property"),
+                           "outcome": o, "summary": json.dumps(o)[:200]}
+    return cache["result"]
+
+
+def fails_target(truth, f):
+    """Whether check's outcome fails the disputed obligation's target."""
+    o = truth.get("outcome") or {}
+    kind, label = o.get("kind"), f.get("label") or ""
+    if "evaluation well-defined" in label:
+        return kind == "error"
+    name = label.rsplit(" ", 1)[-1].split("#")[0]
+    if label.endswith("State types"):
+        return kind == "invariant" and (o.get("name") or "").startswith("State.")
+    return kind in ("invariant", "step_property") and o.get("name") == name
 
 
 def replay(a, spec, model, f, tag):
@@ -151,6 +195,7 @@ def main():
     with cf.ThreadPoolExecutor(a.jobs) as ex:
         for (spec, model), (runs, findings) in zip(jobs, ex.map(lambda j: one_model(a, *j), jobs)):
             tally[" / ".join(str(runs[s].get("kind") or runs[s].get("code")) for s in SOLVERS)] += 1
+            tally["(disputed, CTI outside the reachable states)"] += runs.get("_outside", 0)
             for f in findings:
                 tally["findings"] += 1
                 f = {"spec": spec, "model": model} | f

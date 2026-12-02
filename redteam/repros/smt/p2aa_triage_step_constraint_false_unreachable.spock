@@ -1,0 +1,19 @@
+// P2-AA: since 1d28a2a, prove's CTI triage asserts the model's step constraints on the CTI's
+// own failing step (symbolic.rs triage_single_cti: `append_step_constraints(enc, &mut
+// query_tail, post_step)`), but a step that fails a step constraint still reaches a checked
+// state: "A step constraint does the same to the successor of a step that fails it" -- the
+// successor is reachable and checked, only not explored (RFD0001 "constraints", as TLC's
+// ACTION_CONSTRAINT). Here check and `check --symbolic` report `safe` violated at x = 2, a real
+// bug, and prove's triage says
+//   triage: pre-state is unreachable within 6 steps (strengthen `inductive`)
+// (Expected: "reachable in 1 step (real bug)", with the witness init -> inc.) Fix: assert step
+// constraints on the steps of the path s_0..s_d, not on the CTI's step s_d -> s_post, as the
+// state constraints already are (asserted at 0..=d, not at s_post).
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action inc(self) -> State { require self.x < 3; State { x: self.x + 1 } }
+    fn safe(self) -> Bool { self.x <= 1 }
+    fn small_step(self, next: State) -> Bool { next.x <= 1 }
+}
+model m { init = State::init; next = State::inc; invariants = [State::safe]; step_constraints = [State::small_step]; deadlock = false; }

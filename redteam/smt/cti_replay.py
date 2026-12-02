@@ -14,11 +14,16 @@ init and only the failing target checked. Then `spock trace` replays [pre, post]
                           which its own obligation proves)
   CTI-PRE-UNDEFINED (P3)  evaluating the target (or the types) at the pre-state fails, so check
                           could never reach it (since 896dacf prove assumes wd(Ind)(s_cur) only
-                          in its well-definedness tasks, not in consecution)
+                          in its well-definedness tasks, not in consecution), or at an initial
+                          state, where prove reports the evaluation failure too
+  WD-CTI-NO-ERROR (P2)    an evaluation (well-definedness) failure "X evaluation well-defined:
+                          ..." whose pre-state evaluates fine: spock trace takes a step of the
+                          action X from it (or finds it disabled), or evaluates the predicate X
+                          at it, without an evaluation error
 CTI-REPLAY-ERROR (TOOL) means spock trace couldn't load the replay copy: a bug of this tool.
 A failure prove calls "doesn't preserve State types" must replay to a type error, a step
-property to that step property. Evaluation (well-definedness) failures and refinement aren't
-replayed. A spec can't name a model's atoms, so a state with atoms is built under one `any`
+property to that step property, and an evaluation failure of an action or of a one-state
+predicate to an evaluation error. Choose witnesses and refinement aren't replayed. A spec can't name a model's atoms, so a state with atoms is built under one `any`
 binder per atom, pairwise distinct within a type; spock trace picks the branch that matches.
 
 usage: cti_replay.py SPEC|DIR... [--model M] [--timeout 10] [--spock BIN] [--out DIR]"""
@@ -297,6 +302,11 @@ def model_entries(src, model):
 def target_of(f):
     """(field of the model to check, predicate name) for a replayable failure, else None."""
     label, kind = f.get("label", ""), f.get("kind")
+    m = re.match(r"(?:(\S+) / )?(\S+) evaluation well-defined: (.+)$", label)
+    if m:
+        # "X evaluation well-defined": X evaluated at the pre-state; "A / X ...": the
+        # predicate X evaluated at the state A reaches (an initial state for an init action).
+        return ("wd", (m.group(2), m.group(1) is not None))
     if "evaluation well-defined" in label or "choose witness" in label or "refines " in label:
         return None
     if label.endswith("State types"):
@@ -318,6 +328,9 @@ def replay(a, spec, model, f, n, outdir):
         return None
     src = open(spec).read()
     types = Types(spec)
+    field, name = tgt
+    if field == "wd":
+        return replay_wd(a, spec, model, f, n, outdir, src, types, name)
     pre, post = f.get("pre"), f.get("post")
     first = pre if pre else post
     if not first:
@@ -326,7 +339,6 @@ def replay(a, spec, model, f, n, outdir):
         return None  # a step whose post-state prove couldn't decode: nothing to judge
     lit = state_literal(types, first["state"])
     entries = model_entries(strip_comments(src), model)
-    field, name = tgt
     entries.append("init = State::__cti_init")
     entries.append("deadlock = false")
     if field != "types":
@@ -343,6 +355,71 @@ def replay(a, spec, model, f, n, outdir):
     open(tr, "w").write("".join(json.dumps(x) + "\n" for x in lines))
     try:
         return judge(a, path, tr, base, lines, field, name)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+EVAL = ("overflow", "division by zero", "no element", "isn't in the map", "out of range",
+        "empty", "key twice")
+
+
+def replay_wd(a, spec, model, f, n, outdir, src, types, name):
+    """Replays an evaluation failure of `name` at the CTI's pre-state (or, for "A / X", the
+    state A reaches): a step of the action, or the one-state predicate checked as the only
+    invariant, must stop on an evaluation error."""
+    name, after = name
+    pre = f.get("post") if after else f.get("pre")
+    if not pre:
+        return None
+    short = name.split("::")[-1]
+    clean = strip_comments(src)
+    is_action = re.search(r"\baction\s+" + re.escape(short) + r"\s*\(\s*self\b", clean)
+    is_pred = re.search(r"\bfn\s+" + re.escape(short) + r"\s*\(\s*self\s*\)\s*->\s*Bool\b", clean)
+    if after:
+        is_action = None  # X is evaluated at the state A reaches: a predicate
+    if not is_action and not is_pred:
+        return None
+    lit = state_literal(types, pre["state"])
+    entries = model_entries(clean, model)
+    entries.append("init = State::__cti_init")
+    entries.append("deadlock = false")
+    if not is_action:
+        entries.append(f"invariants = [{name}]")
+    body = src + f"\nimpl State {{ action __cti_init() -> State {{ {lit} }} }}\n" + \
+        "model __cti { " + "; ".join(entries) + "; }\n"
+    base = os.path.join(outdir, f"{os.path.basename(spec)[:-6]}_{model}_{n}")
+    path = os.path.join(os.path.dirname(spec), f".cti_{os.path.basename(base)}.spock")
+    open(path, "w").write(body)
+    lines = [{"action": "State::__cti_init", "args": [], "state": pre["state"]}]
+    if is_action:
+        lines.append({"action": name})
+    tr = base + ".jsonl"
+
+    def trace():
+        open(tr, "w").write("".join(json.dumps(x) + "\n" for x in lines))
+        code, out, err = run([a.spock, "trace", path, tr, "--model", "__cti", "--json"], a.timeout * 3)
+        try:
+            return json.loads(out)["outcome"], out + err
+        except Exception:  # noqa: BLE001
+            return None, out + err
+    try:
+        o, text = trace()
+        if o and "names no step" in o.get("message", "") and is_action:
+            lines[1] = {}  # not a step site: any step of next, which runs the action
+            o, text = trace()
+        if o is None or (o.get("kind") == "error" and o.get("line") is None):
+            shutil.move(path, base + ".spock")
+            return ("CTI-REPLAY-ERROR", (o or {}).get("message") or text.strip()[:200], base + ".spock")
+        undefined = o.get("kind") == "error" and any(k in o.get("message", "") for k in EVAL)
+        if undefined and o.get("line") == len(lines):
+            os.remove(path)
+            os.remove(tr)
+            return ()
+        finding = ("CTI-PRE-VIOLATES", o) if o.get("line") == 1 and len(lines) == 2 and \
+            o.get("kind") in ("invariant", "error") else ("WD-CTI-NO-ERROR", o)
+        shutil.move(path, base + ".spock")
+        return finding + (base + ".spock",)
     finally:
         if os.path.exists(path):
             os.remove(path)
@@ -373,12 +450,10 @@ def judge(a, path, tr, base, lines, field, name):
            and (field == "types" and is_types or field != "types" and o.get("name") == name)) \
         or (field == "types" and is_types)
     finding = None
-    EVAL = ("overflow", "division by zero", "no element", "isn't in the map", "out of range",
-            "empty", "key twice")
     undefined = o.get("kind") == "error" and any(k in o.get("message", "") for k in EVAL)
     if undefined and o.get("line") == want_line and want_line == 2:
         finding = ("CTI-STEP-UNDEFINED", o)
-    elif undefined and o.get("line") == 1 and want_line == 2:
+    elif undefined and o.get("line") == 1:
         finding = ("CTI-PRE-UNDEFINED", o)
     elif o.get("kind") == "divergence" or o.get("kind") == "diverges" or code == 14:
         finding = ("CTI-NOT-A-STEP", o)

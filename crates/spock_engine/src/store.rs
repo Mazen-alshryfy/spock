@@ -85,6 +85,8 @@ struct Arena {
 pub struct Store {
     /// Replaced only by `grow` (or `grow_live`, which quiesces all `in_intern` writers first).
     slots: UnsafeCell<Box<[AtomicU64]>>,
+    /// Atomic mirror of `slots.len()`, safe to read outside `in_intern` (e.g. `needs_growth`).
+    capacity: AtomicUsize,
     arenas: Box<[Arena]>,
     /// Each arena's table of chunks, by writer, for machine code to read entries without a
     /// call: the tables never move.
@@ -130,6 +132,7 @@ impl Store {
         let tables = arenas.iter().map(|a| a.chunks.as_ptr()).collect();
         Store {
             slots: UnsafeCell::new(zeroed_slots(log2)),
+            capacity: AtomicUsize::new(1usize << log2),
             arenas,
             tables,
             growing: AtomicBool::new(false),
@@ -165,7 +168,7 @@ impl Store {
     }
 
     pub fn capacity(&self) -> usize {
-        self.slots().len()
+        self.capacity.load(Ordering::Acquire)
     }
 
     /// The kind and words of the entry `word` names.
@@ -222,8 +225,10 @@ impl Store {
                 }
             }
         });
+        let new_len = new.len();
         // SAFETY: the caller guarantees nothing else reads the slots meanwhile.
         unsafe { *self.slots.get() = new };
+        self.capacity.store(new_len, Ordering::Release);
     }
 
     /// Blocks while another thread is running [`Self::grow_live`].

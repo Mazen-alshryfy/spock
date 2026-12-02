@@ -1,0 +1,24 @@
+// P0-O: a run whose state is corrupt conforms. vitest-spock writes trace lines with plain
+// JSON.stringify (npm/vitest-spock/src/trace.ts:6 `toNdjson`, and the Workers emitter
+// cloudflare/emitter.ts:56/100), which writes NaN, Infinity and -Infinity as `null` and drops
+// keys whose value is `undefined`. spock trace reads `null` and a missing key as "unknown"
+// (spock_types trace.rs:725 `(J::Null, _) => Ok(Seen::Unknown)`; RFD0008 "a field it leaves
+// out is unknown"), so `x = undefined + 1` (NaN), the classic JS bug, matches every value:
+//   node p0o_trace_nan_conforms.mjs > t.jsonl  (line 2: {"action":"State::inc","state":{"x":null,"y":0}})
+//   spock trace p0o_trace_nan_conforms.spock t.jsonl
+//   m: ok, a behavior matches all 3 states of t.jsonl
+// and `expect(trace).toConformTo(spec, { model })` passes. Rust's tracing capture has the same
+// hole for f64 fields: spock_trace tracing_collector.rs:583 `record_f64` drops a NaN or an
+// infinity (Number::from_f64 is None), where log_collector.rs:563 writes the string "NaN",
+// which spock rejects. Expected: an error naming the field, as for 1.5 ("state.x: expected a
+// value of 0..=3, found 1.5"). Fix: serialize with a replacer that rejects non-finite numbers
+// and present-but-undefined values (or writes them as strings, which spock rejects), and make
+// record_f64 write non-finite values as strings, as log_collector does.
+struct State { x: 0..=3, y: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0, y: 0 } }
+    action inc(self) -> State { require self.x < 3; State { ..self, x: self.x + 1 } }
+    action bump(self) -> State { require self.y < 3; State { ..self, y: self.y + 1 } }
+    action next(self) -> State { any { self.inc(), self.bump() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }

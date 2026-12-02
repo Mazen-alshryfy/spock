@@ -19,6 +19,11 @@ or size1..size9 in the same file that check the same invariants and properties):
                            without a violation; for a model with abstract types or constants,
                            every sibling big enough for the atoms of the failure and its
                            witness does.
+  P2 TRIAGE-FALSE-UNREACHABLE  prove's CTI triage says a failure's pre-state is unreachable
+                           within N steps (strengthen `inductive`), but spock trace reaches
+                           that very state within N steps, and the CTI replays (its step is
+                           real and violates the target): a real bug the triage dismissed.
+                           Bound models without constraints only (spock trace ignores them).
   P2 PROVED-BUT-ERRONEOUS  check fails evaluating the spec (overflow, division by zero, no
                            `choose` witness, a constant outside its type, ...), prove says
                            proved or --symbolic says ok. Integer overflow counts only in a
@@ -55,6 +60,8 @@ exit 1 if any rule fires."""
 import argparse, concurrent.futures as cf, itertools, json, os, re, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import add_common_args, check_only_error, isolate_cache, out_dir, panicked, run, run_json
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "smt"))
+import cti_replay  # noqa: E402
 
 SIZE = re.compile(r"^(one|two|three|four|five|size\d+)$")
 EVAL_ERRORS = ("overflow", "division by zero", "no element", "not in the map", "isn't in the map",
@@ -200,6 +207,37 @@ def main():
                     "explores every state, no violation"]
         return []
 
+    def unreachable_flags(spec, model, ex, failures):
+        """A triage "unreachable within N" whose pre-state spock trace reaches within N steps,
+        on a bound model without constraints, for a CTI that replays."""
+        body = model_body(spec, model) or ""
+        if ex["abstract"] or re.search(r"\b(step_)?constraints\s*=", body):
+            return []
+        for n, f in enumerate(failures):
+            r = f.get("reachability") or {}
+            pre = (f.get("pre") or {}).get("state")
+            if r.get("kind") != "unreachable" or pre is None:
+                continue
+            depth = r.get("depth") or 0
+            lines = ([{"state": {}}] * depth + [{"state": pre}])
+            fd, path = tempfile.mkstemp(suffix=".jsonl")
+            with os.fdopen(fd, "w") as fh:
+                fh.write("".join(json.dumps(x) + "\n" for x in lines))
+            d, _, _ = run_json([S, "trace", spec, path, "--model", model, "--json"], a.timeout)
+            os.remove(path)
+            if ((d or {}).get("outcome") or {}).get("kind") != "matches":
+                continue
+            work = tempfile.mkdtemp(prefix="triage_")
+            try:
+                verdict = cti_replay.replay(argparse.Namespace(spock=S, timeout=10), spec, model,
+                                            f, f"u{n}", work)
+            except cti_replay.Skip:
+                verdict = None
+            if verdict == ():
+                return [f"P2 TRIAGE-FALSE-UNREACHABLE {f.get('label')}: spock trace reaches its "
+                        f"pre-state within {depth} steps, and the CTI replays"]
+        return []
+
     def one(spec, model, truth):
         flags = []
         ex = truth[model]
@@ -219,6 +257,7 @@ def main():
         if panicked(err):
             flags.append("P1 PANIC in prove")
         flags += triage_flags(spec, model, ex, truth, (d or {}).get("failures") or [])
+        flags += unreachable_flags(spec, model, ex, (d or {}).get("failures") or [])
         names = {t["name"] for t in viol.values()}
         if pk == "proved" and names - set(unchecked):
             flags.append(f"P0 PROVED-BUT-VIOLATED {sorted(names - set(unchecked))}")

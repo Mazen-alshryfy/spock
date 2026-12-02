@@ -1198,6 +1198,23 @@ fn format_sexp(sexp: &Sexp) -> String {
             }
         }
         Sexp::List(items) => {
+            // Z3 prints n-ary `((_ map and) A B C ...)` in models, then rejects > 2 args when
+            // re-parsed in `get-value` probes; left-fold associative binary ops into binary form.
+            if items.len() > 3
+                && let Some(head) = items[0].as_list()
+                && head.len() == 3
+                && head[0].as_atom() == Some("_")
+                && head[1].as_atom() == Some("map")
+                && matches!(head[2].as_atom(), Some("and" | "or" | "xor" | "+" | "*"))
+            {
+                let head_str = format_sexp(&items[0]);
+                let mut acc =
+                    format!("({head_str} {} {})", format_sexp(&items[1]), format_sexp(&items[2]));
+                for arg in &items[3..] {
+                    acc = format!("({head_str} {acc} {})", format_sexp(arg));
+                }
+                return acc;
+            }
             let inner: Vec<String> = items.iter().map(format_sexp).collect();
             format!("({})", inner.join(" "))
         }
