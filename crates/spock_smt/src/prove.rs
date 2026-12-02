@@ -201,13 +201,13 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
         }
     };
 
-    // 0.5. Verify every bound constant is inside its declared type (exit 150 on violation,
-    //      matching `spock_engine::types::TypeChecks::constants`).
-    if !enc.const_typeoks.is_empty() {
+    // 0.5. Verify every bound constant evaluates cleanly and stays inside its declared type
+    //      (exit 150 on failure, matching `spock_engine`).
+    if !enc.const_checks.is_empty() {
         match Session::start(options.solver, options.timeout, options.dump_smt) {
-            Ok(mut session) => match check_const_typeoks(&enc, options.solver, &mut session) {
-                Ok(ConstTypeOkResult::AllOk) => {}
-                Ok(ConstTypeOkResult::OutsideType { name, span }) => {
+            Ok(mut session) => match check_const_checks(&enc, options.solver, &mut session) {
+                Ok(ConstCheckResult::AllOk) => {}
+                Ok(ConstCheckResult::Failed { message, span }) => {
                     return ProveReport {
                         obligations: 0,
                         proved: 0,
@@ -216,16 +216,13 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                         unknowns: Vec::new(),
                         proved_total_maps: Vec::new(),
                         elapsed: started.elapsed(),
-                        outcome: ProveOutcome::Error {
-                            message: format!("the constant {name} is outside its type"),
-                            span: Some(span),
-                        },
+                        outcome: ProveOutcome::Error { message, span: Some(span) },
                     };
                 }
-                Ok(ConstTypeOkResult::Unknown { name, reason }) => {
+                Ok(ConstCheckResult::Unknown { name, reason }) => {
                     let u = UnknownObligation {
                         kind: ObligationKind::InitType,
-                        label: format!("constant `{name}` type check"),
+                        label: format!("constant `{name}` check"),
                         reason,
                         smt: None,
                     };
@@ -1147,20 +1144,20 @@ fn crosscheck_abstract_unsat(
     }
 }
 
-pub(crate) enum ConstTypeOkResult {
+pub(crate) enum ConstCheckResult {
     AllOk,
-    OutsideType { name: String, span: Span },
+    Failed { message: String, span: Span },
     Unknown { name: String, reason: String },
 }
 
-/// Checks that every bound constant in `enc.const_typeoks` satisfies its declared type (`typeok`).
+/// Checks every well-definedness and type-range obligation in `enc.const_checks`.
 /// Each constant is checked in declaration order against the preamble prefix ending right after
-/// its own definition so no later constant can mask an earlier violation.
-pub(crate) fn check_const_typeoks(
+/// its own definition so no later constant can mask an earlier failure.
+pub(crate) fn check_const_checks(
     enc: &Encoded<'_>,
     solver: Solver,
     session: &mut Session,
-) -> Result<ConstTypeOkResult, String> {
+) -> Result<ConstCheckResult, String> {
     let run = |session: &mut Session, preamble: &str, body: &str| -> Result<CheckSat, String> {
         session.reset()?;
         session.send(preamble)?;
@@ -1205,7 +1202,7 @@ pub(crate) fn check_const_typeoks(
         }
     };
 
-    for ct in &enc.const_typeoks {
+    for ct in &enc.const_checks {
         let prefix = &enc.preamble[..ct.preamble_end];
         let body = format!("(assert (not {}))\n", ct.smt);
         match run(session, prefix, &body)? {
@@ -1219,27 +1216,24 @@ pub(crate) fn check_const_typeoks(
                     match run(session, &with_assumptions, &body)? {
                         CheckSat::Unsat => continue,
                         CheckSat::Sat => {
-                            return Ok(ConstTypeOkResult::OutsideType {
-                                name: ct.name.clone(),
+                            return Ok(ConstCheckResult::Failed {
+                                message: ct.message.clone(),
                                 span: ct.span,
                             });
                         }
                         CheckSat::Unknown(reason) => {
-                            return Ok(ConstTypeOkResult::Unknown {
-                                name: ct.name.clone(),
-                                reason,
-                            });
+                            return Ok(ConstCheckResult::Unknown { name: ct.name.clone(), reason });
                         }
                     }
                 }
-                return Ok(ConstTypeOkResult::OutsideType { name: ct.name.clone(), span: ct.span });
+                return Ok(ConstCheckResult::Failed { message: ct.message.clone(), span: ct.span });
             }
             CheckSat::Unknown(reason) => {
-                return Ok(ConstTypeOkResult::Unknown { name: ct.name.clone(), reason });
+                return Ok(ConstCheckResult::Unknown { name: ct.name.clone(), reason });
             }
         }
     }
-    Ok(ConstTypeOkResult::AllOk)
+    Ok(ConstCheckResult::AllOk)
 }
 
 fn finish_task(

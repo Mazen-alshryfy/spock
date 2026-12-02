@@ -173,6 +173,59 @@ fn collect_conjuncts<'a>(
     }
 }
 
+fn expr_has_index(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Index(_, _) => true,
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Atom(..)
+        | ExprKind::Const(_)
+        | ExprKind::Local(_) => false,
+        ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
+            expr_has_index(x)
+        }
+        ExprKind::Binary(_, a, b) => expr_has_index(a) || expr_has_index(b),
+        ExprKind::Builtin(_, xs)
+        | ExprKind::Call(_, xs)
+        | ExprKind::Struct(_, xs)
+        | ExprKind::Tuple(xs)
+        | ExprKind::Set(xs)
+        | ExprKind::Seq(xs)
+        | ExprKind::Ctor(_, _, xs) => xs.iter().any(expr_has_index),
+        ExprKind::Map(ps) => ps.iter().any(|(k, v)| expr_has_index(k) || expr_has_index(v)),
+        ExprKind::Update { base, updates } => {
+            expr_has_index(base)
+                || updates.iter().any(|(path, v)| {
+                    expr_has_index(v)
+                        || path.iter().any(|s| matches!(s, PathStep::Index(i) if expr_has_index(i)))
+                })
+        }
+        ExprKind::If { cond, then, otherwise } => {
+            expr_has_index(cond) || expr_has_index(then) || expr_has_index(otherwise)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_has_index(scrutinee) || arms.iter().any(|(_, b)| expr_has_index(b))
+        }
+        ExprKind::Let { value, body, .. } => expr_has_index(value) || expr_has_index(body),
+        ExprKind::Quant { binders, body, .. } => {
+            binders.iter().any(|(_, d)| matches!(d, Domain::Set(s) if expr_has_index(s)))
+                || expr_has_index(body)
+        }
+        ExprKind::Choose { domain, body, .. } => {
+            matches!(domain.as_ref(), Domain::Set(s) if expr_has_index(s)) || expr_has_index(body)
+        }
+        ExprKind::SetOf { binders, filter, value } => {
+            binders.iter().any(|(_, d)| matches!(d, Domain::Set(s) if expr_has_index(s)))
+                || filter.as_ref().is_some_and(|f| expr_has_index(f))
+                || expr_has_index(value)
+        }
+        ExprKind::MapOf { domain, value, .. } => {
+            matches!(domain.as_ref(), Domain::Set(s) if expr_has_index(s)) || expr_has_index(value)
+        }
+        ExprKind::Enabled(..) => false,
+    }
+}
+
 /// Checks whether the program's types and functions stay inside the EPR fragment.
 fn program_in_epr(program: &Program, inductive: &[(&str, FnId, &Expr)]) -> bool {
     // Reject recursive functions.
@@ -192,7 +245,7 @@ fn program_in_epr(program: &Program, inductive: &[(&str, FnId, &Expr)]) -> bool 
             return false;
         }
         if let Some(v) = &c.value
-            && !expr_in_epr(program, v)
+            && (!expr_in_epr(program, v) || expr_has_index(v))
         {
             return false;
         }

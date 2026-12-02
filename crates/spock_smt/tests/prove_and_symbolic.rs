@@ -1628,3 +1628,57 @@ model buggy { init = State::init; next = State::next_buggy; deadlock = false; in
         SymbolicOutcome::InvariantViolated { .. }
     ));
 }
+
+#[test]
+fn audit11_p2_j_constant_evaluation_errors_refused() {
+    let spec = r#"
+const DZ: Int;
+const CH: Int;
+const OV: Int;
+const KM: Int;
+const MK: Map<Int, Int> = {1 -> 2};
+const Q1: Int = 10 / DZ;
+const Q2: Int = choose x: 0..=2 { x > CH };
+const Q3: Int = 9223372036854775807 - OV;
+const Q4: Int = MK[KM];
+const GUARDED: Int = if DZ == 0 { 0 } else { 10 / DZ };
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.x == 0 }
+}
+model divzero { const DZ = 0; const CH = 0; const OV = 0; const KM = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model nochoose { const DZ = 1; const CH = 5; const OV = 0; const KM = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model overflow { const DZ = 1; const CH = 0; const OV = -1; const KM = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model keymiss { const DZ = 1; const CH = 0; const OV = 0; const KM = 3; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+model fine { const DZ = 1; const CH = 0; const OV = 0; const KM = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+"#;
+    for (model, expected) in [
+        ("divzero", "division by zero"),
+        ("nochoose", "choose found no element"),
+        ("overflow", "integer overflow"),
+        ("keymiss", "isn't in the map"),
+    ] {
+        let prog = load_inline(spec, Some(model));
+        let pr = prove(&prog, &ProveOptions::default());
+        assert!(
+            matches!(&pr.outcome, ProveOutcome::Error { message, .. } if message.contains(expected)),
+            "{model}: prove must report `{expected}` with exit 150, got {pr:#?}"
+        );
+        assert_eq!(pr.outcome.exit_code(), 150);
+        let sym =
+            check_symbolic(&prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() });
+        assert!(
+            matches!(&sym.outcome, SymbolicOutcome::Error { message, .. } if message.contains(expected)),
+            "{model}: symbolic must report `{expected}` with exit 150, got {sym:#?}"
+        );
+    }
+
+    let fine = load_inline(spec, Some("fine"));
+    assert_eq!(prove(&fine, &ProveOptions::default()).outcome, ProveOutcome::Proved);
+    assert_eq!(
+        check_symbolic(&fine, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() }).outcome,
+        SymbolicOutcome::Ok
+    );
+}

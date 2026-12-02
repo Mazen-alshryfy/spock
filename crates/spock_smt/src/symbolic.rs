@@ -108,22 +108,15 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
 
     let mut base_script = enc.preamble.clone();
 
-    // Verify every bound constant is inside its declared type before checking assumptions or steps
-    // (exit 150 on violation, matching `spock_engine::types::TypeChecks::constants`).
-    if !enc.const_typeoks.is_empty() {
-        match crate::prove::check_const_typeoks(&enc, options.solver, &mut session) {
-            Ok(crate::prove::ConstTypeOkResult::AllOk) => {}
-            Ok(crate::prove::ConstTypeOkResult::OutsideType { name, span }) => {
-                return finish(
-                    0,
-                    SymbolicOutcome::Error {
-                        message: format!("the constant {name} is outside its type"),
-                        span: Some(span),
-                    },
-                    &session,
-                );
+    // Verify every bound constant evaluates cleanly and stays inside its declared type before
+    // checking assumptions or steps (exit 150 on failure, matching `spock_engine`).
+    if !enc.const_checks.is_empty() {
+        match crate::prove::check_const_checks(&enc, options.solver, &mut session) {
+            Ok(crate::prove::ConstCheckResult::AllOk) => {}
+            Ok(crate::prove::ConstCheckResult::Failed { message, span }) => {
+                return finish(0, SymbolicOutcome::Error { message, span: Some(span) }, &session);
             }
-            Ok(crate::prove::ConstTypeOkResult::Unknown { reason, .. }) => {
+            Ok(crate::prove::ConstCheckResult::Unknown { reason, .. }) => {
                 return finish(0, SymbolicOutcome::Unknown { depth: 0, reason }, &session);
             }
             Err(message) => {
