@@ -998,6 +998,7 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "serde",
+ "spock_cache",
  "spock_engine",
  "spock_ir",
  "spock_types",

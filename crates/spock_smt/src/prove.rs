@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use spock_ir::{ActionId, Program, Span};
 
 use crate::{
+    cache::VcCache,
     decode::{DecodedState, decode_state_with_card},
     encode::{Branch, Encoded, NamedPred, Skolem, encode_for},
     sexp::{Sexp, parse_one},
@@ -329,31 +330,47 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
         }
     }
 
+    let assumptions = assumptions_smt(&enc);
+    let vc_cache = (!options.dump_smt)
+        .then(|| {
+            VcCache::open_default(
+                options.solver,
+                !enc.abstract_sorts.is_empty(),
+                &enc.preamble,
+                &assumptions,
+            )
+        })
+        .flatten();
+
     // 2. Automatically prove total-map domain invariants for `State` map fields (soundness:
     //    only kept if Z3 proves both `Init => dom_f` and `TypeOK /\ dom_f /\ Next => dom_f'`).
-    let (proved_dom_fns, proved_total_maps) = match prove_total_maps(&enc, options) {
-        Ok(res) => res,
-        Err(message) => {
-            return ProveReport {
-                obligations: 0,
-                proved: 0,
-                failed: 0,
-                unknown: 0,
-                unknowns: Vec::new(),
-                proved_total_maps: Vec::new(),
-                elapsed: started.elapsed(),
-                outcome: ProveOutcome::Error { message, span: None },
-            };
-        }
-    };
+    let (proved_dom_fns, proved_total_maps) =
+        match prove_total_maps(&enc, &assumptions, vc_cache.as_ref(), options) {
+            Ok(res) => res,
+            Err(message) => {
+                if let Some(c) = &vc_cache {
+                    c.commit();
+                }
+                return ProveReport {
+                    obligations: 0,
+                    proved: 0,
+                    failed: 0,
+                    unknown: 0,
+                    unknowns: Vec::new(),
+                    proved_total_maps: Vec::new(),
+                    elapsed: started.elapsed(),
+                    outcome: ProveOutcome::Error { message, span: None },
+                };
+            }
+        };
 
     // 3. Build all proof obligations (with static frame/identity pruning).
     let (tasks, statically_proved) = build_tasks(&enc, &proved_dom_fns);
     let total = tasks.len() + statically_proved;
 
     // 4. Execute remaining obligations in parallel, reusing one warm solver session per worker
-    //    thread (preamble + assumptions loaded once, each VC isolated in push/pop).
-    let assumptions = assumptions_smt(&enc);
+    //    thread (non-incremental `(reset)` per VC) and answering unchanged proved VCs from the
+    //    BLAKE3 cache without spawning a solver.
     let run_all = || -> Vec<VcResult> {
         if options.dump_smt {
             tasks.par_iter().map(|task| run_task_fresh(&enc, &assumptions, task, options)).collect()
@@ -362,7 +379,9 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                 .par_iter()
                 .map_init(
                     || Option::<Session>::None,
-                    |slot, task| run_task_pooled(&enc, &assumptions, slot, task, options),
+                    |slot, task| {
+                        run_task_pooled(&enc, &assumptions, vc_cache.as_ref(), slot, task, options)
+                    },
                 )
                 .collect()
         }
@@ -386,6 +405,10 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
     } else {
         run_all()
     };
+
+    if let Some(c) = &vc_cache {
+        c.commit();
+    }
 
     let mut proved = statically_proved;
     let mut failures = Vec::new();
@@ -452,6 +475,8 @@ fn check_assumptions_sat(enc: &Encoded<'_>, options: &ProveOptions) -> Result<Ch
 /// Proves which `State` map fields are inductively total on their key type.
 fn prove_total_maps(
     enc: &Encoded<'_>,
+    assumptions: &str,
+    cache: Option<&VcCache>,
     options: &ProveOptions,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     if enc.total_map_candidates.is_empty() {
@@ -476,14 +501,44 @@ fn prove_total_maps(
     };
 
     // Quick fixpoint: keep only candidates preserved by both `init` and all `next` branches.
-    // Reuse one warm solver process with `(reset)` (non-incremental, never `(push 1)`).
+    // Lazily spawns one warm solver process with `(reset)` only on the first cache miss.
     let tot_timeout = if options.timeout.is_zero() {
         Duration::from_secs(2)
     } else {
         options.timeout.min(Duration::from_secs(2))
     };
-    let mut session = Session::start(options.solver, tot_timeout, options.dump_smt)?;
-    let assumptions = assumptions_smt(enc);
+    let mut session: Option<Session> = None;
+
+    let mut check_unsat = |q: &str| -> Result<bool, String> {
+        let key = cache.map(|c| c.key(q));
+        if let (Some(c), Some(k)) = (cache, key)
+            && c.is_proved(k)
+        {
+            return Ok(true);
+        }
+        if session.is_none() {
+            session = Some(Session::start(options.solver, tot_timeout, options.dump_smt)?);
+        }
+        let s = session.as_mut().expect("session initialized");
+        s.reset()?;
+        let sat = s
+            .send(&enc.preamble)
+            .and_then(|()| s.send(assumptions))
+            .and_then(|()| s.send(q))
+            .and_then(|()| s.check_sat());
+        let (sat, _) = attach_transcript_on_err(
+            crosscheck_abstract_unsat(enc, s, assumptions, q, sat, options, false),
+            s,
+        )?;
+        if sat == CheckSat::Unsat {
+            if let (Some(c), Some(k)) = (cache, key) {
+                c.record_proved(k);
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    };
 
     loop {
         let mut keep = Vec::with_capacity(active.len());
@@ -492,7 +547,6 @@ fn prove_total_maps(
             // 1. Check `Init => fn_name(s_next)` for every init branch.
             let mut ok = true;
             for b in &enc.init_branches {
-                session.reset()?;
                 let mut q = String::new();
                 for sk in &b.skolems {
                     sk.declare(&mut q);
@@ -509,24 +563,7 @@ fn prove_total_maps(
                 )
                 .unwrap();
                 writeln!(q, "(assert (not ({fn_name} s_next)))").unwrap();
-                let sat = session
-                    .send(&enc.preamble)
-                    .and_then(|()| session.send(&assumptions))
-                    .and_then(|()| session.send(&q))
-                    .and_then(|()| session.check_sat());
-                let (sat, _) = attach_transcript_on_err(
-                    crosscheck_abstract_unsat(
-                        enc,
-                        &mut session,
-                        &assumptions,
-                        &q,
-                        sat,
-                        options,
-                        false,
-                    ),
-                    &session,
-                )?;
-                if sat != CheckSat::Unsat {
+                if !check_unsat(&q)? {
                     ok = false;
                     break;
                 }
@@ -544,7 +581,6 @@ fn prove_total_maps(
                 {
                     continue;
                 }
-                session.reset()?;
                 let mut q = String::new();
                 writeln!(q, "(declare-const s_cur {})", enc.state_sort).unwrap();
                 if enc.state_typeok {
@@ -568,24 +604,7 @@ fn prove_total_maps(
                 )
                 .unwrap();
                 writeln!(q, "(assert (not ({fn_name} s_next)))").unwrap();
-                let sat = session
-                    .send(&enc.preamble)
-                    .and_then(|()| session.send(&assumptions))
-                    .and_then(|()| session.send(&q))
-                    .and_then(|()| session.check_sat());
-                let (sat, _) = attach_transcript_on_err(
-                    crosscheck_abstract_unsat(
-                        enc,
-                        &mut session,
-                        &assumptions,
-                        &q,
-                        sat,
-                        options,
-                        false,
-                    ),
-                    &session,
-                )?;
-                if sat != CheckSat::Unsat {
+                if !check_unsat(&q)? {
                     ok = false;
                     break;
                 }
@@ -1555,10 +1574,18 @@ fn run_task_fresh(
 fn run_task_pooled(
     enc: &Encoded<'_>,
     assumptions: &str,
+    cache: Option<&VcCache>,
     slot: &mut Option<Session>,
     task: &VcTask,
     options: &ProveOptions,
 ) -> VcResult {
+    let fast_key = cache.and_then(|c| task.fast_body.as_deref().map(|fb| c.key(fb)));
+    let body_key = cache.map(|c| c.key(&task.body));
+    if let Some(c) = cache
+        && (fast_key.is_some_and(|k| c.is_proved(k)) || body_key.is_some_and(|k| c.is_proved(k)))
+    {
+        return VcResult::Proved;
+    }
     // Reuse one warm solver process per worker thread, resetting via `(reset)` before each VC
     // rather than `(push 1)`/`(pop 1)` so Z3 runs full non-incremental tactics and avoids its
     // incremental `(push 1)` soundness bug.
@@ -1585,6 +1612,9 @@ fn run_task_pooled(
             options,
             task.has_pre || task.has_post,
         ) {
+            if let (Some(c), Some(k)) = (cache, fast_key) {
+                c.record_proved(k);
+            }
             return VcResult::Proved;
         }
     }
@@ -1604,6 +1634,11 @@ fn run_task_pooled(
         task.has_pre || task.has_post,
     );
     let res = finish_task(enc, session, task, query);
+    if matches!(res, VcResult::Proved)
+        && let (Some(c), Some(k)) = (cache, body_key)
+    {
+        c.record_proved(k);
+    }
     // Drop the worker on solver error so the next task on this thread gets a fresh process.
     if matches!(res, VcResult::Error(_)) {
         *slot = None;
