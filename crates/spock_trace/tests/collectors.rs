@@ -193,3 +193,101 @@ fn log_global_guard_captures_multithreaded_counter_and_writes_jsonl() {
     assert_eq!(run.check(SPEC, Some("two")).unwrap().lines, 3);
     assert_eq!(check_file(SPEC, Some("two"), &out_path).unwrap().lines, 3);
 }
+
+#[test]
+fn spec_const_macros_coverage_workspace_paths_and_model_check() {
+    // Workspace-relative path resolves cleanly whether run from workspace root or crate dir.
+    const COUNTER: spock_trace::Spec<'static> =
+        spock_trace::Spec::new("crates/spock_trace/tests/counter.spock", Some("two"));
+
+    let model_report = COUNTER.assert_model_ok();
+    assert_eq!(model_report.distinct, 4);
+
+    let trace = Trace::new();
+    trace.init(json!({ "x": 0, "done": [] }));
+    trace.step("incr", ["a"], json!({ "x": 1 }));
+    let matched = spock_trace::assert_conforms!(trace, COUNTER.path, "two");
+    assert_eq!(matched.lines, 2);
+    assert!(matched.actions.contains("State::incr"), "actions: {:?}", matched.actions);
+    assert!(matched.spec_actions.iter().any(|a| a == "State::incr"));
+
+    let bad = Trace::new();
+    bad.init(json!({ "x": 0 }));
+    bad.step("incr", ["a"], json!({ "x": 99 }));
+    let rejected = spock_trace::assert_diverges!(bad, COUNTER.path, "two");
+    assert_eq!(rejected.line, Some(2));
+}
+
+#[test]
+fn tracing_global_guard_captures_spawned_threads_and_check_dir_validates_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = spock_trace::tracing::Layer::new(Trace::to_dir(dir.path(), "mt_tracing").unwrap())
+        .with_target("spock::mt_tracing_global")
+        .install_global();
+
+    tracing::info!(target: "spock::mt_tracing_global", event = "init", x = 0, done = "[]");
+    let counter = Mutex::new(0_i64);
+    thread::scope(|s| {
+        for p in ["a", "b"] {
+            let counter = &counter;
+            s.spawn(move || {
+                let mut x = counter.lock().unwrap();
+                *x += 1;
+                tracing::info!(target: "spock::mt_tracing_global", action = "incr", arg = p, x = *x);
+            });
+        }
+    });
+
+    let matched = run.assert_conforms(SPEC, Some("two"));
+    assert_eq!(matched.lines, 3);
+    assert!(matched.actions.contains("State::incr"));
+
+    // Add a second trace file and validate the whole directory in one batch call.
+    let second = Trace::to_dir(dir.path(), "second_run").unwrap();
+    second.init(json!({ "x": 0, "done": [] }));
+    second.step("incr", ["b"], json!({ "x": 1 }));
+
+    let summary = spock_trace::check_dir(SPEC, Some("two"), dir.path()).unwrap();
+    assert_eq!(summary.files, 2);
+    assert_eq!(summary.lines, 5);
+    assert!(summary.actions.contains("State::incr"));
+}
+
+#[test]
+fn raii_expect_guards_validate_on_drop_and_skip_double_panic() {
+    // 1. Conforming tracing run passes silently on drop.
+    {
+        let _guard = spock_trace::tracing::expect(SPEC, Some("two"));
+        tracing::info!(target: "spock", event = "init", x = 0, done = "[]");
+        tracing::info!(target: "spock", action = "incr", arg = "a", x = 1);
+    }
+
+    // 2. Diverging tracing run panics on drop with spock's report.
+    let failed = std::panic::catch_unwind(|| {
+        let _guard = spock_trace::tracing::expect(SPEC, Some("two"));
+        tracing::info!(target: "spock", event = "init", x = 0, done = "[]");
+        tracing::info!(target: "spock", action = "incr", arg = "a", x = 7);
+    });
+    assert!(failed.is_err(), "diverging tracing::expect guard must panic on drop");
+
+    // 3. Conforming log run passes on drop via Spec::expect_log().
+    const COUNTER: spock_trace::Spec<'static> = spock_trace::Spec::new(SPEC, Some("two"));
+    {
+        let guard = COUNTER.expect_log();
+        log::info!(target: "spock", event = "init", x = 0, done = "[]"; "");
+        log::info!(target: "spock", action = "incr", arg = "a", x = 1; "");
+        let matched = guard.finish().unwrap();
+        assert_eq!(matched.lines, 2);
+    }
+
+    // 4. An earlier test panic is preserved without double-panicking in Drop.
+    let preserved = std::panic::catch_unwind(|| {
+        let _guard = spock_trace::tracing::expect(SPEC, Some("two"));
+        tracing::info!(target: "spock", event = "init", x = 0, done = "[]");
+        tracing::info!(target: "spock", action = "incr", arg = "a", x = 999);
+        panic!("original assertion failure");
+    });
+    let payload = preserved.unwrap_err();
+    let msg = payload.downcast_ref::<&str>().copied().unwrap_or_default();
+    assert_eq!(msg, "original assertion failure");
+}

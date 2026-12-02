@@ -46,7 +46,10 @@ pub use event::{CapturedRecord, CapturedSpan, Level, TargetFilter, TraceEvent};
 #[cfg(feature = "check")]
 mod check;
 #[cfg(feature = "check")]
-pub use check::{Matched, Rejected, check, check_file, check_str};
+pub use check::{
+    DirReport, Matched, Rejected, Spec, assert_conforms, assert_diverges, assert_model_ok, check,
+    check_dir, check_file, check_model, check_str,
+};
 
 #[cfg(feature = "tracing")]
 #[path = "tracing_collector.rs"]
@@ -55,6 +58,23 @@ pub mod tracing;
 #[cfg(feature = "log")]
 #[path = "log_collector.rs"]
 pub mod log;
+
+/// Types that hold a recorded [`Trace`] (such as [`Trace`] itself and collector guards).
+pub trait AsTrace {
+    fn as_trace(&self) -> &Trace;
+}
+
+impl AsTrace for Trace {
+    fn as_trace(&self) -> &Trace {
+        self
+    }
+}
+
+impl<T: AsTrace + ?Sized> AsTrace for &T {
+    fn as_trace(&self) -> &Trace {
+        (**self).as_trace()
+    }
+}
 
 /// Environment variable naming a directory where [`Trace::for_test`] automatically writes
 /// `<test_name>.jsonl` trace files during `cargo test`, ready for `spock trace`.
@@ -192,6 +212,21 @@ impl Trace {
         check(spec, model, self)
     }
 
+    /// Asserts that this trace conforms to `model` of `spec`, panicking at the caller with
+    /// spock's full divergence report on failure.
+    #[cfg(feature = "check")]
+    #[track_caller]
+    pub fn assert_conforms(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Matched {
+        assert_conforms(spec, model, self)
+    }
+
+    /// Asserts that this trace diverges from `model` of `spec` (useful for negative tests).
+    #[cfg(feature = "check")]
+    #[track_caller]
+    pub fn assert_diverges(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Rejected {
+        assert_diverges(spec, model, self)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         // A thread that panicked while recording leaves whole lines behind it.
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -218,4 +253,40 @@ fn sanitize_filename(name: &str) -> String {
         }
     }
     if out.is_empty() { "trace".to_owned() } else { out }
+}
+
+/// Asserts that a [`Trace`] (or collector guard) conforms to a `.spock` specification.
+///
+/// ```no_run
+/// let trace = spock_trace::Trace::new();
+/// spock_trace::assert_conforms!(trace, "specs/counter.spock", "two");
+/// spock_trace::assert_conforms!(trace, "specs/single_model.spock");
+/// ```
+#[cfg(feature = "check")]
+#[macro_export]
+macro_rules! assert_conforms {
+    ($trace:expr, $spec:expr $(,)?) => {
+        $crate::assert_conforms($spec, ::core::option::Option::None, &$trace)
+    };
+    ($trace:expr, $spec:expr, $model:expr $(,)?) => {
+        $crate::assert_conforms($spec, ::core::option::Option::Some($model), &$trace)
+    };
+}
+
+/// Asserts that a [`Trace`] (or collector guard) diverges from a `.spock` specification.
+///
+/// ```no_run
+/// let trace = spock_trace::Trace::new();
+/// spock_trace::assert_diverges!(trace, "specs/counter.spock", "two");
+/// spock_trace::assert_diverges!(trace, "specs/single_model.spock");
+/// ```
+#[cfg(feature = "check")]
+#[macro_export]
+macro_rules! assert_diverges {
+    ($trace:expr, $spec:expr $(,)?) => {
+        $crate::assert_diverges($spec, ::core::option::Option::None, &$trace)
+    };
+    ($trace:expr, $spec:expr, $model:expr $(,)?) => {
+        $crate::assert_diverges($spec, ::core::option::Option::Some($model), &$trace)
+    };
 }

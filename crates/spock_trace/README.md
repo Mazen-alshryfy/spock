@@ -34,16 +34,35 @@ tracing::info!(target: "spock", action = "incr", arg = "a", x = *x);
 ```
 
 In `cargo test`, capture events on the test thread (safe under parallel `cargo test`) and
-verify the run against the spec:
+verify the run against the spec — either explicitly with `assert_conforms!` or automatically
+on drop with `tracing::expect`:
 
 ```rust
+const COUNTER: spock_trace::Spec<'static> =
+    spock_trace::Spec::new("specs/counter.spock", Some("two"));
+
 #[test]
 fn counter_follows_spec() {
-    let run = spock_trace::tracing::capture();
+    let _guard = COUNTER.expect_tracing(); // checks automatically when dropped
     run_counter();
-    run.check("specs/counter.spock", Some("two")).unwrap();
+}
+
+#[test]
+fn counter_multithreaded() {
+    let run = spock_trace::tracing::capture_global(); // captures spawned / Tokio worker threads
+    run_counter_across_threads();
+    let matched = spock_trace::assert_conforms!(run, "specs/counter.spock", "two");
+    assert!(matched.actions.contains("State::incr"));
+}
+
+#[test]
+fn counter_spec_itself_holds() {
+    COUNTER.assert_model_ok(); // runs spock's compiled model checker inside cargo test
 }
 ```
+
+Relative spec paths like `"specs/counter.spock"` resolve from the current directory or walk
+up from `CARGO_MANIFEST_DIR` to the Cargo workspace root automatically.
 
 To compose with an existing `tracing_subscriber` pipeline or translate existing domain
 events and span fields without adding `target: "spock"` calls, use `spock_trace::tracing::Layer`:
@@ -103,8 +122,9 @@ $ SPOCK_TRACE_DIR=target/spock-traces cargo test
 $ spock trace specs/counter.spock target/spock-traces/my_test.jsonl --model two
 ```
 
-`Trace::to_file` and `Trace::write_to` also write NDJSON files directly, and
-`spock_trace::check_file` validates any `.jsonl` file in Rust.
+`Trace::to_file` and `Trace::write_to` also write NDJSON files directly,
+`spock_trace::check_file` validates a single `.jsonl` file, and `spock_trace::check_dir`
+validates every `.jsonl` file in a directory and returns aggregate action coverage.
 
 ## Direct recording with `Trace`
 

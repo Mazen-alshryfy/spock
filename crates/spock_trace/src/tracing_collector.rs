@@ -20,14 +20,21 @@
 //! For existing `tracing_subscriber` pipelines, compose [`Layer`] directly:
 //! `tracing_subscriber::registry().with(spock_trace::tracing::Layer::new(trace))`.
 
-use std::{collections::BTreeMap, fmt, io};
+use std::{
+    collections::BTreeMap,
+    fmt, io,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use serde_json::{Number, Value};
 use tracing::{
     Dispatch, Event, Level as TracingLevel, Subscriber,
     field::{Field, Visit},
     span::{Attributes, Id, Record},
-    subscriber::DefaultGuard,
+    subscriber::{DefaultGuard, SetGlobalDefaultError},
 };
 use tracing_subscriber::{
     Layer as SubscriberLayer,
@@ -36,12 +43,12 @@ use tracing_subscriber::{
 };
 
 use crate::{
-    CapturedRecord, CapturedSpan, Level, TargetFilter, Trace, TraceEvent,
+    AsTrace, CapturedRecord, CapturedSpan, Level, TargetFilter, Trace, TraceEvent,
     event::{Mapper, default_mapper, parse_debug_field, parse_str_field},
 };
 
 #[cfg(feature = "check")]
-use crate::{Matched, Rejected};
+use crate::{Matched, Rejected, check::DropExpectation};
 #[cfg(feature = "check")]
 use std::path::Path;
 
@@ -99,7 +106,42 @@ impl Layer {
         let trace = self.trace.clone();
         let subscriber = tracing_subscriber::registry().with(self);
         let guard = tracing::subscriber::set_default(subscriber);
-        Guard { trace, _guard: guard }
+        Guard {
+            trace,
+            guard: Some(guard),
+            #[cfg(feature = "check")]
+            expectation: None,
+        }
+    }
+
+    /// Registers this layer with spock's process-wide `tracing` router so events emitted from
+    /// spawned worker threads (such as multi-threaded `#[tokio::test]` runtimes) are captured
+    /// until the returned [`GlobalGuard`] is dropped.
+    ///
+    /// Returns `Err` if another global `tracing` subscriber was already installed in this
+    /// process; in that case compose [`Layer`] directly into your existing subscriber.
+    pub fn try_install_global(self) -> Result<GlobalGuard, SetGlobalDefaultError> {
+        ensure_tracing_router()?;
+        let trace = self.trace.clone();
+        let id = NEXT_TRACING_SINK_ID.fetch_add(1, Ordering::Relaxed);
+        let mut sinks = TRACING_SINKS.lock().unwrap_or_else(|p| p.into_inner());
+        sinks.push(GlobalTracingSink { id, layer: self });
+        Ok(GlobalGuard {
+            trace,
+            id,
+            active: true,
+            #[cfg(feature = "check")]
+            expectation: None,
+        })
+    }
+
+    /// Same as [`Self::try_install_global`], panicking if a different global `tracing`
+    /// subscriber was already installed in this process.
+    pub fn install_global(self) -> GlobalGuard {
+        self.try_install_global().expect(
+            "a different global tracing subscriber is already installed; compose \
+             `spock_trace::tracing::Layer` into your subscriber instead",
+        )
     }
 }
 
@@ -109,15 +151,24 @@ impl fmt::Debug for Layer {
     }
 }
 
-/// Active thread-scoped `tracing` capture guard. Dropping it restores the previous subscriber.
+/// Active thread-scoped `tracing` capture guard. Dropping it restores the previous subscriber
+/// and, if configured with [`Self::check_on_drop`] or [`expect`], validates the trace.
 pub struct Guard {
     trace: Trace,
-    _guard: DefaultGuard,
+    guard: Option<DefaultGuard>,
+    #[cfg(feature = "check")]
+    expectation: Option<DropExpectation>,
 }
 
 impl fmt::Debug for Guard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Guard").field("trace", &self.trace).finish()
+    }
+}
+
+impl AsTrace for Guard {
+    fn as_trace(&self) -> &Trace {
+        &self.trace
     }
 }
 
@@ -127,15 +178,162 @@ impl Guard {
         &self.trace
     }
 
-    /// Consumes the guard, restoring the previous subscriber, and returns the recorded [`Trace`].
-    pub fn into_trace(self) -> Trace {
-        self.trace
+    /// Consumes the guard, restoring the previous subscriber without running any drop check,
+    /// and returns the recorded [`Trace`].
+    pub fn into_trace(mut self) -> Trace {
+        #[cfg(feature = "check")]
+        {
+            self.expectation = None;
+        }
+        self.guard.take();
+        self.trace.clone()
     }
 
     /// Checks the collected trace against `model` of `spec` (or its only model).
     #[cfg(feature = "check")]
     pub fn check(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Result<Matched, Rejected> {
         self.trace.check(spec, model)
+    }
+
+    /// Asserts that the collected trace conforms to `model` of `spec`.
+    #[cfg(feature = "check")]
+    #[track_caller]
+    pub fn assert_conforms(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Matched {
+        self.trace.assert_conforms(spec, model)
+    }
+
+    /// Asserts that the collected trace diverges from `model` of `spec`.
+    #[cfg(feature = "check")]
+    #[track_caller]
+    pub fn assert_diverges(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Rejected {
+        self.trace.assert_diverges(spec, model)
+    }
+
+    /// Automatically verifies the captured trace against `spec` / `model` when this guard is
+    /// dropped (unless the thread is already panicking).
+    #[cfg(feature = "check")]
+    pub fn check_on_drop(mut self, spec: impl AsRef<Path>, model: Option<&str>) -> Self {
+        self.expectation = Some(DropExpectation::new(spec, model));
+        self
+    }
+
+    /// Stops capturing immediately, disarms any drop check, and validates against the
+    /// configured expectation (returning [`Matched`] or [`Rejected`]).
+    #[cfg(feature = "check")]
+    pub fn finish(mut self) -> Result<Matched, Rejected> {
+        self.guard.take();
+        let expectation = self
+            .expectation
+            .take()
+            .expect("Guard::finish requires check_on_drop(...) or tracing::expect(...)");
+        expectation.verify(&self.trace)
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.guard.take();
+        #[cfg(feature = "check")]
+        if let Some(expectation) = self.expectation.take() {
+            expectation.verify_on_drop(&self.trace);
+        }
+    }
+}
+
+/// Active process-wide `tracing` capture guard for multi-threaded tests (including
+/// multi-threaded `#[tokio::test]` runtimes). Dropping it unregisters this sink and, if
+/// configured with [`Self::check_on_drop`] or [`expect_global`], validates the trace.
+pub struct GlobalGuard {
+    trace: Trace,
+    id: u64,
+    active: bool,
+    #[cfg(feature = "check")]
+    expectation: Option<DropExpectation>,
+}
+
+impl fmt::Debug for GlobalGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GlobalGuard").field("id", &self.id).field("trace", &self.trace).finish()
+    }
+}
+
+impl AsTrace for GlobalGuard {
+    fn as_trace(&self) -> &Trace {
+        &self.trace
+    }
+}
+
+impl GlobalGuard {
+    /// The [`Trace`] being collected across threads.
+    pub fn trace(&self) -> &Trace {
+        &self.trace
+    }
+
+    /// Unregisters this sink without running any drop check and returns the recorded [`Trace`].
+    pub fn into_trace(mut self) -> Trace {
+        #[cfg(feature = "check")]
+        {
+            self.expectation = None;
+        }
+        self.unregister();
+        self.trace.clone()
+    }
+
+    /// Checks the collected trace against `model` of `spec` (or its only model).
+    #[cfg(feature = "check")]
+    pub fn check(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Result<Matched, Rejected> {
+        self.trace.check(spec, model)
+    }
+
+    /// Asserts that the collected trace conforms to `model` of `spec`.
+    #[cfg(feature = "check")]
+    #[track_caller]
+    pub fn assert_conforms(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Matched {
+        self.trace.assert_conforms(spec, model)
+    }
+
+    /// Asserts that the collected trace diverges from `model` of `spec`.
+    #[cfg(feature = "check")]
+    #[track_caller]
+    pub fn assert_diverges(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Rejected {
+        self.trace.assert_diverges(spec, model)
+    }
+
+    /// Automatically verifies the captured trace against `spec` / `model` when this guard is
+    /// dropped (unless the thread is already panicking).
+    #[cfg(feature = "check")]
+    pub fn check_on_drop(mut self, spec: impl AsRef<Path>, model: Option<&str>) -> Self {
+        self.expectation = Some(DropExpectation::new(spec, model));
+        self
+    }
+
+    /// Stops capturing immediately, disarms any drop check, and validates against the
+    /// configured expectation.
+    #[cfg(feature = "check")]
+    pub fn finish(mut self) -> Result<Matched, Rejected> {
+        self.unregister();
+        let expectation = self.expectation.take().expect(
+            "GlobalGuard::finish requires check_on_drop(...) or tracing::expect_global(...)",
+        );
+        expectation.verify(&self.trace)
+    }
+
+    fn unregister(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut sinks = TRACING_SINKS.lock().unwrap_or_else(|p| p.into_inner());
+            sinks.retain(|sink| sink.id != self.id);
+        }
+    }
+}
+
+impl Drop for GlobalGuard {
+    fn drop(&mut self) {
+        self.unregister();
+        #[cfg(feature = "check")]
+        if let Some(expectation) = self.expectation.take() {
+            expectation.verify_on_drop(&self.trace);
+        }
     }
 }
 
@@ -159,10 +357,122 @@ pub fn capture_for_test(name: &str) -> io::Result<Guard> {
     Ok(capture_to(Trace::for_test(name)?))
 }
 
+/// Starts capturing `tracing` events targeting `"spock"` / `"spock::*"` across all threads
+/// (for multi-threaded or `#[tokio::test(flavor = "multi_thread")]` tests).
+pub fn capture_global() -> GlobalGuard {
+    Layer::new(Trace::new()).install_global()
+}
+
+/// Starts capturing `tracing` events across all threads into `trace`.
+pub fn capture_global_to(trace: Trace) -> GlobalGuard {
+    Layer::new(trace).install_global()
+}
+
+/// Starts capturing `tracing` events across all threads for a test named `name`, honoring
+/// `SPOCK_TRACE_DIR`.
+pub fn capture_global_for_test(name: &str) -> io::Result<GlobalGuard> {
+    Ok(capture_global_to(Trace::for_test(name)?))
+}
+
+/// Captures `tracing` events on the current thread and automatically asserts conformance
+/// against `spec` / `model` when the returned [`Guard`] is dropped.
+#[cfg(feature = "check")]
+pub fn expect(spec: impl AsRef<Path>, model: Option<&str>) -> Guard {
+    capture().check_on_drop(spec, model)
+}
+
+/// Captures `tracing` events across all threads and automatically asserts conformance against
+/// `spec` / `model` when the returned [`GlobalGuard`] is dropped.
+#[cfg(feature = "check")]
+pub fn expect_global(spec: impl AsRef<Path>, model: Option<&str>) -> GlobalGuard {
+    capture_global().check_on_drop(spec, model)
+}
+
+#[cfg(feature = "check")]
+impl crate::Spec<'_> {
+    /// Captures `tracing` events on the current thread and verifies conformance on drop.
+    pub fn expect_tracing(&self) -> Guard {
+        expect(self.path, self.model)
+    }
+
+    /// Captures `tracing` events across all threads and verifies conformance on drop.
+    pub fn expect_tracing_global(&self) -> GlobalGuard {
+        expect_global(self.path, self.model)
+    }
+}
+
 /// Runs `f` with `tracing` events targeting `"spock"` / `"spock::*"` captured into `trace`.
 pub fn with_capture<R>(trace: Trace, f: impl FnOnce() -> R) -> R {
     let _guard = capture_to(trace);
     f()
+}
+
+struct GlobalTracingSink {
+    id: u64,
+    layer: Layer,
+}
+
+static TRACING_SINKS: Mutex<Vec<GlobalTracingSink>> = Mutex::new(Vec::new());
+static TRACING_ROUTER_STATE: Mutex<Option<bool>> = Mutex::new(None);
+static NEXT_TRACING_SINK_ID: AtomicU64 = AtomicU64::new(1);
+
+struct GlobalRouterLayer;
+
+impl<S> SubscriberLayer<S> for GlobalRouterLayer
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            let mut visitor = FieldVisitor::default();
+            attrs.record(&mut visitor);
+            span.extensions_mut().insert(SpanFields(visitor.fields));
+        }
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            let mut visitor = FieldVisitor::default();
+            values.record(&mut visitor);
+            let mut exts = span.extensions_mut();
+            if let Some(existing) = exts.get_mut::<SpanFields>() {
+                existing.0.extend(visitor.fields);
+            } else {
+                exts.insert(SpanFields(visitor.fields));
+            }
+        }
+    }
+
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let layers: Vec<Layer> = {
+            let sinks = TRACING_SINKS.lock().unwrap_or_else(|p| p.into_inner());
+            if sinks.is_empty() {
+                return;
+            }
+            sinks.iter().map(|s| s.layer.clone()).collect()
+        };
+        for layer in layers {
+            layer.on_event(event, ctx.clone());
+        }
+    }
+}
+
+fn ensure_tracing_router() -> Result<(), SetGlobalDefaultError> {
+    let mut state = TRACING_ROUTER_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    if *state == Some(true) {
+        return Ok(());
+    }
+    let subscriber = tracing_subscriber::registry().with(GlobalRouterLayer);
+    match tracing::subscriber::set_global_default(subscriber) {
+        Ok(()) => {
+            *state = Some(true);
+            Ok(())
+        }
+        Err(err) => {
+            *state = Some(false);
+            Err(err)
+        }
+    }
 }
 
 /// Span extension storing the fields attached to a `tracing` span.

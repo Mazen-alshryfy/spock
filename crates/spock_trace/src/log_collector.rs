@@ -37,12 +37,12 @@ use log::{
 use serde_json::{Number, Value};
 
 use crate::{
-    CapturedRecord, Level, TargetFilter, Trace, TraceEvent,
+    AsTrace, CapturedRecord, Level, TargetFilter, Trace, TraceEvent,
     event::{Mapper, default_mapper, parse_str_field},
 };
 
 #[cfg(feature = "check")]
-use crate::{Matched, Rejected};
+use crate::{Matched, Rejected, check::DropExpectation};
 #[cfg(feature = "check")]
 use std::path::Path;
 
@@ -111,7 +111,13 @@ impl Logger {
         ensure_router()?;
         let trace = self.trace.clone();
         let previous = THREAD_SINK.with(|slot| slot.borrow_mut().replace(self));
-        Ok(Guard { trace, previous })
+        Ok(Guard {
+            trace,
+            previous,
+            active: true,
+            #[cfg(feature = "check")]
+            expectation: None,
+        })
     }
 
     /// Same as [`Self::try_install_thread`], panicking if another non-spock global logger was
@@ -133,7 +139,13 @@ impl Logger {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(GlobalSink { id, logger: self });
-        Ok(GlobalGuard { trace, id })
+        Ok(GlobalGuard {
+            trace,
+            id,
+            active: true,
+            #[cfg(feature = "check")]
+            expectation: None,
+        })
     }
 
     /// Same as [`Self::try_install_global`], panicking if another non-spock global logger was
@@ -188,15 +200,25 @@ impl fmt::Debug for Logger {
     }
 }
 
-/// Active thread-scoped `log` capture guard. Dropping it restores any previous thread sink.
+/// Active thread-scoped `log` capture guard. Dropping it restores any previous thread sink
+/// and, if configured with [`Self::check_on_drop`] or [`expect`], validates the trace.
 pub struct Guard {
     trace: Trace,
     previous: Option<Logger>,
+    active: bool,
+    #[cfg(feature = "check")]
+    expectation: Option<DropExpectation>,
 }
 
 impl fmt::Debug for Guard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Guard").field("trace", &self.trace).finish()
+    }
+}
+
+impl AsTrace for Guard {
+    fn as_trace(&self) -> &Trace {
+        &self.trace
     }
 }
 
@@ -206,8 +228,13 @@ impl Guard {
         &self.trace
     }
 
-    /// Consumes the guard and returns the recorded [`Trace`].
-    pub fn into_trace(self) -> Trace {
+    /// Consumes the guard without running any drop check and returns the recorded [`Trace`].
+    pub fn into_trace(mut self) -> Trace {
+        #[cfg(feature = "check")]
+        {
+            self.expectation = None;
+        }
+        self.restore();
         self.trace.clone()
     }
 
@@ -216,27 +243,82 @@ impl Guard {
     pub fn check(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Result<Matched, Rejected> {
         self.trace.check(spec, model)
     }
+
+    /// Asserts that the collected trace conforms to `model` of `spec`.
+    #[cfg(feature = "check")]
+    #[track_caller]
+    pub fn assert_conforms(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Matched {
+        self.trace.assert_conforms(spec, model)
+    }
+
+    /// Asserts that the collected trace diverges from `model` of `spec`.
+    #[cfg(feature = "check")]
+    #[track_caller]
+    pub fn assert_diverges(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Rejected {
+        self.trace.assert_diverges(spec, model)
+    }
+
+    /// Automatically verifies the captured trace against `spec` / `model` when this guard is
+    /// dropped (unless the thread is already panicking).
+    #[cfg(feature = "check")]
+    pub fn check_on_drop(mut self, spec: impl AsRef<Path>, model: Option<&str>) -> Self {
+        self.expectation = Some(DropExpectation::new(spec, model));
+        self
+    }
+
+    /// Stops capturing immediately, disarms any drop check, and validates against the
+    /// configured expectation.
+    #[cfg(feature = "check")]
+    pub fn finish(mut self) -> Result<Matched, Rejected> {
+        self.restore();
+        let expectation = self
+            .expectation
+            .take()
+            .expect("Guard::finish requires check_on_drop(...) or log::expect(...)");
+        expectation.verify(&self.trace)
+    }
+
+    fn restore(&mut self) {
+        if self.active {
+            self.active = false;
+            let prev = self.previous.take();
+            let _ = THREAD_SINK.try_with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let prev = self.previous.take();
-        let _ = THREAD_SINK.try_with(|slot| {
-            *slot.borrow_mut() = prev;
-        });
+        self.restore();
+        #[cfg(feature = "check")]
+        if let Some(expectation) = self.expectation.take() {
+            expectation.verify_on_drop(&self.trace);
+        }
     }
 }
 
 /// Active process-wide `log` capture guard for multi-threaded tests. Dropping it unregisters
-/// this sink.
+/// this sink and, if configured with [`Self::check_on_drop`] or [`expect_global`], validates
+/// the trace.
 pub struct GlobalGuard {
     trace: Trace,
     id: u64,
+    active: bool,
+    #[cfg(feature = "check")]
+    expectation: Option<DropExpectation>,
 }
 
 impl fmt::Debug for GlobalGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GlobalGuard").field("id", &self.id).field("trace", &self.trace).finish()
+    }
+}
+
+impl AsTrace for GlobalGuard {
+    fn as_trace(&self) -> &Trace {
+        &self.trace
     }
 }
 
@@ -246,8 +328,13 @@ impl GlobalGuard {
         &self.trace
     }
 
-    /// Consumes the guard and returns the recorded [`Trace`].
-    pub fn into_trace(self) -> Trace {
+    /// Consumes the guard without running any drop check and returns the recorded [`Trace`].
+    pub fn into_trace(mut self) -> Trace {
+        #[cfg(feature = "check")]
+        {
+            self.expectation = None;
+        }
+        self.unregister();
         self.trace.clone()
     }
 
@@ -256,12 +343,57 @@ impl GlobalGuard {
     pub fn check(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Result<Matched, Rejected> {
         self.trace.check(spec, model)
     }
+
+    /// Asserts that the collected trace conforms to `model` of `spec`.
+    #[cfg(feature = "check")]
+    #[track_caller]
+    pub fn assert_conforms(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Matched {
+        self.trace.assert_conforms(spec, model)
+    }
+
+    /// Asserts that the collected trace diverges from `model` of `spec`.
+    #[cfg(feature = "check")]
+    #[track_caller]
+    pub fn assert_diverges(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Rejected {
+        self.trace.assert_diverges(spec, model)
+    }
+
+    /// Automatically verifies the captured trace against `spec` / `model` when this guard is
+    /// dropped (unless the thread is already panicking).
+    #[cfg(feature = "check")]
+    pub fn check_on_drop(mut self, spec: impl AsRef<Path>, model: Option<&str>) -> Self {
+        self.expectation = Some(DropExpectation::new(spec, model));
+        self
+    }
+
+    /// Stops capturing immediately, disarms any drop check, and validates against the
+    /// configured expectation.
+    #[cfg(feature = "check")]
+    pub fn finish(mut self) -> Result<Matched, Rejected> {
+        self.unregister();
+        let expectation = self
+            .expectation
+            .take()
+            .expect("GlobalGuard::finish requires check_on_drop(...) or log::expect_global(...)");
+        expectation.verify(&self.trace)
+    }
+
+    fn unregister(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut sinks = ROUTER.global_sinks.lock().unwrap_or_else(|p| p.into_inner());
+            sinks.retain(|sink| sink.id != self.id);
+        }
+    }
 }
 
 impl Drop for GlobalGuard {
     fn drop(&mut self) {
-        let mut sinks = ROUTER.global_sinks.lock().unwrap_or_else(|p| p.into_inner());
-        sinks.retain(|sink| sink.id != self.id);
+        self.unregister();
+        #[cfg(feature = "check")]
+        if let Some(expectation) = self.expectation.take() {
+            expectation.verify_on_drop(&self.trace);
+        }
     }
 }
 
@@ -283,6 +415,49 @@ pub fn capture_to(trace: Trace) -> Guard {
 /// so `spock trace` can validate the emitted file after `cargo test`.
 pub fn capture_for_test(name: &str) -> io::Result<Guard> {
     Ok(capture_to(Trace::for_test(name)?))
+}
+
+/// Starts capturing `log` records targeting `"spock"` / `"spock::*"` across all threads.
+pub fn capture_global() -> GlobalGuard {
+    Logger::new(Trace::new()).install_global()
+}
+
+/// Starts capturing `log` records across all threads into `trace`.
+pub fn capture_global_to(trace: Trace) -> GlobalGuard {
+    Logger::new(trace).install_global()
+}
+
+/// Starts capturing `log` records across all threads for a test named `name`, honoring
+/// `SPOCK_TRACE_DIR`.
+pub fn capture_global_for_test(name: &str) -> io::Result<GlobalGuard> {
+    Ok(capture_global_to(Trace::for_test(name)?))
+}
+
+/// Captures `log` records on the current thread and automatically asserts conformance against
+/// `spec` / `model` when the returned [`Guard`] is dropped.
+#[cfg(feature = "check")]
+pub fn expect(spec: impl AsRef<Path>, model: Option<&str>) -> Guard {
+    capture().check_on_drop(spec, model)
+}
+
+/// Captures `log` records across all threads and automatically asserts conformance against
+/// `spec` / `model` when the returned [`GlobalGuard`] is dropped.
+#[cfg(feature = "check")]
+pub fn expect_global(spec: impl AsRef<Path>, model: Option<&str>) -> GlobalGuard {
+    capture_global().check_on_drop(spec, model)
+}
+
+#[cfg(feature = "check")]
+impl crate::Spec<'_> {
+    /// Captures `log` records on the current thread and verifies conformance on drop.
+    pub fn expect_log(&self) -> Guard {
+        expect(self.path, self.model)
+    }
+
+    /// Captures `log` records across all threads and verifies conformance on drop.
+    pub fn expect_log_global(&self) -> GlobalGuard {
+        expect_global(self.path, self.model)
+    }
 }
 
 /// Runs `f` with `log` records targeting `"spock"` / `"spock::*"` captured into `trace`.
