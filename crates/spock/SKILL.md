@@ -433,7 +433,7 @@ initial, hidden and logged state or step along the trace (exiting 12 or 13 on a 
 - A behavior that `spock check` prints is a trace too. Pass `-` as the trace path
   (`spock trace jobs.spock - --model finishes --json`) to read a trace from stdin.
 
-In a Rust test, with `spock_trace = "0.6"` and `serde_json = "1"`:
+In a Rust test, with `spock_trace = "0.7"` and `serde_json = "1"`:
 
 ```rust
 use serde_json::json;

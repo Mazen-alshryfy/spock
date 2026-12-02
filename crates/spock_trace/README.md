@@ -20,7 +20,7 @@ Add `spock_trace` with the `tracing` feature in `[dev-dependencies]`:
 
 ```toml
 [dev-dependencies]
-spock_trace = { version = "0.6", features = ["tracing"] }
+spock_trace = { version = "0.7", features = ["tracing"] }
 ```
 
 Production code only uses `tracing` (target `"spock"` or `"spock::*"`):
@@ -87,7 +87,7 @@ let subscriber = tracing_subscriber::registry().with(layer);
 
 ```toml
 [dev-dependencies]
-spock_trace = { version = "0.6", features = ["log"] }
+spock_trace = { version = "0.7", features = ["log"] }
 ```
 
 Production code emits `log::info!` (with `kv` fields, JSON lines, or `key=value` text):
