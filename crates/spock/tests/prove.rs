@@ -273,3 +273,62 @@ model m {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["unchecked"], serde_json::json!(["deadlock", "State::reaches_five"]));
 }
+
+#[test]
+fn prove_conjunct_failure_shows_source_span_and_liveness_only_says_nothing_to_prove() {
+    if !has_z3() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let split = write_spec(
+        &dir,
+        "split.spock",
+        r#"
+struct State { x: Int, y: Int }
+impl State {
+    action init() -> State { State { x: 0, y: 0 } }
+    action step(self) -> State { Self { ..self, x: self.y } }
+    fn both(self) -> Bool { self.x >= 0 && self.y <= 10 }
+}
+model m {
+    init = State::init;
+    next = State::step;
+    invariants = [State::both];
+    deadlock = false;
+}
+"#,
+    );
+    let out = spock().args(["prove", &split]).output().unwrap();
+    assert_eq!(out.status.code(), Some(12));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("--> "), "expected source span for split conjunct:\n{stdout}");
+    assert!(stdout.contains("fn both"), "expected span on `fn both`:\n{stdout}");
+
+    let liveness_only = write_spec(
+        &dir,
+        "live_only.spock",
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { Self { ..self, x: self.x + 1 } }
+    fn reaches_five() -> Temporal { eventually(|s: State| s.x == 5) }
+}
+model m {
+    init = State::init;
+    next = State::step;
+    properties = [State::reaches_five];
+    deadlock = false;
+}
+"#,
+    );
+    let out = spock().args(["prove", &liveness_only]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("nothing to prove (0 obligations"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("proved 0/0"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("warning: not checked by `spock prove`: State::reaches_five"),
+        "stdout:\n{stdout}"
+    );
+}

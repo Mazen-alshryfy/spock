@@ -74,9 +74,10 @@ pub fn prove(sources: &Sources, report: &ProveReport) -> String {
         ProveOutcome::Proved => {}
         ProveOutcome::Failed { failures } => {
             for f in failures {
+                let target = f.target.split_once('#').map_or(f.target.as_str(), |(base, _)| base);
                 let span = match f.kind {
                     ObligationKind::Vacuity => None,
-                    _ => sources.function(&f.target),
+                    _ => sources.function(target),
                 };
                 out += &sources.error(failure_headline(f), span);
                 match (&f.cti.pre, &f.cti.post) {
@@ -114,7 +115,11 @@ pub fn prove(sources: &Sources, report: &ProveReport) -> String {
         }
     }
     let elapsed = show::seconds(report.elapsed);
+    let unchecked = smt_unchecked(program);
     match &report.outcome {
+        ProveOutcome::Proved if report.obligations == 0 && !unchecked.is_empty() => {
+            let _ = writeln!(out, "{model}: nothing to prove (0 obligations in {elapsed})");
+        }
         ProveOutcome::Proved => {
             let _ = writeln!(
                 out,
@@ -140,7 +145,6 @@ pub fn prove(sources: &Sources, report: &ProveReport) -> String {
             let _ = writeln!(out, "{model}: error in {elapsed}");
         }
     }
-    let unchecked = smt_unchecked(program);
     if !unchecked.is_empty() && !matches!(report.outcome, ProveOutcome::Error { .. }) {
         let _ = writeln!(out, "warning: not checked by `spock prove`: {}", unchecked.join(", "));
     }
