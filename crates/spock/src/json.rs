@@ -300,6 +300,7 @@ fn obligation_kind(k: ObligationKind) -> &'static str {
         ObligationKind::StepInductive => "step_inductive",
         ObligationKind::SafetyInvariant => "safety_invariant",
         ObligationKind::StepProperty => "step_property",
+        ObligationKind::WellDefined => "well_defined",
     }
 }
 

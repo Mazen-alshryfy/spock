@@ -427,11 +427,16 @@ fn matches_prove_expect(expect: &Expect, outcome: &ProveOutcome, unchecked: &[St
                 && want.as_deref().is_none_or(|w| base_target(&f.target) == w)
         }),
         // Only initiation failures (`InitType`, `InitInductive`) witness a guaranteed reachable
-        // state; step/safety failures are counterexamples to induction, not reachable violations.
-        (Expect::Invariant(want), ProveOutcome::Failed { failures }) => failures.iter().any(|f| {
-            matches!(f.kind, ObligationKind::InitType | ObligationKind::InitInductive)
-                && want.as_deref().is_none_or(|w| base_target(&f.target) == w)
-        }),
+        // state; step/safety failures are counterexamples to induction, and `WellDefined` failures
+        // correspond to runtime evaluation errors (exit 150 in `spock check`), which no
+        // expectation matches.
+        (Expect::Invariant(want), ProveOutcome::Failed { failures }) => {
+            !failures.iter().any(|f| f.kind == ObligationKind::WellDefined && f.cti.pre.is_none())
+                && failures.iter().any(|f| {
+                    matches!(f.kind, ObligationKind::InitType | ObligationKind::InitInductive)
+                        && want.as_deref().is_none_or(|w| base_target(&f.target) == w)
+                })
+        }
         _ => false,
     }
 }
@@ -447,27 +452,43 @@ fn describe_prove_outcome(report: &ProveReport, unchecked: &[String], expect: &E
         ProveOutcome::Proved => {
             format!("proved {}/{} obligations", report.proved, report.obligations)
         }
-        ProveOutcome::Failed { failures } => match failures.first() {
-            Some(f) if f.kind == ObligationKind::Vacuity => "assumption".into(),
-            Some(f)
-                if matches!(f.kind, ObligationKind::InitType | ObligationKind::InitInductive) =>
+        ProveOutcome::Failed { failures } => {
+            if let Some(f) = failures
+                .iter()
+                .find(|f| f.kind == ObligationKind::WellDefined && f.cti.pre.is_none())
             {
-                format!("invariant({})", base_target(&f.target))
+                return format!("evaluation error ({})", f.label);
             }
-            Some(f) if f.kind == ObligationKind::InitProperty => {
-                format!("property({})", base_target(&f.target))
-            }
-            Some(f) if is_cti_only(f.kind) => {
-                let target = base_target(&f.target);
-                if matches!(expect, Expect::Invariant(_) | Expect::StepProperty(_)) {
-                    format!("counterexample to induction for {target}, not a reachable violation")
-                } else {
-                    format!("{target} is not inductive")
+            match failures.first() {
+                Some(f) if f.kind == ObligationKind::Vacuity => "assumption".into(),
+                Some(f) if f.kind == ObligationKind::WellDefined => {
+                    format!("well-definedness CTI ({})", base_target(&f.target))
                 }
+                Some(f)
+                    if matches!(
+                        f.kind,
+                        ObligationKind::InitType | ObligationKind::InitInductive
+                    ) =>
+                {
+                    format!("invariant({})", base_target(&f.target))
+                }
+                Some(f) if f.kind == ObligationKind::InitProperty => {
+                    format!("property({})", base_target(&f.target))
+                }
+                Some(f) if is_cti_only(f.kind) => {
+                    let target = base_target(&f.target);
+                    if matches!(expect, Expect::Invariant(_) | Expect::StepProperty(_)) {
+                        format!(
+                            "counterexample to induction for {target}, not a reachable violation"
+                        )
+                    } else {
+                        format!("{target} is not inductive")
+                    }
+                }
+                Some(f) => format!("failed({})", base_target(&f.target)),
+                None => format!("failed ({}/{})", report.proved, report.obligations),
             }
-            Some(f) => format!("failed({})", base_target(&f.target)),
-            None => format!("failed ({}/{})", report.proved, report.obligations),
-        },
+        }
         ProveOutcome::Unknown { .. } => {
             format!(
                 "unknown ({}/{} proved, {} unknown)",

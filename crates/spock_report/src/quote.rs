@@ -97,6 +97,7 @@ pub fn for_prove(model: &str, outcome: &ProveOutcome) -> Option<String> {
             let first = failures.first()?;
             let pool = match first.kind {
                 ObligationKind::Vacuity => ASSUMPTION,
+                ObligationKind::WellDefined => ERROR,
                 ObligationKind::StepProperty | ObligationKind::InitProperty => PROPERTY,
                 _ => INVARIANT,
             };

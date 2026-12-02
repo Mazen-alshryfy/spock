@@ -2459,4 +2459,43 @@ fn audit15_part6_p1_p_filtered_comp_binders_and_p2_u_symbolic_step_choose() {
         let sym = check_symbolic(&p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
         assert!(matches!(sym.outcome, SymbolicOutcome::Ok), "P2-U sp_ok must pass: {sym:#?}");
     }
+
+    // 3. P2-R + P3 #2: all evaluation / choose-witness failures carry `ObligationKind::WellDefined`
+    //    and exit uniformly with code 12 (never 13 for step-property wd, never matched as an
+    //    invariant violation by `spock test`).
+    let p2r = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../redteam/repros/p2r_test_eval_error_as_violation.spock"),
+    )
+    .expect("read p2r_test_eval_error_as_violation.spock");
+    for m in ["abstract_inv", "abstract_named"] {
+        let p = load_inline_abstract(&p2r, Some(m));
+        let pr = prove(&p, &ProveOptions::default());
+        assert_eq!(pr.outcome.exit_code(), 12, "P2-R {m} must exit 12: {pr:#?}");
+        match &pr.outcome {
+            ProveOutcome::Failed { failures } => {
+                assert!(
+                    failures.iter().all(|f| f.kind == spock_smt::ObligationKind::WellDefined),
+                    "P2-R {m} must classify div-by-zero as WellDefined: {failures:#?}"
+                );
+            }
+            other => panic!("P2-R {m} expected Failed(WellDefined), got {other:#?}"),
+        }
+    }
+    let sp_div = load_inline(&p2u, Some("sp_div"));
+    let sp_div_pr = prove(&sp_div, &ProveOptions::default());
+    assert_eq!(
+        sp_div_pr.outcome.exit_code(),
+        12,
+        "P3 #2: step-property well-definedness failure must exit 12, not 13: {sp_div_pr:#?}"
+    );
+    match &sp_div_pr.outcome {
+        ProveOutcome::Failed { failures } => {
+            assert!(
+                failures.iter().all(|f| f.kind == spock_smt::ObligationKind::WellDefined),
+                "P3 #2: step-property div-by-zero must be WellDefined: {failures:#?}"
+            );
+        }
+        other => panic!("P3 #2 expected Failed(WellDefined), got {other:#?}"),
+    }
 }

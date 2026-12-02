@@ -59,6 +59,9 @@ pub enum ObligationKind {
     StepInductive,
     SafetyInvariant,
     StepProperty,
+    /// Evaluation well-definedness (division by zero, missing map key, out-of-bounds sequence,
+    /// empty `min`/`max`/`head`/`tail`, or unsatisfiable `choose` witness).
+    WellDefined,
 }
 
 /// A concrete counterexample to induction (or to initiation / safety implication).
@@ -228,7 +231,7 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                 }
                 Ok(ConstCheckResult::Unknown { name, reason }) => {
                     let u = UnknownObligation {
-                        kind: ObligationKind::InitType,
+                        kind: ObligationKind::WellDefined,
                         label: format!("constant `{name}` check"),
                         reason,
                         smt: None,
@@ -742,7 +745,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             let mut body = init_prefix.clone();
             writeln!(body, "(assert (not {}))", crate::encode::smt_and(&b.choose_defined)).unwrap();
             tasks.push(VcTask {
-                kind: ObligationKind::InitType,
+                kind: ObligationKind::WellDefined,
                 label: format!("{branch_name} satisfies choose witness"),
                 action: Some(b.action),
                 target: "choose witness".to_owned(),
@@ -773,7 +776,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 let mut body = eval_prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::InitType,
+                    kind: ObligationKind::WellDefined,
                     label: format!("{branch_name} evaluation well-defined: {}", ev.reason),
                     action: Some(b.action),
                     target: ev.reason.clone(),
@@ -816,7 +819,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 let mut body = prefix.clone();
                 writeln!(body, "(assert (not {}))", crate::encode::smt_and(&post_choose)).unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::InitInductive,
+                    kind: ObligationKind::WellDefined,
                     label: format!("{branch_name} / {} satisfies choose witness", ind.name),
                     action: Some(b.action),
                     target: ind.name.clone(),
@@ -838,7 +841,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 let mut body = prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::InitInductive,
+                    kind: ObligationKind::WellDefined,
                     label: format!(
                         "{branch_name} / {} evaluation well-defined: {}",
                         ind.name, ev.reason
@@ -881,7 +884,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 let mut body = prefix.clone();
                 writeln!(body, "(assert (not {}))", crate::encode::smt_and(&post_choose)).unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::InitProperty,
+                    kind: ObligationKind::WellDefined,
                     label: format!("{branch_name} / {} satisfies choose witness", prop.name),
                     action: Some(b.action),
                     target: prop.name.clone(),
@@ -903,7 +906,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 let mut body = prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::InitProperty,
+                    kind: ObligationKind::WellDefined,
                     label: format!(
                         "{branch_name} / {} evaluation well-defined: {}",
                         prop.name, ev.reason
@@ -954,7 +957,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             let mut body = step_prefix_with_wd.clone();
             writeln!(body, "(assert (not {}))", crate::encode::smt_and(&b.choose_defined)).unwrap();
             tasks.push(VcTask {
-                kind: ObligationKind::StepType,
+                kind: ObligationKind::WellDefined,
                 label: format!("{act_name} satisfies choose witness"),
                 action: Some(b.action),
                 target: "choose witness".to_owned(),
@@ -985,7 +988,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 let mut body = eval_prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::StepType,
+                    kind: ObligationKind::WellDefined,
                     label: format!("{act_name} evaluation well-defined: {}", ev.reason),
                     action: Some(b.action),
                     target: ev.reason.clone(),
@@ -1061,7 +1064,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 let mut body = wd_prefix.clone();
                 writeln!(body, "(assert (not {}))", crate::encode::smt_and(&post_choose)).unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::StepInductive,
+                    kind: ObligationKind::WellDefined,
                     label: format!("{act_name} / {} satisfies choose witness", ind.name),
                     action: Some(b.action),
                     target: ind.name.clone(),
@@ -1083,7 +1086,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 let mut body = wd_prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::StepInductive,
+                    kind: ObligationKind::WellDefined,
                     label: format!(
                         "{act_name} / {} evaluation well-defined: {}",
                         ind.name, ev.reason
@@ -1219,7 +1222,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             writeln!(body, "(assert (not {}))", crate::encode::smt_and(&inv.choose_defined))
                 .unwrap();
             tasks.push(VcTask {
-                kind: ObligationKind::SafetyInvariant,
+                kind: ObligationKind::WellDefined,
                 label: format!("{} satisfies choose witness", inv.name),
                 action: None,
                 target: inv.name.clone(),
@@ -1240,7 +1243,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             let mut body = prefix.clone();
             writeln!(body, "(assert (not {}))", ev.smt).unwrap();
             tasks.push(VcTask {
-                kind: ObligationKind::SafetyInvariant,
+                kind: ObligationKind::WellDefined,
                 label: format!("{} evaluation well-defined: {}", inv.name, ev.reason),
                 action: None,
                 target: inv.name.clone(),
@@ -1272,7 +1275,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 writeln!(body, "(assert (not {}))", crate::encode::smt_and(&sp.choose_defined))
                     .unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::StepProperty,
+                    kind: ObligationKind::WellDefined,
                     label: format!("{act_name} / {} satisfies choose witness", sp.name),
                     action: Some(b.action),
                     target: sp.name.clone(),
@@ -1294,7 +1297,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 let mut body = prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::StepProperty,
+                    kind: ObligationKind::WellDefined,
                     label: format!(
                         "{act_name} / {} evaluation well-defined: {}",
                         sp.name, ev.reason
@@ -1326,7 +1329,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             let mut body = prefix.clone();
             writeln!(body, "(assert (not {}))", crate::encode::smt_and(&c.choose_defined)).unwrap();
             tasks.push(VcTask {
-                kind: ObligationKind::SafetyInvariant,
+                kind: ObligationKind::WellDefined,
                 label: format!("{} satisfies choose witness", c.name),
                 action: None,
                 target: c.name.clone(),
@@ -1347,7 +1350,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             let mut body = prefix.clone();
             writeln!(body, "(assert (not {}))", ev.smt).unwrap();
             tasks.push(VcTask {
-                kind: ObligationKind::SafetyInvariant,
+                kind: ObligationKind::WellDefined,
                 label: format!("{} evaluation well-defined: {}", c.name, ev.reason),
                 action: None,
                 target: c.name.clone(),
@@ -1378,7 +1381,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 writeln!(body, "(assert (not {}))", crate::encode::smt_and(&sc.choose_defined))
                     .unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::StepProperty,
+                    kind: ObligationKind::WellDefined,
                     label: format!("{act_name} / {} satisfies choose witness", sc.name),
                     action: Some(b.action),
                     target: sc.name.clone(),
@@ -1400,7 +1403,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 let mut body = prefix.clone();
                 writeln!(body, "(assert (not {}))", ev.smt).unwrap();
                 tasks.push(VcTask {
-                    kind: ObligationKind::StepProperty,
+                    kind: ObligationKind::WellDefined,
                     label: format!(
                         "{act_name} / {} evaluation well-defined: {}",
                         sc.name, ev.reason
