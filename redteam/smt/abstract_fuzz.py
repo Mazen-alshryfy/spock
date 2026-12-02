@@ -3,7 +3,8 @@
 
 Each seed is a random spec over `type Node;` (an optional `const A: Node`, fields from
 Set<Node>, Bool, Set<(Node, Node)>, Map<Node, Bool>, Option<Node>; actions bind nodes with
-`any v: Node` and pairs with `any v in self.r`), with a model `every` (abstract: every size)
+`any v: Node` and pairs with `any v in self.r`; predicates include `.len()` compared with
+0, 1 or 2, either way round), with a model `every` (abstract: every size)
 and models size1..size4. spock check on the sizes 1..--max-size is the truth:
   PROVE        prove `every` says proved, check finds an invariant violated at some size.
   SYMBOLIC     check finds a violation in <= 4 states, and --symbolic on `every` at that depth
@@ -146,6 +147,15 @@ class Gen:
             p = self.var()
             q = r.choice(["all", "any"])
             return f"{q} {p} in self.r {{ {self.pair_pred(env, p, d - 1)} }}"
+        if c == 13:
+            # The cardinality comparisons SMT encodes exactly on unbounded sets (72c9b2a).
+            s = self.set_expr(env, d - 1)
+            op, k = r.choice([("<=", 1), ("<", 2), (">=", 2), (">", 1), ("==", 1), ("!=", 1),
+                              ("==", 0), (">=", 1)])
+            if r.random() < 0.3:
+                flip = {"<=": ">=", "<": ">", ">=": "<=", ">": "<", "==": "==", "!=": "!="}
+                return f"({k} {flip[op]} {s}.len())"
+            return f"({s}.len() {op} {k})"
         return self.atom_bool(env)
 
     def pair_pred(self, env, p, d):

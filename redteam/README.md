@@ -40,7 +40,7 @@ python3 redteam/engine/expr_fuzz.py 0 500 --jobs 4        # evaluator against a 
 | `engine/trace_roundtrip.py SPEC_OR_DIR..` | Every counterexample replayed through `spock trace` gives the same outcome. | (clean) |
 | `engine/tableau_blowup.py` | Timing of k `weakly_fair` conjuncts inside a property versus in `fairness`. | k=6 38 s, k=7 >10 min (P2) |
 | `frontend/parser_mutate.py SEED COUNT` | Token-level mutants of `specs/`: `spock test` must exit 0/1 cleanly, with no panic or hang. | (clean on ~4,850 mutants) |
-| `smt/abstract_fuzz.py FROM TO [--max-size 4]` | Random `type Node;` specs: `prove every` / `--symbolic` against `check` at sizes 1..4, with `--symbolic` at the shortest violation's depth. Actions bind nodes (`any v: Node`) and pairs (`any v in self.r`), so the cross-check's atom bound is exercised. Finds are tagged `Z3-LIE` by crosscheck. | the z3 push/pop unsat (97f2e92); the z3 non-incremental unsat (P0-J) |
+| `smt/abstract_fuzz.py FROM TO [--max-size 4]` | Random `type Node;` specs: `prove every` / `--symbolic` against `check` at sizes 1..4, with `--symbolic` at the shortest violation's depth. Actions bind nodes (`any v: Node`) and pairs (`any v in self.r`), so the cross-check's atom bound is exercised. Predicates compare `.len()` with 0, 1 or 2, either way round. Finds are tagged `Z3-LIE` by crosscheck. | the z3 push/pop unsat (97f2e92); the z3 non-incremental unsat (P0-J) |
 | `smt/z3tap`, `smt/bin/z3` | Put `smt/bin` first on `PATH`: every solver session spock opens is logged to `$Z3TAP_DIR/*.smt2` (input) and `*.out` (answers). | |
 | `smt/expr_smt_fuzz.py FROM TO` | Random expressions, each an invariant over a fixed state: `check` is the truth for `prove` and `--symbolic --depth 0` (model `t`: all true; `f`: negated; `c<j>`: chunks of 5). FALSE-FAILURE / SPURIOUS (P1), PROVED-FALSE / MISSED (P0, confirmed alone), ENCODE-ERROR. | the z3 wrong sat (P1-H) |
 | `smt/crosscheck.py LOG.. [--maxk 3] [--euf]` | Re-asks each logged query in a fresh z3. A query with `declare-sort` answered unsat is re-asked with each sort as a 1..maxk element enumeration; sat there is a LIE. `--euf` also re-asks every query with `sat.euf=true` and reports a DISAGREE, for lies on Int queries. | |
@@ -57,12 +57,17 @@ atoms is *abstract*. Its truth is the check of its siblings named `one`..`five` 
 - **P1 SYMBOLIC-SPURIOUS:** check explores every state, and `--symbolic` reports a violation within that depth.
 - **P1 SYMBOLIC-ASSUMPTION-SPURIOUS:** `--symbolic` says an assumption is false, and check finds it true: on the model, or for an abstract model on some sibling. Abstract models whose siblings are all ok still get a `--depth 0` run for this rule.
 - **P1 PANIC:** any run panics.
-- **P2 PROVED-BUT-ERRONEOUS:** check fails to evaluate the spec (overflow, division by zero, no `choose` witness, ...), and prove says proved or `--symbolic` says ok.
+- **P2 PROVED-BUT-ERRONEOUS:** check fails to evaluate the spec (overflow, division by zero, no `choose` witness, a missing map key, a constant outside its type, ...), and prove says proved or `--symbolic` says ok.
 - **P2 SYMBOLIC-TRACE-INVALID:** a `--symbolic` counterexample doesn't replay through `spock trace`.
   - For a bound model, the counterexample is replayed on the model itself.
   - For an abstract model, it is replayed on each sibling with at least as many atoms as the trace mentions, under every renaming of the decoded atoms `n0, n1, ..`. It is flagged only if a sibling that large exists and none matches.
   - A type-invariant counterexample matches when check names the field (`State.p: ..`) or trace says "outside its type".
 - **P2 TRACE-ERROR:** `X.behavior.txt` next to `X.spock` makes `spock trace` error or panic.
+
+For a spec with an abstract model, `spock test` runs once. It hands abstract models to prove, and its verdict on each one is judged against prove's report and the siblings:
+
+- **P0 TEST-OK-BUT-UNCHECKED:** `spock test` passes `expect = ok` though prove lists properties as unchecked, and a sibling violates a property. It is P2 when no sibling shows a violation, since the pass still hides them.
+- **P2 TEST-CTI-AS-VIOLATION:** `spock test` passes `expect = invariant(..)`, and check finds every sibling ok. Prove's failure was a counterexample to induction, not a reachable violation.
 
 A failing prove on a true invariant is incompleteness. It is tallied, not flagged.
 

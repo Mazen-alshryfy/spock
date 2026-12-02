@@ -22,6 +22,14 @@ or size1..size9 in the same file that check the same invariants and properties):
                            (on the model itself, or for an abstract model on a sibling of
                            the same size under some renaming of the decoded atoms; an
                            abstract counterexample with no sibling that big isn't judged).
+For a spec with an abstract model, `spock test` (which hands abstract models to prove) is
+run once and its verdict on each abstract model judged against prove and the siblings:
+  P0 TEST-OK-BUT-UNCHECKED  spock test passes `expect = ok` though prove lists some
+                           properties as unchecked, and a sibling violates a property (P2
+                           when no sibling shows a violation: the pass still hides them).
+  P2 TEST-CTI-AS-VIOLATION  spock test passes `expect = invariant(..)`, but check finds
+                           every sibling ok: prove's failure was a counterexample to
+                           induction, not a reachable violation.
 Prove failing on a true invariant is incompleteness and is only tallied.
 
 usage: differential.py [--spock BIN] [--jobs 2] [--out DIR] [--only SUBSTR] SPEC_OR_DIR...
@@ -31,8 +39,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import add_common_args, isolate_cache, out_dir, panicked, run, run_json
 
 SIZE = re.compile(r"^(one|two|three|four|five|size\d+)$")
-EVAL_ERRORS = ("overflow", "division by zero", "no element", "not in the map", "out of range",
-               "index", "no value", "empty", "outside its type")
+EVAL_ERRORS = ("overflow", "division by zero", "no element", "not in the map", "isn't in the map",
+               "out of range", "index", "no value", "empty", "outside its type")
 
 def models_of(spec):
     return re.findall(r"^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)", open(spec).read(), re.M)
@@ -212,9 +220,30 @@ def main():
     bad = 0
     tally = {}
     with open(os.path.join(out, "results.jsonl"), "w") as log, cf.ThreadPoolExecutor(a.jobs) as pool:
+        def judge_test(spec, truth, res):
+            d, _, _ = run_json([S, "test", spec, "--json", "--max-distinct", a.max_distinct],
+                               a.timeout)
+            verdicts = {c["model"]: c for c in (d or {}).get("results", [])}
+            for r in res:
+                c = verdicts.get(r.get("model"))
+                if not (c and c.get("passed") and r.get("check", {}).get("abstract")):
+                    continue
+                sibs = [truth[w] for w in r.get("witnesses", [])]
+                unchecked = sorted(r["prove"].get("unchecked") or [])
+                if c.get("expected") == "ok" and unchecked:
+                    sev = "P0" if any(t["kind"] == "property" for t in sibs) else "P2"
+                    r["flags"].append(f"{sev} TEST-OK-BUT-UNCHECKED {unchecked}: spock test "
+                                      "passes, but prove checked none of them")
+                if (c.get("expected") or "").startswith("invariant") and sibs and \
+                        all(t["kind"] == "ok" and t["complete"] for t in sibs):
+                    r["flags"].append(f"P2 TEST-CTI-AS-VIOLATION: spock test passes "
+                                      f"{c['expected']}, but check finds every sibling ok")
+
         def spec_job(spec, ms):
             truth = {m: check(spec, m) for m in models_of(spec)}
             res = [one(spec, m, truth) for m in ms]
+            if any(r.get("check", {}).get("abstract") for r in res):
+                judge_test(spec, truth, res)
             beh = spec[:-len(".spock")] + ".behavior.txt"
             if os.path.exists(beh):
                 code, _, err = run([S, "trace", spec, beh], a.timeout)

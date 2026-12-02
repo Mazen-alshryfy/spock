@@ -1,0 +1,17 @@
+// P0-N: spock test (e58f0b1) hands an abstract model to prove, and matches_prove_expect
+// (crates/spock/src/test_cmd.rs) passes `expect = ok` on ProveOutcome::Proved without looking
+// at the report's `unchecked` list. prove can't check temporal properties, so it lists
+// `eventually(State::done)` as unchecked, and spock test prints "ok every (proved 3/3
+// obligations)". The property is false: nothing sets done, and check on the concrete
+// sibling two finds it violated (two expects that, and passes).
+// differential.py: P0 TEST-OK-BUT-UNCHECKED.
+type Node;
+struct State { s: Set<Node>, done: Bool }
+impl State {
+    action init() -> State { State { s: {}, done: false } }
+    action stay(self) -> State { self }
+    fn ok(self) -> Bool { true }
+    fn done(self) -> Bool { self.done }
+}
+model every { init = State::init; next = State::stay; deadlock = false; invariants = [State::ok]; properties = [eventually(State::done)]; expect = ok; }
+model two { type Node = {a, b}; init = State::init; next = State::stay; deadlock = false; invariants = [State::ok]; properties = [eventually(State::done)]; expect = property; }

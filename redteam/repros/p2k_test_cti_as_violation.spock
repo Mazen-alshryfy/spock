@@ -1,0 +1,18 @@
+// P2-K: spock test (e58f0b1) passes `expect = invariant(X)` on an abstract model when prove
+// fails X with any invariant-kind obligation, StepInductive included (matches_prove_expect,
+// crates/spock/src/test_cmd.rs). A failed induction step is a counterexample to induction,
+// not a reachable violation. y_nonneg holds on every reachable state (0 <= x <= 3); prove's
+// counterexample to induction starts from x = -5. So spock test passes every, while check
+// says the concrete sibling two is ok (two expects that, and passes).
+// differential.py: P2 TEST-CTI-AS-VIOLATION.
+type Node;
+struct State { x: Int, y: Int, s: Set<Node> }
+impl State {
+    action init() -> State { State { x: 0, y: 0, s: {} } }
+    action step(self) -> State { require self.x < 3; Self { ..self, x: self.x + 1, y: self.x + 1 } }
+    action stay(self) -> State { self }
+    action next(self) -> State { any { self.step(), self.stay() } }
+    fn y_nonneg(self) -> Bool { self.y >= 0 }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::y_nonneg]; expect = invariant(State::y_nonneg); }
+model two { type Node = {a, b}; init = State::init; next = State::next; deadlock = false; invariants = [State::y_nonneg]; expect = ok; }

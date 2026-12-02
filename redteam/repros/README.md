@@ -1,6 +1,6 @@
 # Repros
 
-There is one spec per bug. Status is as of c871842. Codes are check / prove / `check --symbolic` exit codes.
+There is one spec per bug. Status is as of e58f0b1. Codes are check / prove / `check --symbolic` exit codes.
 
 | File (models) | Bug | Status |
 |---|---|---|
@@ -10,6 +10,8 @@ There is one spec per bug. Status is as of c871842. Codes are check / prove / `c
 | `p0_prove_enabled_choose` | `enabled` over a non-Int `choose` (P0-C) | fixed 8dceaea |
 | `p0_prove_refines_choose/` | Refinement through `steps_to` + `choose` (P0-D) | fixed 8dceaea |
 | `p0_prove_refines_fairness/` | Refinement fairness isn't checked by prove | listed as `unchecked` |
+| `p0n_test_ok_but_unchecked` (every, two) | `spock test` passes `expect = ok` on an abstract model that prove proved with a property left unchecked; the property is false (P0-N) | **open** at e58f0b1: both models pass |
+| `p2k_test_cti_as_violation` (every, two) | `spock test` passes `expect = invariant(X)` on a counterexample to induction, though X holds (P2-K) | **open** at e58f0b1: every passes `invariant`, two passes `ok` |
 | `p0_prove_epr_bound/` h1–h4 | EPR Herbrand bound too small | fixed 681adc9 (h1 fails; h2–h4 unknown). h1 `every` also shows P1-I |
 | `p0_prove_z3_incremental/` | z3 wrong unsat under `(push 1)` | fixed 97f2e92 (no push/pop). The counterexample shows P2-H |
 | `smt/p0h_typeok_state_local` (len, eq, max, helper) | `expr_is_typeok` trusted every State-typed local (P0-H) | fixed 4cbb7a4: eq, max 12/12/12; len, helper 12/150/150 |
@@ -26,7 +28,7 @@ There is one spec per bug. Status is as of c871842. Codes are check / prove / `c
 | `smt/p1i_symbolic_assumption_validity` (every, three) | `--symbolic` required assumptions to be valid rather than assuming them (P1-I) | fixed 3690b68 |
 | `smt/p1j_symbolic_choose_under_binder` (set, map, filter) | The `choose` witness obligation under a comprehension binder wasn't guarded by the binder's domain (P1-J) | fixed 3690b68 |
 | `smt/p0l_crosscheck_bound_tuple_witness` (every, four) | The cross-check bound counts only `(declare-const X T_i)` lines, so tuple-valued witnesses aren't counted, and z3's unsat is trusted after sizes 1 and 2 (P0-L) | fixed bd5d011 (bound from the parsed SMT): `--symbolic` on every gives unknown, 15 |
-| `smt/p0m_typeok_narrowing` (field, call_len, call_max, call_choose, result, update_guard; set_len, set_max, set_choose) | A value counts as TypeOK under a narrower declared type (struct field, variant payload, helper parameter or result) when its parts are TypeOK for their own wider types, so `.len()`, `.max()`, `.min()`, `choose` and set `==` enumerate a range that lacks the real value (P0-M) | **open** at c871842: every model 12/0/0, except `--symbolic` 150 on the choose models; the set_* models since c871842 |
+| `smt/p0m_typeok_narrowing` (field, call_len, call_max, call_choose, result, update_guard; set_len, set_max, set_choose) | A value counts as TypeOK under a narrower declared type (struct field, variant payload, helper parameter or result) when its parts are TypeOK for their own wider types, so `.len()`, `.max()`, `.min()`, `choose` and set `==` enumerate a range that lacks the real value (P0-M) | fixed a2c3f5f (`ty_within` at every coercion): 12/12/12, or 150 for the `len` models |
 | `p2_min_int_text_trace` + `.behavior.txt` | `i64::MIN` in a text trace | fixed by 96df269 |
 | `p2_prove_cti_decodes_lambda_as_empty` | CTIs decoded lambdas as `{}` | fixed 8dceaea |
 | `smt/p2_cti_probe_window` | CTIs drop values outside the probe window | fixed 3690b68 (interval lambdas decoded directly) |
@@ -34,7 +36,8 @@ There is one spec per bug. Status is as of c871842. Codes are check / prove / `c
 | `smt/p2h_decode_universal_set` (every, one, two) | A set that is every atom of an abstract sort decoded as `{}` (P2-H) | fixed 3690b68 for one atom |
 | `smt/p2_cti_decode_int_shapes` (hole, evens, big; two_intervals, far, neg_gap) | Int sets that aren't intervals or unions of intervals still decode as a silently incomplete set | fixed bd5d011: hole 600 of 600, evens 301 of 301; big is reported as not fully decoded (2da6ce8) |
 | `smt/p2h_decode_universe_two_atoms` (every, two; t, m, r_every) | For an uninstantiated abstract model, co-finite sets and maps decode over the atoms named in the model, or just `n0` (P2-H, rest) | fixed bd5d011 (decoded at the smallest finite size): `s = {n0, n1}` |
-| `smt/p2i_smt_constant_outside_type` (outside, inside) | prove and `--symbolic` don't check constants against their declared types, which check does (P2-I) | **open**: outside gives 150/0/0 |
+| `smt/p2i_smt_constant_outside_type` (outside, inside) | prove and `--symbolic` don't check constants against their declared types, which check does (P2-I) | fixed aa7282c: outside gives 150/150/150 |
+| `smt/p2j_smt_constant_evaluation_error` (divzero, nochoose, overflow, keymiss; fine) | prove and `--symbolic` don't evaluate derived constants, so a constant that check can't evaluate (division by zero, no `choose` witness, overflow, missing key) still gets proved (P2-J) | **open**: 150/0/0 on the first four |
 | `p2_smt_*` | Unknown constants, skolems under binders, tuple sorts (P2-E) | fixed 8dceaea. `skolem_under_binder` c shows P1-J |
 | `smt/p2g_choose_no_witness` | No `choose` witness is an error in check, but SMT took the last candidate | fixed 4cbb7a4, 150/12/150 |
 | `p3_exclusive_range_min` | `lo..hi` with `hi = i64::MIN` reported overflow (`spock_types` lower.rs) | fixed 5758f4d (`RangeSetExcl`) |
