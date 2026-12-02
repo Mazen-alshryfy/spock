@@ -511,4 +511,6 @@ pub(crate) struct Compiled {
     pub symmetry: Option<crate::symmetry::Symmetry>,
     /// Whether a state without successors is a deadlock.
     pub deadlock: bool,
+    /// A state without successors where this holds is not a deadlock.
+    pub terminal: Option<Predicate>,
 }

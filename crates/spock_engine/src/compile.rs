@@ -194,6 +194,13 @@ pub(crate) fn compile(
     let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
     let constraints = checks(&model.constraints, &[Src::Cur])?;
     let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next])?;
+    let terminal = model
+        .terminal
+        .map(|f| {
+            let (entry, reads) = c.predicate(f, &[Src::Cur])?;
+            Ok(Predicate { name: program.fns[f.index()].name.clone(), entry, reads })
+        })
+        .transpose()?;
     let mut params = HashMap::new();
     for &(f, states, extra) in live {
         let param = c.parametric(f, &[Src::Cur, Src::Next][..states], extra)?;
@@ -207,6 +214,7 @@ pub(crate) fn compile(
     let entries = [init, next]
         .into_iter()
         .chain(predicates.into_iter().flatten().map(|p| p.entry))
+        .chain(terminal.iter().map(|p| p.entry))
         .chain(params.values().map(|p| p.entry))
         .map(|e| c.code.pos(e.at))
         .collect::<Vec<_>>();
@@ -228,6 +236,7 @@ pub(crate) fn compile(
         consts: std::mem::take(&mut c.consts),
         symmetry: None,
         deadlock: model.deadlock,
+        terminal,
     })
 }
 

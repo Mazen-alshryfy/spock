@@ -1451,8 +1451,21 @@ fn expand_level<'s>(
                     .flush(heap, batch)
                     .or(Some(Stop { event: Some((k, successor_error(err))) })),
                 (None, Ok(_)) => look.flush(heap, batch).or_else(|| {
-                    (k == 0 && compiled.deadlock)
-                        .then_some(Stop { event: Some((0, Problem::Deadlock)) })
+                    if k != 0 || !compiled.deadlock {
+                        return None;
+                    }
+                    let Some(terminal) = &compiled.terminal else {
+                        return Some(Stop { event: Some((0, Problem::Deadlock)) });
+                    };
+                    match look
+                        .checks
+                        .holds(heap, &terminal.entry, cur, None)
+                        .map_err(|e| e.context(&terminal.name))
+                    {
+                        Ok(true) => None,
+                        Ok(false) => Some(Stop { event: Some((0, Problem::Deadlock)) }),
+                        Err(err) => Some(Stop { event: Some((0, Problem::Error(err))) }),
+                    }
                 }),
             };
             // The successors found, some maybe after a stop: a report counts those of the
