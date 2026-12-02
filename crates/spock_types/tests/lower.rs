@@ -464,7 +464,7 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(
         error("", "colour = 3;"),
-        "a model has no setting colour; it has init, next, assumptions, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, hidden, spec and refines"
+        "a model has no setting colour; it has init, next, assumptions, invariants, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, hidden, expect, spec and refines"
     );
 }
 
@@ -888,4 +888,74 @@ model b { ..a; const N = 2; const N = 3; }",
     )
     .unwrap_err();
     assert_eq!(dup.message, "the model gives N twice");
+}
+
+#[test]
+fn expect_validates_against_the_model() {
+    let base = "const OK: Bool;
+fn enough() -> Bool { OK }
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { Self { ..self, x: self.x + 1 } }
+    fn small(self) -> Bool { self.x < 3 }
+    fn grows(self, next: State) -> Bool { next.x >= self.x }
+    fn done() -> Temporal { eventually(|s: State| s.x == 5) }
+}
+model m {
+    const OK = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [enough];
+    invariants = [State::small];
+    step_properties = [State::grows];
+    properties = [State::done];
+    EXPECT
+}";
+    let parse_expect = |expect: &str| {
+        let src = base.replace("EXPECT", expect);
+        spock_types::load_with_expect("e.spock", &src, None).map(|l| l.expect)
+    };
+    use spock_types::Expect;
+    assert_eq!(parse_expect("").unwrap(), Expect::Ok);
+    assert_eq!(parse_expect("expect = ok;").unwrap(), Expect::Ok);
+    assert_eq!(parse_expect("expect = deadlock;").unwrap(), Expect::Deadlock);
+    assert_eq!(parse_expect("expect = assumption;").unwrap(), Expect::Assumption(None));
+    assert_eq!(
+        parse_expect("expect = assumption(enough);").unwrap(),
+        Expect::Assumption(Some("enough".into()))
+    );
+    assert_eq!(parse_expect("expect = invariant;").unwrap(), Expect::Invariant(None));
+    assert_eq!(
+        parse_expect("expect = invariant(State::small);").unwrap(),
+        Expect::Invariant(Some("State::small".into()))
+    );
+    assert_eq!(parse_expect("expect = step_property;").unwrap(), Expect::StepProperty(None));
+    assert_eq!(
+        parse_expect("expect = step_property(State::grows);").unwrap(),
+        Expect::StepProperty(Some("State::grows".into()))
+    );
+    assert_eq!(parse_expect("expect = property;").unwrap(), Expect::Property(None));
+    assert_eq!(
+        parse_expect("expect = property(State::done);").unwrap(),
+        Expect::Property(Some("State::done".into()))
+    );
+
+    // Errors for mismatched expectations.
+    assert_eq!(
+        parse_expect("deadlock = false; expect = deadlock;").unwrap_err()[0].message,
+        "the model has `deadlock = false`, so it can't deadlock"
+    );
+    assert_eq!(
+        parse_expect("expect = invariant(State::grows);").unwrap_err()[0].message,
+        "State::grows isn't one of the model's invariants"
+    );
+    assert_eq!(
+        parse_expect("expect = property(State::small);").unwrap_err()[0].message,
+        "State::small isn't one of the model's properties"
+    );
+    assert_eq!(
+        parse_expect("expect = ok(State::small);").unwrap_err()[0].message,
+        "`ok` takes no name"
+    );
 }

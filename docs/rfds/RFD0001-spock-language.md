@@ -366,6 +366,7 @@ model name {
     view = State::view;
     deadlock = false;              // true by default
     hidden = [State::lose];        // steps a system's traces don't log
+    expect = ok;                   // what `spock test` expects (default: ok)
 }
 ```
 
@@ -399,6 +400,13 @@ while checking it.
 model (RFD0008), as JSON lines or as `spock check` prints a behavior. It exits 0 when a
 behavior of the model matches the trace, 14 when none does, and 150 for an error in the spec
 or the trace.
+
+`spock test [PATHS...]` checks every model in the given `.spock` files and directories in
+parallel, comparing each outcome against its `expect` setting (`ok` by default, or
+`deadlock`, `assumption`, `invariant`, `step_property` or `property`, the last four
+optionally naming one of the model's items, as `expect = invariant(State::safe);`). It
+exits 0 when every model matches and 1 when any fails. `spock check` ignores `expect` and
+keeps its own exit codes.
 
 ## Reference-level explanation
 

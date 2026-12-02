@@ -11,6 +11,7 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::Mutex,
     time::SystemTime,
 };
 
@@ -34,6 +35,8 @@ const RETENTION: Retention = Retention { generations: 4096, max_bytes: 16 << 20 
 pub struct Cache {
     dir: CacheDir,
     build: BuildId,
+    /// Serializes read-modify-write of `STORE` when several threads check models in parallel.
+    write: Mutex<()>,
 }
 
 impl Cache {
@@ -42,7 +45,7 @@ impl Cache {
     pub fn open(path: &Path) -> Option<Cache> {
         let dir = CacheDir::open(&path.join(FORMAT))?;
         let build = BuildId::current(&dir, BUILDS)?;
-        Some(Cache { dir, build })
+        Some(Cache { dir, build, write: Mutex::new(()) })
     }
 
     /// Where the cache is unless a run says otherwise: `$SPOCK_CACHE_DIR`, or spock's folder in
@@ -64,6 +67,7 @@ impl Cache {
     /// Merges what a run used and found into the store as it is on disk now, so that runs side
     /// by side lose as little as possible.
     fn commit(&self, generation: &Generation) {
+        let _guard = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let mut store: Store = self.dir.read(STORE).unwrap_or_default();
         if store.commit(generation, RETENTION) {
             self.dir.write(STORE, &store);

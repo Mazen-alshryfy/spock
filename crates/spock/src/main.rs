@@ -11,6 +11,10 @@
 //! first state of the trace no behavior explains, and why. It exits 0 when one matches, 14
 //! when none does, and 150 for an error in the spec or the trace, or while checking it.
 //!
+//! `spock test [PATHS...]` checks every model in the given `.spock` files and directories in
+//! parallel, comparing each outcome against its `expect` setting (default `ok`). It exits 0
+//! when every model matches, 1 when any fails, and 150 when no models can be run.
+//!
 //! `spock skill` prints spock's skill for coding agents, `SKILL.md`: how to write, check and
 //! trace specs, with when to use them.
 //!
@@ -20,6 +24,7 @@
 //! it from the user's cache directory.
 
 mod json;
+mod test_cmd;
 mod trace;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -56,6 +61,12 @@ enum Command {
     /// the trace, 14 when none does, and 150 for an error in the spec or the trace, or while
     /// checking it.
     Trace(trace::TraceArgs),
+    /// Check every model in `.spock` files and directories against its `expect` setting.
+    ///
+    /// Models run in parallel, with the cache. Without `expect = ..;`, a model expects `ok`;
+    /// bug models can declare `expect = invariant(State::safe);`, `expect = property;`,
+    /// `expect = deadlock;`, and so on. Exits 0 when every model matches and 1 when any fails.
+    Test(test_cmd::TestArgs),
     /// Print spock's skill for coding agents: how to write, check and trace specs.
     ///
     /// It is a SKILL.md, whose name and description tell an agent when to read it. To install
@@ -94,6 +105,7 @@ fn main() -> ExitCode {
     match Command::parse() {
         Command::Check(args) => check(args),
         Command::Trace(args) => trace::run(args),
+        Command::Test(args) => test_cmd::run(args),
         Command::Skill => {
             print!("{SKILL}");
             ExitCode::SUCCESS

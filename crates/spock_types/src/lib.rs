@@ -13,10 +13,53 @@ mod lower;
 mod order;
 mod trace;
 
+use std::fmt;
+
 use spock_syntax::{Diagnostic, ast};
 
-pub use lower::lower;
+pub use lower::{lower, lower_with_expect};
 pub use trace::trace;
+
+/// What outcome `spock test` expects a model to produce. Without `expect = ..;`, a model
+/// expects [`Expect::Ok`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Expect {
+    #[default]
+    Ok,
+    Deadlock,
+    /// Any false assumption, or the one named.
+    Assumption(Option<String>),
+    /// Any violated invariant (including range checks), or the one named.
+    Invariant(Option<String>),
+    /// Any violated step property, or the one named.
+    StepProperty(Option<String>),
+    /// Any violated temporal property, or the one named.
+    Property(Option<String>),
+}
+
+impl fmt::Display for Expect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Expect::Ok => f.write_str("ok"),
+            Expect::Deadlock => f.write_str("deadlock"),
+            Expect::Assumption(None) => f.write_str("assumption"),
+            Expect::Assumption(Some(n)) => write!(f, "assumption({n})"),
+            Expect::Invariant(None) => f.write_str("invariant"),
+            Expect::Invariant(Some(n)) => write!(f, "invariant({n})"),
+            Expect::StepProperty(None) => f.write_str("step_property"),
+            Expect::StepProperty(Some(n)) => write!(f, "step_property({n})"),
+            Expect::Property(None) => f.write_str("property"),
+            Expect::Property(Some(n)) => write!(f, "property({n})"),
+        }
+    }
+}
+
+/// A lowered model and what `spock test` expects of it.
+#[derive(Clone, Debug)]
+pub struct Loaded {
+    pub program: spock_ir::Program,
+    pub expect: Expect,
+}
 
 /// The names of the file's models, in order.
 pub fn models(file: &ast::File) -> Vec<String> {
@@ -47,6 +90,15 @@ pub fn load_all(
     source: &str,
     model: Option<&str>,
 ) -> Result<spock_ir::Program, Vec<Diagnostic>> {
+    load_with_expect(path, source, model).map(|loaded| loaded.program)
+}
+
+/// As [`load_all`], and also returns what the model's `expect` setting expects of it.
+pub fn load_with_expect(
+    path: &str,
+    source: &str,
+    model: Option<&str>,
+) -> Result<Loaded, Vec<Diagnostic>> {
     let file = spock_syntax::parse(source).map_err(|d| vec![d])?;
-    lower(&file, path, model)
+    lower_with_expect(&file, path, model)
 }

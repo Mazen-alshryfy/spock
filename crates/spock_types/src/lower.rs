@@ -50,6 +50,15 @@ pub fn lower(
     path: &str,
     model: Option<&str>,
 ) -> Result<ir::Program, Vec<Diagnostic>> {
+    lower_with_expect(file, path, model).map(|loaded| loaded.program)
+}
+
+/// As [`lower`], and also returns what the model's `expect` setting expects of it.
+pub fn lower_with_expect(
+    file: &ast::File,
+    path: &str,
+    model: Option<&str>,
+) -> Result<crate::Loaded, Vec<Diagnostic>> {
     lower_files(file, path, model).map_err(|errors| {
         // A diagnostic without a file points into the file checked.
         errors
@@ -68,7 +77,7 @@ fn lower_files(
     file: &ast::File,
     path: &str,
     model: Option<&str>,
-) -> Result<ir::Program, Vec<Diagnostic>> {
+) -> Result<crate::Loaded, Vec<Diagnostic>> {
     let one = |d: Diagnostic| vec![d];
     let model = resolve_model(file, model).map_err(one)?;
     let sources = crate::files::read_used(file, path).map_err(one)?;
@@ -84,6 +93,7 @@ fn lower_files(
         cur: 0,
         model,
         program: ir::Program { files, ..ir::Program::default() },
+        expect: crate::Expect::Ok,
         specs: HashMap::new(),
         types: HashMap::new(),
         alias_stack: Vec::new(),
@@ -110,7 +120,7 @@ fn lower_files(
             .in_file(&program.files[invalid.span.file as usize]);
         return Err(vec![d]);
     }
-    Ok(lowerer.program)
+    Ok(crate::Loaded { program: lowerer.program, expect: lowerer.expect })
 }
 
 /// A file the check reads, once for each `use` of it, with the names it's used under.
@@ -367,6 +377,7 @@ struct Lowerer<'a> {
     cur: usize,
     model: ResolvedModel<'a>,
     program: ir::Program,
+    expect: crate::Expect,
     /// Every unit's specs, by qualified name, with their units.
     specs: HashMap<String, (&'a ast::SpecItem, usize)>,
     /// Types, constants, constructors and callables are by qualified name: `State`,
@@ -488,6 +499,7 @@ const SETTINGS: &[&str] = &[
     "view",
     "deadlock",
     "hidden",
+    "expect",
 ];
 
 impl<'a> Lowerer<'a> {
@@ -3354,7 +3366,7 @@ impl<'a> Lowerer<'a> {
         refinements: &[ast::Refinement],
     ) -> R<(ActionId, ActionId, Ty)> {
         let model = &self.model.name;
-        for key in SETTINGS.iter().filter(|key| **key != "assumptions") {
+        for key in SETTINGS.iter().filter(|key| **key != "assumptions" && **key != "expect") {
             if let Some(e) = settings.get(key) {
                 return err(
                     e.span,
@@ -3640,8 +3652,115 @@ impl<'a> Lowerer<'a> {
         for r in refinements {
             self.refinement(r, ret, &mut m)?;
         }
+        if let Some(value) = settings.get("expect") {
+            self.expect = self.expect_setting(value, &m)?;
+        }
         self.program.model = m;
         Ok(())
+    }
+
+    /// `expect = ok | deadlock | assumption[(f)] | invariant[(f)] | step_property[(f)]
+    /// | property[(f)]`: what `spock test` expects the model to produce.
+    fn expect_setting(&self, value: &Expr, m: &ir::Model) -> R<crate::Expect> {
+        let help = "expect is `ok`, `deadlock`, `assumption`, `invariant`, `step_property` or \
+                    `property`";
+        let (kind, arg) = match &value.kind {
+            ExprKind::Path(p) if p.segments.len() == 1 => (p.segments[0].text.as_str(), None),
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Path(p) if p.segments.len() == 1 => {
+                    let kind = p.segments[0].text.as_str();
+                    if matches!(kind, "ok" | "deadlock") {
+                        return err(value.span, format!("`{kind}` takes no name"));
+                    }
+                    if !matches!(kind, "assumption" | "invariant" | "step_property" | "property") {
+                        return err(value.span, help);
+                    }
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return err(
+                            value.span,
+                            format!("`{kind}(name)` names one item of the model"),
+                        );
+                    }
+                    let ExprKind::Path(target) = &args[0].value.kind else {
+                        return err(
+                            args[0].value.span,
+                            format!("`{kind}(..)` takes a name, such as `State::safe`"),
+                        );
+                    };
+                    (kind, Some(target))
+                }
+                _ => return err(value.span, help),
+            },
+            _ => return err(value.span, help),
+        };
+        let has_fn = |ids: &[FnId], target: &ast::Path| -> Option<String> {
+            let q = self.qualify(target);
+            ids.iter().find(|id| self.program.fns[id.index()].name == q).map(|_| q)
+        };
+        match (kind, arg) {
+            ("ok", None) => Ok(crate::Expect::Ok),
+            ("deadlock", None) => {
+                if !m.deadlock {
+                    return err(
+                        value.span,
+                        "the model has `deadlock = false`, so it can't deadlock",
+                    );
+                }
+                Ok(crate::Expect::Deadlock)
+            }
+            ("assumption", None) => {
+                if m.assumptions.is_empty() {
+                    return err(value.span, "the model has no assumptions");
+                }
+                Ok(crate::Expect::Assumption(None))
+            }
+            ("assumption", Some(target)) => match has_fn(&m.assumptions, target) {
+                Some(name) => Ok(crate::Expect::Assumption(Some(name))),
+                None => err(
+                    target.span,
+                    format!("{} isn't one of the model's assumptions", target.text()),
+                ),
+            },
+            ("invariant", None) => Ok(crate::Expect::Invariant(None)),
+            ("invariant", Some(target)) => match has_fn(&m.invariants, target) {
+                Some(name) => Ok(crate::Expect::Invariant(Some(name))),
+                None => err(
+                    target.span,
+                    format!("{} isn't one of the model's invariants", target.text()),
+                ),
+            },
+            ("step_property", None) => {
+                if m.step_properties.is_empty() {
+                    return err(value.span, "the model has no step properties");
+                }
+                Ok(crate::Expect::StepProperty(None))
+            }
+            ("step_property", Some(target)) => match has_fn(&m.step_properties, target) {
+                Some(name) => Ok(crate::Expect::StepProperty(Some(name))),
+                None => err(
+                    target.span,
+                    format!("{} isn't one of the model's step properties", target.text()),
+                ),
+            },
+            ("property", None) => {
+                if m.properties.is_empty() {
+                    return err(value.span, "the model has no properties");
+                }
+                Ok(crate::Expect::Property(None))
+            }
+            ("property", Some(target)) => {
+                let text = target.text();
+                let qual = self.qualify(target);
+                match m.properties.iter().find(|p| p.name == text || p.name == qual) {
+                    Some(found) => Ok(crate::Expect::Property(Some(found.name.clone()))),
+                    None => err(
+                        target.span,
+                        format!("{} isn't one of the model's properties", target.text()),
+                    ),
+                }
+            }
+            _ => err(value.span, help),
+        }
     }
 
     /// A temporal formula, `around` which is what encloses it.
