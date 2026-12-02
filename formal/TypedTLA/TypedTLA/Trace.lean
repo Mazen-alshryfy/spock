@@ -31,8 +31,16 @@ structure Observation (S L : Type) where
   matchesState : S → Prop
   label : Option L
 
+/-- Allowed single-step transition for an observation:
+- Unlabeled observations (`none`) permit either a spec transition or a stutter (`s' = s`).
+- Labeled observations (`some ℓ`) require a real `ℓ`-transition (no stuttering on a labeled line,
+  matching `spock trace` / RFD0008). -/
+def stepAllowed {S L : Type} (M : LabeledSystem S L) : Option L → S → S → Prop
+  | none, s, s' => M.nextLabel none s s' ∨ s' = s
+  | some ℓ, s, s' => M.nextLabel (some ℓ) s s'
+
 /-- A concrete finite state sequence `s₀, ..., s_n` witnesses conformance to observations
-`e₀, ..., e_n` under stuttering relation `R_{ℓ(e_{i+1})} ∪ Id`. -/
+`e₀, ..., e_n` under `stepAllowed`. -/
 inductive WitnessPath {S L : Type} (M : LabeledSystem S L) :
     List (Observation S L) → S → Prop where
   | init {e₀ : Observation S L} {s₀ : S} :
@@ -41,7 +49,7 @@ inductive WitnessPath {S L : Type} (M : LabeledSystem S L) :
   | step {obs : List (Observation S L)} {e : Observation S L} {s s' : S} :
       WitnessPath M obs s →
       e.matchesState s' →
-      (M.nextLabel e.label s s' ∨ s' = s) →
+      stepAllowed M e.label s s' →
       WitnessPath M (obs ++ [e]) s'
 
 /-- A nonempty observed trace `τ_obs` conforms to `M` iff some witness state sequence matches it. -/
@@ -52,7 +60,7 @@ def Conforms {S L : Type} (M : LabeledSystem S L) (obs : List (Observation S L))
 computes the set `F_k ⊆ S` of all specification states reachable after observing `obs`. -/
 def frontierStep {S L : Type} (M : LabeledSystem S L) (F : S → Prop) (e : Observation S L) :
     S → Prop :=
-  fun s' => e.matchesState s' ∧ ∃ s, F s ∧ (M.nextLabel e.label s s' ∨ s' = s)
+  fun s' => e.matchesState s' ∧ ∃ s, F s ∧ stepAllowed M e.label s s'
 
 def frontierFrom {S L : Type} (M : LabeledSystem S L) :
     (S → Prop) → List (Observation S L) → S → Prop
@@ -183,17 +191,14 @@ theorem frontier_empty_monotone {S L : Type} (M : LabeledSystem S L)
 
 /-- **Unenabled Action Label Discipline:**
 If observation `e` logs action label `some ℓ` that is not enabled from any state in `F`,
-then every state surviving `frontierStep M F e` must already have been in `F` (pure stutter);
-in particular, if no state in `F` matches `e`, the frontier becomes empty. -/
+then the frontier immediately becomes empty (no stuttering on a labeled line). -/
 theorem unenabled_label_cannot_step {S L : Type} (M : LabeledSystem S L)
     (F : S → Prop) (e : Observation S L) (ℓ : L)
     (hLabel : e.label = some ℓ)
     (hDisabled : ∀ s s', F s → ¬ M.nextLabel (some ℓ) s s') :
-    ∀ s', frontierStep M F e s' → F s' ∧ e.matchesState s' := by
-  intro s' ⟨hm, s, hF, hstep⟩
-  rcases hstep with hR | rfl
-  · rw [hLabel] at hR
-    exact False.elim (hDisabled s s' hF hR)
-  · exact ⟨hF, hm⟩
+    ∀ s', ¬ frontierStep M F e s' := by
+  intro s' ⟨_, s, hF, hstep⟩
+  rw [hLabel] at hstep
+  exact hDisabled s s' hF hstep
 
 end TypedTLA

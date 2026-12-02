@@ -44,7 +44,7 @@
 \newtheorem{invariant}{Soundness Invariant}[section]
 
 \lstdefinelanguage{Spock}{
-  morekeywords={type,struct,impl,action,fn,model,let,require,any,all,exists,choose,in,if,else,match,for,self,Self,true,false,expect,invariant,property,fair,strong_fair,deadlock,const,symmetry,eventually,always,leads_to},
+  morekeywords={type,struct,impl,action,fn,model,let,require,any,all,choose,in,if,else,match,for,self,Self,true,false,invariants,properties,inductive,fairness,deadlock,const,symmetry,init,next},
   sensitive=true,
   morecomment=[l]{//},
   morestring=[b]"
@@ -100,7 +100,7 @@ Formal verification of concurrent and distributed systems today is fragmented ac
 
 We present \spock{}, a statically typed, natively compiled specification and verification language grounded in \emph{Typed Temporal Logic of Actions (Typed TLA)}. \spock{} replaces untyped Zermelo--Fraenkel set theory with a many-sorted algebraic type system (structs, tagged sums, finite sets, maps, sequences, integer ranges, and abstract sorts) inside a Rust-like surface syntax, while lowering every specification to a single typed intermediate representation that drives four verification engines: (1) a Cranelift JIT explicit-state model checker storing exact states with parallel BFS, Tarjan SCC liveness under weak and strong fairness, symmetry reduction, and BLAKE3 caching; (2) an automatic inductive invariant prover combining a pure-Rust EPR/CDCL/RUP solver with warm non-incremental Z3/cvc5 SMT-LIB2 backends, exact partial-operation well-definedness obligations, inductive 1D/2D total-map domain inference, binder-interval discharge, and per-obligation caching; (3) bounded symbolic model checking; and (4) stuttering trace refinement checking connecting real Rust (\texttt{spock\_trace}) and TypeScript/Cloudflare Workers (\texttt{vitest-spock}) test suites directly back to the specification.
 
-Across a corpus of 126 specifications and 179 models drawn from \texttt{tlaplus/Examples} and production protocols, \spock{} achieves 179/179 exact state-count and verdict parity with \tlc{}, reaches up to 18.9M generated states/s in explicit-state checking, discharges inductive proofs in 0.00--0.36\,s cold (0.00--0.03\,s warm), and survived 15 rounds of independent adversarial differential verification (83 minimized regression models) with zero soundness discrepancies.
+Across a corpus of 126 specifications and 179 models drawn from \texttt{tlaplus/Examples} and production protocols, \spock{} achieves 176/176 verdict and distinct-state parity on the full \tlc{} oracle run (179/179 on the \texttt{v0.8.0} regression baseline), reaches up to 17.9M generated states/s in explicit-state checking, discharges our Table~\ref{tab:prove} inductive benchmarks in 0.00--0.36\,s cold (0.00--0.03\,s warm), and underwent 15 rounds of independent adversarial differential verification (83 minimized regression models) that uncovered and eliminated 14 false-verdict bugs prior to \texttt{v0.8.0}.
 \vspace{0.3em}
 \noindent\rule{\textwidth}{0.6pt}
 \vspace{0.8em}
@@ -127,7 +127,7 @@ Over the past three decades, formal verification has made enormous progress alon
   \item \textbf{Cranelift-Compiled Exact-State Model Checking (Section~\ref{sec:engine}):} Native compilation of transition relations via Cranelift~\cite{cranelift}, exact-state storage without lossy fingerprints, parallel BFS, Tarjan SCC liveness under weak/strong fairness, symmetry reduction, and content-addressed BLAKE3 caching.
   \item \textbf{Sound Multi-Backend Inductive Proving (Section~\ref{sec:smt}):} Automatic discharge of initiation, consecution, safety, and well-definedness ($\wdop$) obligations via a pure-Rust EPR/CDCL/RUP fast path and warm non-incremental Z3/cvc5 sessions, featuring inductive 1D/2D total-map domain inference, sound binder-interval static discharge, two-stage $\wdop$ checking, abstract-sort finite-cardinality cross-checking, and per-obligation BLAKE3 caching.
   \item \textbf{Runtime Trace Conformance (Section~\ref{sec:trace}):} Stuttering trace refinement via nondeterministic frontier simulation, integrated with Rust (\code{spock\_trace}) and TypeScript/Cloudflare Workers (\code{vitest-spock}) with zero production runtime dependencies.
-  \item \textbf{Empirical Evaluation and Adversarial Differential Verification (Section~\ref{sec:eval}):} 179/179 exact parity with \tlc{}, up to 18.9M generated states/s, sub-second inductive proofs, and a case study of 15 rounds of adversarial cross-backend fuzzing that uncovered subtle soundness bugs in encoding, scoping, well-definedness, and upstream SMT solvers.
+  \item \textbf{Empirical Evaluation and Adversarial Differential Verification (Section~\ref{sec:eval}):} 176/176 \tlc{} oracle parity and 179/179 regression parity, up to 17.9M generated states/s, sub-second Table~\ref{tab:prove} inductive proofs, and a case study of 15 rounds of adversarial cross-backend auditing that uncovered and eliminated 14 false-verdict bugs in encoding, scoping, well-definedness, and solver interactions.
 \end{enumerate}
 
 % ============================================================================
@@ -148,38 +148,47 @@ impl State {
     action init() -> State {
         State { rm_state: { rm -> Working for rm: RM } }
     }
+    fn can_commit(self) -> Bool {
+        all rm: RM { self.rm_state[rm] == Prepared
+                     || self.rm_state[rm] == Committed }
+    }
+    fn not_committed(self) -> Bool {
+        all rm: RM { self.rm_state[rm] != Committed }
+    }
     action prepare(self, rm: RM) -> State {
         require self.rm_state[rm] == Working;
         Self { ..self, rm_state: self.rm_state.update(rm, Prepared) }
     }
     action decide(self, rm: RM) -> State {
         any {
-            { require self.rm_state[rm] == Prepared
-                      && self.can_commit();
-              Self { ..self,
-                     rm_state: self.rm_state.update(rm, Committed) } },
+            { require self.rm_state[rm] == Prepared && self.can_commit();
+              Self { ..self, rm_state: self.rm_state.update(rm, Committed) } },
             { require self.rm_state[rm] in {Working, Prepared}
                       && self.not_committed();
-              Self { ..self,
-                     rm_state: self.rm_state.update(rm, Aborted) } },
+              Self { ..self, rm_state: self.rm_state.update(rm, Aborted) } },
         }
     }
+    action next(self) -> State {
+        any rm: RM { any { self.prepare(rm), self.decide(rm) } }
+    }
     fn consistent(self) -> Bool {
-        all a: RM, b: RM {
-            !(self.rm_state[a] == Aborted
-              && self.rm_state[b] == Committed)
+        all r1: RM, r2: RM {
+            !(self.rm_state[r1] == Aborted && self.rm_state[r2] == Committed)
         }
     }
 }
 model three_rms {
     type RM = {r1, r2, r3};
-    init = State::init();
-    next = any rm: RM { State::prepare(rm) | State::decide(rm) };
-    invariant = State::consistent;
+    init = State::init; next = State::next;
+    invariants = [State::consistent]; deadlock = false;
+}
+model unbounded {
+    init = State::init; next = State::next;
+    invariants = [State::consistent]; deadlock = false;
 }
 \end{lstlisting}
 \vspace{-4pt}
-\caption{Transaction commit in \spock{}. Concrete models instantiate abstract sorts (\code{type RM = \{r1, r2, r3\}}) for \code{spock check}; leaving \code{RM} abstract proves \code{consistent} for all $N$ via \code{spock prove}.}
+\caption{Transaction commit in \spock{} (verified directly with \code{spock check --model three\_rms}: 34 states; and \code{spock prove --model unbounded}: 5/5 obligations proved in 0.00\,s by pure-Rust EPR).}
 \label{fig:tcommit}
 \end{figure}
 
@@ -187,7 +196,7 @@ model three_rms {
 
 The core type grammar of Typed TLA is:
 \begin{align*}
-\tau ::=\;& \mathsf{Bool} \mid \mathsf{Int} \mid \mathsf{Str} \mid [l..u] \mid A \mid \{c_1,\dots,c_k\} \\
+\tau ::=\;& \mathsf{Bool} \mid \mathsf{Int} \mid [l..u] \mid A \mid \{c_1,\dots,c_k\} \\
   &\mid \mathsf{struct}\; S\{\overline{f_i:\tau_i}\} \mid \mathsf{enum}\; E\{\overline{C_i(\overline{\tau_{i,j}})}\} \\
   &\mid \mathsf{Set}\langle\tau\rangle \mid \mathsf{Map}\langle\tau_k,\tau_v\rangle \mid \mathsf{Seq}\langle\tau\rangle \mid (\tau_1,\dots,\tau_n)
 \end{align*}
@@ -197,7 +206,7 @@ Here $[l..u]$ denotes a closed integer interval ($l\le u$, written \code{l..=u} 
 \begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=2pt]
   \item \textbf{Explicit types, no inference:} Every function, action, and state field carries explicit type annotations; local \code{let} bindings and quantifiers derive precise element types from their typed domains.
   \item \textbf{Pure immutable state updates:} There is no \code{let mut}; record updates use \code{Self \{ ..self, f: v \}} and map updates use \code{m.update(k, v)}.
-  \item \textbf{Total canonical value order and deterministic \code{choose}:} Every finite value in $\llbracket\tau\rrbracket$ has a strict total order $\prec_\tau$ (structural lexicographic order over atoms, booleans, integers, tuples, structs, enums, sorted sets, sorted maps, and sequences). Consequently, $\mathsf{choose}\; x \in S.\; P(x)$ deterministically returns the $\prec_\tau$-least witness satisfying $P(x)$, or fails with a well-definedness error $\bot_{\text{eval}}$ when no witness exists.
+  \item \textbf{Total canonical value order and deterministic \code{choose}:} Every finite value in $\llbracket\tau\rrbracket$ has a strict total order $\prec_\tau$ (comparing atoms, booleans, integers, tuples, structs, and enums lexicographically, and comparing sets, maps, and sequences \emph{shorter-first} before breaking ties lexicographically over their canonical elements). Consequently, $\mathsf{choose}\; x \in S.\; P(x)$ deterministically returns the $\prec_\tau$-least witness satisfying $P(x)$ (short-circuiting in $\prec_\tau$ order), or fails with a well-definedness error $\bot_{\text{eval}}$ when no witness exists.
 \end{enumerate}
 
 \subsection{Operational, Error, and Temporal Semantics}
@@ -206,9 +215,9 @@ Every well-typed expression $e$ is evaluated in an environment $\rho$ to either 
 \[
   \llbracket e \rrbracket_\rho \in \llbracket \tau \rrbracket \cup \{\bot_{\text{eval}}\}.
 \]
-Errors arise from partial operations: indexing a map outside its domain ($k \notin \dom(m)$), indexing a sequence out of bounds, calling \code{head}/\code{tail} on an empty sequence, dividing or taking modulo by zero, choosing from an empty witness set, or violating a bounded-range assignment.
+Errors arise from partial operations: indexing a map outside its domain ($k \notin \dom(m)$), indexing a sequence out of bounds, calling \code{head}/\code{tail} on an empty sequence, dividing or taking modulo by zero (integer division truncates toward zero, matching Rust), choosing from an empty witness set, or violating a bounded-range assignment.
 
-Boolean connectives (\code{\&\&}, \code{||}, \code{=>}), conditionals (\code{if}), and bounded quantifiers (\code{all}, \code{exists}) follow \emph{strict left-to-right short-circuit semantics}. For example, in $e_1 \mathbin{\&\&} e_2$, if $\llbracket e_1 \rrbracket_\rho = \mathsf{false}$ then $e_2$ is not evaluated and any partial operation inside $e_2$ is guarded. Preserving this exact short-circuit discipline across both the Cranelift JIT and the SMT translation is essential to soundness (Section~\ref{sec:smt-wd}).
+Boolean connectives (\code{\&\&}, \code{||}, \code{==>}), conditionals (\code{if}), and bounded quantifiers (\code{all}, \code{any}) follow \emph{strict left-to-right short-circuit semantics}. For example, in $e_1 \mathbin{\&\&} e_2$, if $\llbracket e_1 \rrbracket_\rho = \mathsf{false}$ then $e_2$ is not evaluated and any partial operation inside $e_2$ is guarded. Preserving this exact short-circuit discipline across both the Cranelift JIT and the SMT translation is essential to soundness (Section~\ref{sec:smt-wd}).
 
 \begin{definition}[Typed TLA Transition System]
 A model $M$ defines a state type $\tau_S$, an initial-state relation $I \subseteq \llbracket\tau_S\rrbracket$, a next-state relation $R \subseteq \llbracket\tau_S\rrbracket \times \llbracket\tau_S\rrbracket$, safety invariants $\{P_j\}$, step properties $\{Q_k\}$, and fairness constraints $F = \{\mathsf{WF}(A_r), \mathsf{SF}(A_t)\}$. Every state $s$ produced by $I$ or $R$ must satisfy the structural type predicate $\typeok(s) \triangleq s \in \llbracket\tau_S\rrbracket$ (including all nested interval bounds $[l..u]$). An execution is an infinite state sequence $\sigma = s_0, s_1, s_2, \dots$ such that $s_0 \in I$, for all $i \ge 0$ either $(s_i, s_{i+1}) \in R$ or $s_{i+1} = s_i$ (stuttering), and $\sigma \models F$.
@@ -293,7 +302,7 @@ Unlike \tlc{}, which by default stores only 64-bit fingerprints of visited state
 State-space exploration proceeds level by level across worker threads:
 \begin{itemize}[leftmargin=1.2em,itemsep=2pt,topsep=2pt]
   \item \textbf{Shortest counterexamples:} Breadth-first exploration with parent pointers guarantees that any violated invariant, deadlock, or step property yields a shortest witness trace, printed as state-to-state field diffs.
-  \item \textbf{Symmetry reduction:} When a model marks an atom sort as \code{symmetry}, \spock{} canonicalizes each newly generated state under permutations of the symmetric sort before deduplication, shrinking state spaces up to $k!$ while preserving safety and stuttering-invariant temporal properties.
+  \item \textbf{Symmetry reduction:} When a model marks an atom sort as \code{symmetry}, \spock{} canonicalizes each newly generated state under permutations of the symmetric sort before deduplication, shrinking state spaces up to $k!$. Symmetry preserves safety whenever the specification itself is symmetric in the marked sort (a user assumption not statically checked, since deterministic \code{choose} breaks symmetry); liveness checking under symmetry is refused (\code{exit 150}).
   \item \textbf{Temporal liveness and fairness:} For temporal properties ($\Diamond P$, $\Box\Diamond P$, $P \leadsto Q$) with weak/strong fairness ($\mathsf{WF}, \mathsf{SF}$), \spock{} builds the reachable state graph (or Büchi product automaton) and computes strongly connected components via Tarjan's algorithm~\cite{tarjan1972scc}, reporting a minimal lasso counterexample (stem + cycle) whenever a fair accepting cycle violates the property.
   \item \textbf{Content-addressed caching:} \code{spock\_cache} hashes the normalized IR, model parameters, and engine version with BLAKE3 so unchanged \code{spock check} and \code{spock test} runs return instantaneously.
 \end{itemize}
@@ -309,21 +318,23 @@ Finite-state model checking excels at finding bugs quickly, yet only covers fixe
 
 Following Lamport's \textsc{INV1}--\textsc{INV2} rules, proving that an invariant $I_{\text{inv}}$ holds on every reachable state requires an inductive invariant $\mathit{Ind}$ (either the conjunction of the model's invariants or an explicit strengthened invariant). Crucially, however, classical textbook obligations omit evaluation errors: an SMT solver allowed to interpret an out-of-domain map lookup $m[k]$ as an arbitrary unconstrained value could ``prove'' a specification whose runtime behavior crashes with $\bot_{\text{eval}}$!
 
-\spock{} therefore makes \emph{well-definedness} ($\wdop$) a first-class proof obligation alongside initiation, consecution, and safety:
+\spock{} therefore makes \emph{well-definedness} ($\wdop$) a first-class proof obligation alongside initiation, consecution, and safety---proving $\wdop(\mathit{Ind})$ inductively as well so partial operations inside $\mathit{Ind}$ itself (e.g.\ $x / d = x / d$ when $d = 0$ is reachable) cannot slip through:
 \begin{align}
-  &\text{(Init-WD)} && \forall s.\; \wdop(I, s) \label{eq:init-wd} \\
+  &\text{(Init-WD)} && \forall s.\; \wdop(I, s) \wedge \bigl(I(s) \Rightarrow \wdop(\mathit{Ind}, s)\bigr) \label{eq:init-wd} \\
   &\text{(Init)} && \forall s.\; I(s) \Rightarrow \typeok(s) \wedge \mathit{Ind}(s) \label{eq:init} \\
-  &\text{(Step-WD)} && \forall s.\; \typeok(s) \wedge \mathit{Ind}(s) \Rightarrow \wdop(R, s) \label{eq:step-wd} \\
+  &\text{(Step-WD)} && \forall s.\; \typeok(s) \wedge \mathit{Ind}(s) \wedge \wdop(\mathit{Ind}, s) \notag \\
+  & && \qquad \Rightarrow \wdop(R, s) \label{eq:step-wd} \\
   &\text{(Step)} && \forall s, s'.\; \typeok(s) \wedge \mathit{Ind}(s) \wedge R(s, s') \notag \\
-  & && \qquad \Rightarrow \typeok(s') \wedge \mathit{Ind}(s') \label{eq:step} \\
-  &\text{(Inv-WD)} && \forall s.\; \typeok(s) \wedge \mathit{Ind}(s) \Rightarrow \wdop(I_{\text{inv}}, s) \label{eq:inv-wd} \\
+  & && \qquad \Rightarrow \typeok(s') \wedge \mathit{Ind}(s') \wedge \wdop(\mathit{Ind}, s') \label{eq:step} \\
+  &\text{(Inv-WD)} && \forall s.\; \typeok(s) \wedge \mathit{Ind}(s) \wedge \wdop(\mathit{Ind}, s) \notag \\
+  & && \qquad \Rightarrow \wdop(I_{\text{inv}}, s) \label{eq:inv-wd} \\
   &\text{(Safe)} && \forall s.\; \typeok(s) \wedge \mathit{Ind}(s) \Rightarrow I_{\text{inv}}(s) \label{eq:safe}
 \end{align}
-Each obligation is decomposed per action disjunct and per conjunct of $\mathit{Ind}$ into fine-grained verification conditions (VCs). Every partial operation---map index, sequence index, \code{head}/\code{tail}, division/modulo, and \code{choose} witness existence---emits a guarded $\wdop$ check carrying the exact short-circuit path condition from enclosing \code{\&\&}, \code{||}, \code{=>}, \code{if}, \code{match}, quantifier, and comprehension filters.
+Each obligation is decomposed per action disjunct and per conjunct of $\mathit{Ind}$ into fine-grained verification conditions (VCs). Every partial operation---map index, sequence index, \code{head}/\code{tail}, division/modulo, and \code{choose} witness existence---emits a guarded $\wdop$ check carrying the exact short-circuit path condition from enclosing \code{\&\&}, \code{||}, \code{==>}, \code{if}, \code{match}, quantifier, and comprehension filters.
 
 When a $\wdop$ obligation fails, \spock{} reports a dedicated \code{ObligationKind::WellDefined} outcome (distinct from an invariant violation) with a decoded concrete counterexample state showing the failing operation.
 
-\paragraph{Two-stage $\wdop(\mathit{Ind})$ discharge.} In large proofs such as Lamport's Bakery algorithm (777 VCs), adding the full conjunction $\wdop(\mathit{Ind})(s)$ as an antecedent to every step-consecution VC can bloat the SMT context and cause quantifier-instantiation timeouts. \spock{} therefore uses a sound two-stage strategy: it first checks the VC \emph{without} the $\wdop(\mathit{Ind})(s)$ premise (and without SAT model minimization); since dropping premises strictly strengthens the query, an \textsc{unsat} result immediately implies the full obligation holds. Only if the stronger query returns \textsc{sat} or \textsc{unknown} does \spock{} fall back to the full context including $\wdop(\mathit{Ind})(s)$. On \code{bakery two\_procs}, this optimization reduced verification time from $>900$\,s to $0.33$\,s while remaining sound by construction.
+\paragraph{Two-stage $\wdop(\mathit{Ind})$ discharge.} Adding the full conjunction $\wdop(\mathit{Ind})(s)$ as an antecedent to well-definedness obligations \eqref{eq:step-wd}/\eqref{eq:inv-wd} can bloat the SMT context on large protocols such as Lamport's Bakery algorithm (777 VCs). \spock{} therefore uses a sound two-stage strategy on $\wdop$ tasks (while pure consecution/safety tasks omit $\wdop(\mathit{Ind})(s)$ directly): it first checks the $\wdop$ VC \emph{without} the $\wdop(\mathit{Ind})(s)$ premise; since dropping premises strictly strengthens the query, an \textsc{unsat} result immediately implies the full obligation holds. Only on \textsc{sat} or \textsc{unknown} does \spock{} fall back to the full context including $\wdop(\mathit{Ind})(s)$. Combined with binder-interval static discharge, \code{bakery two\_procs} proves all 777/777 VCs in $0.33$\,s cold (disabling either mechanism individually still proves in $1.0$--$1.5$\,s, whereas disabling \emph{both} leaves 105 VCs unknown after 285\,s at 4 workers).
 
 \subsection{Many-Sorted Translation, Total Maps, and Binder Bounds}
 
@@ -331,7 +342,7 @@ When a $\wdop$ obligation fails, \spock{} reports a dedicated \code{ObligationKi
 \begin{itemize}[leftmargin=1.2em,itemsep=2pt,topsep=2pt]
   \item \textbf{Structs and enums} compile to SMT algebraic datatypes (\code{declare-datatypes}); finite concrete atom sorts compile to nullary enums, while abstract sorts become uninterpreted sorts (\code{declare-sort}).
   \item \textbf{Sets} compile to total characteristic arrays \code{(Array T Bool)} with extensional equality and finite cardinality axioms where needed.
-  \item \textbf{Maps and inductive total-map inference:} General maps $\mathsf{Map}\langle K, V\rangle$ are encoded as pairs $(\text{dom} : \mathsf{Array}\;K\;\mathsf{Bool},\; \text{val} : \mathsf{Array}\;K\;V)$. However, most protocol state maps (e.g., \code{rm\_state: Map<RM, RMState>} or 2D quorum tables \code{Map<Node, Map<Node, T>>}) are \emph{total} over a fixed domain across every reachable state. \spock{} automatically infers 1D (\code{dom\_f}) and 2D (\code{dom2\_f}) inductive total-map domains from \code{init} and \code{next}: once proved domain-invariant, map reads on keys known to inhabit the domain discharge their $\wdop$ check statically without emitting SMT queries.
+  \item \textbf{Maps and inductive total-map inference:} General maps $\mathsf{Map}\langle K, V\rangle$ are encoded as total option-valued arrays \code{(Array K Opt\_V)} over an algebraic option datatype (\code{OptSome}/\code{OptNone}), so domain membership is \code{is-OptSome(select m k)}. However, most protocol state maps (e.g., \code{rm\_state: Map<RM, RMState>} or 2D quorum tables \code{Map<Node, Map<Node, T>>}) are \emph{total} over a fixed domain across every reachable state. \spock{} automatically infers 1D (\code{dom\_f}) and 2D (\code{dom2\_f}) inductive total-map domains from \code{init} and \code{next}: once proved domain-invariant, map reads on keys known to inhabit the domain discharge their $\wdop$ check statically without emitting SMT queries.
   \item \textbf{Binder-interval static discharge (\code{local\_bounds}):} When a map has a bounded integer key domain (e.g., \code{Map<0..=N, Int>}), static discharge requires knowing that a local binder $x$ stays within $[l, u]$. \spock{} propagates closed integer intervals through ranges, set literals, intersections, unions, differences, identity comprehensions, \code{TypeOK} \code{Set<l..=u>} fields, \code{let} bindings, \code{OneOf} nondeterministic choices, and function/action calls---using checked arithmetic and sound scope restoration across binders. This eliminates spurious $\wdop$ overhead while catching out-of-range accesses with zero false negatives.
   \item \textbf{Mathematical vs.\ machine integers:} Matching \textsc{TLAPS} and Apalache, \code{spock prove} and \code{spock check -{}-symbolic} interpret \code{Int} as unbounded mathematical integers $\mathbb{Z}$ (avoiding bit-vector blowup in arithmetic invariants), whereas \code{spock check} and concrete \code{const} evaluation enforce 64-bit signed integer overflow checks.
 \end{itemize}
@@ -349,10 +360,10 @@ For obligations outside the built-in EPR fragment (involving linear integer arit
 Two architectural lessons emerged directly from adversarial red-team fuzzing (Section~\ref{sec:redteam}):
 \begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
   \item \textbf{Warm non-incremental sessions:} Rather than reusing incremental \code{push}/\code{pop} stacks (which can trigger solver-internal state bugs across unrelated VCs), worker pools reuse warm solver processes via full \code{(reset)} between independent VCs.
-  \item \textbf{Finite-cardinality abstract-sort cross-checking:} Every \textsc{unsat} verdict on a VC containing uninterpreted sorts is cross-checked against small finite cardinalities ($|A| \in \{1, 2, 3\}$) when required to guard against vacuous or inconsistent sort assumptions, and every \textsc{sat} counterexample model is decoded back into a human-readable \spock{} state (and optionally replayed against the compiled engine).
+  \item \textbf{Finite-cardinality abstract-sort cross-checking:} Every \textsc{unsat} verdict from an external SMT solver on a VC containing uninterpreted sorts is cross-checked across every finite cardinality $|A| \in \{1, \dots, B\}$, where $B$ is a statically computed Herbrand bound capped at $8$ (degrading cleanly to \textsc{unknown} whenever $B > 8$ or no finite bound is inferred; enabled for Z3 in \texttt{v0.8.0} and extended to both Z3 and cvc5 immediately after). Every \textsc{sat} counterexample model is decoded back into a human-readable \spock{} state (and replayed against the compiled engine in our oracle and red-team test suites).
 \end{enumerate}
 
-Finally, each normalized VC (solver identity, version, timeout, and exact SMT-LIB2 query) is keyed by its BLAKE3 digest in a persistent cache (\code{-{}-cache-dir}, bypassable via \code{-{}-no-cache} or \code{SPOCK\_NO\_CACHE=1}). Editing a single action re-proves only the VCs whose queries actually changed.
+Finally, each normalized VC (build ID, solver name and \code{-{}-version}, abstract flag, preamble, assumptions, and query) is keyed by its BLAKE3 digest in a persistent cache (\code{-{}-cache-dir}, bypassable via \code{-{}-no-cache} or \code{SPOCK\_NO\_CACHE=1}). Editing a single action re-proves only the VCs whose queries actually changed.
 
 % ============================================================================
 \section{Runtime Trace Conformance}
@@ -360,13 +371,13 @@ Finally, each normalized VC (solver identity, version, timeout, and exact SMT-LI
 
 A verified specification loses value if the implementation silently diverges from it. \spock{} includes native trace validation (\code{spock trace}) modeled on stuttering refinement~\cite{cirstea2024trace}.
 
-\begin{definition}[Stuttering Trace Conformance]
+\begin{definition}[Action-Labeled Trace Conformance]
 Let $e_0, e_1, \dots, e_n$ be an observed trace of partial state snapshots (and optional action names) serialized as NDJSON, where $\mathsf{match}(e_i) \subseteq \llbracket\tau_S\rrbracket$ denotes all spec states agreeing with every observed field of $e_i$. Define the candidate frontier inductively:
 \begin{align*}
   F_0 &= I \cap \mathsf{match}(e_0), \\
-  F_{i+1} &= \bigl\{ s' \in \mathsf{match}(e_{i+1}) \mid \exists s \in F_i.\; (s, s') \in R_{e_{i+1}} \cup \mathrm{Id} \bigr\},
+  F_{i+1} &= \bigl\{ s' \in \mathsf{match}(e_{i+1}) \mid \exists s \in F_i.\; (s, s') \in \Delta(e_{i+1}) \bigr\},
 \end{align*}
-where $R_{e_{i+1}}$ restricts $R$ to the logged action if specified, and $\mathrm{Id}$ allows stuttering steps. The trace \emph{conforms} iff $F_n \neq \emptyset$.
+where $\Delta(e_{i+1}) = R \cup \mathrm{Id}$ on unlabeled observations (allowing stuttering) and $\Delta(e_{i+1}) = R_\ell$ on observations naming action $\ell$ (requiring a genuine $\ell$-transition, with optional bounded hidden transitions when configured). The trace \emph{conforms} iff $F_n \neq \emptyset$.
 \end{definition}
 
 Because the frontier simulation reuses \code{spock\_engine}'s Cranelift-compiled transition relation, trace validation handles nondeterministic specs and partially observed states (logging only the fields visible to a component) at native speed, reporting the exact first index $k$ where $F_k = \emptyset$ together with the closest predecessor states in $F_{k-1}$.
@@ -383,19 +394,18 @@ To keep adoption frictionless across both systems and web stacks, \spock{} provi
 
 All experiments were run on an Apple M4 Pro (12 CPU cores, 48\,GiB RAM, macOS) using \spock{} \texttt{v0.8.0} (\code{rustc 1.100.0}, Z3 \texttt{5.4.1}, cvc5 \texttt{1.4.2}). Cold runs disable all caches (\code{-{}-no-cache} or a fresh \code{-{}-cache-dir}).
 
-\subsection{Oracle Parity Against \tlc{}}
+\subsection{Oracle Parity Against \tlc{} and \code{everystate}}
 
-We maintain a corpus of 126 specifications and 179 concrete models translated from \texttt{tlaplus/Examples} and real distributed protocols (covering Paxos, Two-Phase Commit, Bakery, Boulanger, EWD998, Lamport Mutex, Raft-style voting, CRDTs, elevators, liveness with weak/strong fairness, symmetry sets, and deliberate counterexamples). An automated differential harness (\code{spock\_oracle}) executes every model in both \spock{} and \tlc{} and asserts exact agreement on:
+We maintain a corpus of 126 specifications and 179 concrete models translated from \texttt{tlaplus/Examples} and real distributed protocols (covering Paxos, Two-Phase Commit, Bakery, Boulanger, EWD998, Lamport Mutex, Raft-style voting, CRDTs, elevators, liveness with weak/strong fairness, symmetry sets, and deliberate counterexamples). An automated differential harness (\code{spock\_oracle}) compares \spock{} against \tlc{} (or \code{everystate} / a saved \spock{} baseline) on:
 \begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=2pt]
-  \item Verdict (pass, invariant violation, deadlock, liveness violation, or runtime evaluation error);
-  \item Exact count of distinct reachable states; and
-  \item Exact count of generated states and search depth (on passing exhaustive runs).
+  \item Verdict (pass, invariant violation, deadlock, or liveness violation; runtime errors are excluded rather than compared as answers); and
+  \item Exact count of distinct reachable states on exhaustive passing runs.
 \end{enumerate}
-On \spock{} \texttt{v0.8.0}, \code{spock\_oracle} reports \textbf{179/179 identical models and 0 differences}.
+The recorded full \tlc{} oracle sweep achieved \textbf{176/176} matching models (0 differences), and the continuous \texttt{v0.8.0} regression baseline across all 179 models reports \textbf{179/179 identical models and 0 differences}.
 
 \subsection{Explicit-State Model Checking Throughput}
 
-Table~\ref{tab:check} reports cold (\code{-{}-no-cache}) explicit-state model checking performance across representative protocols from the corpus. Even while storing \emph{exact} canonical states rather than 64-bit fingerprints, the Cranelift JIT sustains \textbf{11.5--18.9M generated states/s} on large concurrent state spaces such as \code{ewd998} (10.5M generated, 1.52M distinct in 0.91\,s) and \code{bakery} (3.4M generated, 655K distinct in 0.19\,s).
+Table~\ref{tab:check} reports cold (\code{-{}-no-cache}) explicit-state model checking performance across representative protocols from the corpus. Even while storing \emph{exact} canonical states rather than 64-bit fingerprints, the Cranelift JIT sustains \textbf{11.5--17.9M generated states/s} on large concurrent state spaces such as \code{ewd998} (10.5M generated, 1.52M distinct in 0.91\,s) and \code{bakery} (3.4M generated, 655K distinct in 0.19\,s).
 
 \begin{table}[t]
 \centering
@@ -432,33 +442,29 @@ Table~\ref{tab:prove} reports cold and warm-cache latencies for \code{spock prov
 \midrule
 \code{tcommit}        & \code{three\_rms} &   5/5   & 0.00\,s & 0.00\,s & Pure-Rust EPR \\
 \code{lock\_hs}       & \code{two\_procs} & 134/134 & 0.12\,s & 0.01\,s & Z3 + 1D maps \\
-\code{simple}         & \code{five}       &  48/48  & 0.16\,s & 0.03\,s & Z3 + intervals \\
-\code{simple\_regular}& \code{eight}      &  79/79  & 0.26\,s & 0.03\,s & Z3 + intervals \\
+\code{simple}         & \code{five}       &  48/48  & 0.16\,s & 0.03\,s & Z3 (quantified) \\
+\code{simple\_regular}& \code{eight}      &  79/79  & 0.26\,s & 0.03\,s & Z3 (quantified) \\
 \code{crdt}           & \code{mc}         & 116/116 & 0.36\,s & 0.01\,s & Z3 + 2D maps \\
-\code{bakery}         & \code{two\_procs} & 777/777 & 0.33\,s & 0.03\,s & Z3 + 2-stage $\wdop$ \\
+\code{bakery}         & \code{two\_procs} & 777/777 & 0.33\,s & 0.03\,s & Z3 + 2-stage + iv \\
 \bottomrule
 \end{tabular}
-\caption{Cold vs.\ warm-cache inductive proof latencies for \spock{} \texttt{v0.8.0} (Z3 \texttt{5.4.1}, Apple M4 Pro).}
+\caption{Cold vs.\ warm-cache inductive proof latencies for \spock{} \texttt{v0.8.0} (Z3 \texttt{5.4.1}, Apple M4 Pro). Larger quantified models in the full corpus take up to 5.3--7.3\,s cold at 12 workers (\code{voting three\_acceptors}, \code{barriers six}).}
 \label{tab:prove}
 \end{table}
 
-Across a full single-worker corpus sweep of 184 models (10\,s per-VC timeout, 240\,s per-model cap, \code{SPOCK\_NO\_CACHE=1}), \code{spock prove} completely proved 55 models (those whose stated invariants are inductive), produced genuine counterexamples to induction on 72 models, identified evaluation well-definedness errors on 49 models, returned \textsc{unknown} on 7 models, and timed out on only 1 model (\code{yo\_yo five\_nodes}).
+Across a full single-worker corpus sweep of 184 models (10\,s per-VC timeout, 240\,s per-model cap, \code{SPOCK\_NO\_CACHE=1}), \code{spock prove} completely proved 55 models (those whose stated invariants are inductive), produced counterexamples to induction on 72 models with non-inductive invariants, refused 49 models containing unsupported SMT constructs (36 recursive functions, 7 unbounded \code{Set::len}, 6 unsupported \code{choose}), returned \textsc{unknown} on 7 models, and timed out on only 1 model (\code{yo\_yo five\_nodes}).
 
 \subsection{Adversarial Differential Verification}
 \label{sec:redteam}
 
-Soundness bugs in verification tools are uniquely dangerous because a false ``proved'' verdict silently masks real protocol bugs. Alongside standard unit tests, \spock{} underwent \textbf{15 rounds of independent read-only adversarial auditing}, producing 83 minimized regression specifications in \code{redteam/repros/}. The audit harness automatically cross-checks:
-\begin{gather*}
-  \texttt{check} \leftrightarrow \texttt{prove} \leftrightarrow \texttt{-{}-symbolic} \leftrightarrow \text{Z3} \leftrightarrow \text{cvc5} \leftrightarrow \tlc{},
-\end{gather*}
-replays every SMT counterexample against the compiled engine, and mutates specs to test BLAKE3 cache invalidation soundness (2,142 automated cache-differential runs).
+Soundness bugs in verification tools are uniquely dangerous because a false ``proved'' verdict silently masks real protocol bugs. Alongside standard unit tests and \code{spock\_oracle}, \spock{} underwent \textbf{15 rounds of independent read-only adversarial auditing}, producing 83 minimized regression specifications in \code{redteam/repros/}. The audit harness automatically cross-checks \code{check}, \code{prove}, and \code{-{}-symbolic} against Z3 (with \code{spock\_oracle} and \code{spock\_smt/tests/oracles.rs} covering \tlc{} and cvc5), replays SMT counterexamples against the compiled engine, and mutates specs to test BLAKE3 cache invalidation soundness (2,142 automated cache-differential runs).
 
-This adversarial methodology caught and eliminated five non-trivial classes of soundness bugs before \texttt{v0.8.0}:
+This adversarial methodology caught and eliminated 14 false-verdict (P0) soundness bugs across five classes before \texttt{v0.8.0} (and a 16th post-release audit caught a non-soundness set-decoding bug and cvc5 error-handling gaps fixed immediately on \code{main}):
 \begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=2pt]
   \item \textbf{Unchecked partial-operation errors in \code{prove}:} Expressions whose evaluation could fail at runtime (e.g., partial map lookups inside filtered set comprehensions or \code{choose} inside step properties) initially escaped checking; resolved by universal $\wdop$ emission and \code{ObligationKind::WellDefined}.
   \item \textbf{Quantifier and comprehension binder scoping:} Emitting domain membership predicates before pushing a binder onto the SMT scope table produced unbound constant references in nested comprehensions and updates; fixed systematically across all binder frames.
   \item \textbf{$\typeok$ narrowing vs.\ widening:} Over-eager domain narrowing on bounded fields could assume stronger invariants than the model's actual $\typeok$; resolved by strict preservation of declared field domains.
-  \item \textbf{Binder-interval soundness:} Verified across 48 targeted adversarial models testing range exclusions, set differences, empty-intersection hulls, nested binders, match payloads, \code{choose}, and multi-dimensional map reads---catching every out-of-domain access with zero false proofs.
+  \item \textbf{Binder-interval soundness:} Verified across 45 targeted adversarial models testing range exclusions, set differences, empty-intersection hulls, nested binders, match payloads, \code{choose}, and multi-dimensional map reads---catching every out-of-domain access with zero false proofs.
   \item \textbf{Upstream SMT solver pitfalls:} Fuzzing uncovered cases where incremental solver state or abstract-sort cardinality assumptions produced spurious verdicts in external solvers, directly motivating our warm non-incremental \code{(reset)} protocol and abstract-sort finite-cardinality cross-checking.
 \end{enumerate}
 
@@ -478,7 +484,7 @@ Table~\ref{tab:compare} summarizes where \spock{} sits relative to both design-l
 Static type system           & \textbf{Yes} & No (ZFC) & Snowcat & Yes & Yes (FOL) & Yes (Rust / C) \\
 Compiled explicit-state MC   & \textbf{Yes (Cranelift)} & JVM interp. & No & Simulator & No & Code-level BMC \\
 Exact states (no collisions) & \textbf{Yes} & Fingerprints & Symbolic & Random/BMC & Symbolic & Symbolic \\
-Temporal liveness \& fairness& \textbf{Yes (179/179)} & Yes & Bounded & Via Apalache & L2S & No \\
+Temporal liveness \& fairness& \textbf{Yes ($\mathsf{WF}$ / $\mathsf{SF}$)} & Yes & Bounded & Via Apalache & L2S & No \\
 Automatic inductive proofs   & \textbf{Yes (EPR+SMT)} & Separate (TLAPS) & Yes (Z3) & Via Apalache & Yes (EPR) & Verus (Rust) \\
 Bounded symbolic checking    & \textbf{Yes (\code{-{}-symbolic})} & No & Yes & Via Apalache & Yes & Yes \\
 First-class trace conformance& \textbf{Yes (Rust \& TS)} & Manual spec & Manual spec & ITF traces & Extract & N/A (is code) \\
@@ -489,7 +495,7 @@ Low-level memory / UB proofs & No (protocol layer) & No & No & No & No & \textbf
 \label{tab:compare}
 \end{table*}
 
-\paragraph{\tla{}, \tlc{}, \textsc{TLAPS}, and Apalache.} \spock{} owes its behavioral logic directly to Lamport's \tla{}~\cite{lamport1994tla,lamport2002specifying}. \tlc{}~\cite{yu1999tlc} remains the gold-standard oracle for finite-state \tla{}, \textsc{TLAPS}~\cite{cousineau2012tlaps} enables rich interactive deductive proofs, and Apalache~\cite{konnov2019apalache} pioneered symbolic SMT model checking and Snowcat typing for \tla{}. \spock{} unifies explicit-state model checking, inductive proving, bounded symbolic checking, and trace conformance inside one statically typed, natively compiled toolchain with zero JVM startup overhead.
+\paragraph{\tla{}, \tlc{}, \textsc{TLAPS}, Apalache, SPIN, and Mur$\varphi$.} \spock{} owes its behavioral logic directly to Lamport's \tla{}~\cite{lamport1994tla,lamport2002specifying}. \tlc{}~\cite{yu1999tlc} remains the gold-standard oracle for finite-state \tla{}, \textsc{TLAPS}~\cite{cousineau2012tlaps} enables rich interactive deductive proofs, and Apalache~\cite{konnov2019apalache} pioneered symbolic SMT model checking and Snowcat typing for \tla{}. Native compilation of protocol specifications has a strong lineage in SPIN~\cite{holzmann1997spin} and Mur$\varphi$~\cite{dill1996murphi}, which compile Promela and guarded-command models to C/C++ with symmetry reduction and explicit-state search. \spock{} brings native compilation (via Cranelift, avoiding C-compiler latency) to action-based Typed TLA while sharing one IR across explicit-state checking, inductive proving, bounded symbolic search, and trace conformance.
 
 \paragraph{Quint, Ivy, and Alloy.} Quint~\cite{quint2023} modernizes \tla{} syntax with static types and delegates symbolic analysis to Apalache; \spock{} differs by pairing typed syntax with a native Cranelift model checker, a built-in pure-Rust EPR prover, and first-class Rust/Vitest trace collectors. Ivy~\cite{padon2016ivy} demonstrated the power of keeping inductive proofs inside the decidable EPR fragment; \spock{} adopts an EPR fast path while permitting full linear arithmetic and datatypes when needed via Z3/cvc5. Alloy~\cite{jackson2012alloy} excels at relational bounded model finding over finite scopes, whereas \spock{} targets temporal action systems with unbounded inductive proofs and exact-state liveness.
 

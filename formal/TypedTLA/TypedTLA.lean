@@ -18,6 +18,8 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.forall_order_indep
 #print axioms TypedTLA.type_soundness
 #print axioms TypedTLA.comprehension_filter_counterexample
+#print axioms TypedTLA.short_circuit_choose_example
+#print axioms TypedTLA.tdiv_neg_example
 #print axioms TypedTLA.stuttering_invariance
 #print axioms TypedTLA.wd_adequacy
 #print axioms TypedTLA.wd_inv_sound

@@ -47,7 +47,7 @@ noncomputable def sem (ρ : ValEnv) : Expr → Val
       | _, _ => .int 0
   | .div e₁ e₂ =>
       match sem ρ e₁, sem ρ e₂ with
-      | .int a, .int b => if b = 0 then .int 0 else .int (a / b)
+      | .int a, .int b => if b = 0 then .int 0 else .int (Int.tdiv a b)
       | _, _ => .int 0
   | .letIn x e₁ e₂ => sem (ρ.extend x (sem ρ e₁)) e₂
   | .pair e₁ e₂ => .pair (sem ρ e₁) (sem ρ e₂)
@@ -91,8 +91,8 @@ noncomputable def sem (ρ : ValEnv) : Expr → Val
   | .comp x dom pred body =>
       match sem ρ dom with
       | .set xs =>
-          .set ((xs.filter (fun v => valAsBool (sem (ρ.extend x v) pred))).map
-                  (fun v => sem (ρ.extend x v) body))
+          .set (canonSet ((xs.filter (fun v => valAsBool (sem (ρ.extend x v) pred))).map
+                  (fun v => sem (ρ.extend x v) body)))
       | _ => .set []
   | .choose x dom pred =>
       match sem ρ dom with
@@ -214,16 +214,41 @@ private theorem evalCompList_eq_filter_map {fPred fBody : Val → EvalRes}
     · have hbx := hb x List.mem_cons_self hg
       simp only [hbx, ih', ↓reduceIte, List.map_cons]
 
-private theorem evalChooseCollect_eq_filter {fPred : Val → EvalRes} {gPred : Val → Bool}
-    {xs : List Val} (hp : ∀ v ∈ xs, fPred v = .ok (.bool (gPred v))) :
-    evalChooseCollect fPred xs = some (xs.filter gPred) := by
-  induction xs with
+private theorem chooseMin_of_sorted {w : Val} {rest : List Val}
+    (hs : IsSorted (w :: rest)) :
+    chooseMin (w :: rest) (List.cons_ne_nil w rest) = w := by
+  induction rest generalizing w with
   | nil => rfl
+  | cons y ys ih =>
+    rcases hs with ⟨hle, htail⟩
+    have hwy : ¬ Val.lt y w := hle y List.mem_cons_self
+    have hm : chooseMin (y :: ys) (List.cons_ne_nil y ys) = y := ih htail
+    simp only [chooseMin, hm]
+    by_cases hlt : Val.lt w y
+    · simp [hlt]
+    · simp only [hlt, ↓reduceIte]
+      rcases Val.lt_trichotomy w y with h1 | h2 | h3
+      · exact False.elim (hlt h1)
+      · exact h2.symm
+      · exact False.elim (hwy h3)
+
+private theorem evalChooseSorted_eq_first {fPred : Val → EvalRes} {gPred : Val → Bool}
+    {xs : List Val} {w : Val} {rest : List Val}
+    (hp : ∀ v ∈ xs, fPred v = .ok (.bool (gPred v)))
+    (hf : xs.filter gPred = w :: rest) :
+    evalChooseSorted fPred xs = .ok w := by
+  induction xs with
+  | nil => simp at hf
   | cons x xs ih =>
     have hpx := hp x List.mem_cons_self
-    have ih' := ih (fun v hv => hp v (List.mem_cons_of_mem x hv))
-    simp only [evalChooseCollect, hpx, ih', List.filter_cons]
-    cases gPred x <;> simp
+    simp only [evalChooseSorted, hpx]
+    simp only [List.filter_cons] at hf
+    cases hg : gPred x
+    · simp only [hg, Bool.false_eq_true, ↓reduceIte] at hf
+      exact ih (fun v hv => hp v (List.mem_cons_of_mem x hv)) hf
+    · simp only [hg, ↓reduceIte] at hf
+      injection hf with hxw _
+      rw [hxw]
 
 -- Inversion helpers for `HasValType` on widened primitive/compound types
 private theorem val_of_bool {v : Val} (h : HasValType v .bool) : ∃ b, v = .bool b := by
@@ -449,23 +474,42 @@ theorem wd_adequacy {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv}
     rcases val_of_set htd with ⟨xs, hxs⟩
     simp only [hxs] at hdom htd
     rcases hdom with ⟨hpredWd, ⟨w, hwMem, hwTrue⟩⟩
-    have hpred : ∀ v ∈ xs,
+    have hpred : ∀ v ∈ sortVals xs,
         eval (ρ.extend x v) pred = .ok (.bool (valAsBool (sem (ρ.extend x v) pred))) := by
       intro v hv
-      have htv := htd v hv
-      have hep := ihp (hEnv.extend htv) (hpredWd v hv)
+      have hv' := mem_sortVals.1 hv
+      have htv := htd v hv'
+      have hep := ihp (hEnv.extend htv) (hpredWd v hv')
       rcases val_of_bool (type_soundness hp (hEnv.extend htv) hep) with ⟨b, hbEq⟩
       rw [hep, hbEq]; rfl
-    have hlist := evalChooseCollect_eq_filter hpred
-    have hne : xs.filter (fun v => valAsBool (sem (ρ.extend x v) pred)) ≠ [] := by
+    let g := fun v => valAsBool (sem (ρ.extend x v) pred)
+    have hne : xs.filter g ≠ [] := by
       intro hemp
-      have hmem : w ∈ xs.filter (fun v => valAsBool (sem (ρ.extend x v) pred)) :=
-        List.mem_filter.2 ⟨hwMem, hwTrue⟩
+      have hmem : w ∈ xs.filter g := List.mem_filter.2 ⟨hwMem, hwTrue⟩
       rw [hemp] at hmem
       cases hmem
-    simp only [eval, sem, hed, hxs]
-    rw [hlist]
-    simp [hne]
+    have hneS : (sortVals xs).filter g ≠ [] := by
+      intro hemp
+      have hmem : w ∈ (sortVals xs).filter g :=
+        List.mem_filter.2 ⟨mem_sortVals.2 hwMem, hwTrue⟩
+      rw [hemp] at hmem
+      cases hmem
+    cases hsf : (sortVals xs).filter g with
+    | nil => exact False.elim (hneS hsf)
+    | cons m rest =>
+      have hevC : evalChooseSorted (fun v => eval (ρ.extend x v) pred) (sortVals xs) = .ok m :=
+        evalChooseSorted_eq_first hpred hsf
+      have hsorted : IsSorted (m :: rest) := by
+        rw [← hsf]; exact (sortVals_sorted xs).filter g
+      have hminS : chooseMin (m :: rest) (List.cons_ne_nil m rest) = m :=
+        chooseMin_of_sorted hsorted
+      have hext : chooseMin (m :: rest) (List.cons_ne_nil m rest) = chooseMin (xs.filter g) hne := by
+        apply chooseMin_ext
+        intro v
+        rw [← hsf]
+        simp [List.mem_filter, mem_sortVals]
+      simp only [eval, sem, hed, hxs]
+      rw [hevC, ← hminS, hext, dite_eq_right hne]
 
 /-! ## `wd`-INV Inductive Proof Calculus & Soundness Theorems -/
 

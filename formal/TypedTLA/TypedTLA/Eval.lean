@@ -83,15 +83,89 @@ def evalCompList (fPred fBody : Val → EvalRes) : List Val → Option (List Val
       | .ok (.bool false) => evalCompList fPred fBody xs
       | _ => none
 
-/-- Witness collection for `choose x ∈ xs. P(x)`: evaluates `P` on every element of `xs`
-and returns `some witnesses` if no element errs, or `none` if any element errs. -/
-def evalChooseCollect (fPred : Val → EvalRes) : List Val → Option (List Val)
-  | [] => some []
+/-- Deduplicate adjacent equal elements in a canonically sorted list. -/
+def dedupSorted : List Val → List Val
+  | [] => []
+  | [x] => [x]
+  | x :: y :: rest =>
+      if x = y then dedupSorted (y :: rest) else x :: dedupSorted (y :: rest)
+
+/-- Canonical set representation: sorted under `Val.le` and deduplicated. -/
+def canonSet (xs : List Val) : List Val := dedupSorted (sortVals xs)
+
+theorem mem_dedupSorted {x : Val} {xs : List Val} :
+    x ∈ dedupSorted xs ↔ x ∈ xs := by
+  induction xs with
+  | nil => simp [dedupSorted]
+  | cons a rest ih =>
+    cases rest with
+    | nil => simp [dedupSorted]
+    | cons b tail =>
+      simp only [dedupSorted]
+      by_cases hab : a = b
+      · subst hab
+        simp only [↓reduceIte, ih, List.mem_cons]
+        exact ⟨fun h => Or.inr h, fun h => by rcases h with rfl | h' <;> simp_all⟩
+      · simp only [hab, ↓reduceIte, List.mem_cons, ih]
+
+theorem mem_canonSet {x : Val} {xs : List Val} :
+    x ∈ canonSet xs ↔ x ∈ xs := by
+  simp [canonSet, mem_dedupSorted, mem_sortVals]
+
+/-- Non-decreasing order under `Val.le` (`¬ Val.lt y x`). -/
+def IsSorted : List Val → Prop
+  | [] => True
+  | x :: xs => (∀ y ∈ xs, ¬ Val.lt y x) ∧ IsSorted xs
+
+theorem IsSorted.filter {xs : List Val} (p : Val → Bool) (h : IsSorted xs) :
+    IsSorted (xs.filter p) := by
+  induction xs with
+  | nil => trivial
+  | cons x xs ih =>
+    rcases h with ⟨hle, htail⟩
+    simp only [List.filter_cons]
+    cases p x
+    · simp only [Bool.false_eq_true, ↓reduceIte]; exact ih htail
+    · simp only [↓reduceIte, IsSorted]
+      exact ⟨fun y hy => hle y (List.mem_filter.1 hy).1, ih htail⟩
+
+theorem insertSorted_sorted {x : Val} {xs : List Val} (h : IsSorted xs) :
+    IsSorted (insertSorted x xs) := by
+  induction xs with
+  | nil => simp [insertSorted, IsSorted]
+  | cons y ys ih =>
+    rcases h with ⟨hy, hys⟩
+    simp only [insertSorted]
+    by_cases hlt : Val.lt x y
+    · simp only [hlt, ↓reduceIte, IsSorted]
+      refine ⟨?_, hy, hys⟩
+      intro z hz
+      rcases List.mem_cons.1 hz with rfl | hzy
+      · intro hlt'; exact Val.lt_irrefl x (Val.cmp_lt_trans hlt hlt')
+      · intro hlt'
+        exact hy z hzy (Val.cmp_lt_trans hlt' hlt)
+    · simp only [hlt, ↓reduceIte, IsSorted]
+      refine ⟨?_, ih hys⟩
+      intro z hz
+      rcases mem_insertSorted.1 hz with rfl | hzy
+      · exact hlt
+      · exact hy z hzy
+
+theorem sortVals_sorted (xs : List Val) : IsSorted (sortVals xs) := by
+  induction xs with
+  | nil => trivial
+  | cons x xs ih => exact insertSorted_sorted ih
+
+/-- Short-circuit witness selection for `choose x ∈ xs. P(x)` traversed in canonical
+`Val.lt` order (`sortVals`): returns `.ok x` at the first witness where `P(x)` is `true`,
+without evaluating later elements. -/
+def evalChooseSorted (fPred : Val → EvalRes) : List Val → EvalRes
+  | [] => .err
   | x :: xs =>
-      match fPred x, evalChooseCollect fPred xs with
-      | .ok (.bool true), some rest => some (x :: rest)
-      | .ok (.bool false), some rest => some rest
-      | _, _ => none
+      match fPred x with
+      | .ok (.bool true) => .ok x
+      | .ok (.bool false) => evalChooseSorted fPred xs
+      | _ => .err
 
 /-- Big-step partial operational semantics of Typed TLA expressions. -/
 def eval (ρ : ValEnv) : Expr → EvalRes
@@ -146,7 +220,7 @@ def eval (ρ : ValEnv) : Expr → EvalRes
   | .div e₁ e₂ =>
       match eval ρ e₁, eval ρ e₂ with
       | .ok (.int a), .ok (.int b) =>
-          if b = 0 then .err else .ok (.int (a / b))
+          if b = 0 then .err else .ok (.int (Int.tdiv a b))
       | _, _ => .err
   | .letIn x e₁ e₂ =>
       match eval ρ e₁ with
@@ -196,16 +270,13 @@ def eval (ρ : ValEnv) : Expr → EvalRes
       | .ok (.set xs) =>
           match evalCompList (fun v => eval (ρ.extend x v) pred)
                              (fun v => eval (ρ.extend x v) body) xs with
-          | some ys => .ok (.set ys)
+          | some ys => .ok (.set (canonSet ys))
           | none => .err
       | _ => .err
   | .choose x dom pred =>
       match eval ρ dom with
       | .ok (.set xs) =>
-          match evalChooseCollect (fun v => eval (ρ.extend x v) pred) xs with
-          | some ws =>
-              if h : ws = [] then .err else .ok (chooseMin ws h)
-          | none => .err
+          evalChooseSorted (fun v => eval (ρ.extend x v) pred) (sortVals xs)
       | _ => .err
 
 -- Helper typing lemmas for list-level evaluators
@@ -276,31 +347,22 @@ private theorem evalCompList_mem {fPred fBody : Val → EvalRes} {xs ys : List V
                 exact ⟨x', List.mem_cons_of_mem x hx', hfb⟩
       | _ => cases h
 
-private theorem evalChooseCollect_subset {fPred : Val → EvalRes} {xs ws : List Val}
-    (h : evalChooseCollect fPred xs = some ws) :
-    ∀ w ∈ ws, w ∈ xs := by
-  induction xs generalizing ws with
-  | nil => simp [evalChooseCollect] at h; subst h; simp
+private theorem evalChooseSorted_mem {fPred : Val → EvalRes} {xs : List Val} {w : Val}
+    (h : evalChooseSorted fPred xs = .ok w) : w ∈ xs := by
+  induction xs with
+  | nil => simp [evalChooseSorted] at h
   | cons x xs ih =>
-    simp only [evalChooseCollect] at h
+    simp only [evalChooseSorted] at h
     cases hp : fPred x with
     | err => rw [hp] at h; cases h
     | ok pv =>
       rw [hp] at h
-      cases hr : evalChooseCollect fPred xs with
-      | none => rw [hr] at h; cases pv with | bool b => cases b <;> cases h | _ => cases h
-      | some rest =>
-        rw [hr] at h
-        cases pv with
-        | bool b =>
-          cases b
-          · cases h; intro w hw; exact List.mem_cons_of_mem x (ih hr w hw)
-          · cases h
-            intro w hw
-            rcases List.mem_cons.1 hw with rfl | hw'
-            · exact List.mem_cons_self
-            · exact List.mem_cons_of_mem x (ih hr w hw')
-        | _ => cases h
+      cases pv with
+      | bool b =>
+        cases b
+        · exact List.mem_cons_of_mem x (ih h)
+        · cases h; exact List.mem_cons_self
+      | _ => cases h
 
 /-- **Theorem 3.2 (Static Type Soundness):**
 If `Γ ⊢ e : τ`, `ρ ⊨ Γ`, and `eval ρ e = .ok v`, then `v ∈ ⟦τ.widen⟧`. -/
@@ -558,7 +620,7 @@ theorem type_soundness {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv} {v : Val}
           cases hev
           have hxs := ihd hEnv hd
           intro y hy
-          rcases evalCompList_mem hc y hy with ⟨x, hx, hbx⟩
+          rcases evalCompList_mem hc y (mem_canonSet.1 hy) with ⟨x, hx, hbx⟩
           exact ihb (hEnv.extend (hxs x hx)) hbx
       | _ => cases hev
   | choose _ _ ihd _ =>
@@ -569,18 +631,9 @@ theorem type_soundness {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv} {v : Val}
       rw [hd] at hev
       cases r with
       | set xs =>
-        simp only at hev
-        cases hc : evalChooseCollect _ xs with
-        | none => rw [hc] at hev; cases hev
-        | some ws =>
-          rw [hc] at hev
-          by_cases hne : ws = []
-          · simp [hne] at hev
-          · simp only [hne, ↓reduceDIte] at hev
-            cases hev
-            have hxs := ihd hEnv hd
-            have hmem := evalChooseCollect_subset hc _ (chooseMin_mem ws hne)
-            exact hxs _ hmem
+        have hxs := ihd hEnv hd
+        have hmem := mem_sortVals.1 (evalChooseSorted_mem hev)
+        exact hxs _ hmem
       | _ => cases hev
 
 /-- **Concrete Counterexample (Remark 4.1 — Comprehension Filter Soundness):**
@@ -592,6 +645,21 @@ theorem comprehension_filter_counterexample :
     let filter := Expr.eq (.div (.intLit 10) (.var "x")) (.intLit 10)
     let comp := Expr.comp "x" dom filter (.var "x")
     eval ρ (.mem (.intLit 1) comp) = .err := by
+  decide
+
+/-- **Short-circuiting `choose` matches `spock`:**
+`choose x in {0, 2} { 10 / (x + (-2)) == -5 }` short-circuits at `x = 0` without
+evaluating `10 / 0` at `x = 2`. -/
+theorem short_circuit_choose_example :
+    let dom := Expr.var "S"
+    let ρ : ValEnv := fun s => if s = "S" then some (.set [.int 2, .int 0]) else none
+    let pred := Expr.eq (.div (.intLit 10) (.add (.var "x") (.intLit (-2)))) (.intLit (-5))
+    eval ρ (.choose "x" dom pred) = .ok (.int 0) := by
+  decide
+
+/-- **Truncating integer division matches Rust / `spock` (RFD0001):** `(-7) / 2 = -3`. -/
+theorem tdiv_neg_example :
+    eval (fun _ => none) (.div (.intLit (-7)) (.intLit 2)) = .ok (.int (-3)) := by
   decide
 
 end TypedTLA
