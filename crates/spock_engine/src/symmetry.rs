@@ -145,7 +145,7 @@ impl Mentions {
             let mut changed = false;
             for (i, def) in program.types.iter().enumerate() {
                 let tys: Vec<Ty> = match &def.kind {
-                    TypeDefKind::Atoms(_) => continue,
+                    TypeDefKind::Atoms(_) | TypeDefKind::Abstract => continue,
                     TypeDefKind::Struct(fields) => fields.iter().map(|f| f.ty).collect(),
                     TypeDefKind::Variant(ctors) => {
                         ctors.iter().flat_map(|c| c.fields.iter().map(|f| f.ty)).collect()

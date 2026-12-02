@@ -116,8 +116,15 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 {
                     return Ok(Value::Atom(id, idx));
                 }
-                // Fallback for uninterpreted/abstract atom symbols (e.g. `T_0!val!0`).
-                let next = self.abstract_atoms.len() as u32;
+                let next = self.abstract_atoms.keys().filter(|(t, _)| *t == id).count() as u32;
+                let idx = *self.abstract_atoms.entry((id, atom.to_owned())).or_insert(next);
+                Ok(Value::Atom(id, idx))
+            }
+            TypeDefKind::Abstract => {
+                let atom = sexp.as_atom().ok_or_else(|| {
+                    format!("expected abstract atom for T_{}, got {sexp:?}", id.0)
+                })?;
+                let next = self.abstract_atoms.keys().filter(|(t, _)| *t == id).count() as u32;
                 let idx = *self.abstract_atoms.entry((id, atom.to_owned())).or_insert(next);
                 Ok(Value::Atom(id, idx))
             }

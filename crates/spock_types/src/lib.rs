@@ -17,7 +17,7 @@ use std::fmt;
 
 use spock_syntax::{Diagnostic, ast};
 
-pub use lower::{lower, lower_with_expect};
+pub use lower::{lower, lower_abstract, lower_with_expect};
 pub use trace::trace;
 
 /// What outcome `spock test` expects a model to produce. Without `expect = ..;`, a model
@@ -101,4 +101,16 @@ pub fn load_with_expect(
 ) -> Result<Loaded, Vec<Diagnostic>> {
     let file = spock_syntax::parse(source).map_err(|d| vec![d])?;
     lower_with_expect(&file, path, model)
+}
+
+/// As [`load_all`], but leaves unbound abstract `type T;` and `const C: Ty;` declarations
+/// abstract ([`spock_ir::TypeDefKind::Abstract`] and `Const.value == None`) for `spock prove`
+/// and `spock check --symbolic` (RFD0009).
+pub fn load_abstract(
+    path: &str,
+    source: &str,
+    model: Option<&str>,
+) -> Result<spock_ir::Program, Vec<Diagnostic>> {
+    let file = spock_syntax::parse(source).map_err(|d| vec![d])?;
+    lower_abstract(&file, path, model)
 }

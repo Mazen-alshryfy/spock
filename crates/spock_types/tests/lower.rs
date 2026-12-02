@@ -840,9 +840,9 @@ model via_spec {
     assert_eq!(bug.model.invariants.len(), 1);
     assert_eq!(bug.fns[bug.model.invariants[0].index()].name, "State::small");
     let fix_c = bug.consts.iter().find(|c| c.name == "FIX").expect("FIX");
-    assert!(matches!(fix_c.value.kind, spock_ir::ExprKind::Bool(false)));
+    assert!(matches!(fix_c.value.as_ref().map(|e| &e.kind), Some(spock_ir::ExprKind::Bool(false))));
     let n_c = bug.consts.iter().find(|c| c.name == "N").expect("N");
-    assert!(matches!(n_c.value.kind, spock_ir::ExprKind::Int(2)));
+    assert!(matches!(n_c.value.as_ref().map(|e| &e.kind), Some(spock_ir::ExprKind::Int(2))));
 
     let tiny = load("m.spock", source, Some("tiny_bug")).expect("tiny_bug lowers");
     assert!(tiny.model.deadlock);
@@ -850,7 +850,7 @@ model via_spec {
     let proc = tiny.types.iter().find(|t| t.name == "Proc").expect("Proc");
     assert!(matches!(&proc.kind, spock_ir::TypeDefKind::Atoms(a) if a.len() == 3));
     let fix_c = tiny.consts.iter().find(|c| c.name == "FIX").expect("FIX");
-    assert!(matches!(fix_c.value.kind, spock_ir::ExprKind::Bool(false)));
+    assert!(matches!(fix_c.value.as_ref().map(|e| &e.kind), Some(spock_ir::ExprKind::Bool(false))));
 
     let via = load("m.spock", source, Some("via_spec")).expect("via_spec lowers");
     assert_eq!(via.actions[via.model.init.index()].name, "State::init");
@@ -1012,4 +1012,34 @@ model stronger {
     let names: Vec<&str> =
         stronger.model.inductive.iter().map(|id| stronger.fns[id.index()].name.as_str()).collect();
     assert_eq!(names, ["State::nonneg", "State::even"]);
+}
+
+#[test]
+fn load_abstract_allows_unbound_types_and_consts() {
+    let source = "type RM;
+const N: Int;
+struct State { x: Int, ready: Map<RM, Bool> }
+impl State {
+    action init() -> State { State { x: 0, ready: { r -> false for r: RM } } }
+    action next(self) -> State {
+        any r: RM {
+            Self { ..self, x: self.x + 1, ready: self.ready.update(r, true) }
+        }
+    }
+    fn ok(self) -> Bool { self.x >= 0 && all r: RM { self.ready[r] || !self.ready[r] } }
+}
+model proof {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+    inductive = [State::ok];
+}";
+    let p = spock_types::load_abstract("p.spock", source, Some("proof")).expect("abstract lowers");
+    assert_eq!(p.validate(), Ok(()));
+    assert_eq!(p.types.iter().find(|t| t.name == "RM").unwrap().kind, TypeDefKind::Abstract);
+    assert!(p.consts.iter().find(|c| c.name == "N").unwrap().value.is_none());
+
+    // Concrete load on a model with `inductive` suggests both binding and `spock prove`.
+    let err = load("p.spock", source, Some("proof")).unwrap_err();
+    assert!(err.message.contains("spock prove"), "got: {}", err.message);
 }

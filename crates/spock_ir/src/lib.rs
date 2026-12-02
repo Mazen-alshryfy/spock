@@ -30,7 +30,7 @@ mod value;
 
 pub use trace::{Event, Seen, Trace};
 pub use validate::Invalid;
-pub use value::{Value, positional};
+pub use value::{Value, abstract_atom, positional};
 
 /// A model and everything it uses, closed over: no free names, no unbound constants.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -138,6 +138,9 @@ pub enum TypeDefKind {
     /// An abstract type (`type Proc;`) and the atoms the model gave it (`type Proc = {a, b};`),
     /// in the model's order. An atom's index is its position.
     Atoms(Vec<String>),
+    /// An unbound abstract type (`type RM;`) for symbolic checking or inductive proofs
+    /// (`spock prove` / `spock check --symbolic`, RFD0009).
+    Abstract,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -156,15 +159,15 @@ pub struct Ctor {
     pub span: Span,
 }
 
-/// A constant: a module's `const N: Int;` with the value the model gave it, or a constant the
-/// front end made, such as the bounds of a range. Its value may use earlier constants but no
-/// state.
+/// A constant: a module's `const N: Int;` with the value the model gave it (or `None` when left
+/// unbound for `spock prove` / `spock check --symbolic`), or a constant the front end made, such
+/// as the bounds of a range. Its value may use earlier constants but no state.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Const {
     pub name: String,
     pub ty: Ty,
     pub locals: Vec<Local>,
-    pub value: Expr,
+    pub value: Option<Expr>,
     pub span: Span,
 }
 
@@ -700,7 +703,7 @@ impl Program {
                     }
                     open.push(*id);
                     let fields: Vec<Ty> = match &p.def(*id).kind {
-                        TypeDefKind::Atoms(_) => Vec::new(),
+                        TypeDefKind::Atoms(_) | TypeDefKind::Abstract => Vec::new(),
                         TypeDefKind::Struct(fields) => fields.iter().map(|f| f.ty).collect(),
                         TypeDefKind::Variant(ctors) => {
                             ctors.iter().flat_map(|c| &c.fields).map(|f| f.ty).collect()
@@ -738,7 +741,7 @@ impl Program {
                     }
                     seen.push(*id);
                     match &p.def(*id).kind {
-                        TypeDefKind::Atoms(_) => {}
+                        TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
                         TypeDefKind::Struct(fields) => {
                             fields.iter().for_each(|field| walk(p, field.ty, f, seen))
                         }

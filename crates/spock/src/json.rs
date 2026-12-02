@@ -431,10 +431,16 @@ impl Serialize for JsonValue<'_> {
         match self.value {
             Value::Bool(b) => s.serialize_bool(*b),
             Value::Int(n) => s.serialize_i64(*n),
-            Value::Atom(ty, index) => match &program.def(*ty).kind {
-                TypeDefKind::Atoms(atoms) => s.serialize_str(&atoms[*index as usize]),
-                _ => s.serialize_u32(*index),
-            },
+            Value::Atom(ty, index) => {
+                let def = program.def(*ty);
+                match &def.kind {
+                    TypeDefKind::Atoms(atoms) => s.serialize_str(&atoms[*index as usize]),
+                    TypeDefKind::Abstract => {
+                        s.serialize_str(&spock_ir::abstract_atom(&def.name, *index))
+                    }
+                    _ => s.serialize_u32(*index),
+                }
+            }
             Value::Struct(ty, values) => match &program.def(*ty).kind {
                 TypeDefKind::Struct(fields) => Fields { program, fields, values }.serialize(s),
                 _ => s.collect_seq(each(program, values)),

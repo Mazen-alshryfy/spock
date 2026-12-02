@@ -457,7 +457,9 @@ impl Reader<'_> {
                             self.ctor(*id, name).ok_or_else(|| expected(&format!("`{name}`")))?;
                         self.payload(*id, ctor, &[], e, at)
                     }
-                    TypeDefKind::Struct(_) => Err(expected(&format!("`{name}`"))),
+                    TypeDefKind::Struct(_) | TypeDefKind::Abstract => {
+                        Err(expected(&format!("`{name}`")))
+                    }
                 }
             }
             (ExprKind::Call { callee, args }, Type::Def(id)) => {
@@ -736,7 +738,7 @@ impl Reader<'_> {
                     }
                     _ => Err(expected()),
                 },
-                TypeDefKind::Struct(_) => Err(expected()),
+                TypeDefKind::Struct(_) | TypeDefKind::Abstract => Err(expected()),
             },
             (J::Object(object), Type::Def(id)) => match &program.def(*id).kind {
                 TypeDefKind::Struct(decl) => {

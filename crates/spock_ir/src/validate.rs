@@ -67,7 +67,7 @@ impl<'p> Validator<'p> {
                         self.ty(field.ty, field.span)?;
                     }
                 }
-                TypeDefKind::Atoms(_) => {}
+                TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
             }
         }
         let state = self.type_id(p.state, Span::default())?;
@@ -77,8 +77,12 @@ impl<'p> Validator<'p> {
         for c in &p.consts {
             self.ty(c.ty, c.span)?;
             self.locals(&c.locals)?;
-            let scope = Scope { locals: &c.locals, what: &c.name };
-            self.expr(&c.value, &scope)?;
+            if let Some(value) = &c.value {
+                let scope = Scope { locals: &c.locals, what: &c.name };
+                self.expr(value, &scope)?;
+            } else if !c.locals.is_empty() {
+                return Err(invalid(c.span, "an abstract constant has no locals"));
+            }
         }
         for f in &p.fns {
             self.function(f)?;
@@ -151,14 +155,16 @@ impl<'p> Validator<'p> {
             p.ty_consts(c.ty, &mut |id| check(id, None));
             c.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut |id| check(id, None)));
             let mut calls = Vec::new();
-            c.value.visit(&mut |e| {
-                match e.kind {
-                    ExprKind::Const(id) => check(id, None),
-                    ExprKind::Call(f, _) => calls.push(f),
-                    _ => {}
-                }
-                p.ty_consts(e.ty, &mut |id| check(id, None));
-            });
+            if let Some(value) = &c.value {
+                value.visit(&mut |e| {
+                    match e.kind {
+                        ExprKind::Const(id) => check(id, None),
+                        ExprKind::Call(f, _) => calls.push(f),
+                        _ => {}
+                    }
+                    p.ty_consts(e.ty, &mut |id| check(id, None));
+                });
+            }
             for f in calls {
                 fn_consts[f.index()].iter().for_each(|&id| check(id, Some(f)));
             }

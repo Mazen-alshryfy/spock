@@ -162,12 +162,31 @@ struct NotLoaded {
 
 /// The spec at `spec`, and its `model` (or its only model) as a program.
 fn load(spec: &str, model: Option<&str>) -> Result<(String, Program), NotLoaded> {
+    load_with(spec, model, false)
+}
+
+/// As [`load`], allowing unbound `type T;` and `const C: Ty;` for `spock prove` and
+/// `spock check --symbolic`.
+fn load_abstract(spec: &str, model: Option<&str>) -> Result<(String, Program), NotLoaded> {
+    load_with(spec, model, true)
+}
+
+fn load_with(
+    spec: &str,
+    model: Option<&str>,
+    allow_abstract: bool,
+) -> Result<(String, Program), NotLoaded> {
     let source = std::fs::read_to_string(spec).map_err(|err| NotLoaded {
         text: format!("{spec}: {err}\n"),
         message: err.to_string(),
         location: None,
     })?;
-    let diagnostics = match spock_types::load_all(spec, &source, model) {
+    let loaded = if allow_abstract {
+        spock_types::load_abstract(spec, &source, model)
+    } else {
+        spock_types::load_all(spec, &source, model)
+    };
+    let diagnostics = match loaded {
         Ok(program) => return Ok((source, program)),
         Err(diagnostics) => diagnostics,
     };
@@ -192,7 +211,12 @@ fn check(args: CheckArgs) -> ExitCode {
     };
     let cache = if args.no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
     let spec = args.spec.as_str();
-    let (source, program) = match load(spec, args.model.as_deref()) {
+    let loaded = if args.symbolic {
+        load_abstract(spec, args.model.as_deref())
+    } else {
+        load(spec, args.model.as_deref())
+    };
+    let (source, program) = match loaded {
         Ok(loaded) => loaded,
         Err(not) => {
             if args.json {

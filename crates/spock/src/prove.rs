@@ -8,7 +8,7 @@ use spock_smt::{
     ProveOptions, ProveOutcome, Solver, SymbolicOptions, SymbolicOutcome, check_symbolic, prove,
 };
 
-use crate::{SPEC_ERROR, in_color, json, load, span_location};
+use crate::{SPEC_ERROR, in_color, json, load_abstract, span_location};
 
 /// Which external SMT solver to run.
 #[derive(Clone, Copy, Default, clap::ValueEnum)]
@@ -56,7 +56,7 @@ pub struct ProveArgs {
 
 pub fn run(args: ProveArgs) -> ExitCode {
     let spec = args.spec.as_str();
-    let (source, program) = match load(spec, args.model.as_deref()) {
+    let (source, program) = match load_abstract(spec, args.model.as_deref()) {
         Ok(loaded) => loaded,
         Err(not) => {
             if args.json {

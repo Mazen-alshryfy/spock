@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Field, Program, TypeDefKind, TypeId};
 
+/// Display name for element `index` of an unbound [`TypeDefKind::Abstract`] type `type_name`
+/// (e.g. `RM` -> `r0`, `r1`, matching RFD0009).
+pub fn abstract_atom(type_name: &str, index: u32) -> String {
+    let prefix = type_name.chars().next().map(|c| c.to_ascii_lowercase()).unwrap_or('a');
+    format!("{prefix}{index}")
+}
+
 /// A value, to be printed with the program's names. It mirrors the IR's literals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Value {
@@ -55,12 +62,16 @@ fn write_value(out: &mut String, program: &Program, value: &Value) {
         Value::Int(n) => {
             let _ = write!(out, "{n}");
         }
-        Value::Atom(ty, index) => match &program.def(*ty).kind {
-            TypeDefKind::Atoms(atoms) => out.push_str(&atoms[*index as usize]),
-            _ => {
-                let _ = write!(out, "{}#{index}", program.def(*ty).name);
+        Value::Atom(ty, index) => {
+            let def = program.def(*ty);
+            match &def.kind {
+                TypeDefKind::Atoms(atoms) => out.push_str(&atoms[*index as usize]),
+                TypeDefKind::Abstract => out.push_str(&abstract_atom(&def.name, *index)),
+                _ => {
+                    let _ = write!(out, "{}#{index}", def.name);
+                }
             }
-        },
+        }
         Value::Struct(ty, values) => {
             let def = program.def(*ty);
             let names = match &def.kind {

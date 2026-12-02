@@ -487,7 +487,7 @@ fn parts_of(program: &Program, ty: Ty) -> Option<Vec<Ty>> {
         Type::Tuple(tys) => Some(tys.clone()),
         Type::Def(id) => match &program.def(*id).kind {
             TypeDefKind::Struct(fields) => Some(fields.iter().map(|f| f.ty).collect()),
-            TypeDefKind::Atoms(_) | TypeDefKind::Variant(_) => None,
+            TypeDefKind::Atoms(_) | TypeDefKind::Abstract | TypeDefKind::Variant(_) => None,
         },
         _ => None,
     }

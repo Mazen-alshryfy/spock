@@ -139,3 +139,87 @@ model m {
     assert!(stdout.contains("ok, symbolic up to depth 2"), "stdout: {stdout}");
     assert!(stdout.contains('🖖'), "stdout: {stdout}");
 }
+
+#[test]
+fn prove_handles_unbound_abstract_types_and_consts() {
+    if !has_z3() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_spec(
+        &dir,
+        "tcommit_unbounded.spock",
+        r#"
+type RM;
+const N: Int;
+type RmState = | Working | Prepared | Committed | Aborted
+
+struct State { rm: Map<RM, RmState>, count: Int }
+
+fn n_pos() -> Bool { N >= 1 }
+
+impl State {
+    action init() -> State {
+        State { rm: { r -> Working for r: RM }, count: 0 }
+    }
+    action prepare(self, r: RM) -> State {
+        require self.rm[r] == Working;
+        Self { ..self, rm: self.rm.update(r, Prepared), count: self.count + 1 }
+    }
+    action commit(self, r: RM) -> State {
+        require self.rm[r] == Prepared;
+        require all other: RM { self.rm[other] == Prepared || self.rm[other] == Committed };
+        Self { ..self, rm: self.rm.update(r, Committed) }
+    }
+    action abort(self, r: RM) -> State {
+        require self.rm[r] == Working || self.rm[r] == Prepared;
+        require all other: RM { self.rm[other] != Committed };
+        Self { ..self, rm: self.rm.update(r, Aborted) }
+    }
+    action next(self) -> State {
+        any r: RM {
+            any {
+                self.prepare(r),
+                self.commit(r),
+                self.abort(r),
+            }
+        }
+    }
+    fn consistent(self) -> Bool {
+        all r1: RM, r2: RM { !(self.rm[r1] == Aborted && self.rm[r2] == Committed) }
+    }
+    fn ind_inv(self) -> Bool {
+        self.consistent()
+            && self.count >= 0
+            && (all r: RM { self.rm[r] == Committed ==> all o: RM { self.rm[o] != Working } })
+    }
+}
+
+model unbounded {
+    init = State::init;
+    next = State::next;
+    assumptions = [n_pos];
+    invariants = [State::consistent];
+    inductive = [State::ind_inv];
+}
+"#,
+    );
+
+    let out = spock().args(["prove", &spec, "--model", "unbounded"]).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("unbounded: proved "), "stdout: {stdout}");
+    assert!(stdout.contains('🖖'), "stdout: {stdout}");
+
+    // Finite `spock check` on the same unbound proof model gives the sharp two-way error.
+    let chk = spock().args(["check", &spec, "--model", "unbounded"]).output().unwrap();
+    assert_eq!(chk.status.code(), Some(150));
+    let stderr = String::from_utf8(chk.stderr).unwrap();
+    assert!(stderr.contains("spock prove"), "stderr: {stderr}");
+}

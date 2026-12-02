@@ -261,18 +261,24 @@ impl<'p> Encoder<'p> {
 
     fn emit_atom_types(&mut self) -> Result<(), EncodeError> {
         for (i, def) in self.p.types.iter().enumerate() {
-            if let TypeDefKind::Atoms(names) = &def.kind {
-                if names.is_empty() {
-                    return Err(EncodeError::new(
-                        format!("atom type `{}` has no atoms", def.name),
-                        Some(def.span),
-                    ));
+            match &def.kind {
+                TypeDefKind::Atoms(names) => {
+                    if names.is_empty() {
+                        return Err(EncodeError::new(
+                            format!("atom type `{}` has no atoms", def.name),
+                            Some(def.span),
+                        ));
+                    }
+                    write!(self.preamble, "(declare-datatypes ((T_{i} 0)) ((").unwrap();
+                    for a in 0..names.len() {
+                        write!(self.preamble, "(T_{i}_a{a})").unwrap();
+                    }
+                    writeln!(self.preamble, ")))\n").unwrap();
                 }
-                write!(self.preamble, "(declare-datatypes ((T_{i} 0)) ((").unwrap();
-                for a in 0..names.len() {
-                    write!(self.preamble, "(T_{i}_a{a})").unwrap();
+                TypeDefKind::Abstract => {
+                    writeln!(self.preamble, "(declare-sort T_{i} 0)\n").unwrap();
                 }
-                writeln!(self.preamble, ")))\n").unwrap();
+                TypeDefKind::Struct(_) | TypeDefKind::Variant(_) => {}
             }
         }
         Ok(())
@@ -317,7 +323,7 @@ impl<'p> Encoder<'p> {
                             }
                         }
                     }
-                    TypeDefKind::Atoms(_) => {}
+                    TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
                 },
                 DtNode::Tuple(ty) => {
                     if let Type::Tuple(elems) = &self.p.tys[ty.index()] {
@@ -449,7 +455,7 @@ impl<'p> Encoder<'p> {
                             }
                             write!(self.preamble, ")").unwrap();
                         }
-                        TypeDefKind::Atoms(_) => {}
+                        TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
                     },
                     DtNode::Tuple(ty) => {
                         let Type::Tuple(elems) = &self.p.tys[ty.index()] else { unreachable!() };
@@ -502,7 +508,9 @@ impl<'p> Encoder<'p> {
 
     fn eval_const_ints(&mut self) {
         for (i, c) in self.p.consts.iter().enumerate() {
-            if let Some(n) = self.eval_int_expr(&c.value) {
+            if let Some(value) = &c.value
+                && let Some(n) = self.eval_int_expr(value)
+            {
                 self.const_ints.insert(ConstId(i as u32), n);
             }
         }
@@ -538,17 +546,21 @@ impl<'p> Encoder<'p> {
     fn define_consts(&mut self) -> Result<(), EncodeError> {
         for i in 0..self.p.consts.len() {
             let c = &self.p.consts[i];
-            let mut ctx = ExprCtx::new(self, &c.locals, FxHashMap::default());
-            let val = ctx.expr(&c.value)?;
-            let skolems = ctx.skolems;
-            let axioms = ctx.axioms;
-            for (name, s) in skolems {
-                writeln!(self.preamble, "(declare-const {name} {s})").unwrap();
+            if let Some(value) = &c.value {
+                let mut ctx = ExprCtx::new(self, &c.locals, FxHashMap::default());
+                let val = ctx.expr(value)?;
+                let skolems = ctx.skolems;
+                let axioms = ctx.axioms;
+                for (name, s) in skolems {
+                    writeln!(self.preamble, "(declare-const {name} {s})").unwrap();
+                }
+                for ax in axioms {
+                    writeln!(self.preamble, "(assert {ax})").unwrap();
+                }
+                writeln!(self.preamble, "(assert (= c_{i} {val}))").unwrap();
+            } else if self.ty_needs_typeok(c.ty) {
+                writeln!(self.preamble, "(assert (typeok_{} c_{i}))", c.ty.0).unwrap();
             }
-            for ax in axioms {
-                writeln!(self.preamble, "(assert {ax})").unwrap();
-            }
-            writeln!(self.preamble, "(assert (= c_{i} {val}))").unwrap();
         }
         Ok(())
     }
@@ -570,7 +582,7 @@ impl<'p> Encoder<'p> {
                     Type::Map(k, v) => flags[k.index()] || flags[v.index()],
                     Type::Tuple(es) => es.iter().any(|e| flags[e.index()]),
                     Type::Def(id) => match &self.p.types[id.index()].kind {
-                        TypeDefKind::Atoms(_) => false,
+                        TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
                         TypeDefKind::Struct(fields) => fields.iter().any(|f| flags[f.ty.index()]),
                         TypeDefKind::Variant(ctors) => {
                             ctors.iter().any(|c| c.fields.iter().any(|f| flags[f.ty.index()]))
@@ -649,7 +661,7 @@ impl<'p> Encoder<'p> {
                         }
                     }
                 }
-                TypeDefKind::Atoms(_) => {}
+                TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
             },
             Type::Bool | Type::Int | Type::Range { .. } => {}
         }
@@ -713,7 +725,7 @@ impl<'p> Encoder<'p> {
                 smt_and(&parts)
             }
             Type::Def(id) => match &self.p.types[id.index()].kind {
-                TypeDefKind::Atoms(_) => "true".to_owned(),
+                TypeDefKind::Atoms(_) | TypeDefKind::Abstract => "true".to_owned(),
                 TypeDefKind::Struct(fields) => {
                     let mut parts = Vec::new();
                     for (fi, f) in fields.iter().enumerate() {
@@ -1319,6 +1331,7 @@ impl<'p> Encoder<'p> {
                     }
                     Some((0..names.len()).map(|a| format!("T_{}_a{a}", id.0)).collect())
                 }
+                TypeDefKind::Abstract => None,
                 TypeDefKind::Struct(fields) => {
                     let mut acc = vec![Vec::new()];
                     for f in fields {

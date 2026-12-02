@@ -437,7 +437,7 @@ fn validate_rejects_wrong_shapes() {
         name: name.into(),
         ty: int,
         locals: vec![],
-        value: Expr { kind: ExprKind::Int(value), ty: int, span: Span::default() },
+        value: Some(Expr { kind: ExprKind::Int(value), ty: int, span: Span::default() }),
         span: Span::default(),
     };
     let node = early.intern(Type::Range { lo: ConstId(1), hi: ConstId(2) });
@@ -453,7 +453,7 @@ fn validate_rejects_wrong_shapes() {
             name: "NODES".into(),
             ty: nodes,
             locals: vec![Local { name: "n".into(), ty: node, span: Span::default() }],
-            value: Expr { kind: all_nodes, ty: nodes, span: Span::default() },
+            value: Some(Expr { kind: all_nodes, ty: nodes, span: Span::default() }),
             span: Span::default(),
         },
         bound("0", 0),
@@ -488,7 +488,7 @@ fn validate_rejects_wrong_shapes() {
         name: name.into(),
         ty: int,
         locals: vec![],
-        value,
+        value: Some(value),
         span: Span::default(),
     };
     called.consts = vec![
@@ -500,4 +500,20 @@ fn validate_rejects_wrong_shapes() {
     called.consts.swap(0, 1);
     called.fns[inner.index()].body = int_expr(ExprKind::Const(ConstId(0)));
     assert_eq!(called.validate(), Ok(()));
+
+    // Abstract types and unbound constants validate cleanly; unbound constants have no locals.
+    let mut abs = lost_update();
+    let int = abs.intern(Type::Int);
+    abs.types[0].kind = TypeDefKind::Abstract;
+    abs.consts.push(Const {
+        name: "N".into(),
+        ty: int,
+        locals: vec![],
+        value: None,
+        span: Span::default(),
+    });
+    assert_eq!(abs.validate(), Ok(()));
+    assert_eq!(spock_ir::Value::Atom(TypeId(0), 2).show(&abs), "p2");
+    abs.consts[0].locals.push(Local { name: "x".into(), ty: int, span: Span::default() });
+    assert!(abs.validate().unwrap_err().message.contains("abstract constant"));
 }

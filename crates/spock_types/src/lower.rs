@@ -59,7 +59,26 @@ pub fn lower_with_expect(
     path: &str,
     model: Option<&str>,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
-    lower_files(file, path, model).map_err(|errors| {
+    lower_files_mode(file, path, model, false)
+}
+
+/// As [`lower`], allowing unbound `type T;` and `const C: Ty;` declarations to stay abstract
+/// for `spock prove` and `spock check --symbolic` (RFD0009).
+pub fn lower_abstract(
+    file: &ast::File,
+    path: &str,
+    model: Option<&str>,
+) -> Result<ir::Program, Vec<Diagnostic>> {
+    lower_files_mode(file, path, model, true).map(|loaded| loaded.program)
+}
+
+fn lower_files_mode(
+    file: &ast::File,
+    path: &str,
+    model: Option<&str>,
+    allow_abstract: bool,
+) -> Result<crate::Loaded, Vec<Diagnostic>> {
+    lower_files(file, path, model, allow_abstract).map_err(|errors| {
         // A diagnostic without a file points into the file checked.
         errors
             .into_iter()
@@ -77,6 +96,7 @@ fn lower_files(
     file: &ast::File,
     path: &str,
     model: Option<&str>,
+    allow_abstract: bool,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
     let one = |d: Diagnostic| vec![d];
     let model = resolve_model(file, model).map_err(one)?;
@@ -92,6 +112,7 @@ fn lower_files(
         units,
         cur: 0,
         model,
+        allow_abstract,
         program: ir::Program { files, ..ir::Program::default() },
         expect: crate::Expect::Ok,
         specs: HashMap::new(),
@@ -376,6 +397,7 @@ struct Lowerer<'a> {
     /// The unit being lowered, whose names unqualified names mean.
     cur: usize,
     model: ResolvedModel<'a>,
+    allow_abstract: bool,
     program: ir::Program,
     expect: crate::Expect,
     /// Every unit's specs, by qualified name, with their units.
@@ -431,13 +453,13 @@ struct ActionCall {
     state: Ty,
 }
 
-/// A declared constant: its item, in `unit`, and its value, in `value_unit`, which is another
-/// unit's when a `use` gives it.
+/// A declared constant: its item, in `unit`, and its value (when bound), in `value_unit`, which
+/// is another unit's when a `use` gives it.
 #[derive(Clone, Copy)]
 struct ConstDef<'a> {
     item: &'a ast::ConstItem,
     unit: usize,
-    value: &'a Expr,
+    value: Option<&'a Expr>,
     value_unit: usize,
     /// Whether the model gave the value, which may then name atoms.
     from_model: bool,
@@ -509,6 +531,13 @@ impl<'a> Lowerer<'a> {
 
     fn unit(&self) -> &Unit<'a> {
         &self.units[self.cur]
+    }
+
+    fn model_has_inductive(&self) -> bool {
+        self.model
+            .entries
+            .iter()
+            .any(|e| matches!(e, ast::ModelEntry::Set { key, .. } if key.text == "inductive"))
     }
 
     /// Runs `f` with `unit`'s names, and says that its error is in `unit`'s file.
@@ -686,13 +715,31 @@ impl<'a> Lowerer<'a> {
                         let Some(ast::ModelEntry::Atoms { atoms, .. }) =
                             atoms_given.remove(t.name.text.as_str())
                         else {
-                            return err(
-                                self.model.name.span,
+                            if self.allow_abstract {
+                                let id = TypeId(self.program.types.len() as u32);
+                                let def = ir::TypeDef {
+                                    name: self.q(&t.name.text),
+                                    kind: TypeDefKind::Abstract,
+                                    span: self.sp(t.span),
+                                };
+                                self.program.types.push(def);
+                                self.declare_type_name(&t.name, TypeName::Def(id))?;
+                                continue;
+                            }
+                            let msg = if self.model_has_inductive() {
+                                format!(
+                                    "model {} leaves type {} unbound: bind `type {} = {{a, b}};` \
+                                     for `spock check`, or run `spock prove` / `spock check \
+                                     --symbolic`",
+                                    self.model.name.text, t.name.text, t.name.text
+                                )
+                            } else {
                                 format!(
                                     "model {} needs atoms for {}: `type {} = {{a, b}};`",
                                     self.model.name.text, t.name.text, t.name.text
-                                ),
-                            );
+                                )
+                            };
+                            return err(self.model.name.span, msg);
                         };
                         let names = atoms.iter().map(|a| a.text.clone()).collect();
                         (&t.name, TypeDefKind::Atoms(names), t.span)
@@ -1059,7 +1106,7 @@ impl<'a> Lowerer<'a> {
             name: bound_text(e, minus),
             ty: int,
             locals: body.locals,
-            value,
+            value: Some(value),
             span: self.sp(e.span),
         });
         Ok(id)
@@ -1160,20 +1207,28 @@ impl<'a> Lowerer<'a> {
                     }
                     let (value, value_unit, from_model) =
                         match (&item.value, given.get(item.name.text.as_str())) {
-                            (Some(v), _) => (v, unit, false),
+                            (Some(v), _) => (Some(v), unit, false),
                             (None, _) if unit != 0 => {
                                 let (value, parent) = this.given_const(&item.name)?;
-                                (value, parent, false)
+                                (Some(value), parent, false)
                             }
-                            (None, Some(v)) => (*v, unit, true),
+                            (None, Some(v)) => (Some(*v), unit, true),
+                            (None, None) if this.allow_abstract => (None, unit, false),
                             (None, None) => {
-                                return err(
-                                    model_name.span,
+                                let msg = if this.model_has_inductive() {
+                                    format!(
+                                        "model {} leaves constant {} unbound: bind `const {} = \
+                                         ..;` for `spock check`, or run `spock prove` / `spock \
+                                         check --symbolic`",
+                                        model_name.text, item.name.text, item.name.text
+                                    )
+                                } else {
                                     format!(
                                         "model {} needs a value for {}: `const {} = ..;`",
                                         model_name.text, item.name.text, item.name.text
-                                    ),
-                                );
+                                    )
+                                };
+                                return err(model_name.span, msg);
                             }
                         };
                     defs.push(ConstDef { item, unit, value, value_unit, from_model });
@@ -1190,7 +1245,9 @@ impl<'a> Lowerer<'a> {
             .iter()
             .map(|d| {
                 let mut names = HashSet::new();
-                names_in(d.value, &mut names);
+                if let Some(value) = d.value {
+                    names_in(value, &mut names);
+                }
                 let prefix = &self.units[d.value_unit].prefix;
                 let named: HashSet<String> = names.iter().map(|n| format!("{prefix}{n}")).collect();
                 (0..defs.len()).filter(|&j| named.contains(&keys[j])).collect()
@@ -1239,7 +1296,7 @@ impl<'a> Lowerer<'a> {
                 name: keys[i].clone(),
                 ty: placeholder,
                 locals: Vec::new(),
-                value: ir::Expr { kind: ir::ExprKind::Bool(false), ty: placeholder, span },
+                value: None,
                 span,
             });
             self.consts.insert(keys[i].clone(), (id, placeholder));
@@ -1283,15 +1340,18 @@ impl<'a> Lowerer<'a> {
         }
         for (key, def) in typed {
             let (id, ty) = self.consts[&key];
+            let Some(val_expr) = def.value else {
+                continue;
+            };
             let lowered = self.in_unit(def.value_unit, |this| {
                 let mut body = this.body(Ctx::Const { model: def.from_model });
-                let value = this.expr(&mut body, def.value, Some(ty))?;
+                let value = this.expr(&mut body, val_expr, Some(ty))?;
                 Ok((value, body.locals))
             });
             match lowered {
                 Ok((value, locals)) => {
                     let c = &mut self.program.consts[id.index()];
-                    c.value = value;
+                    c.value = Some(value);
                     c.locals = locals;
                 }
                 Err(e) => errors.push(e),

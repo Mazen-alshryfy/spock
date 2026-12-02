@@ -168,6 +168,26 @@ pub(crate) fn compile(
     if model.view.is_some() {
         return unsupported("views");
     }
+    for def in &program.types {
+        if matches!(def.kind, TypeDefKind::Abstract) {
+            return Err(Error::new(format!(
+                "type {} is unbound: bind `type {} = {{a, b}};` for `spock check`, or run \
+                 `spock prove` / `spock check --symbolic`",
+                def.name, def.name
+            ))
+            .at(def.span));
+        }
+    }
+    for k in &program.consts {
+        if k.value.is_none() {
+            return Err(Error::new(format!(
+                "constant {} is unbound: bind `const {} = ..;` for `spock check`, or run \
+                 `spock prove` / `spock check --symbolic`",
+                k.name, k.name
+            ))
+            .at(k.span));
+        }
+    }
     let mut c = Compiler::new(program, heap);
     c.constants()?;
     c.hoist.ints = c.consts.iter().map(|w| w.as_small()).collect();
@@ -389,7 +409,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let at = self.label();
             self.place(at);
             let mut scope = Scope::new(k.locals.len());
-            let result = self.expr(&k.value, &mut scope)?;
+            let Some(value) = &k.value else {
+                return Err(Error::new(format!("constant {} is unbound", k.name)).at(k.span));
+            };
+            let result = self.expr(value, &mut scope)?;
             self.emit(Inst::Ret);
             self.functions()?;
             self.code.resolve();
@@ -1624,6 +1647,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Type::Def(id) => match &p.def(*id).kind {
                 TypeDefKind::Atoms(atoms) => {
                     (0..atoms.len()).map(|i| Word::atom(id.0, i as u32)).collect()
+                }
+                TypeDefKind::Abstract => {
+                    return Err(Error::new(format!(
+                        "abstract type {} can't be enumerated",
+                        p.def(*id).name
+                    ))
+                    .at(self.span));
                 }
                 TypeDefKind::Variant(ctors) => {
                     let mut out = Vec::new();

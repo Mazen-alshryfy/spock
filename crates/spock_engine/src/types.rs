@@ -202,7 +202,7 @@ impl TypeChecks {
 /// The types of a named type's fields, over all its constructors.
 fn field_types(def: &TypeDef) -> Box<dyn Iterator<Item = Ty> + '_> {
     match &def.kind {
-        TypeDefKind::Atoms(_) => Box::new(std::iter::empty()),
+        TypeDefKind::Atoms(_) | TypeDefKind::Abstract => Box::new(std::iter::empty()),
         TypeDefKind::Struct(fields) => Box::new(fields.iter().map(|f| f.ty)),
         TypeDefKind::Variant(ctors) => {
             Box::new(ctors.iter().flat_map(|c| c.fields.iter().map(|f| f.ty)))
@@ -262,7 +262,9 @@ impl<B: Fn(ConstId) -> i64> Planner<'_, B> {
             TypeDefKind::Variant(ctors) => DefPlan::Variant(
                 ctors.iter().map(|c| self.fields(c.fields.iter().map(|f| f.ty))).collect(),
             ),
-            TypeDefKind::Atoms(_) => unreachable!("atoms hold no range"),
+            TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {
+                unreachable!("atoms hold no range")
+            }
         }
     }
 }

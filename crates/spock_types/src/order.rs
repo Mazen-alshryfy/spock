@@ -54,7 +54,9 @@ pub(crate) fn order_consts(p: &mut Program) -> Result<(), Diagnostic> {
         std::mem::take(&mut p.consts).into_iter().map(Some).collect();
     for &i in &order {
         let mut c = consts[i].take().expect("each constant once");
-        expr(&mut c.value, &new);
+        if let Some(value) = &mut c.value {
+            expr(value, &new);
+        }
         p.consts.push(c);
     }
     for f in &mut p.fns {
@@ -87,15 +89,17 @@ fn uses(p: &Program, c: &ir::Const, fn_uses: &[BTreeSet<usize>]) -> Vec<Use> {
     p.ty_consts(c.ty, &mut named);
     c.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut named));
     let mut calls = Vec::new();
-    c.value.visit(&mut |e| {
-        if let ExprKind::Const(id) = e.kind {
-            named(id);
-        }
-        if let ExprKind::Call(f, _) = e.kind {
-            calls.push(f);
-        }
-        p.ty_consts(e.ty, &mut named);
-    });
+    if let Some(value) = &c.value {
+        value.visit(&mut |e| {
+            if let ExprKind::Const(id) = e.kind {
+                named(id);
+            }
+            if let ExprKind::Call(f, _) = e.kind {
+                calls.push(f);
+            }
+            p.ty_consts(e.ty, &mut named);
+        });
+    }
     for f in calls {
         out.extend(fn_uses[f.index()].iter().map(|&konst| Use { konst, via: Some(f) }));
     }

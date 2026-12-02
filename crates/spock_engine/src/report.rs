@@ -141,7 +141,7 @@ pub(crate) fn decode(program: &Program, store: &Store, w: Word, ty: Ty) -> Value
         Type::Bool => Value::Bool(w == Word::TRUE),
         Type::Int | Type::Range { .. } => Value::Int(int_of(store, w)),
         Type::Def(id) => match &program.def(*id).kind {
-            TypeDefKind::Atoms(_) => Value::Atom(*id, w.index()),
+            TypeDefKind::Atoms(_) | TypeDefKind::Abstract => Value::Atom(*id, w.index()),
             TypeDefKind::Variant(ctors) => {
                 let (ctor, fields) = data_of(store, w);
                 let decl = &ctors[ctor.index() as usize];
