@@ -371,13 +371,22 @@ fn run_prove_task(
 ) -> CaseResult {
     let prove_opts = ProveOptions { workers, ..ProveOptions::default() };
     let report = spock_smt::prove(&loaded.program, &prove_opts);
-    let passed = matches_prove_expect(&loaded.expect, &report.outcome);
-    let actual = describe_prove_outcome(&report);
+    let unchecked = spock_report::smt_unchecked(&loaded.program);
+    let passed = matches_prove_expect(&loaded.expect, &report.outcome, &unchecked);
+    let actual = describe_prove_outcome(&report, &unchecked, &loaded.expect);
     let detail = if passed {
         None
     } else {
         let sources = Sources { spec, source, program: &loaded.program, color };
-        Some(spock_report::prove(&sources, &report))
+        let mut msg = spock_report::prove(&sources, &report);
+        if matches!(report.outcome, ProveOutcome::Proved) && !unchecked.is_empty() {
+            msg += &format!(
+                "hint: `spock prove` didn't check {}; bind atoms/constants to check them \
+                 finitely (or set `deadlock = false;` if deadlock isn't checked)\n",
+                unchecked.join(", ")
+            );
+        }
+        Some(msg)
     };
     CaseResult {
         spec: spec.to_owned(),
@@ -400,49 +409,63 @@ fn base_target(target: &str) -> &str {
     target.split_once('#').map_or(target, |(base, _)| base)
 }
 
-fn matches_prove_expect(expect: &Expect, outcome: &ProveOutcome) -> bool {
+fn is_cti_only(kind: ObligationKind) -> bool {
+    matches!(
+        kind,
+        ObligationKind::StepType
+            | ObligationKind::StepInductive
+            | ObligationKind::SafetyInvariant
+            | ObligationKind::StepProperty
+    )
+}
+
+fn matches_prove_expect(expect: &Expect, outcome: &ProveOutcome, unchecked: &[String]) -> bool {
     match (expect, outcome) {
-        (Expect::Ok, ProveOutcome::Proved) => true,
+        (Expect::Ok, ProveOutcome::Proved) => unchecked.is_empty(),
         (Expect::Assumption(want), ProveOutcome::Failed { failures }) => failures.iter().any(|f| {
             f.kind == ObligationKind::Vacuity
                 && want.as_deref().is_none_or(|w| base_target(&f.target) == w)
         }),
+        // Only initiation failures (`InitType`, `InitInductive`) witness a guaranteed reachable
+        // state; step/safety failures are counterexamples to induction, not reachable violations.
         (Expect::Invariant(want), ProveOutcome::Failed { failures }) => failures.iter().any(|f| {
-            matches!(
-                f.kind,
-                ObligationKind::InitType
-                    | ObligationKind::InitInductive
-                    | ObligationKind::StepType
-                    | ObligationKind::StepInductive
-                    | ObligationKind::SafetyInvariant
-            ) && want.as_deref().is_none_or(|w| base_target(&f.target) == w)
+            matches!(f.kind, ObligationKind::InitType | ObligationKind::InitInductive)
+                && want.as_deref().is_none_or(|w| base_target(&f.target) == w)
         }),
-        (Expect::StepProperty(want), ProveOutcome::Failed { failures }) => {
-            failures.iter().any(|f| {
-                matches!(f.kind, ObligationKind::StepProperty | ObligationKind::InitProperty)
-                    && want.as_deref().is_none_or(|w| base_target(&f.target) == w)
-            })
-        }
         _ => false,
     }
 }
 
-fn describe_prove_outcome(report: &ProveReport) -> String {
+fn describe_prove_outcome(report: &ProveReport, unchecked: &[String], expect: &Expect) -> String {
     match &report.outcome {
+        ProveOutcome::Proved if !unchecked.is_empty() => format!(
+            "unchecked: {} (proved {}/{} obligations)",
+            unchecked.join(", "),
+            report.proved,
+            report.obligations
+        ),
         ProveOutcome::Proved => {
             format!("proved {}/{} obligations", report.proved, report.obligations)
         }
         ProveOutcome::Failed { failures } => match failures.first() {
             Some(f) if f.kind == ObligationKind::Vacuity => "assumption".into(),
             Some(f)
-                if matches!(
-                    f.kind,
-                    ObligationKind::StepProperty | ObligationKind::InitProperty
-                ) =>
+                if matches!(f.kind, ObligationKind::InitType | ObligationKind::InitInductive) =>
             {
-                format!("step_property({})", base_target(&f.target))
+                format!("invariant({})", base_target(&f.target))
             }
-            Some(f) => format!("invariant({})", base_target(&f.target)),
+            Some(f) if f.kind == ObligationKind::InitProperty => {
+                format!("property({})", base_target(&f.target))
+            }
+            Some(f) if is_cti_only(f.kind) => {
+                let target = base_target(&f.target);
+                if matches!(expect, Expect::Invariant(_) | Expect::StepProperty(_)) {
+                    format!("counterexample to induction for {target}, not a reachable violation")
+                } else {
+                    format!("{target} is not inductive")
+                }
+            }
+            Some(f) => format!("failed({})", base_target(&f.target)),
             None => format!("failed ({}/{})", report.proved, report.obligations),
         },
         ProveOutcome::Unknown { .. } => {

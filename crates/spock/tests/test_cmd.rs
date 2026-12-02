@@ -243,8 +243,8 @@ impl State {
         self.consistent()
             && (all r: RM { self.rm[r] == Committed ==> all o: RM { self.rm[o] != Working } })
     }
-    fn too_strong(self) -> Bool {
-        all r: RM { self.rm[r] == Working }
+    fn init_false(self) -> Bool {
+        !self.flag
     }
 }
 
@@ -264,10 +264,10 @@ model unbounded {
     deadlock = false;
 }
 
-model unbounded_bug {
+model unbounded_init_bug {
     ..unbounded;
-    inductive = [State::too_strong];
-    expect = invariant(State::too_strong);
+    inductive = [State::init_false];
+    expect = invariant(State::init_false);
 }";
     fs::write(dir.path().join("tcommit.spock"), spec).unwrap();
 
@@ -276,7 +276,8 @@ model unbounded_bug {
     assert!(run.stdout.contains("ok    tcommit.spock finite ("), "{}", run.stdout);
     assert!(run.stdout.contains("ok    tcommit.spock unbounded (proved "), "{}", run.stdout);
     assert!(
-        run.stdout.contains("ok    tcommit.spock unbounded_bug (invariant(State::too_strong),"),
+        run.stdout
+            .contains("ok    tcommit.spock unbounded_init_bug (invariant(State::init_false),"),
         "{}",
         run.stdout
     );
@@ -288,4 +289,59 @@ model unbounded_bug {
     assert_eq!(v["passed"], 3);
     assert_eq!(v["failed"], 0);
     assert!(v["results"][1]["proved"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn spock_test_rejects_unchecked_abstract_ok_and_cti_as_violation() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // P0-N: an abstract model with an unchecked liveness property must NOT pass `expect = ok`.
+    let unchecked_spec = "type Node;
+struct State { s: Set<Node>, done: Bool }
+impl State {
+    action init() -> State { State { s: {}, done: false } }
+    action stay(self) -> State { self }
+    fn ok(self) -> Bool { true }
+    fn done(self) -> Bool { self.done }
+}
+model every {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::ok];
+    properties = [eventually(State::done)];
+    expect = ok;
+}";
+    fs::write(dir.path().join("p0n.spock"), unchecked_spec).unwrap();
+    let run = spock(dir.path(), &["test", "p0n.spock"]);
+    assert_eq!(run.code, 1, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("FAIL  p0n.spock every:"), "{}", run.stdout);
+    assert!(run.stdout.contains("unchecked:"), "{}", run.stdout);
+
+    // P2-K: a counterexample to induction (not an initiation violation) must NOT pass
+    // `expect = invariant(...)`.
+    let cti_spec = "type Node;
+struct State { x: Int, y: Int, s: Set<Node> }
+impl State {
+    action init() -> State { State { x: 0, y: 0, s: {} } }
+    action step(self) -> State { require self.x < 3; Self { ..self, x: self.x + 1, y: self.x + 1 } }
+    action stay(self) -> State { self }
+    action next(self) -> State { any { self.step(), self.stay() } }
+    fn y_nonneg(self) -> Bool { self.y >= 0 }
+}
+model every {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::y_nonneg];
+    expect = invariant(State::y_nonneg);
+}";
+    fs::write(dir.path().join("p2k.spock"), cti_spec).unwrap();
+    let run = spock(dir.path(), &["test", "p2k.spock"]);
+    assert_eq!(run.code, 1, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("counterexample to induction for State::y_nonneg"),
+        "{}",
+        run.stdout
+    );
 }
