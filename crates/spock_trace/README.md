@@ -1,25 +1,112 @@
 # spock_trace
 
 Check that your code does what its [spock](https://github.com/leostera/spock) spec says.
-Your code records each step it takes as a line of a trace, and a test checks the trace
-against the spec. The test passes if some behavior of the spec matches every line. It fails
-at the first line no behavior explains, and says why.
+Your code records each step it takes — directly, through `tracing`, or through `log` — and
+`cargo test` (or `spock trace`) checks the trace against the spec. The check passes if some
+behavior of the model matches every line. It fails at the first line no behavior explains,
+and says why.
 
 - **Finds real bugs:** a lost update, a step taken twice, a message handled out of order.
+- **No spock dependency in production:** emit standard `tracing` events or `log` records in
+  your app, and attach a `spock_trace` collector in `[dev-dependencies]` during `cargo test`.
 - **Logs only what you see:** a line may leave out any part of the state, and the spec fills
   in the rest with every value it allows.
 - **Steps you can't log:** list them in the model, `hidden = [State::lose];`, and any number
   of them may come between two lines.
 
-## Getting started
+## Collecting from `tracing` in `cargo test`
+
+Add `spock_trace` with the `tracing` feature in `[dev-dependencies]`:
 
 ```toml
-[dependencies]
-spock_trace = "0.6"
-serde_json = "1"
+[dev-dependencies]
+spock_trace = { version = "0.6", features = ["tracing"] }
 ```
 
-Record a step while the code still holds what makes it atomic, such as its lock:
+Production code only uses `tracing` (target `"spock"` or `"spock::*"`):
+
+```rust
+tracing::info!(target: "spock", event = "init", x = 0, done = "[]");
+
+let mut x = counter.lock().unwrap();
+*x += 1;
+tracing::info!(target: "spock", action = "incr", arg = "a", x = *x);
+```
+
+In `cargo test`, capture events on the test thread (safe under parallel `cargo test`) and
+verify the run against the spec:
+
+```rust
+#[test]
+fn counter_follows_spec() {
+    let run = spock_trace::tracing::capture();
+    run_counter();
+    run.check("specs/counter.spock", Some("two")).unwrap();
+}
+```
+
+To compose with an existing `tracing_subscriber` pipeline or translate existing domain
+events and span fields without adding `target: "spock"` calls, use `spock_trace::tracing::Layer`:
+
+```rust
+use serde_json::json;
+use spock_trace::{Trace, TraceEvent};
+use tracing_subscriber::layer::SubscriberExt;
+
+let trace = Trace::new();
+let layer = spock_trace::tracing::Layer::new(trace.clone())
+    .with_target("my_app::counter")
+    .with_mapper(|rec| {
+        let p = rec.span_field("proc")?.clone();
+        let x = rec.field_i64("value")?;
+        Some(TraceEvent::step("incr", [p], json!({ "x": x })))
+    });
+let subscriber = tracing_subscriber::registry().with(layer);
+```
+
+## Collecting from `log` in `cargo test`
+
+```toml
+[dev-dependencies]
+spock_trace = { version = "0.6", features = ["log"] }
+```
+
+Production code emits `log::info!` (with `kv` fields, JSON lines, or `key=value` text):
+
+```rust
+log::info!(target: "spock", event = "init", x = 0, done = "[]"; "");
+log::info!(target: "spock", action = "incr", arg = "a", x = 1; "");
+```
+
+In `cargo test`, `spock_trace::log::capture()` installs a thread-isolating router once so
+parallel tests capture into separate traces:
+
+```rust
+#[test]
+fn counter_via_log() {
+    let run = spock_trace::log::capture();
+    run_counter();
+    run.check("specs/counter.spock", Some("two")).unwrap();
+}
+```
+
+For multi-threaded tests use `Logger::new(trace).install_global()`, or compose `Logger`
+(which implements `log::Log`) into your own logger dispatcher.
+
+## Emitting `.jsonl` traces for `spock trace` CLI
+
+Use `Trace::for_test("my_test")` (or `tracing::capture_for_test` / `log::capture_for_test`)
+and set `SPOCK_TRACE_DIR` when running `cargo test`:
+
+```console
+$ SPOCK_TRACE_DIR=target/spock-traces cargo test
+$ spock trace specs/counter.spock target/spock-traces/my_test.jsonl --model two
+```
+
+`Trace::to_file` and `Trace::write_to` also write NDJSON files directly, and
+`spock_trace::check_file` validates any `.jsonl` file in Rust.
+
+## Direct recording with `Trace`
 
 ```rust
 use serde_json::json;
@@ -30,12 +117,8 @@ trace.init(json!({ "x": 0, "done": [] }));
 let mut x = counter.lock().unwrap();
 *x += 1;
 trace.step("incr", "a", json!({ "x": *x }));
-```
 
-Then check it in a test:
-
-```rust
-spock_trace::check("specs/counter.spock", Some("two"), &trace).unwrap();
+trace.check("specs/counter.spock", Some("two")).unwrap();
 ```
 
 A trace that no behavior matches fails the test with what `spock trace` prints for it:
@@ -57,6 +140,6 @@ a behavior that matches lines 1 to 2, 2 states:
 two: a behavior matches 2 of 3 states of the trace (at most 1 candidate state, 4 generated in 0.00 s)
 ```
 
-`Trace::to_file` also writes the lines to a file, which `spock trace` checks from the command
-line. Checking brings in spock's compiler and engine. To record without them, depend on
-`spock_trace` with `default-features = false`, and enable `check` in your tests.
+Checking brings in spock's compiler and engine. To record without them, depend on
+`spock_trace` with `default-features = false`, and enable `check` (plus `tracing` / `log`)
+in `[dev-dependencies]`.

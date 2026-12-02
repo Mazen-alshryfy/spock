@@ -1,0 +1,195 @@
+//! End-to-end tests for the `tracing` and `log` trace collectors (and file emission for
+//! `spock trace`).
+
+#![cfg(all(feature = "check", feature = "tracing", feature = "log"))]
+
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicI64, Ordering::SeqCst},
+    },
+    thread,
+};
+
+use serde_json::json;
+use spock_trace::{Trace, TraceEvent, check_file};
+use tracing_subscriber::layer::SubscriberExt;
+
+const SPEC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/counter.spock");
+
+#[test]
+fn tracing_capture_checks_structured_events_and_ignores_unrelated_targets() {
+    let run = spock_trace::tracing::capture();
+
+    // Unrelated application logs are ignored by default.
+    tracing::info!(target: "my_app::http", status = 200, "request served");
+
+    let empty: Vec<&str> = Vec::new();
+    tracing::info!(target: "spock", event = "init", x = 0, done = ?empty);
+    tracing::info!(target: "spock::counter", action = "incr", arg = "a", x = 1, "incremented");
+    tracing::info!(target: "spock", action = "incr", args = ?["b"], x = 2);
+
+    let matched = run.check(SPEC, Some("two")).unwrap();
+    assert_eq!((matched.lines, matched.most), (3, 1));
+}
+
+#[test]
+fn tracing_capture_catches_lost_update_at_exact_line() {
+    let run = spock_trace::tracing::capture();
+
+    tracing::info!(target: "spock", event = "init", x = 0, done = "[]");
+    let x = AtomicI64::new(0);
+    let (a, b) = (x.load(SeqCst), x.load(SeqCst));
+    x.store(a + 1, SeqCst);
+    tracing::info!(target: "spock", action = "incr", arg0 = "a", x = a + 1);
+    x.store(b + 1, SeqCst);
+    tracing::info!(target: "spock", action = "incr", arg0 = "b", x = b + 1);
+
+    let rejected = run.check(SPEC, Some("two")).unwrap_err();
+    assert_eq!(rejected.line, Some(3));
+    assert!(rejected.to_string().contains("gives x = 2, and the line says x = 1"), "{rejected}");
+}
+
+#[test]
+fn tracing_layer_composes_into_registry_with_spans_and_custom_mapper() {
+    let trace = Trace::new();
+    let layer = spock_trace::tracing::Layer::new(trace.clone())
+        .with_target("domain::counter")
+        .with_mapper(|rec| match rec.message.as_deref() {
+            Some("started") => Some(TraceEvent::init(json!({ "x": 0, "done": [] }))),
+            Some("incremented") => {
+                let proc_id = rec.span_field("proc")?.clone();
+                let x = rec.field_i64("value")?;
+                Some(TraceEvent::step("incr", [proc_id], json!({ "x": x })))
+            }
+            _ => None,
+        });
+
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(target: "domain::counter", "started");
+        for (p, next_val) in [("a", 1_i64), ("b", 2_i64)] {
+            let span = tracing::info_span!("worker", proc = p);
+            let _entered = span.enter();
+            tracing::info!(target: "domain::counter", value = next_val, "incremented");
+        }
+    });
+
+    let matched = trace.check(SPEC, Some("two")).unwrap();
+    assert_eq!((matched.lines, matched.most), (3, 1));
+}
+
+#[test]
+fn tracing_multithreaded_dispatch_and_disk_file_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = Trace::to_dir(dir.path(), "concurrent::counter").unwrap();
+    let dispatch = spock_trace::tracing::Layer::new(trace.clone()).into_dispatch();
+
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info!(target: "spock", event = "init", x = 0, done = "[]");
+    });
+
+    let counter = Mutex::new(0_i64);
+    thread::scope(|s| {
+        for p in ["a", "b"] {
+            let (counter, dispatch) = (&counter, &dispatch);
+            s.spawn(move || {
+                tracing::dispatcher::with_default(dispatch, || {
+                    let mut x = counter.lock().unwrap();
+                    *x += 1;
+                    tracing::info!(target: "spock", action = "incr", arg = p, x = *x);
+                });
+            });
+        }
+    });
+
+    let path = trace.path().expect("backed by file");
+    assert!(path.ends_with("concurrent__counter.jsonl"), "{}", path.display());
+    assert_eq!(trace.check(SPEC, Some("two")).unwrap().lines, 3);
+    assert_eq!(check_file(SPEC, Some("two"), &path).unwrap().lines, 3);
+}
+
+#[test]
+fn log_capture_checks_kv_json_and_text_formats_and_isolates_parallel_threads() {
+    // Run 8 concurrent threads each capturing its own `log::info!` trace to verify
+    // thread-local isolation under parallel `cargo test`.
+    thread::scope(|s| {
+        for i in 0..8 {
+            s.spawn(move || {
+                let run = spock_trace::log::capture();
+                log::info!(target: "unrelated", "noise from thread {i}");
+                match i % 3 {
+                    0 => {
+                        // Structured `log::kv` fields.
+                        log::info!(target: "spock", event = "init", x = 0, done = "[]"; "");
+                        log::info!(target: "spock", action = "incr", arg = "a", x = 1; "step a");
+                        log::info!(target: "spock", action = "incr", arg = "b", x = 2; "step b");
+                    }
+                    1 => {
+                        // Raw JSON lines.
+                        log::info!(target: "spock", r#"{{"state":{{"x":0,"done":[]}}}}"#);
+                        log::info!(target: "spock", r#"{{"action":"incr","args":["b"],"state":{{"x":1}}}}"#);
+                        log::info!(target: "spock", r#"{{"action":"incr","args":["a"],"state":{{"x":2}}}}"#);
+                    }
+                    _ => {
+                        // Plain `key=value` message syntax (works without `log`'s `kv` feature).
+                        log::info!(target: "spock", "event=init x=0 done=[]");
+                        log::info!(target: "spock", "action=incr args=[\"a\"] x=1");
+                        log::info!(target: "spock", "action=incr args=[\"b\"] x=2");
+                    }
+                }
+                let matched = run.check(SPEC, Some("two")).unwrap();
+                assert_eq!((matched.lines, matched.most), (3, 1));
+            });
+        }
+    });
+}
+
+#[test]
+fn log_capture_with_custom_mapper_catches_divergence() {
+    let run = spock_trace::log::Logger::new(Trace::new())
+        .with_target("my_service")
+        .with_mapper(|rec| match rec.message.as_deref() {
+            Some("init") => Some(TraceEvent::init(json!({ "x": 0, "done": [] }))),
+            Some("bump") => {
+                let who = rec.field_str("who")?;
+                let val = rec.field_i64("val")?;
+                Some(TraceEvent::step("incr", who, json!({ "x": val })))
+            }
+            _ => None,
+        })
+        .install_thread();
+
+    log::info!(target: "my_service", "init");
+    log::info!(target: "my_service", who = "a", val = 1; "bump");
+    log::info!(target: "my_service", who = "b", val = 1; "bump"); // lost update!
+
+    let rejected = run.check(SPEC, Some("two")).unwrap_err();
+    assert_eq!(rejected.line, Some(3));
+}
+
+#[test]
+fn log_global_guard_captures_multithreaded_counter_and_writes_jsonl() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_path = dir.path().join("mt_log_counter.jsonl");
+    let run = spock_trace::log::Logger::new(Trace::new())
+        .with_target("spock::mt_global_test")
+        .install_global();
+
+    log::info!(target: "spock::mt_global_test", event = "init", x = 0, done = "[]"; "");
+    let counter = Mutex::new(0_i64);
+    thread::scope(|s| {
+        for p in ["a", "b"] {
+            let counter = &counter;
+            s.spawn(move || {
+                let mut x = counter.lock().unwrap();
+                *x += 1;
+                log::info!(target: "spock::mt_global_test", action = "incr", arg = p, x = *x; "");
+            });
+        }
+    });
+
+    run.trace().write_to(&out_path).unwrap();
+    assert_eq!(run.check(SPEC, Some("two")).unwrap().lines, 3);
+    assert_eq!(check_file(SPEC, Some("two"), &out_path).unwrap().lines, 3);
+}

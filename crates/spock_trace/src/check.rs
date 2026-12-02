@@ -8,7 +8,7 @@ use spock_report::{Sources, TraceFile};
 
 use crate::Trace;
 
-/// What a rejection calls the trace, which has no file.
+/// What a rejection calls an in-memory trace, which has no file.
 const TRACE: &str = "the trace";
 
 /// A trace that a behavior of the model matches.
@@ -57,24 +57,56 @@ pub fn check(
     model: Option<&str>,
     trace: &Trace,
 ) -> Result<Matched, Rejected> {
-    let path = spec.as_ref().display().to_string();
-    let source = std::fs::read_to_string(spec.as_ref())
+    let text = trace.text();
+    let label = trace.path().map(|p| p.display().to_string());
+    check_text(spec.as_ref(), model, label.as_deref().unwrap_or(TRACE), &text)
+}
+
+/// Checks raw NDJSON / spock-syntax trace text against `spec` and `model`.
+pub fn check_str(
+    spec: impl AsRef<Path>,
+    model: Option<&str>,
+    trace_text: &str,
+) -> Result<Matched, Rejected> {
+    check_text(spec.as_ref(), model, TRACE, trace_text)
+}
+
+/// Reads a `.jsonl` trace file (e.g. written by [`Trace::to_file`] or [`Trace::for_test`])
+/// and checks it against `spec` and `model`.
+pub fn check_file(
+    spec: impl AsRef<Path>,
+    model: Option<&str>,
+    trace_path: impl AsRef<Path>,
+) -> Result<Matched, Rejected> {
+    let trace_display = trace_path.as_ref().display().to_string();
+    let text = std::fs::read_to_string(trace_path.as_ref())
+        .map_err(|err| Rejected::error(format!("can't read {trace_display}: {err}")))?;
+    check_text(spec.as_ref(), model, &trace_display, &text)
+}
+
+fn check_text(
+    spec: &Path,
+    model: Option<&str>,
+    trace_label: &str,
+    text: &str,
+) -> Result<Matched, Rejected> {
+    let path = spec.display().to_string();
+    let source = std::fs::read_to_string(spec)
         .map_err(|err| Rejected::error(format!("can't read {path}: {err}")))?;
     let program = spock_types::load_all(&path, &source, model).map_err(|errors| {
         Rejected::error(spock_report::diagnostics(&errors, &path, &source, false))
     })?;
-    let text = trace.text();
-    let read = spock_types::trace(&program, TRACE, &text).map_err(|errors| {
+    let read = spock_types::trace(&program, trace_label, text).map_err(|errors| {
         // The first bad line: a trace's errors are in line order.
         let line = errors.first().map(|e| text[..e.span.lo as usize].matches('\n').count() + 1);
         Rejected {
             line: line.map(|n| n as u32),
-            message: spock_report::diagnostics(&errors, TRACE, &text, false),
+            message: spock_report::diagnostics(&errors, trace_label, text, false),
         }
     })?;
     let report = spock_engine::validate(&program, &read, &Options::default());
     let sources = Sources { spec: &path, source: &source, program: &program, color: false };
-    let file = TraceFile { path: TRACE, text: &text, trace: &read };
+    let file = TraceFile { path: trace_label, text, trace: &read };
     let line = match &report.outcome {
         Outcome::Matches { .. } => {
             return Ok(Matched { lines: read.events.len(), most: report.most });

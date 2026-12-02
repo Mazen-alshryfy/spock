@@ -1,10 +1,18 @@
 //! Record a run of your system as a trace, and check it against the system's spock spec
 //! (RFD0008).
 //!
-//! The code under test records each step it takes, in the spec's terms: the action, its
-//! arguments after `self`, and what the code sees of the state after it. A test then checks
-//! the trace: it passes if some behavior of the spec's model matches every line, and fails
-//! at the first line no behavior explains, saying why.
+//! There are three ways to record traces from Rust code:
+//!
+//! 1. **Directly with [`Trace`]:** call [`Trace::init`], [`Trace::step`], and [`Trace::saw`].
+//! 2. **From `tracing` events** (`feature = "tracing"`): attach [`tracing::Layer`] to any
+//!    `tracing_subscriber::Registry`, or call [`tracing::capture`] inside `cargo test` so
+//!    production code only depends on `tracing`.
+//! 3. **From `log` records** (`feature = "log"`): use [`log::Logger`] or call [`log::capture`]
+//!    inside `cargo test` so production code only depends on `log`.
+//!
+//! Every collector records into a [`Trace`], which can be checked in-process with [`check`] /
+//! [`Trace::check`] or streamed to a `.jsonl` file (via [`Trace::to_file`] or
+//! [`Trace::for_test`] with `SPOCK_TRACE_DIR`) for `spock trace` on the command line.
 //!
 //! ```no_run
 //! use serde_json::json;
@@ -12,7 +20,7 @@
 //! let trace = spock_trace::Trace::new();
 //! trace.init(json!({ "x": 0, "done": [] }));
 //! trace.step("incr", ["a"], json!({ "x": 1 }));
-//! spock_trace::check("specs/counter.spock", Some("two"), &trace).unwrap();
+//! trace.check("specs/counter.spock", Some("two")).unwrap();
 //! ```
 //!
 //! A line may leave out any field, and say one key of a map with a path: `"pc[a]"`. A field
@@ -23,19 +31,34 @@
 //! then no other step can come between the change and its line.
 
 use std::{
+    fmt,
     fs::File,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use serde::Serialize;
-use serde_json::Value;
+
+mod event;
+pub use event::{CapturedRecord, CapturedSpan, Level, TargetFilter, TraceEvent};
 
 #[cfg(feature = "check")]
 mod check;
 #[cfg(feature = "check")]
-pub use check::{Matched, Rejected, check};
+pub use check::{Matched, Rejected, check, check_file, check_str};
+
+#[cfg(feature = "tracing")]
+#[path = "tracing_collector.rs"]
+pub mod tracing;
+
+#[cfg(feature = "log")]
+#[path = "log_collector.rs"]
+pub mod log;
+
+/// Environment variable naming a directory where [`Trace::for_test`] automatically writes
+/// `<test_name>.jsonl` trace files during `cargo test`, ready for `spock trace`.
+pub const TRACE_DIR_ENV: &str = "SPOCK_TRACE_DIR";
 
 /// A trace being recorded. Cloning it shares it, so every thread can record into one.
 #[derive(Clone, Default)]
@@ -47,6 +70,7 @@ pub struct Trace {
 struct Inner {
     lines: Vec<String>,
     file: Option<File>,
+    path: Option<PathBuf>,
 }
 
 impl Trace {
@@ -55,39 +79,100 @@ impl Trace {
     }
 
     /// A trace that also writes each line to the file at `path` as it records it, for
-    /// `spock trace` to check.
+    /// `spock trace` to check. Parent directories are created if needed.
     pub fn to_file(path: impl AsRef<Path>) -> io::Result<Trace> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
         let trace = Trace::new();
-        trace.lock().file = Some(File::create(path)?);
+        {
+            let mut inner = trace.lock();
+            inner.file = Some(File::create(path)?);
+            inner.path = Some(path.to_path_buf());
+        }
         Ok(trace)
+    }
+
+    /// A trace that writes to `<dir>/<sanitized_name>.jsonl`, creating `dir` if needed.
+    pub fn to_dir(dir: impl AsRef<Path>, name: &str) -> io::Result<Trace> {
+        let filename = format!("{}.jsonl", sanitize_filename(name));
+        Self::to_file(dir.as_ref().join(filename))
+    }
+
+    /// A trace for a `cargo test` case named `name`.
+    ///
+    /// When the `SPOCK_TRACE_DIR` environment variable is set and non-empty, each recorded line
+    /// is also streamed to `$SPOCK_TRACE_DIR/<sanitized_name>.jsonl` so `spock trace` can
+    /// validate or inspect the emitted traces after `cargo test`. Otherwise records in memory.
+    pub fn for_test(name: &str) -> io::Result<Trace> {
+        match std::env::var_os(TRACE_DIR_ENV) {
+            Some(dir) if !dir.is_empty() => Self::to_dir(dir, name),
+            _ => Ok(Self::new()),
+        }
     }
 
     /// The initial state, as far as the code sees it: the first line.
     pub fn init(&self, state: impl Serialize) {
-        self.record(None, state);
+        self.push(TraceEvent::init(state));
     }
 
     /// A step of the spec's action `action`, its name or its last part (`write`), with its
     /// arguments after `self`, and what the code sees of the state after it. The arguments
     /// are a list, or one value for an action of one argument, or `()` for none.
     pub fn step(&self, action: &str, args: impl Serialize, state: impl Serialize) {
-        let args = match json(args) {
-            Value::Null => Value::Array(Vec::new()),
-            Value::Array(args) => Value::Array(args),
-            arg => Value::Array(vec![arg]),
-        };
-        self.record(Some((action, args)), state);
+        self.push(TraceEvent::step(action, args, state));
     }
 
     /// A step the code doesn't name: any step of the spec's `next`, or none, that leaves the
     /// state as the code sees it.
     pub fn saw(&self, state: impl Serialize) {
-        self.record(None, state);
+        self.push(TraceEvent::saw(state));
+    }
+
+    /// Appends a [`TraceEvent`] to the trace (and streams it to disk if backed by a file).
+    pub fn push(&self, event: TraceEvent) {
+        let line = event.into_json_line();
+        let mut inner = self.lock();
+        if let Some(file) = &mut inner.file {
+            // A trace that can't be written fails its check later for being short.
+            let _ = writeln!(file, "{line}");
+        }
+        inner.lines.push(line);
     }
 
     /// The lines recorded so far, each a JSON object.
     pub fn lines(&self) -> Vec<String> {
         self.lock().lines.clone()
+    }
+
+    /// Number of trace lines recorded so far.
+    pub fn len(&self) -> usize {
+        self.lock().lines.len()
+    }
+
+    /// Whether no lines have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.lock().lines.is_empty()
+    }
+
+    /// Output file path if this trace is streaming to disk (via [`Trace::to_file`],
+    /// [`Trace::to_dir`], or [`Trace::for_test`] with `SPOCK_TRACE_DIR`).
+    pub fn path(&self) -> Option<PathBuf> {
+        self.lock().path.clone()
+    }
+
+    /// Writes all recorded lines to `path` as NDJSON for `spock trace`.
+    pub fn write_to(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.text())
     }
 
     /// The trace as `spock trace` reads it: a line each.
@@ -101,25 +186,10 @@ impl Trace {
         text
     }
 
-    fn record(&self, action: Option<(&str, Value)>, state: impl Serialize) {
-        let mut line = serde_json::Map::new();
-        if let Some((name, args)) = action {
-            line.insert("action".into(), Value::String(name.into()));
-            line.insert("args".into(), args);
-        }
-        match json(state) {
-            Value::Null => {}
-            state => {
-                line.insert("state".into(), state);
-            }
-        }
-        let line = Value::Object(line).to_string();
-        let mut inner = self.lock();
-        if let Some(file) = &mut inner.file {
-            // A trace that can't be written fails its check later for being short.
-            let _ = writeln!(file, "{line}");
-        }
-        inner.lines.push(line);
+    /// Checks this trace against `model` of the spec at `spec` (or its only model).
+    #[cfg(feature = "check")]
+    pub fn check(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Result<Matched, Rejected> {
+        check(spec, model, self)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -128,6 +198,24 @@ impl Trace {
     }
 }
 
-fn json(value: impl Serialize) -> Value {
-    serde_json::to_value(value).expect("a trace's values serialize to JSON")
+impl fmt::Debug for Trace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.lock();
+        f.debug_struct("Trace")
+            .field("lines", &inner.lines.len())
+            .field("path", &inner.path)
+            .finish()
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() { "trace".to_owned() } else { out }
 }
