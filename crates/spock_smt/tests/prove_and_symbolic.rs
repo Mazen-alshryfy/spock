@@ -1293,3 +1293,118 @@ model m { init = State::init; next = State::next; deadlock = false; invariants =
         SymbolicOutcome::Ok
     );
 }
+
+#[test]
+fn audit8_p0_l_tuple_witness_never_falsely_reports_ok() {
+    let spec = r#"
+type Node;
+struct State { pairs: Set<(Node, Node)>, heard: Set<Node>, rounds: Int, decided: Bool }
+impl State {
+    action init() -> State { State { pairs: { (a, b) for a: Node, b: Node if a != b }, heard: {}, rounds: 0, decided: false } }
+    action hear2(self) -> State {
+        any p in self.pairs {
+            require !(p.0 in self.heard) && !(p.1 in self.heard);
+            Self { ..self, heard: self.heard | {p.0, p.1}, rounds: self.rounds + 1 }
+        }
+    }
+    action decide(self) -> State { require self.heard == { n for n: Node }; Self { ..self, decided: true } }
+    action next(self) -> State { any { self.hear2(), self.decide() } }
+    fn safe(self) -> Bool { !(self.decided && self.rounds >= 2) }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::safe]; }
+"#;
+    let prog = load_inline_abstract(spec, Some("every"));
+    let sym = check_symbolic(&prog, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() });
+    assert!(
+        matches!(
+            sym.outcome,
+            SymbolicOutcome::InvariantViolated { .. } | SymbolicOutcome::Unknown { .. }
+        ),
+        "P0-L: depth 3 violation requiring 4 nodes must never report Ok, got {sym:#?}"
+    );
+}
+
+#[test]
+fn audit8_p2_h_minimal_abstract_universe_decodes_two_atoms() {
+    let spec = r#"
+type Node;
+const A: Node;
+struct State { s: Set<Node>, t: Set<Node>, m: Map<Node, Int>, r: Set<(Node, Node)>, k: Int }
+impl State {
+    action init() -> State { State { s: { n for n: Node }, t: { n for n: Node } - {A}, m: { n -> 0 for n: Node }, r: { (a, b) for a: Node, b: Node }, k: 0 } }
+    action next(self) -> State { Self { ..self, k: 1 - self.k } }
+    fn one_s(self) -> Bool { all a in self.s { all b in self.s { a == b } } }
+    fn empty_t(self) -> Bool { self.t == {} }
+    fn one_key(self) -> Bool { all a in self.m.keys() { all b in self.m.keys() { a == b } } }
+    fn one_pair(self) -> Bool { all p in self.r { p.0 == p.1 } }
+}
+model every { init = State::init; next = State::next; deadlock = false; invariants = [State::one_s]; }
+model t_every { init = State::init; next = State::next; deadlock = false; invariants = [State::empty_t]; }
+model m_every { init = State::init; next = State::next; deadlock = false; invariants = [State::one_key]; }
+model r_every { init = State::init; next = State::next; deadlock = false; invariants = [State::one_pair]; }
+"#;
+    for model in ["every", "t_every", "m_every", "r_every"] {
+        let prog = load_inline_abstract(spec, Some(model));
+        let sym =
+            check_symbolic(&prog, &SymbolicOptions { depth: 0, ..SymbolicOptions::default() });
+        let SymbolicOutcome::InvariantViolated { trace, .. } = sym.outcome else {
+            panic!("{model}: expected violation, got {sym:#?}");
+        };
+        assert_eq!(trace.len(), 1, "{model}");
+        let st = &trace[0];
+        let spock_ir::Value::Set(s) = &st.fields[0] else { panic!("expected Set for s") };
+        let spock_ir::Value::Set(t) = &st.fields[1] else { panic!("expected Set for t") };
+        let spock_ir::Value::Map(m) = &st.fields[2] else { panic!("expected Map for m") };
+        let spock_ir::Value::Set(r) = &st.fields[3] else { panic!("expected Set for r") };
+        assert_eq!(s.len(), 2, "{model}: s={s:?}");
+        assert_eq!(t.len(), 1, "{model}: t={t:?}");
+        assert_eq!(m.len(), 2, "{model}: m={m:?}");
+        assert_eq!(r.len(), 4, "{model}: r={r:?}");
+
+        let pr = prove(&prog, &ProveOptions::default());
+        let ProveOutcome::Failed { failures } = pr.outcome else {
+            panic!("{model}: expected prove failure, got {pr:#?}");
+        };
+        let post = failures[0].cti.post.as_ref().expect("init CTI has post state");
+        let spock_ir::Value::Set(ps) = &post.fields[0] else { panic!("expected Set for s") };
+        assert_eq!(ps.len(), 2, "{model} prove CTI: s={ps:?}");
+    }
+}
+
+#[test]
+fn audit8_p2_int_set_shapes_complete_or_refused() {
+    let spec = r#"
+struct State { s: Set<Int> }
+impl State {
+    action init_hole() -> State { State { s: (0..=600) - {300} } }
+    action init_evens() -> State { State { s: { x * 2 for x in 0..=300 } } }
+    action init_big() -> State { State { s: -100000..=100000 } }
+    action next(self) -> State { self }
+    fn no5(self) -> Bool { !(5 in self.s) && !(0 in self.s) }
+}
+model hole { init = State::init_hole; next = State::next; deadlock = false; invariants = [State::no5]; }
+model evens { init = State::init_evens; next = State::next; deadlock = false; invariants = [State::no5]; }
+model big { init = State::init_big; next = State::next; deadlock = false; invariants = [State::no5]; }
+"#;
+    for (model, expected_len) in [("hole", Some(600usize)), ("evens", Some(301)), ("big", None)] {
+        let prog = load_inline(spec, Some(model));
+        let sym =
+            check_symbolic(&prog, &SymbolicOptions { depth: 0, ..SymbolicOptions::default() });
+        let SymbolicOutcome::InvariantViolated { trace, .. } = sym.outcome else {
+            panic!("{model}: expected violation, got {sym:#?}");
+        };
+        match expected_len {
+            Some(n) => {
+                assert_eq!(trace.len(), 1, "{model}");
+                let spock_ir::Value::Set(s) = &trace[0].fields[0] else { panic!("expected Set") };
+                assert_eq!(s.len(), n, "{model}: expected {n} elements");
+            }
+            None => {
+                assert!(
+                    trace.is_empty(),
+                    "{model}: oversized set must not print a silently truncated trace"
+                );
+            }
+        }
+    }
+}

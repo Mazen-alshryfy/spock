@@ -289,14 +289,17 @@ impl<'a, 'p> Decoder<'a, 'p> {
             items.sort_by(cmp_value);
             return Ok(Value::Set(items));
         }
-        // Direct interval decoding for `(lambda ((v Int)) (and (<= lo v) (<= v hi)))` (etc.)
-        // when `hi - lo <= 512`, avoiding partial probe windows on concrete integer ranges.
+        // Direct interval decoding for `(lambda ((v Int)) (and (<= lo v) (<= v hi)))` (etc.):
+        // decode completely when `hi - lo <= 1024`, and fail cleanly (never silently truncate)
+        // when the interval is larger than 1024 elements.
         if matches!(self.program().tys[elem.index()], Type::Int | Type::Range { .. })
             && let Some((lo, hi)) = parse_int_interval_lambda(sexp)
             && lo <= hi
-            && hi.saturating_sub(lo) <= 512
         {
-            return Ok(Value::Set((lo..=hi).map(Value::Int).collect()));
+            if hi.saturating_sub(lo) <= 1024 {
+                return Ok(Value::Set((lo..=hi).map(Value::Int).collect()));
+            }
+            return Err(format!("integer set ({lo}..={hi}) is too large to decode completely"));
         }
         // Probe candidate elements using `smt_path` (always in scope in the solver, unlike Z3's
         // internal `(_ as-array k!N)` symbols) when the array is a lambda, complement, or `as-array`.
@@ -312,15 +315,54 @@ impl<'a, 'p> Decoder<'a, 'p> {
             let queries: Vec<String> =
                 dom.iter().map(|(smt_e, _)| format!("(select {arr} {smt_e})")).collect();
             if let Ok(res) = self.session.get_values(&queries) {
-                let mut items: Vec<Value> = dom
+                let mut pairs: Vec<(String, Value)> = dom
                     .into_iter()
                     .zip(res)
                     .filter(|(_, r)| r.as_atom() == Some("true"))
-                    .map(|((_, v), _)| v)
+                    .map(|(pair, _)| pair)
                     .collect();
-                items.sort_by(cmp_value);
-                items.dedup();
-                return Ok(Value::Set(items));
+                // For unbounded `Int` sets, verify with the solver that our finite probe captured
+                // the entire set (`(= arr (store ... false ...))`) and that no un-bridged gap
+                // midpoint belongs to `arr`, rather than silently printing a truncated subset.
+                if matches!(self.program().tys[elem.index()], Type::Int) && smt_path.is_some() {
+                    let mut recon = "((as const (Array Int Bool)) false)".to_owned();
+                    for (smt_e, _) in &pairs {
+                        recon = format!("(store {recon} {smt_e} true)");
+                    }
+                    let mut check_queries = vec![format!("(= {arr} {recon})")];
+                    let ints: Vec<i64> = pairs
+                        .iter()
+                        .filter_map(|(_, v)| match v {
+                            Value::Int(n) => Some(*n),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut sorted_ints = ints;
+                    sorted_ints.sort_unstable();
+                    sorted_ints.dedup();
+                    for win in sorted_ints.windows(2) {
+                        if win[1].saturating_sub(win[0]) > 1024 {
+                            let mid = win[0] + (win[1] - win[0]) / 2;
+                            check_queries
+                                .push(format!("(select {arr} {})", crate::encode::smt_int(mid)));
+                            check_queries.push(format!(
+                                "(select {arr} {})",
+                                crate::encode::smt_int(mid.saturating_add(1))
+                            ));
+                        }
+                    }
+                    if let Ok(checks) = self.session.get_values(&check_queries)
+                        && (checks.first().and_then(Sexp::as_atom) == Some("false")
+                            || checks[1..].iter().any(|r| r.as_atom() == Some("true")))
+                    {
+                        return Err(
+                            "integer set is too large or symbolic to decode completely".to_owned()
+                        );
+                    }
+                }
+                pairs.sort_by(|(_, a), (_, b)| cmp_value(a, b));
+                pairs.dedup_by(|(_, a), (_, b)| a == b);
+                return Ok(Value::Set(pairs.into_iter().map(|(_, v)| v).collect()));
             }
         }
         // An un-instantiated abstract sort is always non-empty in SMT-LIB2. For a co-finite set
@@ -518,7 +560,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
             }
             let sorted_hints: Vec<i64> = pts.iter().copied().collect();
             for win in sorted_hints.windows(2) {
-                if win[1] > win[0] && win[1].saturating_sub(win[0]) <= 256 {
+                if win[1] > win[0] && win[1].saturating_sub(win[0]) <= 1024 {
                     for k in win[0]..=win[1] {
                         pts.insert(k);
                     }

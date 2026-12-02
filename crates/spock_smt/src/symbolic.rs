@@ -115,7 +115,7 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
     if enc.has_abstract_model() {
         for (name, smt) in &enc.assumptions {
             writeln!(base_script, "(assert {smt})").unwrap();
-            match run_query(&enc, options.solver, &mut session, &base_script, "") {
+            match run_query(&enc, options.solver, &mut session, &base_script, "", false) {
                 Ok((CheckSat::Sat, _)) => {}
                 Ok((CheckSat::Unsat, _)) => {
                     return finish(
@@ -140,6 +140,7 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
                 &mut session,
                 &base_script,
                 &format!("(assert (not {smt}))\n"),
+                false,
             ) {
                 Ok((CheckSat::Unsat, _)) => {
                     writeln!(base_script, "(assert {smt})").unwrap();
@@ -257,6 +258,7 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
 }
 
 const MAX_ABSTRACT_CROSSCHECK_CARD: usize = 8;
+const UNBOUNDED_SMALL_CHECK_CARD: usize = 4;
 
 fn run_query(
     enc: &Encoded<'_>,
@@ -264,16 +266,40 @@ fn run_query(
     session: &mut Session,
     base_script: &str,
     extra: &str,
+    minimize_sat: bool,
 ) -> Result<(CheckSat, Option<usize>), String> {
     session.reset()?;
     session.send(base_script)?;
     session.send(extra)?;
     let sat = session.check_sat()?;
+    if sat == CheckSat::Sat && minimize_sat && !enc.abstract_sorts.is_empty() {
+        // P2-H: decode abstract counterexamples from the smallest finite cardinality `1..=8`
+        // that satisfies the query, so every universal set/map has an explicit, exact universe.
+        for card in 1..=MAX_ABSTRACT_CROSSCHECK_CARD {
+            let inst_base = enc.instantiate_abstract(base_script, card);
+            session.reset()?;
+            session.send(&inst_base)?;
+            session.send(extra)?;
+            if session.check_sat()? == CheckSat::Sat {
+                return Ok((CheckSat::Sat, Some(card)));
+            }
+        }
+        // Fallback: restore the original un-instantiated `Sat` model if the bug needs > 8 atoms.
+        session.reset()?;
+        session.send(base_script)?;
+        session.send(extra)?;
+        let _ = session.check_sat()?;
+        return Ok((CheckSat::Sat, None));
+    }
     if sat == CheckSat::Unsat && !enc.abstract_sorts.is_empty() && solver == Solver::Z3 {
         // Defense-in-depth against Z3 wrong-`unsat` bugs on `declare-sort` + arrays: check
-        // finite cardinalities up to the Herbrand-style term bound `B` (capped at 8).
+        // finite cardinalities up to the sound Herbrand bound `B` (capped at 8). When `B` is
+        // unbounded or exceeds 8 and no small model is `Sat`, degrade to `Unknown`.
         let bound = enc.abstract_crosscheck_bound(&format!("{base_script}\n{extra}"));
-        let limit = bound.min(MAX_ABSTRACT_CROSSCHECK_CARD);
+        let limit = match bound {
+            Some(b) => b.min(MAX_ABSTRACT_CROSSCHECK_CARD),
+            None => UNBOUNDED_SMALL_CHECK_CARD,
+        };
         let mut saw_unknown: Option<String> = None;
         for card in 1..=limit {
             let inst_base = enc.instantiate_abstract(base_script, card);
@@ -293,13 +319,24 @@ fn run_query(
         if let Some(reason) = saw_unknown {
             return Ok((CheckSat::Unknown(reason), None));
         }
-        if bound > MAX_ABSTRACT_CROSSCHECK_CARD {
-            return Ok((
-                CheckSat::Unknown(format!(
-                    "Z3 unsat on abstract sort exceeds finite cross-check bound ({bound} > {MAX_ABSTRACT_CROSSCHECK_CARD})"
-                )),
-                None,
-            ));
+        match bound {
+            Some(b) if b > MAX_ABSTRACT_CROSSCHECK_CARD => {
+                return Ok((
+                    CheckSat::Unknown(format!(
+                        "Z3 unsat on abstract sort exceeds finite cross-check bound ({b} > {MAX_ABSTRACT_CROSSCHECK_CARD})"
+                    )),
+                    None,
+                ));
+            }
+            None => {
+                return Ok((
+                    CheckSat::Unknown(
+                        "Z3 unsat on abstract sort has no finite cross-check bound".to_owned(),
+                    ),
+                    None,
+                ));
+            }
+            Some(_) => {}
         }
     }
     Ok((sat, None))
@@ -425,7 +462,7 @@ fn check_branch_choose_defined(
         return Ok(None);
     }
     let extra = format!("(assert (not {}))\n", smt_and(choose_defs));
-    match run_query(enc, solver, session, base_script, &extra)? {
+    match run_query(enc, solver, session, base_script, &extra, false)? {
         (CheckSat::Unsat, _) => Ok(None),
         (CheckSat::Sat, _) => Ok(Some(SymbolicOutcome::Error {
             message: "choose found no element".to_owned(),
@@ -456,10 +493,12 @@ fn check_depth(
             session,
             base_script,
             &format!("(assert (not (typeok_{state_ty} {s_d})))\n"),
+            true,
         )? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
-                let trace = decode_trace(enc, session, d, step_branch_args, card)?;
+                let trace =
+                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
                 return Ok(Some(SymbolicOutcome::InvariantViolated {
                     name: "State types".to_owned(),
                     trace,
@@ -520,10 +559,11 @@ fn check_depth(
             }
             writeln!(cmd, "(assert (not (= {s_prev} {s_d})))").unwrap();
             writeln!(cmd, "(assert (not {smt}))").unwrap();
-            match run_query(enc, solver, session, base_script, &cmd)? {
+            match run_query(enc, solver, session, base_script, &cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
-                    let trace = decode_trace(enc, session, d, step_branch_args, card)?;
+                    let trace =
+                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
                     return Ok(Some(SymbolicOutcome::PropertyViolated {
                         name: sp.name.clone(),
                         trace,
@@ -578,7 +618,7 @@ fn check_state_pred(
             })
             .collect();
         let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
-        match run_query(enc, solver, session, base_script, &def_cmd)? {
+        match run_query(enc, solver, session, base_script, &def_cmd, false)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, _) => {
                 return Ok(Some(SymbolicOutcome::Error {
@@ -592,10 +632,10 @@ fn check_state_pred(
         }
     }
     let cmd = format!("{prefix}(assert (not {smt}))\n");
-    match run_query(enc, solver, session, base_script, &cmd)? {
+    match run_query(enc, solver, session, base_script, &cmd, true)? {
         (CheckSat::Unsat, _) => Ok(None),
         (CheckSat::Sat, card) => {
-            let trace = decode_trace(enc, session, d, step_branch_args, card)?;
+            let trace = decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
             let outcome = if as_property {
                 SymbolicOutcome::PropertyViolated { name: pred.name.clone(), trace }
             } else {
