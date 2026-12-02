@@ -899,6 +899,7 @@ dependencies = [
  "spock_engine",
  "spock_ir",
  "spock_report",
+ "spock_smt",
  "spock_syntax",
  "spock_types",
  "tempfile",
@@ -971,6 +972,7 @@ version = "0.5.0"
 dependencies = [
  "spock_engine",
  "spock_ir",
+ "spock_smt",
  "spock_syntax",
 ]
 

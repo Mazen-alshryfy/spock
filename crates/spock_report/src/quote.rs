@@ -2,6 +2,7 @@
 //! name so reports and cache entries stay reproducible.
 
 use spock_engine::{Outcome, trace};
+use spock_smt::{ObligationKind, ProveOutcome, SymbolicOutcome};
 
 const ASSUMPTION: &[&str] = &[
     "Insufficient facts always invite danger.",
@@ -39,6 +40,12 @@ const DIVERGES: &[&str] = &[
 const ERROR: &[&str] = &[
     "Computers make excellent and efficient servants, but I have no wish to serve under them.",
     "Insufficient data does not compute.",
+];
+
+const UNKNOWN: &[&str] = &[
+    "Insufficient facts always invite danger.",
+    "There are always possibilities — the solver merely failed to decide them.",
+    "Logic is the beginning of wisdom, not the end.",
 ];
 
 fn pick(pool: &'static [&'static str], seed: &str) -> String {
@@ -79,5 +86,44 @@ pub fn for_trace(model: &str, outcome: &trace::Outcome) -> Option<String> {
         }
         trace::Outcome::Diverges { at, .. } => Some(pick(DIVERGES, &format!("{model}:{at}"))),
         trace::Outcome::Error { message, .. } => Some(pick(ERROR, &format!("{model}:{message}"))),
+    }
+}
+
+/// A Spock quote for a failed or inconclusive proof, or `None` when proved.
+pub fn for_prove(model: &str, outcome: &ProveOutcome) -> Option<String> {
+    match outcome {
+        ProveOutcome::Proved => None,
+        ProveOutcome::Failed { failures } => {
+            let first = failures.first()?;
+            let pool = match first.kind {
+                ObligationKind::Vacuity => ASSUMPTION,
+                ObligationKind::StepProperty | ObligationKind::InitProperty => PROPERTY,
+                _ => INVARIANT,
+            };
+            Some(pick(pool, &format!("{model}:{}", first.label)))
+        }
+        ProveOutcome::Unknown { unknowns } => {
+            let label = unknowns.first().map(|u| u.label.as_str()).unwrap_or("");
+            Some(pick(UNKNOWN, &format!("{model}:{label}")))
+        }
+        ProveOutcome::Error { message, .. } => Some(pick(ERROR, &format!("{model}:{message}"))),
+    }
+}
+
+/// A Spock quote for a failed or inconclusive symbolic check, or `None` when ok.
+pub fn for_symbolic(model: &str, outcome: &SymbolicOutcome) -> Option<String> {
+    match outcome {
+        SymbolicOutcome::Ok => None,
+        SymbolicOutcome::AssumptionViolated { name } => {
+            Some(pick(ASSUMPTION, &format!("{model}:{name}")))
+        }
+        SymbolicOutcome::InvariantViolated { name, .. } => {
+            Some(pick(INVARIANT, &format!("{model}:{name}")))
+        }
+        SymbolicOutcome::PropertyViolated { name, .. } => {
+            Some(pick(PROPERTY, &format!("{model}:{name}")))
+        }
+        SymbolicOutcome::Unknown { depth, .. } => Some(pick(UNKNOWN, &format!("{model}:{depth}"))),
+        SymbolicOutcome::Error { message, .. } => Some(pick(ERROR, &format!("{model}:{message}"))),
     }
 }

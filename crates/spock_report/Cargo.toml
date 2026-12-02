@@ -12,4 +12,5 @@ categories = ["development-tools"]
 [dependencies]
 spock_engine = { workspace = true }
 spock_ir = { workspace = true }
+spock_smt = { workspace = true }
 spock_syntax = { workspace = true }

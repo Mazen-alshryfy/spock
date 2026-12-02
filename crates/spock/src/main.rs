@@ -24,6 +24,7 @@
 //! it from the user's cache directory.
 
 mod json;
+mod prove;
 mod test_cmd;
 mod trace;
 
@@ -51,8 +52,16 @@ enum Command {
     /// The exit code is TLC's: 0 when nothing is violated, 10 a false assumption, 11 a
     /// deadlock, 12 an invariant, 13 a property, 150 an error in the spec or while checking it.
     /// A check is answered from the cache when the same build checked the same model with the
-    /// same options before (RFD0002).
+    /// same options before (RFD0002). With `--symbolic`, runs bounded symbolic model checking
+    /// via SMT up to `--depth` steps (RFD0009).
     Check(CheckArgs),
+    /// Prove a model's invariants by induction using an external SMT solver (RFD0009).
+    ///
+    /// Splits initiation, consecution (per action and conjunct), safety, and step properties
+    /// into independent SMT queries in parallel, decoding failures into concrete two-state
+    /// counterexamples to induction. Exits 0 when proved, 12 on an invariant/inductive failure,
+    /// 13 on a step-property failure, 15 on unknown/timeout, and 150 on an error.
+    Prove(prove::ProveArgs),
     /// Check a trace of a system's run against a model of a `.spock` file (RFD0008).
     ///
     /// The trace is JSON lines, as `spock check --json` writes a behavior's steps, or a
@@ -99,11 +108,27 @@ struct CheckArgs {
     /// Keep the cache in DIR [default: $SPOCK_CACHE_DIR, else the user's cache directory].
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+    /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
+    #[arg(long)]
+    symbolic: bool,
+    /// Maximum step depth for `--symbolic` [default: 10].
+    #[arg(long, value_name = "N", default_value_t = 10)]
+    depth: usize,
+    /// SMT solver for `--symbolic` (`z3` or `cvc5`).
+    #[arg(long, value_enum, default_value_t = prove::SolverArg::Z3)]
+    solver: prove::SolverArg,
+    /// Per-query solver timeout in seconds for `--symbolic` [default: 30].
+    #[arg(long, value_name = "SECS", default_value_t = 30)]
+    timeout: u64,
+    /// Print the SMT-LIB2 transcript when running `--symbolic`.
+    #[arg(long)]
+    dump_smt: bool,
 }
 
 fn main() -> ExitCode {
     match Command::parse() {
         Command::Check(args) => check(args),
+        Command::Prove(args) => prove::run(args),
         Command::Trace(args) => trace::run(args),
         Command::Test(args) => test_cmd::run(args),
         Command::Skill => {
@@ -168,6 +193,15 @@ fn check(args: CheckArgs) -> ExitCode {
     if args.ir {
         println!("{program:#?}");
         return ExitCode::SUCCESS;
+    }
+    if args.symbolic {
+        let options = spock_smt::SymbolicOptions {
+            solver: args.solver.into(),
+            depth: args.depth,
+            timeout: std::time::Duration::from_secs(args.timeout),
+            dump_smt: args.dump_smt,
+        };
+        return prove::run_symbolic(spec, &source, &program, options, args.json);
     }
     let cache = cache.as_deref().and_then(Cache::open);
     let checked = spock_check::check(&program, &options, cache.as_ref());

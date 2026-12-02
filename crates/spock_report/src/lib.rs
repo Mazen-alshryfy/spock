@@ -5,12 +5,14 @@
 
 pub mod quote;
 pub mod show;
+mod smt;
 mod trace;
 
 use spock_engine::{Ending, Outcome, Report};
 use spock_ir::Program;
 use spock_syntax::{Diagnostic, Span};
 
+pub use smt::{prove, symbolic};
 pub use trace::{TraceFile, trace};
 
 /// The spec a report is about, and how to print it.

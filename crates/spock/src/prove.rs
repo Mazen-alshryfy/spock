@@ -1,0 +1,121 @@
+//! `spock prove` and `spock check --symbolic` (RFD0009).
+
+use std::{process::ExitCode, time::Duration};
+
+use spock_ir::Program;
+use spock_report::Sources;
+use spock_smt::{
+    ProveOptions, ProveOutcome, Solver, SymbolicOptions, SymbolicOutcome, check_symbolic, prove,
+};
+
+use crate::{SPEC_ERROR, in_color, json, load, span_location};
+
+/// Which external SMT solver to run.
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+pub enum SolverArg {
+    #[default]
+    Z3,
+    Cvc5,
+}
+
+impl From<SolverArg> for Solver {
+    fn from(arg: SolverArg) -> Self {
+        match arg {
+            SolverArg::Z3 => Solver::Z3,
+            SolverArg::Cvc5 => Solver::Cvc5,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+pub struct ProveArgs {
+    /// The `.spock` file.
+    pub spec: String,
+    /// The model to prove, which a file with one model needn't name.
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
+    /// SMT solver to use (`z3` or `cvc5`).
+    #[arg(long, value_enum, default_value_t = SolverArg::Z3)]
+    pub solver: SolverArg,
+    /// Per-obligation solver timeout in seconds.
+    #[arg(long, value_name = "SECS", default_value_t = 10)]
+    pub timeout: u64,
+    /// Run up to N solver obligations in parallel [default: one per core].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub workers: Option<u64>,
+    /// Skip checking that `assumptions` are satisfiable.
+    #[arg(long)]
+    pub no_vacuity: bool,
+    /// Print the SMT-LIB2 transcript for failed or unknown obligations.
+    #[arg(long)]
+    pub dump_smt: bool,
+    /// Print the proof report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub fn run(args: ProveArgs) -> ExitCode {
+    let spec = args.spec.as_str();
+    let (source, program) = match load(spec, args.model.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(not) => {
+            if args.json {
+                let out =
+                    json::prove_error(spec, args.model.as_deref(), &not.message, not.location);
+                println!("{out}");
+            }
+            eprint!("{}", not.text);
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
+    let options = ProveOptions {
+        solver: args.solver.into(),
+        timeout: Duration::from_secs(args.timeout),
+        workers: args.workers.map_or(0, |n| n as usize),
+        check_vacuity: !args.no_vacuity,
+        dump_smt: args.dump_smt,
+    };
+    let report = prove(&program, &options);
+    let color = in_color(&std::io::stdout());
+    let sources = Sources { spec, source: &source, program: &program, color };
+    if args.json {
+        let location = match &report.outcome {
+            ProveOutcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+            _ => None,
+        };
+        println!("{}", json::prove_report(spec, &program, &report, location));
+    } else {
+        print!("{}", spock_report::prove(&sources, &report));
+    }
+    ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+pub fn run_symbolic(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    options: SymbolicOptions,
+    as_json: bool,
+) -> ExitCode {
+    let report = check_symbolic(program, &options);
+    let color = in_color(&std::io::stdout());
+    let sources = Sources { spec, source, program, color };
+    if as_json {
+        let location = match &report.outcome {
+            SymbolicOutcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+            _ => None,
+        };
+        println!("{}", json::symbolic_report(spec, program, &report, location));
+    } else {
+        print!("{}", spock_report::symbolic(&sources, &report));
+    }
+    let code = match &report.outcome {
+        SymbolicOutcome::Ok => 0,
+        SymbolicOutcome::AssumptionViolated { .. } => 10,
+        SymbolicOutcome::InvariantViolated { .. } => 12,
+        SymbolicOutcome::PropertyViolated { .. } => 13,
+        SymbolicOutcome::Unknown { .. } => 15,
+        SymbolicOutcome::Error { .. } => SPEC_ERROR,
+    };
+    ExitCode::from(code)
+}

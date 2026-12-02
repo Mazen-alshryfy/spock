@@ -8,8 +8,11 @@ use spock_engine::{
     trace::{self, Difference, Matched, Miss, Why},
 };
 use spock_ir::{Field, Program, TypeDefKind, positional};
-
 use spock_report::show;
+use spock_smt::{
+    DecodedState, Failure, ObligationKind, ProveOutcome, ProveReport, SymbolicOutcome,
+    SymbolicReport, UnknownObligation,
+};
 
 /// Where an error is: a file, and a 1-based line and column.
 #[derive(Serialize)]
@@ -161,10 +164,219 @@ impl Serialize for BackStep<'_> {
     }
 }
 
-/// A state of a trace, and the action that reached it.
+/// A step of a trace, and the action that reached it.
 struct Step<'a> {
     program: &'a Program,
     state: &'a State,
+}
+
+fn decoded_state(s: &DecodedState) -> State {
+    State { action: s.action, args: s.args.clone(), fields: s.fields.clone() }
+}
+
+/// The report of `spock check --symbolic --json`.
+pub fn symbolic_report(
+    spec: &str,
+    program: &Program,
+    report: &SymbolicReport,
+    location: Option<Location>,
+) -> String {
+    #[derive(Serialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum SymKind<'a> {
+        Ok,
+        Assumption { name: &'a str },
+        Invariant { name: &'a str },
+        StepProperty { name: &'a str },
+        Unknown { depth: usize, reason: &'a str },
+        Error { message: &'a str, location: Option<Location> },
+    }
+    #[derive(Serialize)]
+    struct SymJson<'a> {
+        version: u32,
+        mode: &'static str,
+        spec: &'a str,
+        model: &'a str,
+        outcome: SymKind<'a>,
+        depth_checked: usize,
+        seconds: f64,
+        trace: Vec<Step<'a>>,
+    }
+    let (outcome, states): (SymKind<'_>, Vec<State>) = match &report.outcome {
+        SymbolicOutcome::Ok => (SymKind::Ok, Vec::new()),
+        SymbolicOutcome::AssumptionViolated { name } => (SymKind::Assumption { name }, Vec::new()),
+        SymbolicOutcome::InvariantViolated { name, trace } => {
+            (SymKind::Invariant { name }, trace.iter().map(decoded_state).collect())
+        }
+        SymbolicOutcome::PropertyViolated { name, trace } => {
+            (SymKind::StepProperty { name }, trace.iter().map(decoded_state).collect())
+        }
+        SymbolicOutcome::Unknown { depth, reason } => {
+            (SymKind::Unknown { depth: *depth, reason }, Vec::new())
+        }
+        SymbolicOutcome::Error { message, .. } => {
+            (SymKind::Error { message, location }, Vec::new())
+        }
+    };
+    let trace = states.iter().map(|state| Step { program, state }).collect();
+    to_string(&SymJson {
+        version: 1,
+        mode: "symbolic",
+        spec,
+        model: &program.model.name,
+        outcome,
+        depth_checked: report.depth_checked,
+        seconds: report.elapsed.as_secs_f64(),
+        trace,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ProveKind<'a> {
+    Proved,
+    Failed,
+    Unknown,
+    Error { message: &'a str, location: Option<Location> },
+}
+
+#[derive(Serialize)]
+struct ProveJson<'a> {
+    version: u32,
+    spec: &'a str,
+    model: Option<&'a str>,
+    outcome: ProveKind<'a>,
+    obligations: usize,
+    proved: usize,
+    failed: usize,
+    unknown: usize,
+    seconds: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failures: Vec<JsonFailure<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unknowns: Vec<JsonUnknown<'a>>,
+}
+
+#[derive(Serialize)]
+struct JsonFailure<'a> {
+    kind: &'static str,
+    label: &'a str,
+    action: Option<&'a str>,
+    target: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pre: Option<OwnedStep<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post: Option<OwnedStep<'a>>,
+}
+
+#[derive(Serialize)]
+struct JsonUnknown<'a> {
+    kind: &'static str,
+    label: &'a str,
+    reason: &'a str,
+}
+
+struct OwnedStep<'a> {
+    program: &'a Program,
+    state: State,
+}
+
+impl Serialize for OwnedStep<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Step { program: self.program, state: &self.state }.serialize(s)
+    }
+}
+
+fn obligation_kind(k: ObligationKind) -> &'static str {
+    match k {
+        ObligationKind::Vacuity => "vacuity",
+        ObligationKind::InitType => "init_type",
+        ObligationKind::InitInductive => "init_inductive",
+        ObligationKind::InitProperty => "init_property",
+        ObligationKind::StepType => "step_type",
+        ObligationKind::StepInductive => "step_inductive",
+        ObligationKind::SafetyInvariant => "safety_invariant",
+        ObligationKind::StepProperty => "step_property",
+    }
+}
+
+/// The report of `spock prove --json` when the spec failed to load.
+pub fn prove_error(
+    spec: &str,
+    model: Option<&str>,
+    message: &str,
+    location: Option<Location>,
+) -> String {
+    to_string(&ProveJson {
+        version: 1,
+        spec,
+        model,
+        outcome: ProveKind::Error { message, location },
+        obligations: 0,
+        proved: 0,
+        failed: 0,
+        unknown: 0,
+        seconds: 0.0,
+        failures: Vec::new(),
+        unknowns: Vec::new(),
+    })
+}
+
+/// The report of `spock prove --json`.
+pub fn prove_report(
+    spec: &str,
+    program: &Program,
+    report: &ProveReport,
+    location: Option<Location>,
+) -> String {
+    let mut failures = Vec::new();
+    let mut unknowns = Vec::new();
+    let outcome = match &report.outcome {
+        ProveOutcome::Proved => ProveKind::Proved,
+        ProveOutcome::Failed { failures: fs } => {
+            failures = fs
+                .iter()
+                .map(|f: &Failure| JsonFailure {
+                    kind: obligation_kind(f.kind),
+                    label: &f.label,
+                    action: f.action.map(|id| program.actions[id.index()].name.as_str()),
+                    target: &f.target,
+                    pre: f.cti.pre.as_ref().map(|s| OwnedStep { program, state: decoded_state(s) }),
+                    post: f
+                        .cti
+                        .post
+                        .as_ref()
+                        .map(|s| OwnedStep { program, state: decoded_state(s) }),
+                })
+                .collect();
+            ProveKind::Failed
+        }
+        ProveOutcome::Unknown { unknowns: us } => {
+            unknowns = us
+                .iter()
+                .map(|u: &UnknownObligation| JsonUnknown {
+                    kind: obligation_kind(u.kind),
+                    label: &u.label,
+                    reason: &u.reason,
+                })
+                .collect();
+            ProveKind::Unknown
+        }
+        ProveOutcome::Error { message, .. } => ProveKind::Error { message, location },
+    };
+    to_string(&ProveJson {
+        version: 1,
+        spec,
+        model: Some(&program.model.name),
+        outcome,
+        obligations: report.obligations,
+        proved: report.proved,
+        failed: report.failed,
+        unknown: report.unknown,
+        seconds: report.elapsed.as_secs_f64(),
+        failures,
+        unknowns,
+    })
 }
 
 impl Serialize for Step<'_> {
