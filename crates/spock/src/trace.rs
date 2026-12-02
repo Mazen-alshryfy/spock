@@ -1,7 +1,7 @@
 //! `spock trace`: a trace of a system's run, checked against a model (RFD0008), and what the
 //! check found, for people or as RFD0003's JSON report.
 
-use std::process::ExitCode;
+use std::{io::Read as _, process::ExitCode};
 
 use spock_engine::trace::{Options, Outcome};
 use spock_report::{Sources, TraceFile};
@@ -15,7 +15,7 @@ const DIVERGES: u8 = 14;
 pub struct TraceArgs {
     /// The `.spock` file.
     spec: String,
-    /// The trace: JSON lines, or a behavior as `spock check` prints one.
+    /// The trace: JSON lines, a behavior as `spock check` prints one, or `-` for stdin.
     trace: String,
     /// The model to check the trace against, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
@@ -30,7 +30,10 @@ pub struct TraceArgs {
 }
 
 pub fn run(args: TraceArgs) -> ExitCode {
-    let (spec, model, path) = (args.spec.as_str(), args.model.as_deref(), args.trace.as_str());
+    let spec = args.spec.as_str();
+    let model = args.model.as_deref();
+    let from_stdin = args.trace == "-";
+    let path = if from_stdin { "<stdin>" } else { args.trace.as_str() };
     let cannot = |message: &str, location: Option<json::Location>, text: &str| {
         if args.json {
             println!("{}", json::trace_error(spec, model, path, message, location));
@@ -42,9 +45,17 @@ pub fn run(args: TraceArgs) -> ExitCode {
         Ok(loaded) => loaded,
         Err(not) => return cannot(&not.message, not.location, &not.text),
     };
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) => return cannot(&err.to_string(), None, &format!("{path}: {err}\n")),
+    let text = if from_stdin {
+        let mut buf = String::new();
+        match std::io::stdin().read_to_string(&mut buf) {
+            Ok(_) => buf,
+            Err(err) => return cannot(&err.to_string(), None, &format!("{path}: {err}\n")),
+        }
+    } else {
+        match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => return cannot(&err.to_string(), None, &format!("{path}: {err}\n")),
+        }
     };
     let trace = match spock_types::trace(&program, path, &text) {
         Ok(trace) => trace,

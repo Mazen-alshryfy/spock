@@ -365,9 +365,40 @@ model m {
 fn trace_error_summary_reports_error_line_not_first_state() {
     let d = dir(&[(
         "bad_action.jsonl",
-        "{\"action\":\"State::init\",\"state\":{\"in_flight\":[],\"got\":[]}}\n{\"action\":\"State::next\"}\n",
+        "{\"action\":\"State::init\",\"state\":{\"inbox\":[],\"got\":[]}}\n{\"action\":\"State::next\"}\n",
     )]);
     let run = spock(d.path(), &["trace", "channel.spock", "bad_action.jsonl", "--model", "lossy"]);
     assert_eq!(run.code, 150, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(!run.stdout.contains("no behavior matches the first of"), "stdout:\n{}", run.stdout);
+}
+
+#[test]
+fn trace_reads_from_stdin_with_dash() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let d = dir(&[]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(d.path())
+        .env("NO_COLOR", "1")
+        .args(["trace", "channel.spock", "-", "--model", "lossy", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spock spawns");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"{\"action\":\"State::init\",\"state\":{\"inbox\":[],\"got\":[]}}\n\
+              {\"action\":\"State::send\",\"args\":[1],\"state\":{\"inbox\":[1]}}\n",
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["outcome"]["kind"], "matches");
+    assert_eq!(v["trace"], "<stdin>");
 }
