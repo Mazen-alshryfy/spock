@@ -104,13 +104,15 @@ pub enum ProveOutcome {
 }
 
 impl ProveOutcome {
-    /// Exit code matching RFD0009 (0 proved, 12 invariant/inductive failed, 13 step property
-    /// failed, 15 unknown, 150 error).
+    /// Exit code matching RFD0009 (0 proved, 10 false/contradictory assumptions, 12 invariant or
+    /// inductive step failed, 13 step property failed, 15 unknown, 150 error).
     pub fn exit_code(&self) -> i32 {
         match self {
             ProveOutcome::Proved => 0,
             ProveOutcome::Failed { failures } => {
-                if failures.iter().all(|f| {
+                if failures.iter().any(|f| f.kind == ObligationKind::Vacuity) {
+                    10
+                } else if failures.iter().all(|f| {
                     matches!(f.kind, ObligationKind::StepProperty | ObligationKind::InitProperty)
                 }) {
                     13

@@ -204,6 +204,7 @@ model m {
 "#;
     let program = load_inline(spec, None);
     let report = prove(&program, &ProveOptions::default());
+    assert_eq!(report.outcome.exit_code(), 10);
     let ProveOutcome::Failed { failures } = report.outcome else {
         panic!("expected vacuity failure, got {:?}", report.outcome);
     };
