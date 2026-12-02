@@ -111,3 +111,59 @@ fn a_constraint_reading_a_key_is_checked_when_the_key_changes() {
     );
     assert_eq!((report.distinct, report.depth, &report.outcome), (6, 4, &Outcome::Ok));
 }
+
+#[test]
+fn a_constant_predicate_is_still_checked_on_initial_states() {
+    // A predicate that reads no state field has `reads == Fields::NONE`; initial states pass
+    // `changed == Fields::ALL`, so it must still be evaluated there (and in trace validation).
+    let inv = check("fn never(self) -> Bool { 1 == 2 }", "invariants = [State::never];");
+    assert_eq!(violation(&inv), ("State::never", 1));
+
+    let con = check("fn none(self) -> Bool { 1 == 2 }", "constraints = [State::none];");
+    assert_eq!((con.distinct, con.depth, &con.outcome), (0, 0, &Outcome::Ok));
+
+    let source = "
+        struct State { a: Int }
+        impl State {
+            action init() -> State { State { a: 0 } }
+            action next(self) -> State { Self { a: self.a } }
+            fn never(self) -> Bool { 1 == 2 }
+        }
+        fn starts_false() -> Temporal { State::never }
+        model m { init = State::init; next = State::next; properties = [starts_false]; }
+    ";
+    let init_prop = check_capped(&load(source, "m"), 100);
+    match &init_prop.outcome {
+        Outcome::TemporalViolated { name, trace, .. } => {
+            assert_eq!((name.as_str(), trace.len()), ("starts_false", 1));
+        }
+        outcome => panic!("expected initial property violation, got {outcome:?}"),
+    }
+
+    // Trace validation checks initial states through the same `failing` path.
+    let inv_source = "
+        struct State { a: Int }
+        impl State {
+            action init() -> State { State { a: 0 } }
+            action next(self) -> State { Self { a: self.a } }
+            fn never(self) -> Bool { 1 == 2 }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::never]; }
+    ";
+    let trace_res = spock_engine::validate(
+        &load(inv_source, "m"),
+        &spock_ir::Trace {
+            events: vec![spock_ir::Event { line: 1, action: None, state: spock_ir::Seen::Unknown }],
+        },
+        &spock_engine::trace::Options::default(),
+    );
+    assert!(
+        matches!(
+            trace_res.outcome,
+            spock_engine::trace::Outcome::InvariantViolated { ref name, at: 0, .. }
+                if name == "State::never"
+        ),
+        "expected trace InvariantViolated at 0, got {:?}",
+        trace_res.outcome
+    );
+}

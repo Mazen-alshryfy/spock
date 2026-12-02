@@ -270,7 +270,8 @@ fn failing_among<'s>(
     next: Option<&[Word]>,
     changed: Fields,
 ) -> Result<Option<String>, Error> {
-    for check in checks.iter().filter(|check| check.reads.meets(changed)) {
+    for check in checks.iter().filter(|check| changed == Fields::ALL || check.reads.meets(changed))
+    {
         let held = vm.holds(heap, &check.entry, cur, next).map_err(|e| e.context(&check.name))?;
         if !held {
             return Ok(Some(check.name.clone()));
