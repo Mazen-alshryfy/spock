@@ -1,0 +1,40 @@
+{
+  "name": "spock-cli",
+  "version": "0.5.0",
+  "description": "Statically typed TLA+ model checker — discover and check all .spock specs with one command",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/leostera/spock.git"
+  },
+  "homepage": "https://github.com/leostera/spock",
+  "bugs": {
+    "url": "https://github.com/leostera/spock/issues"
+  },
+  "keywords": [
+    "spock",
+    "tla",
+    "tlaplus",
+    "model-checker",
+    "formal-methods",
+    "verification"
+  ],
+  "bin": {
+    "spock": "bin/spock"
+  },
+  "files": [
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "optionalDependencies": {
+    "@leostera/spock-darwin-arm64": "0.5.0",
+    "@leostera/spock-darwin-x64": "0.5.0",
+    "@leostera/spock-linux-x64": "0.5.0",
+    "@leostera/spock-linux-arm64": "0.5.0",
+    "@leostera/spock-win32-x64": "0.5.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

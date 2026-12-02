@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to stage/publish (defaults to Cargo.toml workspace version)"
+        required: false
+        type: string
+      publish_npm:
+        description: "Publish staged packages to npm (requires NPM_TOKEN secret)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            bin: spock
+            archive: tar.gz
+          - os: macos-14
+            target: x86_64-apple-darwin
+            bin: spock
+            archive: tar.gz
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            bin: spock
+            archive: tar.gz
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            bin: spock
+            archive: tar.gz
+            musl: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: spock.exe
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build spock-cli
+        run: cargo build --release --locked -p spock-cli --target ${{ matrix.target }}
+
+      - name: Smoke test native binary
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          ./target/${{ matrix.target }}/release/${{ matrix.bin }} --version
+          ./target/${{ matrix.target }}/release/${{ matrix.bin }} check specs/tcommit.spock --no-cache
+
+      - name: Stage npm platform package
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Stage npm package & release archive
+        shell: bash
+        run: |
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          fi
+          VERSION_ARGS=()
+          if [ -n "$VERSION" ]; then
+            VERSION_ARGS=(--version "$VERSION")
+          fi
+          node npm/scripts/stage.mjs \
+            --target "${{ matrix.target }}" \
+            --binary "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            --out dist/npm \
+            "${VERSION_ARGS[@]}"
+
+          mkdir -p dist/release
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "dist/release/spock-${{ matrix.target }}.zip" "./target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          else
+            tar -czf "dist/release/spock-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
+          fi
+
+      - name: Upload npm package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-${{ matrix.target }}
+          path: dist/npm
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/release
+
+  publish:
+    name: Publish GitHub Release & npm
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download npm artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-*
+          path: dist/npm
+          merge-multiple: true
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist/release
+          merge-multiple: true
+
+      - name: Stage main spock-cli npm package
+        run: |
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          fi
+          VERSION_ARGS=()
+          if [ -n "$VERSION" ]; then
+            VERSION_ARGS=(--version "$VERSION")
+          fi
+          node npm/scripts/stage.mjs --main --out dist/npm "${VERSION_ARGS[@]}"
+
+      - name: Upload combined npm bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-all
+          path: dist/npm
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist/release
+          sha256sum * > SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}" * --title "${GITHUB_REF_NAME}" --generate-notes
+
+      - name: Publish packages to npm
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret not set; skipping npm publish (download npm-all artifact to publish locally)."
+            exit 0
+          fi
+          for dir in dist/npm/spock-*; do
+            if [ "$(basename "$dir")" != "spock-cli" ]; then
+              (cd "$dir" && npm publish --access public --provenance)
+            fi
+          done
+          (cd dist/npm/spock-cli && npm publish --access public --provenance)
