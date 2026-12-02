@@ -1,0 +1,60 @@
+// Regression: b233210 eta-reduction and constant RangeSet folding agree with check on every
+// model here. Except rng_len and rng_len_off: (0..=9).len() is refused (150) by prove and
+// --symbolic, a P3 completeness gap.
+struct State { s: Set<Int>, m: Map<Int, Int>, k: Int }
+impl State {
+    action init() -> State { State { s: {1, 2, 3}, m: {1 -> 10, 4 -> 40}, k: 0 } }
+    action next(self) -> State { self }
+    fn eta_plain(self) -> Bool { { x for x in self.s } == self.s }
+    fn eta_filter(self) -> Bool { { x for x in self.s if x > 1 } == self.s }
+    fn eta_filter2(self) -> Bool { { x for x in self.s if x > 1 } == {2, 3} }
+    fn eta_keys(self) -> Bool { { k for k in self.m.keys() } == {1, 4} }
+    fn eta_nested(self) -> Bool { { x for x in { y for y in self.s } } == self.s }
+    fn eta_shadow(self) -> Bool { { x for x in self.s if x != 2 } == self.s }
+    fn eta_range(self) -> Bool { { x for x in 0..5 } == (0..5) }
+    fn eta_range_ne(self) -> Bool { { x for x in 0..5 } == (0..=5) }
+    fn rng_empty_ex(self) -> Bool { (3..3) == (self.s - self.s) }
+    fn rng_empty_rev(self) -> Bool { (5..=2) == (self.s - self.s) }
+    fn rng_neg(self) -> Bool { (-5..=-1) == {-5, -4, -3, -2, -1} }
+    fn rng_neg_off(self) -> Bool { (-5..=-1) == {-5, -4, -3, -2} }
+    fn rng_63(self) -> Bool { 63 in (0..=63) && !(64 in (0..=63)) }
+    fn rng_64(self) -> Bool { 64 in (0..=64) && !(65 in (0..=64)) && !(-1 in (0..=64)) }
+    fn rng_65(self) -> Bool { (65 in (0..65)) == false }
+    fn rng_big(self) -> Bool { 100000 in (0..=100000) && !(100001 in (0..=100000)) }
+    fn rng_big_off(self) -> Bool { 100001 in (0..=100000) }
+    fn rng_sub(self) -> Bool { ((0..=10) - (0..5)) == (5..=10) }
+    fn rng_sub_off(self) -> Bool { ((0..=10) - (0..5)) == (6..=10) }
+    fn rng_union(self) -> Bool { ((0..3) | (3..=4)) == (0..=4) }
+    fn rng_inter(self) -> Bool { ((0..=100) & self.s) == self.s }
+    fn rng_inter_off(self) -> Bool { ((2..=100) & self.s) == self.s }
+    fn rng_len(self) -> Bool { (0..=9).len() == 10 }
+    fn rng_len_off(self) -> Bool { (0..=9).len() == 9 }
+    fn rng_var(self) -> Bool { (self.k..(self.k + 3)) == {0, 1, 2} }
+    fn rng_var_off(self) -> Bool { (self.k..(self.k + 3)) == {0, 1, 2, 3} }
+}
+model eta_plain { init = State::init; next = State::next; deadlock = false; invariants = [State::eta_plain]; }
+model eta_filter { init = State::init; next = State::next; deadlock = false; invariants = [State::eta_filter]; }
+model eta_filter2 { init = State::init; next = State::next; deadlock = false; invariants = [State::eta_filter2]; }
+model eta_keys { init = State::init; next = State::next; deadlock = false; invariants = [State::eta_keys]; }
+model eta_nested { init = State::init; next = State::next; deadlock = false; invariants = [State::eta_nested]; }
+model eta_shadow { init = State::init; next = State::next; deadlock = false; invariants = [State::eta_shadow]; }
+model eta_range { init = State::init; next = State::next; deadlock = false; invariants = [State::eta_range]; }
+model eta_range_ne { init = State::init; next = State::next; deadlock = false; invariants = [State::eta_range_ne]; }
+model rng_empty_ex { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_empty_ex]; }
+model rng_empty_rev { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_empty_rev]; }
+model rng_neg { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_neg]; }
+model rng_neg_off { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_neg_off]; }
+model rng_63 { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_63]; }
+model rng_64 { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_64]; }
+model rng_65 { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_65]; }
+model rng_big { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_big]; }
+model rng_big_off { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_big_off]; }
+model rng_sub { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_sub]; }
+model rng_sub_off { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_sub_off]; }
+model rng_union { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_union]; }
+model rng_inter { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_inter]; }
+model rng_inter_off { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_inter_off]; }
+model rng_len { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_len]; }
+model rng_len_off { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_len_off]; }
+model rng_var { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_var]; }
+model rng_var_off { init = State::init; next = State::next; deadlock = false; invariants = [State::rng_var_off]; }

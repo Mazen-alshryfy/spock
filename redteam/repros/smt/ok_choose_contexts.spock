@@ -1,0 +1,23 @@
+// Every choose has a witness wherever it is evaluated; check says ok on every model.
+fn least_ge(s: Set<Int>, x: Int) -> Int { choose y in s { y >= x } }
+struct State { s: Set<Int>, o: Option<Int>, k: Int }
+impl State {
+    action init() -> State { State { s: {1, 2, 3}, o: Some(2), k: 0 } }
+    action step(self) -> State { any x in self.s { Self { ..self, k: choose y in self.s { y >= x } } } }
+    fn via_fn(self) -> Bool { all x in self.s { least_ge(self.s, x) >= x } }
+    fn via_if(self) -> Bool { (if 3 in self.s { choose y in self.s { y >= 3 } } else { 0 }) >= 0 }
+    fn via_and(self) -> Bool { !(3 in self.s) || (choose y in self.s { y >= 3 }) == 3 }
+    fn via_match(self) -> Bool { (match self.o { Some(v) => choose y in self.s { y >= v }, None => 0 }) >= 0 }
+    fn via_action(self) -> Bool { self.k >= 0 }
+    fn via_exists(self) -> Bool { any x in self.s { (choose y in self.s { y >= x }) == x } }
+    fn via_let(self) -> Bool { all x in self.s { let m = choose y in self.s { y >= x }; m >= x } }
+    fn via_nested(self) -> Bool { all x in self.s { all z in self.s { (choose y in self.s { y >= x && y >= z }) >= x } } }
+}
+model fn_call { init = State::init; next = State::step; deadlock = false; invariants = [State::via_fn]; }
+model if_guard { init = State::init; next = State::step; deadlock = false; invariants = [State::via_if]; }
+model and_guard { init = State::init; next = State::step; deadlock = false; invariants = [State::via_and]; }
+model match_arm { init = State::init; next = State::step; deadlock = false; invariants = [State::via_match]; }
+model action_any { init = State::init; next = State::step; deadlock = false; invariants = [State::via_action]; }
+model exists_q { init = State::init; next = State::step; deadlock = false; invariants = [State::via_exists]; }
+model let_all { init = State::init; next = State::step; deadlock = false; invariants = [State::via_let]; }
+model nested { init = State::init; next = State::step; deadlock = false; invariants = [State::via_nested]; }

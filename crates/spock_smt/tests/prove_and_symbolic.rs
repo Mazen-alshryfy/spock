@@ -1267,3 +1267,29 @@ model lemma_only { init = State::init; next = State::next; deadlock = false; ind
         "spock_smt::check_symbolic must check inductive predicates: {sym:#?}"
     );
 }
+
+#[test]
+fn audit7_p3_range_set_len_proves_and_checks_symbolically() {
+    let spec = r#"
+struct State { lo: Int, hi: Int }
+impl State {
+    action init() -> State { State { lo: 0, hi: 9 } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool {
+        (0..=9).len() == 10
+            && (0..10).len() == 10
+            && (5..=3).len() == 0
+            && (5..5).len() == 0
+            && (self.lo..=self.hi).len() == 10
+            && (self.lo..self.hi).len() == 9
+    }
+}
+model m { init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+"#;
+    let prog = load_inline(spec, Some("m"));
+    assert_eq!(prove(&prog, &ProveOptions::default()).outcome, ProveOutcome::Proved);
+    assert_eq!(
+        check_symbolic(&prog, &SymbolicOptions { depth: 1, ..SymbolicOptions::default() }).outcome,
+        SymbolicOutcome::Ok
+    );
+}

@@ -3561,6 +3561,17 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 format!("(+ {})", terms.join(" "))
             });
         }
+        // 1b. Integer ranges `(lo..=hi).len()` and `(lo..hi).len()`: exact arithmetic length.
+        if let ExprKind::Builtin(Builtin::RangeSet, args) = &target.kind {
+            let lo = self.expr(&args[0])?;
+            let hi = self.expr(&args[1])?;
+            return Ok(format!("(ite (<= {lo} {hi}) (+ (- {hi} {lo}) 1) 0)"));
+        }
+        if let ExprKind::Builtin(Builtin::RangeSetExcl, args) = &target.kind {
+            let lo = self.expr(&args[0])?;
+            let hi = self.expr(&args[1])?;
+            return Ok(format!("(ite (< {lo} {hi}) (- {hi} {lo}) 0)"));
+        }
         // 2. `base | {e1, ..., ek}` or `{e1, ..., ek} | base`: exact `len(base) + new_elems`.
         if let ExprKind::Binary(BinOp::Union, a, b) = &target.kind {
             if let ExprKind::Set(elems) = &b.kind {
