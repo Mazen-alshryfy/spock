@@ -13,7 +13,7 @@ pub mod msl;
 #[cfg(target_os = "macos")]
 pub mod metal_rt;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 pub mod cuda_rt;
 
 use std::time::Instant;
@@ -74,9 +74,15 @@ pub fn run_native_gpu(
     {
         metal_rt::run_metal(prog, init_packed, init_generated, max_distinct)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     {
         cuda_rt::run_cuda(prog, init_packed, init_generated, max_distinct)
+    }
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    {
+        let _ = (prog, init_packed, init_generated, max_distinct);
+        Err("CUDA requires a dynamically linked Linux (glibc) build; install via `cargo install spock-cli`"
+            .to_owned())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -328,7 +334,7 @@ pub fn check_with_options(
                 }
             }
             Backend::Cuda => {
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(target_env = "musl")))]
                 {
                     match cuda_rt::run_cuda(
                         &prog,
@@ -343,6 +349,12 @@ pub fn check_with_options(
                             ))));
                         }
                     }
+                }
+                #[cfg(all(target_os = "linux", target_env = "musl"))]
+                {
+                    return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+                        "CUDA requires a dynamically linked Linux (glibc) build; install via `cargo install spock-cli`",
+                    )));
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
