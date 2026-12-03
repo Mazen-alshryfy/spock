@@ -158,7 +158,8 @@ __device__ static inline uint warp_broadcast_first(uint v) {
 /// Emits complete primary CUDA C++ source for `prog` (direct + rehash kernels only;
 /// partitioned scatter/insert kernels are emitted lazily when the table exceeds L2).
 pub fn emit_cuda(prog: &PackedProgram) -> String {
-    let mut s = emit_body(prog, CodegenTarget::Cuda);
+    let loop_switch = prog.layout.total_bits <= 63 || prog.actions.len() > 24;
+    let mut s = emit_body(prog, CodegenTarget::Cuda, loop_switch);
     if prog.layout.total_bits <= 52 {
         s.push_str(CUDA_QUOT32_COMMON);
         s.push_str(CUDA_QUOT32_DIRECT);
@@ -175,7 +176,7 @@ pub fn emit_cuda(prog: &PackedProgram) -> String {
 
 /// Emits lazy L2-resident partitioned QUOT32 scatter + insert kernels.
 pub fn emit_cuda_quot32_scatter(prog: &PackedProgram) -> String {
-    let mut s = emit_body(prog, CodegenTarget::Cuda);
+    let mut s = emit_body(prog, CodegenTarget::Cuda, false);
     s.push_str(CUDA_QUOT32_COMMON);
     s.push_str(CUDA_QUOT32_SCATTER);
     s
@@ -190,7 +191,7 @@ pub fn emit_cuda_inline63(prog: &PackedProgram) -> String {
 
 /// Emits lazy L2-resident partitioned INLINE63 scatter + insert kernels (native 64-bit CAS).
 pub fn emit_cuda_inline63_scatter(prog: &PackedProgram) -> String {
-    let mut s = emit_body(prog, CodegenTarget::Cuda);
+    let mut s = emit_body(prog, CodegenTarget::Cuda, false);
     s.push_str(CUDA_INLINE63_COMMON);
     s.push_str(CUDA_INLINE63_SCATTER);
     s
@@ -394,7 +395,7 @@ const CUDA_QUOT32_SCATTER: &str = r#"struct Quot32ScatterSink {
     uint    np_mask;
     uint    scap;
 
-    __device__ __attribute__((noinline)) void emit(const uint* next, uint&, bool&) {
+    __device__ inline void emit(const uint* next, uint&, bool&) {
         uint2 nv = pack_u2(next);
         uint64_t h = biject_b(nv);
         uint b = uint(h >> pk) & np_mask;
@@ -746,7 +747,7 @@ const CUDA_INLINE63_SCATTER: &str = r#"struct Inline63ScatterSink {
     uint    np_mask;
     uint    scap;
 
-    __device__ __attribute__((noinline)) void emit(const uint* next, uint&, bool&) {
+    __device__ inline void emit(const uint* next, uint&, bool&) {
         uint2 nv = pack_u2(next);
         uint h = hash_u2(nv);
         uint b = (h >> pk) & np_mask;

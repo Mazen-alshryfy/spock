@@ -26,7 +26,8 @@ pub(crate) enum CodegenTarget {
 /// instantiation of `run_actions`). Partitioned `expand_scatter` + `insert_partitions` are
 /// emitted lazily via [`emit_msl_quot32_scatter`] only when a model grows past 64 MiB.
 pub fn emit_msl(prog: &PackedProgram) -> String {
-    let mut s = emit_body(prog, CodegenTarget::Msl);
+    let loop_switch = prog.layout.total_bits <= 62 || prog.actions.len() > 24;
+    let mut s = emit_body(prog, CodegenTarget::Msl, loop_switch);
     if prog.layout.total_bits <= 52 {
         s.push_str(QUOT32_COMMON);
         s.push_str(QUOT32_DIRECT_KERNELS);
@@ -43,7 +44,7 @@ pub fn emit_msl(prog: &PackedProgram) -> String {
 
 /// Emits the partitioned QUOT32 scatter+insert kernels lazily when `table_cap >= 64 MiB`.
 pub fn emit_msl_quot32_scatter(prog: &PackedProgram) -> String {
-    let mut s = emit_body(prog, CodegenTarget::Msl);
+    let mut s = emit_body(prog, CodegenTarget::Msl, false);
     s.push_str(QUOT32_COMMON);
     s.push_str(QUOT32_SCATTER_KERNELS);
     s
@@ -51,13 +52,13 @@ pub fn emit_msl_quot32_scatter(prog: &PackedProgram) -> String {
 
 /// Emits the partitioned INLINE62 scatter+claim kernels lazily when `table_cap >= 64 MiB`.
 pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> String {
-    let mut s = emit_body(prog, CodegenTarget::Msl);
+    let mut s = emit_body(prog, CodegenTarget::Msl, false);
     s.push_str(INLINE62_COMMON);
     s.push_str(INLINE62_SCATTER_KERNELS);
     s
 }
 
-pub(crate) fn emit_body(prog: &PackedProgram, target: CodegenTarget) -> String {
+pub(crate) fn emit_body(prog: &PackedProgram, target: CodegenTarget, loop_switch: bool) -> String {
     let w = prog.layout.words;
     let num_actions = prog.actions.len();
     let mask_words = num_actions.div_ceil(32).max(1);
@@ -576,7 +577,10 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
     }
     writeln!(s, "    return true;\n}}\n").unwrap();
 
-    // Emit straight-line action runner parameterized over the backend Sink.
+    // Emit uniform loop+switch action runner parameterized over the backend Sink (P2-AO):
+    // instantiates fault handling, `post_action_check`, and `sink.emit` ONCE instead of
+    // duplicating them `N` times across `N` actions, preventing O(N^2) LLVM/Metal/PTXAS JIT
+    // blowup while keeping `_act` uniform across every thread in a warp/SIMDgroup.
     writeln!(
         s,
         "template <typename Sink>\n{q_fn} void run_actions({q_thread}const uint* cur, {q_dev}Status* status, {q_thread}uint& local_gen, {q_thread}Sink& sink) {{"
@@ -585,11 +589,26 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
     writeln!(s, "    uint flags = 0u;").unwrap();
     writeln!(s, "    bool aborted = false;").unwrap();
     writeln!(s, "    uint next[STATE_WORDS];").unwrap();
-    for (ai, act) in prog.actions.iter().enumerate() {
-        let is_dead_end = action_is_dead_end(act);
-        writeln!(s, "    if (!aborted) {{").unwrap();
+    let use_loop = (loop_switch && prog.actions.len() > 4) || outline_actions;
+    if use_loop {
+        writeln!(s, "    #pragma clang loop unroll(disable)").unwrap();
+        writeln!(
+            s,
+            "    for (uint _act = 0u; _act < {}u && !aborted; ++_act) {{",
+            prog.actions.len()
+        )
+        .unwrap();
         writeln!(s, "        uint range_id = 0u;").unwrap();
-        writeln!(s, "        bool _fired = try_action_{ai}(cur, next, flags, range_id);").unwrap();
+        writeln!(s, "        bool _fired = false;").unwrap();
+        writeln!(s, "        switch (_act) {{").unwrap();
+        for ai in 0..prog.actions.len() {
+            writeln!(
+                s,
+                "            case {ai}u: _fired = try_action_{ai}(cur, next, flags, range_id); break;"
+            )
+            .unwrap();
+        }
+        writeln!(s, "        }}").unwrap();
         writeln!(s, "        if (flags != 0u) {{").unwrap();
         writeln!(s, "            if (flags & FLAG_OVERFLOW) record_fault(status, 4u, 0u);")
             .unwrap();
@@ -603,19 +622,51 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
         writeln!(s, "            else if (flags & FLAG_RANGE_VIOL) record_fault(status, 1u, 0x80000000u | range_id);").unwrap();
         writeln!(s, "            else record_fault(status, 5u, 0u);").unwrap();
         writeln!(s, "            aborted = true;").unwrap();
-        if is_dead_end {
-            writeln!(s, "        }}").unwrap();
-            writeln!(s, "        (void)_fired;").unwrap();
-        } else {
-            writeln!(s, "        }} else if (_fired) {{").unwrap();
-            writeln!(s, "            local_gen += 1u;").unwrap();
-            writeln!(s, "            if (post_action_check(cur, next, status, flags, aborted)) {{")
-                .unwrap();
-            writeln!(s, "                sink.emit(next, flags, aborted);").unwrap();
-            writeln!(s, "            }}").unwrap();
-            writeln!(s, "        }}").unwrap();
-        }
+        writeln!(s, "        }} else if (_fired) {{").unwrap();
+        writeln!(s, "            local_gen += 1u;").unwrap();
+        writeln!(s, "            if (post_action_check(cur, next, status, flags, aborted)) {{")
+            .unwrap();
+        writeln!(s, "                sink.emit(next, flags, aborted);").unwrap();
+        writeln!(s, "            }}").unwrap();
+        writeln!(s, "        }}").unwrap();
         writeln!(s, "    }}").unwrap();
+    } else {
+        for (ai, act) in prog.actions.iter().enumerate() {
+            let is_dead_end = action_is_dead_end(act);
+            writeln!(s, "    if (!aborted) {{").unwrap();
+            writeln!(s, "        uint range_id = 0u;").unwrap();
+            writeln!(s, "        bool _fired = try_action_{ai}(cur, next, flags, range_id);")
+                .unwrap();
+            writeln!(s, "        if (flags != 0u) {{").unwrap();
+            writeln!(s, "            if (flags & FLAG_OVERFLOW) record_fault(status, 4u, 0u);")
+                .unwrap();
+            writeln!(
+                s,
+                "            else if (flags & FLAG_SEQ_OVERFLOW) record_fault(status, 8u, 0u);"
+            )
+            .unwrap();
+            writeln!(s, "            else if (flags & FLAG_SET_OOB) record_fault(status, 9u, 0u);")
+                .unwrap();
+            writeln!(s, "            else if (flags & FLAG_RANGE_VIOL) record_fault(status, 1u, 0x80000000u | range_id);").unwrap();
+            writeln!(s, "            else record_fault(status, 5u, 0u);").unwrap();
+            writeln!(s, "            aborted = true;").unwrap();
+            if is_dead_end {
+                writeln!(s, "        }}").unwrap();
+                writeln!(s, "        (void)_fired;").unwrap();
+            } else {
+                writeln!(s, "        }} else if (_fired) {{").unwrap();
+                writeln!(s, "            local_gen += 1u;").unwrap();
+                writeln!(
+                    s,
+                    "            if (post_action_check(cur, next, status, flags, aborted)) {{"
+                )
+                .unwrap();
+                writeln!(s, "                sink.emit(next, flags, aborted);").unwrap();
+                writeln!(s, "            }}").unwrap();
+                writeln!(s, "        }}").unwrap();
+            }
+            writeln!(s, "    }}").unwrap();
+        }
     }
     writeln!(s, "    sink.finish(flags, aborted);").unwrap();
     writeln!(s, "    if (!aborted && local_gen == 0u && CHECK_DEADLOCK) {{").unwrap();
