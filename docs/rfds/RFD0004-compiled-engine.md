@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-28
-- Updated: 2026-11-30 (exact states, not fingerprints, decided by Leo)
+- Updated: 2026-12-03 (the VM's loop again, where no code may be made at run time: RFD0011)
 
 ## Summary
 
@@ -171,8 +171,10 @@ Leaving out MCPaxos, whose 25 states leave only the start of each command:
 
 ## Goals
 
-- **Every model compiles.** There is no interpreter and no fallback. A construct the
-  compiler doesn't support yet is an error that names it, at its source location.
+- **Every model compiles.** Nothing falls back to an interpreter. A construct the
+  compiler doesn't support yet is an error that names it, at its source location. Where no
+  code may be made at run time, in wasm, the VM's loop runs the compiled bytecode in place
+  of machine code (RFD0011).
 - **RFD0001's meaning, exactly**, including its errors and where they are reported.
 - **TLC's answers** on the ports in `specs/`, by RFD0003's parity rule, checked by the
   oracle.
@@ -504,7 +506,9 @@ The first cut was implemented on 2026-11-29. It passed every engine test, and th
 sweep gave the VM's answers on every pair. On 2026-11-30, after every engine test and the
 oracle's 179 models gave the same answers on both, the VM's loop was removed: machine code
 runs everything, constants included. The VM's state (registers, loops, builders, frames)
-and its operations stay, as what machine code and the helpers share.
+and its operations stay, as what machine code and the helpers share. On 2026-12-03 the
+loop came back on those operations, for wasm, where no code may be made at run time
+(RFD0011). Machine code still runs everything wherever it can be made.
 
 ### The search
 
@@ -656,7 +660,8 @@ compile time, the layout of each field, and states per second for each level.
 5. **Slice 5, in progress.** Machine code, through Cranelift (The backend, Machine code).
    Target: within 3x of hand-compiled code, and 100x TLC with all cores on the large
    models. The VM's loop was removed on 2026-11-30, once machine code gave the same
-   answers on every pair, as the oracle checks.
+   answers on every pair, as the oracle checks. It came back on 2026-12-03 for wasm
+   (RFD0011).
 6. **Symmetry and views** (RFD0007), from 2026-11-29, before slice 5. Liveness under
    fairness, refinement's fairness included, is RFD0006's.
 
