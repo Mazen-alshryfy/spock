@@ -151,6 +151,8 @@ fn copy_buffer_gpu(
         blit.end_encoding();
         wait_cmd(cmd)?;
     } else {
+        // SAFETY: `src` and `dst` are distinct `StorageModeShared` Metal buffers of at least
+        // `bytes` bytes, and no GPU command referencing them is in flight.
         unsafe {
             ptr::copy_nonoverlapping(
                 src.contents().cast::<u8>(),
@@ -160,6 +162,33 @@ fn copy_buffer_gpu(
         }
     }
     Ok(())
+}
+
+/// Reads a `#[repr(C)] Copy` value from the start of a synchronized shared Metal buffer.
+#[inline]
+fn read_pod<T: Copy>(buf: &Buffer) -> T {
+    debug_assert!((buf.length() as usize) >= mem::size_of::<T>());
+    // SAFETY: `buf` was allocated via `try_alloc_uninit` with `StorageModeShared`, is page-aligned
+    // (satisfying `T`'s alignment), has length >= `size_of::<T>()`, and the prior GPU command
+    // buffer has completed via `wait_cmd`.
+    unsafe { *buf.contents().cast::<T>() }
+}
+
+/// Writes a `#[repr(C)] Copy` value to the start of an idle shared Metal buffer.
+#[inline]
+fn write_pod<T: Copy>(buf: &Buffer, val: T) {
+    debug_assert!((buf.length() as usize) >= mem::size_of::<T>());
+    // SAFETY: `buf` was allocated via `try_alloc_uninit` with `StorageModeShared`, is page-aligned,
+    // has length >= `size_of::<T>()`, and no GPU command is currently reading/writing `buf`.
+    unsafe { *buf.contents().cast::<T>() = val };
+}
+
+/// Zeroes `bytes` bytes at the start of an idle shared Metal buffer.
+#[inline]
+fn zero_bytes(buf: &Buffer, bytes: usize) {
+    debug_assert!((buf.length() as usize) >= bytes);
+    // SAFETY: `buf` is a non-null `StorageModeShared` buffer of at least `bytes` bytes and idle.
+    unsafe { ptr::write_bytes(buf.contents().cast::<u8>(), 0, bytes) };
 }
 
 fn try_alloc_uninit(device: &Device, bytes: usize) -> Result<Buffer, String> {
@@ -180,9 +209,7 @@ fn try_alloc_uninit(device: &Device, bytes: usize) -> Result<Buffer, String> {
 fn try_alloc_zeroed(device: &Device, bytes: usize) -> Result<Buffer, String> {
     let len = bytes.max(8);
     let buf = try_alloc_uninit(device, len)?;
-    unsafe {
-        ptr::write_bytes(buf.contents().cast::<u8>(), 0, len);
-    }
+    zero_bytes(&buf, len);
     Ok(buf)
 }
 
@@ -200,9 +227,7 @@ fn try_alloc_zeroed_gpu(
         blit.end_encoding();
         wait_cmd(cmd)?;
     } else {
-        unsafe {
-            ptr::write_bytes(buf.contents().cast::<u8>(), 0, len);
-        }
+        zero_bytes(&buf, len);
     }
     Ok(buf)
 }
@@ -498,6 +523,8 @@ fn run_quot32(
     // Seed initial states into seen_table & frontier_a (partition-local linear probing).
     let mut disp_bits = quot32_disp_bits(total_bits, table_k);
     let mut seen_count: usize = 0;
+    // SAFETY: `seen_table` holds `table_cap` u32 slots and `frontier_a` holds `init_packed.len()`
+    // packed 2-word states (all within capacity); neither buffer is accessed by the GPU yet.
     unsafe {
         let tbl = seen_table.contents().cast::<u32>();
         let fa = frontier_a.contents().cast::<u32>();
@@ -598,9 +625,10 @@ fn run_quot32(
             let new_disp_bits = quot32_disp_bits(total_bits, new_k);
             let new_table = try_alloc_zeroed_gpu(device, queue, new_cap * 4)?;
             let old_cap_u32 = checked_u32(table_cap, "quot32 rehash old_cap")?;
-            unsafe {
-                *status_buf.contents().cast::<StatusWords>() = StatusWords::default();
-                *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+            write_pod(&status_buf, StatusWords::default());
+            write_pod(
+                &params_buf,
+                ParamsWords {
                     seen_count: old_cap_u32,
                     table_mask: (table_cap - 1) as u32,
                     table_k,
@@ -612,8 +640,8 @@ fn run_quot32(
                     part_mask,
                     new_part_mask,
                     ..ParamsWords::default()
-                };
-            }
+                },
+            );
             let cmd = queue.new_command_buffer();
             dispatch_1d(cmd, p_rehash, table_cap, |enc| {
                 enc.set_buffer(0, Some(&seen_table), 0);
@@ -622,7 +650,7 @@ fn run_quot32(
                 enc.set_buffer(3, Some(&params_buf), 0);
             });
             wait_cmd(cmd)?;
-            let rst = unsafe { *status_buf.contents().cast::<StatusWords>() };
+            let rst: StatusWords = read_pod(&status_buf);
             if rst.fault_kind != 0 {
                 return Ok(None);
             }
@@ -647,9 +675,10 @@ fn run_quot32(
             let fl_u32 = checked_u32(frontier_len, "quot32 frontier_len")?;
             let sc_u32 = checked_u32(seen_count, "quot32 seen_count")?;
             let bc_u32 = checked_u32(b_cap, "quot32 cand_cap")?;
-            unsafe {
-                *status_buf.contents().cast::<StatusWords>() = StatusWords::default();
-                *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+            write_pod(&status_buf, StatusWords::default());
+            write_pod(
+                &params_buf,
+                ParamsWords {
                     frontier_len: fl_u32,
                     seen_count: sc_u32,
                     table_mask: (table_cap - 1) as u32,
@@ -659,8 +688,8 @@ fn run_quot32(
                     part_k,
                     part_mask,
                     ..ParamsWords::default()
-                };
-            }
+                },
+            );
             let cmd = queue.new_command_buffer();
             dispatch_1d(cmd, p_step, frontier_len, |enc| {
                 enc.set_buffer(0, Some(&frontier_a), 0);
@@ -672,7 +701,7 @@ fn run_quot32(
             wait_cmd(cmd)?;
             stats.commit_ms += t1.elapsed().as_secs_f64() * 1000.0;
 
-            let st = unsafe { *status_buf.contents().cast::<StatusWords>() };
+            let st: StatusWords = read_pod(&status_buf);
             if st.fault_kind == 6 || st.fault_kind == 7 {
                 return Ok(None);
             }
@@ -706,10 +735,11 @@ fn run_quot32(
                 let mut cur_chunk = (frontier_len - chunk_start).min(chunk_limit);
                 let chunk_gen = loop {
                     let t1 = Instant::now();
-                    unsafe {
-                        ptr::write_bytes(bcbuf.contents().cast::<u8>(), 0, num_parts * 64);
-                        *status_buf.contents().cast::<StatusWords>() = StatusWords::default();
-                        *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+                    zero_bytes(bcbuf, num_parts * 64);
+                    write_pod(&status_buf, StatusWords::default());
+                    write_pod(
+                        &params_buf,
+                        ParamsWords {
                             frontier_len: checked_u32(cur_chunk, "quot32 scatter chunk")?,
                             frontier_base: checked_u32(chunk_start, "quot32 scatter base")?,
                             part_k,
@@ -717,8 +747,8 @@ fn run_quot32(
                             num_parts_mask: (num_parts - 1) as u32,
                             slice_cap: checked_u32(slice_cap, "quot32 slice_cap")?,
                             ..ParamsWords::default()
-                        };
-                    }
+                        },
+                    );
                     let cmd = queue.new_command_buffer();
                     dispatch_1d(cmd, p_scatter, cur_chunk, |enc| {
                         enc.set_buffer(0, Some(&frontier_a), 0);
@@ -730,7 +760,7 @@ fn run_quot32(
                     wait_cmd(cmd)?;
                     stats.expand_ms += t1.elapsed().as_secs_f64() * 1000.0;
 
-                    let st = unsafe { *status_buf.contents().cast::<StatusWords>() };
+                    let st: StatusWords = read_pod(&status_buf);
                     if st.fault_kind == 6 {
                         if cur_chunk <= 1024 {
                             return Ok(None);
@@ -749,9 +779,10 @@ fn run_quot32(
 
                 // Insert all P partitions in linear TG order (1-2 4 MiB partitions in SLC!).
                 let t2 = Instant::now();
-                unsafe {
-                    *status_buf.contents().cast::<StatusWords>() = StatusWords::default();
-                    *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+                write_pod(&status_buf, StatusWords::default());
+                write_pod(
+                    &params_buf,
+                    ParamsWords {
                         table_mask: (table_cap - 1) as u32,
                         cand_cap: checked_u32(b_cap, "quot32 front_b cap")?,
                         table_k,
@@ -763,8 +794,8 @@ fn run_quot32(
                         slice_cap: checked_u32(slice_cap, "quot32 slice_cap")?,
                         tgs_per_part: TGS_PER_PART as u32,
                         ..ParamsWords::default()
-                    };
-                }
+                    },
+                );
                 let cmd2 = queue.new_command_buffer();
                 dispatch_tgs(cmd2, p_insert, num_parts * TGS_PER_PART, insert_tg, |enc| {
                     enc.set_buffer(0, Some(sbuf), 0);
@@ -777,7 +808,7 @@ fn run_quot32(
                 wait_cmd(cmd2)?;
                 stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
-                let st = unsafe { *status_buf.contents().cast::<StatusWords>() };
+                let st: StatusWords = read_pod(&status_buf);
                 if st.fault_kind == 6 || st.fault_kind == 7 {
                     return Ok(None);
                 }
@@ -872,6 +903,8 @@ fn run_inline62(
     let params_buf = try_alloc_zeroed(device, mem::size_of::<ParamsWords>())?;
 
     let mut seen_count: usize = 0;
+    // SAFETY: `seen_table` holds `table_cap` uint2 slots and `frontier_a` holds `init_packed.len()`
+    // uint2 states; neither buffer is in use by the GPU during host seeding.
     unsafe {
         let tbl = seen_table.contents().cast::<u32>();
         let fa = frontier_a.contents().cast::<u32>();
@@ -941,9 +974,10 @@ fn run_inline62(
                 let fl_u32 = checked_u32(frontier_len, "inline62 frontier_len")?;
                 let sc_u32 = checked_u32(seen_count, "inline62 seen_count")?;
                 let cc_u32 = checked_u32(cand_cap, "inline62 cand_cap")?;
-                unsafe {
-                    *status_buf.contents().cast::<StatusWords>() = StatusWords::default();
-                    *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+                write_pod(&status_buf, StatusWords::default());
+                write_pod(
+                    &params_buf,
+                    ParamsWords {
                         frontier_len: fl_u32,
                         seen_count: sc_u32,
                         table_mask: (table_cap - 1) as u32,
@@ -951,8 +985,8 @@ fn run_inline62(
                         part_k,
                         part_mask,
                         ..ParamsWords::default()
-                    };
-                }
+                    },
+                );
                 let cmd = queue.new_command_buffer();
                 dispatch_1d(cmd, p_expand, frontier_len, |enc| {
                     enc.set_buffer(0, Some(&frontier_a), 0);
@@ -964,7 +998,7 @@ fn run_inline62(
                 wait_cmd(cmd)?;
                 stats.expand_ms += t1.elapsed().as_secs_f64() * 1000.0;
 
-                let st = unsafe { *status_buf.contents().cast::<StatusWords>() };
+                let st: StatusWords = read_pod(&status_buf);
                 if st.fault_kind == 6 {
                     let tg = Instant::now();
                     cand_cap = (st.cand_count as usize).max(cand_cap * 2).next_power_of_two();
@@ -1013,14 +1047,15 @@ fn run_inline62(
                     let new_part_k = new_k.min(INLINE62_PART_K);
                     let new_part_mask = (1u32 << new_part_k) - 1;
                     let new_table = try_alloc_zeroed_gpu(device, queue, new_cap * 8)?;
-                    unsafe {
-                        *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+                    write_pod(
+                        &params_buf,
+                        ParamsWords {
                             seen_count: old_cap_u32,
                             new_mask: (new_cap - 1) as u32,
                             new_part_mask,
                             ..ParamsWords::default()
-                        };
-                    }
+                        },
+                    );
                     let cmd = queue.new_command_buffer();
                     dispatch_1d(cmd, p_rehash, table_cap, |enc| {
                         enc.set_buffer(0, Some(&seen_table), 0);
@@ -1055,9 +1090,10 @@ fn run_inline62(
                 let sc_u32 = checked_u32(seen_count, "inline62 seen_count")?;
                 let cc_u32 = checked_u32(cand_cap, "inline62 cand_cap")?;
                 let cnt_u32 = checked_u32(cand_count, "inline62 cand_count")?;
-                unsafe {
-                    *status_buf.contents().cast::<StatusWords>() = StatusWords::default();
-                    *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+                write_pod(&status_buf, StatusWords::default());
+                write_pod(
+                    &params_buf,
+                    ParamsWords {
                         frontier_len: fl_u32,
                         seen_count: sc_u32,
                         table_mask: (table_cap - 1) as u32,
@@ -1066,8 +1102,8 @@ fn run_inline62(
                         part_k,
                         part_mask,
                         ..ParamsWords::default()
-                    };
-                }
+                    },
+                );
                 let cmd2 = queue.new_command_buffer();
                 dispatch_1d(cmd2, p_claim, cand_count, |enc| {
                     enc.set_buffer(0, Some(&seen_table), 0);
@@ -1087,7 +1123,7 @@ fn run_inline62(
                 wait_cmd(cmd2)?;
                 stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
-                let st = unsafe { *status_buf.contents().cast::<StatusWords>() };
+                let st: StatusWords = read_pod(&status_buf);
                 if let Some(out) = decode_fault(prog, st, depth) {
                     stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
                     return Ok((out, stats));
@@ -1132,14 +1168,15 @@ fn run_inline62(
                     let new_part_k = new_k.min(INLINE62_PART_K);
                     let new_part_mask = (1u32 << new_part_k) - 1;
                     let new_table = try_alloc_zeroed_gpu(device, queue, new_cap * 8)?;
-                    unsafe {
-                        *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+                    write_pod(
+                        &params_buf,
+                        ParamsWords {
                             seen_count: old_cap_u32,
                             new_mask: (new_cap - 1) as u32,
                             new_part_mask,
                             ..ParamsWords::default()
-                        };
-                    }
+                        },
+                    );
                     let cmd = queue.new_command_buffer();
                     dispatch_1d(cmd, p_rehash, table_cap, |enc| {
                         enc.set_buffer(0, Some(&seen_table), 0);
@@ -1162,10 +1199,11 @@ fn run_inline62(
 
                 let chunk_gen = loop {
                     let t1 = Instant::now();
-                    unsafe {
-                        ptr::write_bytes(bcbuf.contents().cast::<u8>(), 0, cur_num_parts * 64);
-                        *status_buf.contents().cast::<StatusWords>() = StatusWords::default();
-                        *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+                    zero_bytes(bcbuf, cur_num_parts * 64);
+                    write_pod(&status_buf, StatusWords::default());
+                    write_pod(
+                        &params_buf,
+                        ParamsWords {
                             frontier_len: checked_u32(cur_chunk, "inline62 scatter chunk")?,
                             frontier_base: checked_u32(chunk_start, "inline62 scatter base")?,
                             part_k,
@@ -1173,8 +1211,8 @@ fn run_inline62(
                             num_parts_mask: (cur_num_parts - 1) as u32,
                             slice_cap: checked_u32(slice_cap, "inline62 slice_cap")?,
                             ..ParamsWords::default()
-                        };
-                    }
+                        },
+                    );
                     let cmd = queue.new_command_buffer();
                     dispatch_1d(cmd, p_scatter, cur_chunk, |enc| {
                         enc.set_buffer(0, Some(&frontier_a), 0);
@@ -1186,7 +1224,7 @@ fn run_inline62(
                     wait_cmd(cmd)?;
                     stats.expand_ms += t1.elapsed().as_secs_f64() * 1000.0;
 
-                    let st = unsafe { *status_buf.contents().cast::<StatusWords>() };
+                    let st: StatusWords = read_pod(&status_buf);
                     if st.fault_kind == 6 {
                         if cur_chunk <= 1024 {
                             return Err("inline62 scatter slice overflow at min chunk".to_owned());
@@ -1222,9 +1260,10 @@ fn run_inline62(
                     }
 
                     let t2 = Instant::now();
-                    unsafe {
-                        *status_buf.contents().cast::<StatusWords>() = StatusWords::default();
-                        *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+                    write_pod(&status_buf, StatusWords::default());
+                    write_pod(
+                        &params_buf,
+                        ParamsWords {
                             table_mask: (table_cap - 1) as u32,
                             front_out_base: checked_u32(next_acc, "inline62 front_out_base")?,
                             part_k,
@@ -1233,8 +1272,8 @@ fn run_inline62(
                             slice_cap: checked_u32(slice_cap, "inline62 slice_cap")?,
                             tgs_per_part: TGS_PER_PART as u32,
                             ..ParamsWords::default()
-                        };
-                    }
+                        },
+                    );
                     let cmd2 = queue.new_command_buffer();
                     dispatch_tgs(
                         cmd2,
@@ -1261,7 +1300,7 @@ fn run_inline62(
                     wait_cmd(cmd2)?;
                     stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
-                    let st = unsafe { *status_buf.contents().cast::<StatusWords>() };
+                    let st: StatusWords = read_pod(&status_buf);
                     if let Some(out) = decode_fault(prog, st, depth) {
                         stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
                         return Ok((out, stats));
@@ -1380,7 +1419,11 @@ fn run_slab(
         let off_bytes = (*pool_used_pages) * page_bytes;
         *pool_used_pages += 1;
         let gpu_addr = pool.gpu_address() + off_bytes as u64;
+        // SAFETY: `off_bytes < pool_cap_pages * page_bytes <= pool.length()` and `page_bytes` is a
+        // multiple of 4, so `cpu_ptr` stays inside `pool` (kept alive in `slab_pools`).
         let cpu_ptr = unsafe { pool.contents().cast::<u8>().add(off_bytes).cast::<u32>() };
+        // SAFETY: `b < SLAB_NUM_PARTS` and `p_idx < 64`, so `(b << 6) | p_idx` is within
+        // `part_slab_ptrs_buf` (`SLAB_NUM_PARTS * 64` u64 entries) while the GPU is idle.
         unsafe {
             *part_slab_ptrs_buf.contents().cast::<u64>().add((b << 6) | p_idx) = gpu_addr;
         }
@@ -1426,8 +1469,10 @@ fn run_slab(
         let pbase = b << part_k;
         loop {
             let slot = pbase | (lslot as usize);
+            // SAFETY: `slot < table_cap` and the GPU is idle during initial-state seeding.
             let entry = unsafe { *seen_table.contents().cast::<u32>().add(slot) };
             if entry == 0 {
+                // SAFETY: `b < SLAB_NUM_PARTS`, so `b << 4` is in-bounds of `part_counts_buf`.
                 let lid = unsafe { *part_counts_buf.contents().cast::<u32>().add(b << 4) } as usize;
                 while (lid + 1) > part_pages[b] * SLAB_PAGE_STATES {
                     alloc_part_page(
@@ -1440,6 +1485,9 @@ fn run_slab(
                         &mut total_slab_pages,
                     )?;
                 }
+                // SAFETY: `alloc_part_page` ensured page `lid >> SLAB_PAGE_SHIFT` exists with room
+                // for `w` u32 words; `slot < table_cap`, `b < SLAB_NUM_PARTS`, and
+                // `seen_count < init_packed.len() <= front_a_cap`.
                 unsafe {
                     let dst =
                         part_cpu_ptrs[b][lid >> SLAB_PAGE_SHIFT].add((lid & SLAB_PAGE_MASK) * w);
@@ -1455,11 +1503,14 @@ fn run_slab(
             }
             if (entry & 0x7FF0_0000) == h2_shifted {
                 let olid = ((entry & 0x000F_FFFF) - 1) as usize;
+                // SAFETY: `olid` was previously inserted into partition `b`, so its slab page and
+                // `w` state words are allocated and initialized.
                 let op = unsafe {
                     part_cpu_ptrs[b][olid >> SLAB_PAGE_SHIFT].add((olid & SLAB_PAGE_MASK) * w)
                 };
                 let mut eq = true;
                 for (i, &sw) in st.iter().enumerate().take(w) {
+                    // SAFETY: `i < w`, within the `w`-word state slot at `op`.
                     if unsafe { *op.add(i) } != sw {
                         eq = false;
                         break;
@@ -1528,20 +1579,17 @@ fn run_slab(
             // Phase 1: expand_frontier -> scatter exact states into 2048 slices (idempotent on fault 6!).
             let chunk_gen = loop {
                 let t1 = Instant::now();
-                unsafe {
-                    ptr::write_bytes(
-                        bucket_counts_buf.contents().cast::<u8>(),
-                        0,
-                        SLAB_NUM_PARTS * 64,
-                    );
-                    *status_buf.contents().cast::<StatusWords>() = StatusWords::default();
-                    *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+                zero_bytes(&bucket_counts_buf, SLAB_NUM_PARTS * 64);
+                write_pod(&status_buf, StatusWords::default());
+                write_pod(
+                    &params_buf,
+                    ParamsWords {
                         frontier_len: checked_u32(cur_chunk, "slab chunk_len")?,
                         frontier_base: checked_u32(chunk_start, "slab frontier_base")?,
                         slice_cap: checked_u32(slice_cap, "slab slice_cap")?,
                         ..ParamsWords::default()
-                    };
-                }
+                    },
+                );
                 let pool_refs: Vec<&ResourceRef> =
                     slab_pools.iter().map(|b| b.as_ref() as &ResourceRef).collect();
                 let cmd = queue.new_command_buffer();
@@ -1557,7 +1605,7 @@ fn run_slab(
                 wait_cmd(cmd)?;
                 stats.expand_ms += t1.elapsed().as_secs_f64() * 1000.0;
 
-                let st = unsafe { *status_buf.contents().cast::<StatusWords>() };
+                let st: StatusWords = read_pod(&status_buf);
                 if st.fault_kind == 6 {
                     if cur_chunk <= 512 {
                         return Err("slab scatter slice overflow at minimum chunk".to_owned());
@@ -1584,6 +1632,8 @@ fn run_slab(
             let mut total_cands: usize = 0;
             let mut max_needed_in_part: usize = 0;
             let tg_prep = Instant::now();
+            // SAFETY: both `bucket_counts_buf` and `part_counts_buf` have `SLAB_NUM_PARTS * 16`
+            // u32 entries (64-byte stride per partition) and Phase 1 completed via `wait_cmd`.
             unsafe {
                 let bc_ptr = bucket_counts_buf.contents().cast::<u32>();
                 let pc_ptr = part_counts_buf.contents().cast::<u32>();
@@ -1641,14 +1691,15 @@ fn run_slab(
                 } else {
                     1
                 };
-                unsafe {
-                    *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+                write_pod(
+                    &params_buf,
+                    ParamsWords {
                         new_k: new_part_k,
                         new_part_mask: (1u32 << new_part_k) - 1,
                         tgs_per_part: rehash_tpp as u32,
                         ..ParamsWords::default()
-                    };
-                }
+                    },
+                );
                 let pool_refs: Vec<&ResourceRef> =
                     slab_pools.iter().map(|b| b.as_ref() as &ResourceRef).collect();
                 let cmd = queue.new_command_buffer();
@@ -1694,17 +1745,18 @@ fn run_slab(
                 1
             };
             let t2 = Instant::now();
-            unsafe {
-                *status_buf.contents().cast::<StatusWords>() = StatusWords::default();
-                *params_buf.contents().cast::<ParamsWords>() = ParamsWords {
+            write_pod(&status_buf, StatusWords::default());
+            write_pod(
+                &params_buf,
+                ParamsWords {
                     front_out_base: checked_u32(next_total, "slab front_out_base")?,
                     part_k,
                     part_mask: (1u32 << part_k) - 1,
                     slice_cap: checked_u32(slice_cap, "slab slice_cap")?,
                     tgs_per_part: claim_tpp as u32,
                     ..ParamsWords::default()
-                };
-            }
+                },
+            );
             let pool_refs: Vec<&ResourceRef> =
                 slab_pools.iter().map(|b| b.as_ref() as &ResourceRef).collect();
             let cmd2 = queue.new_command_buffer();
@@ -1730,7 +1782,7 @@ fn run_slab(
             wait_cmd(cmd2)?;
             stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
-            let st = unsafe { *status_buf.contents().cast::<StatusWords>() };
+            let st: StatusWords = read_pod(&status_buf);
             if let Some(out) = decode_fault(prog, st, depth) {
                 stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
                 stats.table_cap = table_cap;

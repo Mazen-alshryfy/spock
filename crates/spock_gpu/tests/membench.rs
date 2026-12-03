@@ -278,6 +278,7 @@ impl Gpu {
         reps: usize,
     ) -> f64 {
         let pbuf = self.buffer(std::mem::size_of::<Params>());
+        // SAFETY: `pbuf` is a freshly allocated `StorageModeShared` buffer of `size_of::<Params>()` bytes.
         unsafe { *pbuf.contents().cast::<Params>() = params };
         let mut best = f64::INFINITY;
         for _ in 0..reps {
@@ -336,6 +337,7 @@ fn gpu_membench() {
     let out = gpu.buffer(threads * 4);
     let max_words: usize = 1 << 30; // 4 GiB
     let table = gpu.buffer(max_words * 4);
+    // SAFETY: `table` has `max_words * 4` bytes in `StorageModeShared` and no GPU work is in flight.
     unsafe { std::ptr::write_bytes(table.contents().cast::<u8>(), 0, max_words * 4) };
 
     // Table sizes from 256 KiB to 4 GiB.
@@ -367,6 +369,7 @@ fn gpu_membench() {
             let params = Params { mask: (1u32 << bits) - 1, k, cmask: 0, span: 0 };
             if name == "rand_cas" {
                 // An empty table each time, so every compare-and-swap is the one that stores.
+                // SAFETY: `(1 << bits) * 4 <= max_words * 4` and `table` is idle.
                 unsafe {
                     std::ptr::write_bytes(table.contents().cast::<u8>(), 0, (1usize << bits) * 4)
                 };
@@ -421,6 +424,7 @@ fn gpu_membench() {
         }
         let pipe = gpu.pipe(name);
         for cbits in [0u32, 4, 8, 10, 12, 16] {
+            // SAFETY: `ctr` was allocated with `(1 << 16) * 64` bytes and is idle.
             unsafe { std::ptr::write_bytes(ctr.contents().cast::<u8>(), 0, (1 << 16) * 64) };
             let params =
                 Params { mask: (max_words - 1) as u32, k, cmask: (1u32 << cbits) - 1, span: 0 };
@@ -438,6 +442,7 @@ fn gpu_membench() {
         let num_parts: usize = 512; // 2 GiB total
         let table2g = gpu.buffer(num_parts * part_words * 4);
         for tgs_per_part in [16u32, 32, 64, 128, 256] {
+            // SAFETY: `table2g` has `num_parts * part_words * 4` bytes and is idle.
             unsafe {
                 std::ptr::write_bytes(
                     table2g.contents().cast::<u8>(),
@@ -481,6 +486,7 @@ fn gpu_membench() {
                 if slice < 256 {
                     continue;
                 }
+                // SAFETY: `ctr_s` has `4096 * 64 >= nb * 64` bytes and is idle.
                 unsafe { std::ptr::write_bytes(ctr_s.contents().cast::<u8>(), 0, nb * 64) };
                 let params =
                     Params { mask: (slice - 1) as u32, k: kk, cmask: (nb - 1) as u32, span };
