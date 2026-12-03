@@ -1148,11 +1148,18 @@ impl<'a> Lowerer<'a> {
         Ok(id)
     }
 
-    /// The erased type: ranges read as `Int`.
+    /// The erased type: ranges read as `Int`, including inside `Option<..>`.
     fn erase(&mut self, ty: Ty) -> Ty {
         match self.program.ty(ty).clone() {
             Type::Range { .. } => self.int_ty(),
-            Type::Bool | Type::Int | Type::Def(_) => ty,
+            Type::Def(id) => match self.option_inner.get(&id).copied() {
+                Some(inner) => {
+                    let erased = self.erase(inner);
+                    if erased == inner { ty } else { self.option(erased) }
+                }
+                None => ty,
+            },
+            Type::Bool | Type::Int => ty,
             Type::Set(t) => {
                 let t = self.erase(t);
                 self.intern(Type::Set(t))
@@ -1172,11 +1179,167 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn compatible(&mut self, a: Ty, b: Ty) -> bool {
-        a == b || self.erase(a) == self.erase(b)
+    /// Whether converting a value of type `from` to `to` requires rebuilding an `Option`
+    /// constructor under a different `TypeId`.
+    fn needs_option_coerce(&self, from: Ty, to: Ty) -> bool {
+        if from == to {
+            return false;
+        }
+        match (self.program.ty(from), self.program.ty(to)) {
+            (Type::Def(a), Type::Def(b)) => {
+                a != b && self.option_inner.contains_key(a) && self.option_inner.contains_key(b)
+            }
+            (Type::Set(a), Type::Set(b)) | (Type::Seq(a), Type::Seq(b)) => {
+                self.needs_option_coerce(*a, *b)
+            }
+            (Type::Map(k1, v1), Type::Map(k2, v2)) => {
+                self.needs_option_coerce(*k1, *k2) || self.needs_option_coerce(*v1, *v2)
+            }
+            (Type::Tuple(as_), Type::Tuple(bs)) => {
+                as_.len() == bs.len()
+                    && as_.iter().zip(bs).any(|(a, b)| self.needs_option_coerce(*a, *b))
+            }
+            _ => false,
+        }
     }
 
-    fn expect_ty(&mut self, found: Ty, want: Ty, span: Span) -> R<()> {
+    /// Rewrites `expr` (whose type is compatible with `want`) so any nested `Option<..>` values
+    /// carry `want`'s exact variant `TypeId`. No-op whenever `Option` `TypeId`s already match.
+    fn coerce_expr(&mut self, b: &mut Body, expr: ir::Expr, want: Ty) -> ir::Expr {
+        if !self.needs_option_coerce(expr.ty, want) {
+            return expr;
+        }
+        let span = expr.span.into_syntax();
+        match (self.program.ty(expr.ty).clone(), self.program.ty(want).clone()) {
+            (Type::Def(from_id), Type::Def(to_id)) => {
+                let from_inner = self.option_inner[&from_id];
+                let to_inner = self.option_inner[&to_id];
+                let none_arm = (
+                    ir::Pattern::Ctor(from_id, 0, Vec::new()),
+                    self.mk(ir::ExprKind::Ctor(to_id, 0, Vec::new()), want, span),
+                );
+                let payload = b.bind("(opt)", from_inner, span);
+                let payload_expr = self.mk(ir::ExprKind::Local(payload), from_inner, span);
+                let coerced = self.coerce_expr(b, payload_expr, to_inner);
+                let some_arm = (
+                    ir::Pattern::Ctor(from_id, 1, vec![ir::Pattern::Bind(payload)]),
+                    self.mk(ir::ExprKind::Ctor(to_id, 1, vec![coerced]), want, span),
+                );
+                self.mk(
+                    ir::ExprKind::Match {
+                        scrutinee: Box::new(expr),
+                        arms: vec![none_arm, some_arm],
+                    },
+                    want,
+                    span,
+                )
+            }
+            (Type::Tuple(from_items), Type::Tuple(to_items)) => {
+                let tup = b.bind("(tup)", expr.ty, span);
+                let mut parts = Vec::with_capacity(to_items.len());
+                for (i, (&fi, &ti)) in from_items.iter().zip(&to_items).enumerate() {
+                    let base = self.mk(ir::ExprKind::Local(tup), expr.ty, span);
+                    let comp = self.mk(ir::ExprKind::Component(Box::new(base), i as u32), fi, span);
+                    parts.push(self.coerce_expr(b, comp, ti));
+                }
+                let body = self.mk(ir::ExprKind::Tuple(parts), want, span);
+                self.mk(
+                    ir::ExprKind::Let { local: tup, value: Box::new(expr), body: Box::new(body) },
+                    want,
+                    span,
+                )
+            }
+            (Type::Set(from_elem), Type::Set(to_elem)) => {
+                let elem = b.bind("(elem)", from_elem, span);
+                let elem_expr = self.mk(ir::ExprKind::Local(elem), from_elem, span);
+                let coerced = self.coerce_expr(b, elem_expr, to_elem);
+                self.mk(
+                    ir::ExprKind::SetOf {
+                        binders: vec![(elem, ir::Domain::Set(expr))],
+                        filter: None,
+                        value: Box::new(coerced),
+                    },
+                    want,
+                    span,
+                )
+            }
+            (Type::Map(fk, fv), Type::Map(_, tv)) => {
+                let map_local = b.bind("(map)", expr.ty, span);
+                let map_ref_keys = self.mk(ir::ExprKind::Local(map_local), expr.ty, span);
+                let keys_ty = self.intern(Type::Set(fk));
+                let keys = self.mk(
+                    ir::ExprKind::Builtin(ir::Builtin::Keys, vec![map_ref_keys]),
+                    keys_ty,
+                    span,
+                );
+                let key_local = b.bind("(key)", fk, span);
+                let map_ref_val = self.mk(ir::ExprKind::Local(map_local), expr.ty, span);
+                let key_ref = self.mk(ir::ExprKind::Local(key_local), fk, span);
+                let indexed = self.mk(
+                    ir::ExprKind::Index(Box::new(map_ref_val), Box::new(key_ref)),
+                    fv,
+                    span,
+                );
+                let coerced = self.coerce_expr(b, indexed, tv);
+                let rebuilt = self.mk(
+                    ir::ExprKind::MapOf {
+                        local: key_local,
+                        domain: Box::new(ir::Domain::Set(keys)),
+                        value: Box::new(coerced),
+                    },
+                    want,
+                    span,
+                );
+                self.mk(
+                    ir::ExprKind::Let {
+                        local: map_local,
+                        value: Box::new(expr),
+                        body: Box::new(rebuilt),
+                    },
+                    want,
+                    span,
+                )
+            }
+            _ => expr,
+        }
+    }
+
+    /// Whether `from` can be used where `to` is expected without mutating `program.types`:
+    /// ranges are compatible with `Int` (including inside `Option`, tuples, sets, and map values,
+    /// where mismatched `Option` `TypeId`s are rewritten by `coerce_expr`). `Seq` elements and
+    /// `Map` keys do not rewrite `Option` `TypeId`s.
+    fn compatible(&self, from: Ty, to: Ty) -> bool {
+        if from == to {
+            return true;
+        }
+        match (self.program.ty(from), self.program.ty(to)) {
+            (Type::Int | Type::Range { .. }, Type::Int | Type::Range { .. }) => true,
+            (Type::Def(a), Type::Def(b)) => {
+                if a == b {
+                    return true;
+                }
+                match (self.option_inner.get(a), self.option_inner.get(b)) {
+                    (Some(&ia), Some(&ib)) => self.compatible(ia, ib),
+                    _ => false,
+                }
+            }
+            (Type::Set(a), Type::Set(b)) => self.compatible(*a, *b),
+            (Type::Seq(a), Type::Seq(b)) => {
+                self.compatible(*a, *b) && !self.needs_option_coerce(*a, *b)
+            }
+            (Type::Map(ka, va), Type::Map(kb, vb)) => {
+                self.compatible(*ka, *kb)
+                    && !self.needs_option_coerce(*ka, *kb)
+                    && self.compatible(*va, *vb)
+            }
+            (Type::Tuple(as_), Type::Tuple(bs)) => {
+                as_.len() == bs.len() && as_.iter().zip(bs).all(|(x, y)| self.compatible(*x, *y))
+            }
+            _ => false,
+        }
+    }
+
+    fn expect_ty(&self, found: Ty, want: Ty, span: Span) -> R<()> {
         if self.compatible(found, want) {
             Ok(())
         } else {
@@ -1184,9 +1347,8 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn is_int(&mut self, ty: Ty) -> bool {
-        let int = self.int_ty();
-        self.erase(ty) == int
+    fn is_int(&self, ty: Ty) -> bool {
+        matches!(self.program.ty(ty), Type::Int | Type::Range { .. })
     }
 
     fn struct_fields(&self, ty: Ty) -> Option<(TypeId, Vec<ir::Field>)> {
@@ -1591,6 +1753,7 @@ impl<'a> Lowerer<'a> {
                 );
             }
             self.expect_ty(lowered.ty, want, e.span)?;
+            return Ok(self.coerce_expr(b, lowered, want));
         }
         Ok(lowered)
     }
@@ -2070,7 +2233,7 @@ impl<'a> Lowerer<'a> {
                 let local_path = ast::Path { segments: vec![name.clone()], span: name.span };
                 let e = this.path_expr(b, &local_path, Some(ty))?;
                 this.expect_ty(e.ty, ty, name.span)?;
-                Ok(e)
+                Ok(this.coerce_expr(b, e, ty))
             }
         };
         // `Self`: the struct of the `impl` the body is in.
@@ -2610,7 +2773,17 @@ impl<'a> Lowerer<'a> {
             return Ok((l, r));
         }
         let l = self.expr(b, lhs, None)?;
-        let r = self.expr(b, rhs, Some(l.ty))?;
+        let r = self.expr_inner(b, rhs, Some(l.ty))?;
+        self.expect_ty(r.ty, l.ty, rhs.span)?;
+        if self.needs_option_coerce(r.ty, l.ty) {
+            // Coerce both sides up to their erased common type (e.g. `Option<Int>`) so
+            // comparing `Option<0..=3>` with `Option<Int>` never truncates an out-of-range
+            // `Option<Int>` value into a narrow range's `Option` type.
+            let common = self.erase(l.ty);
+            let l = self.coerce_expr(b, l, common);
+            let r = self.coerce_expr(b, r, common);
+            return Ok((l, r));
+        }
         Ok((l, r))
     }
 

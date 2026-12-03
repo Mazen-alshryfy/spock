@@ -1103,18 +1103,38 @@ model m {
     assert_eq!(ty_of("x"), ty_of("y"));
     assert_eq!(ty_of("z"), ty_of("w"));
 
-    // Distinct ranges (`0..=2` vs `0..=3`) must stay distinct Option types so field range checks
-    // remain exact.
-    let distinct = "struct State { x: Option<0..=2>, y: Option<0..=3> }
-impl State {
-    action init() -> State { State { x: None, y: None } }
-    action next(self) -> State { Self { ..self, x: self.y } }
+    // Distinct ranges (`0..=2` vs `0..=3`) keep distinct Option TypeIds (so field range checks
+    // remain exact), while values coerce across compatible Option<range> / Option<Int> types
+    // just like `Int` and `0..=2`.
+    let coerced = "fn wrap(v: Int) -> Option<Int> { Some(v) }
+fn small(o: Option<0..=3>) -> Bool { o != None }
+struct State {
+    o: Option<0..=2>,
+    p: Option<0..=3>,
+    s: Seq<Option<0..=2>>,
+    n: 0..=3,
 }
-model m { init = State::init; next = State::next; }";
-    let err = load("distinct.spock", distinct, None).unwrap_err();
-    assert!(
-        err.message.contains("expected `Option<0..=2>`, found `Option<0..=3>`"),
-        "got: {}",
-        err.message
-    );
+impl State {
+    action init() -> State { State { o: None, p: None, s: [], n: 0 } }
+    action next(self) -> State {
+        require self.n < 3;
+        let y = Some(self.n + 1);
+        require small(y);
+        require self.p != y;
+        any z in {None, Some(0), Some(2)} {
+            Self {
+                o: wrap(self.n),
+                p: self.o,
+                s: if self.s.len() < 2 { self.s.push(z) } else { self.s },
+                n: self.n + 1,
+            }
+        }
+    }
+}
+model m { init = State::init; next = State::next; deadlock = false; }";
+    let p2 = load("coerced.spock", coerced, None).expect("Option<Int> coerces cleanly");
+    assert_eq!(p2.validate(), Ok(()));
+    let f2 = p2.state_fields();
+    let ty2 = |name: &str| f2.iter().find(|f| f.name == name).unwrap().ty;
+    assert_ne!(ty2("o"), ty2("p"));
 }
