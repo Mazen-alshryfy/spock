@@ -79,6 +79,11 @@ pub struct SymbolicReport {
 
 /// Runs bounded symbolic model checking on `program` up to `options.depth` steps.
 pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicReport {
+    crate::stack::on_big_stack(|| check_symbolic_here(program, options))
+}
+
+/// [`check_symbolic`], on this thread's stack.
+fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> SymbolicReport {
     let started = Instant::now();
     let enc = match encode_for(program, options.solver) {
         Ok(e) => e,
@@ -1283,6 +1288,15 @@ pub fn triage_cti_reachability(
     pre: &DecodedState,
     options: &TriageOptions,
 ) -> Option<CtiReachability> {
+    crate::stack::on_big_stack(|| triage_cti_reachability_here(program, pre, options))
+}
+
+/// [`triage_cti_reachability`], on this thread's stack.
+fn triage_cti_reachability_here(
+    program: &Program,
+    pre: &DecodedState,
+    options: &TriageOptions,
+) -> Option<CtiReachability> {
     let enc = encode_for(program, options.solver).ok()?;
     let mut session = Session::start(options.solver, options.timeout, false).ok()?;
     triage_single_cti(&enc, &mut session, pre, None, None, None, options, None)
@@ -1303,6 +1317,15 @@ pub fn triage_cti_reachability(
 ///   budget (`max(options.timeout * 2, 3s)`) so multi-failure models do not suffer large
 ///   slowdowns.
 pub fn triage_failure_ctis(
+    program: &Program,
+    report: &crate::prove::ProveReport,
+    options: &TriageOptions,
+) -> Vec<Option<CtiReachability>> {
+    crate::stack::on_big_stack(|| triage_failure_ctis_here(program, report, options))
+}
+
+/// [`triage_failure_ctis`], on this thread's stack.
+fn triage_failure_ctis_here(
     program: &Program,
     report: &crate::prove::ProveReport,
     options: &TriageOptions,

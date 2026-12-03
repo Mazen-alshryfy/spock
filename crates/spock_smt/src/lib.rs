@@ -15,6 +15,7 @@ mod epr;
 mod prove;
 mod sexp;
 mod solver;
+mod stack;
 mod symbolic;
 
 pub use decode::DecodedState;

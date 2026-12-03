@@ -182,6 +182,11 @@ struct VcTask {
 /// Proves the safety invariants, step properties, and initial properties of `program`'s model
 /// by induction using an external SMT solver.
 pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
+    crate::stack::on_big_stack(|| prove_here(program, options))
+}
+
+/// [`prove`], on this thread's stack.
+fn prove_here(program: &Program, options: &ProveOptions) -> ProveReport {
     let started = Instant::now();
 
     // 0. Fast path: pure-Rust in-process EPR + CDCL + RUP prover (microseconds, zero external
@@ -398,8 +403,14 @@ pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
                 .collect()
         }
     };
-    let results = if options.workers > 0 {
-        match rayon::ThreadPoolBuilder::new().num_threads(options.workers).build() {
+    // Every obligation is encoded and decoded on a worker, so the workers get the big stack
+    // too (P1-AA); `num_threads(0)` is rayon's default count.
+    let results = if !cfg!(target_family = "wasm") {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(options.workers)
+            .stack_size(crate::stack::STACK_BYTES)
+            .build();
+        match pool {
             Ok(pool) => pool.install(run_all),
             Err(e) => {
                 return ProveReport {

@@ -385,24 +385,24 @@ fn overflowing(
 /// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
     let started = Instant::now();
-    let lowered = properties::lower(program);
-    let (program, initial) = (&*lowered.program, &lowered.initial[..]);
-    let joined = threads::on_big_stack(|| run(program, initial, &lowered.live, options, backend));
-    let (mut report, live) = joined.unwrap_or_else(|panic| {
-        let report = Report {
-            distinct: 0,
-            generated: 0,
-            depth: 0,
-            elapsed: started.elapsed(),
-            outcome: failed(&*panic),
-            unchecked: Vec::new(),
-        };
-        (report, false)
+    // Lowering the properties recurses over the spec too, so it runs on the big stack.
+    let joined = threads::on_big_stack(|| {
+        let lowered = properties::lower(program);
+        let (program, initial) = (&*lowered.program, &lowered.initial[..]);
+        let (mut report, live) = run(program, initial, &lowered.live, options, backend);
+        if !live {
+            report.unchecked = lowered.unchecked;
+        }
+        report
     });
-    if !live {
-        report.unchecked = lowered.unchecked;
-    }
-    report
+    joined.unwrap_or_else(|panic| Report {
+        distinct: 0,
+        generated: 0,
+        depth: 0,
+        elapsed: started.elapsed(),
+        outcome: failed(&*panic),
+        unchecked: Vec::new(),
+    })
 }
 
 /// Result of [`crate::seed`]: evaluated constants and initial states, or a finished report
@@ -416,7 +416,24 @@ pub enum Seed {
     },
 }
 
+/// [`crate::seed`], on a big stack like [`check`]: compiling recurses once per level of the
+/// spec, and a spec of 10,000 nested steps overflowed the caller's stack, `spock check
+/// --gpu`'s main thread (P1-AB).
 pub(crate) fn seed(program: &Program, options: &Options, backend: Backend) -> Seed {
+    let started = Instant::now();
+    threads::on_big_stack(|| seed_here(program, options, backend)).unwrap_or_else(|panic| {
+        Seed::Done(Report {
+            distinct: 0,
+            generated: 0,
+            depth: 0,
+            elapsed: started.elapsed(),
+            outcome: failed(&*panic),
+            unchecked: Vec::new(),
+        })
+    })
+}
+
+fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
     let started = Instant::now();
     let lowered = properties::lower(program);
     let (program, initial) = (&*lowered.program, &lowered.initial[..]);
