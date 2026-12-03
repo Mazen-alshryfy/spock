@@ -36,6 +36,11 @@ describe('The Little Checker — structure and routing', () => {
         frameIds.add(b.id);
         expect(b.q.length).toBeGreaterThan(0);
         expect(b.a.length).toBeGreaterThan(0);
+        // Pure Socratic discipline: left column only asks questions, right column only answers.
+        expect(b.q.join(' ')).toContain('?');
+        expect(b.a.join(' ')).not.toContain('?');
+        const prose = [...b.q, ...b.a].join(' ');
+        expect(prose).not.toMatch(/TLA\+|untyped|TypeOK|UNCHANGED|\b(?:NO|No|Yes)!/);
       }
     }
   });

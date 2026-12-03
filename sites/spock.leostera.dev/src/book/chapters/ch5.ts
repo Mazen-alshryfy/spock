@@ -78,146 +78,244 @@ export const ch5: Chapter = {
   number: 5,
   slug: '5-waiting-for-pancakes',
   title: 'Waiting for Pancakes',
-  subtitle: 'safety vs liveness, stuttering, weak fairness (WF), and strong fairness (SF)',
+  subtitle: 'safety vs liveness, closures, Temporal, stuttering, weak fairness, and strong fairness',
   summary:
-    'Move from safety ("nothing bad happens") to liveness ("something good eventually happens"): why stuttering breaks naive liveness, how weak fairness stops laziness, and why only strong fairness stops starvation.',
+    'Move from safety to liveness: state closures, always, eventually, leads_to, stuttering steps, weak fairness (WF), the pancake starvation loop, and strong fairness (SF).',
   blocks: [
+    // --- Part 1: Safety vs Liveness ---
     {
       kind: 'qa',
       id: 'f1',
-      q: [
-        'Imagine a pancake griddle with a broken lock: nobody can *ever* get into `Critical`.',
-        'Does that broken lock still obey `mutual_exclusion`?',
-      ],
+      q: ['Suppose two diners `p1` and `p2` share one pancake griddle, with a broken lock where `enter` is `require false;` — nobody can ever enter `Critical`. Does that lock still obey `mutual_exclusion`?'],
       a: [
         'Yes,',
-        'two hungry diners are never at the griddle at once if *nobody* ever gets to cook.',
-        '`mutual_exclusion` is a **safety** property: it says *"something bad never happens."* Doing nothing is always safe.',
+        'two diners are never at the griddle at once if nobody ever enters `Critical`.',
       ],
     },
     {
       kind: 'qa',
       id: 'f2',
-      q: ['Then what kind of promise says *"a hungry diner who starts waiting eventually gets to cook"*?'],
-      a: [
-        'A **liveness** property: *"something good eventually happens."*',
-        'In Typed TLA, we write liveness as a `Temporal` formula over whole infinite behaviors:',
-      ],
-      aCode: {
-        look: 'editor',
-        text: `fn served() -> Temporal {
-    all p: Proc {
-        leads_to(|s: State| s.pc[p] == Waiting, |s: State| s.pc[p] == Critical)
-    }
-}`,
-      },
+      q: ['Does a hungry diner ever get to cook pancakes on that broken lock?'],
+      a: ['No,', 'everyone stays hungry forever.'],
     },
     {
       kind: 'qa',
       id: 'f3',
-      q: ['How do you read `leads_to(P, Q)` aloud?'],
-      a: [
-        '*"Whenever `P` becomes true, `Q` must eventually become true later."*',
-        'It is shorthand for `always(P ==> eventually(Q))`. Unlike an invariant, a single snapshot can never break `leads_to` — only an **infinite** behavior where `p` waits forever can break it.',
-      ],
+      q: ['What do we call a property like `mutual_exclusion` (*"something bad never happens"*)?'],
+      a: ['A **safety** property. Doing nothing can never break safety.'],
     },
     {
       kind: 'qa',
       id: 'f4',
-      q: [
-        'Take our atomic lock from Chapter 2 (`want`, `enter`, `leave`).',
-        'Suppose `p1` runs `want(p1)`, so `p1` is now `Waiting` and `locked` is `false`.',
-        'Can a valid behavior simply stop taking steps right there and stay in that state forever?',
-      ],
-      a: [
-        'Yes,',
-        'in Typed TLA, a step that leaves the state unchanged is called a **stuttering step**. Every specification allows stuttering forever — because in a larger system, the rest of the world might be busy doing other things while this lock sits idle.',
-        'So without any fairness assumption, `served()` is **violated** in just 2 states:',
-        '1. `init` → 2. `want(p1)` → *then stutters forever*.',
+      q: ['And what do we call a property like *"every waiting diner eventually cooks"* (*"something good eventually happens"*)?'],
+      a: ['A **liveness** property.'],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Safety and Liveness',
+      body: [
+        'Safety says something bad never happens; liveness says something good eventually happens.',
       ],
     },
+
+    // --- Part 2: Closures & Temporal Formulas ---
     {
       kind: 'qa',
       id: 'f5',
-      q: ['Wait — why would a specification ever *want* stuttering?'],
+      q: ['How do we write a small inline predicate on a state `s` — such as *"diner `p` is `Waiting`"*?'],
       a: [
-        'Because stuttering is what makes **refinement** work!',
-        'If a fast low-level implementation takes three tiny internal steps while an abstract specification takes one big step, the extra internal steps look like stuttering to the abstract spec. Allowing stuttering lets them agree.',
+        'With a closure `|s: State| ...`:',
+        '`|s: State| s.pc[p] == Waiting`',
+        'Notice there are no braces around the body — remember from Chapter 4 that `{ expr }` builds a singleton set.',
       ],
     },
     {
       kind: 'qa',
       id: 'f6',
-      q: [
-        'Okay! So to rule out a lazy universe that just freezes forever, we add **weak fairness** (`WF`) for each process `p`:',
-        '`weakly_fair(|s: State| s.step(p))`',
-        'What does weak fairness promise?',
-      ],
-      a: [
-        '*"If `step(p)` stays **continuously** enabled from some point on without ever turning off, then `step(p)` must eventually happen."*',
-        'Now the system cannot freeze at state 2: `p1`’s `enter(p1)` would stay continuously enabled forever, which `WF` forbids!',
-      ],
+      q: ['Look at the infinite behavior `0 → 1 → 2 → 2 → 2 → ...` (staying at `2` forever). Does `always(|s| s >= 0)` hold?'],
+      a: ['Yes,', 'because every single state in the behavior satisfies `s >= 0`.'],
     },
     {
       kind: 'qa',
       id: 'f7',
-      q: [
-        'Great — so with `weakly_fair` on every process, is `served()` guaranteed now?',
-      ],
-      a: [
-        'Wait — watch what `p2` can do while `p1` is `Waiting`!',
-        '1. `init`',
-        '2. `want(p1)` — `p1` is `Waiting`, `locked = false`',
-        '3. `want(p2)` — `p2` is `Waiting`',
-        '4. `enter(p2)` — `p2` is `Critical`, **`locked = true`**!',
-        '5. `leave(p2)` — back to state 2!',
-        'And repeat `2 → 3 → 4 → 2 → 3 → 4 → ...` forever!',
-      ],
+      q: ['On that same behavior `0 → 1 → 2 → 2 → 2 → ...`, does `eventually(|s| s == 2)` hold?'],
+      a: ['Yes,', 'because the behavior reaches `2` on step 3.'],
     },
     {
       kind: 'qa',
       id: 'f8',
-      q: [
-        'Hold on! Why didn’t weak fairness stop `p2` from hogging the griddle forever in that loop?',
-      ],
-      a: [
-        'Look at state 4, while `p2` is in `Critical`!',
-        'At state 4, `locked` is `true`, so `enter(p1)` is **disabled**! Every time `p2` enters `Critical`, `p1`’s action turns *off* for a moment — resetting weak fairness’s clock!',
-        'Because `step(p1)` is never **continuously** enabled, weak fairness allows `p1` to starve forever.',
-      ],
+      q: ['On `0 → 1 → 0 → 1 → 0 → 1 → ...`, does `eventually(|s| s == 2)` hold?'],
+      a: ['No,', '`2` never appears anywhere along the infinite behavior.'],
     },
     {
       kind: 'qa',
       id: 'f9',
-      q: [
-        'In that starvation loop, `p1` is not *continuously* enabled — but every time `p2` leaves the griddle, `p1` becomes enabled **again and again**, infinitely often.',
-        'What kind of fairness rules out ignoring an action that is enabled infinitely often?',
-      ],
+      q: ['Can a finite prefix like `0 → 1` alone prove that `eventually(|s| s == 2)` failed?'],
       a: [
-        '**Strong fairness** (`SF`):',
-        '`strongly_fair(|s: State| s.step(p))`',
-        'Strong fairness promises: *"If `step(p)` is enabled **infinitely often**, it must eventually happen."* Under `SF`, `p2` can no longer conspire to starve `p1`, and `served()` holds!',
+        'No,',
+        'because `2` might still appear on step 3, or step 1,000! Only an **infinite** behavior where `2` never happens can violate `eventually`.',
       ],
     },
     {
       kind: 'qa',
       id: 'f10',
-      q: [
-        'Pause like a wise human reviewing an agent’s spec!',
-        'If your agent makes liveness pass by changing `weakly_fair` to `strongly_fair`, should you immediately cheer?',
-      ],
+      q: ['How do we write *"whenever diner `p` is `Waiting`, `p` must eventually reach `Critical`"* as a `Temporal` property?'],
       a: [
-        'Not so fast!',
-        'Fairness is an **assumption about reality**, not a feature of your algorithm. Weak fairness says *"a thread that stays ready will eventually get CPU"* (usually true). Strong fairness says *"a contested lock will magically pick every waiter eventually"* (often *false* for a plain spin-lock!).',
-        'When `WF` hands you a starvation loop, ask: *"Does the real system actually guarantee `SF` — or should we add a ticket or FIFO queue to the protocol?"*',
+        'With `leads_to(P, Q)` — shorthand for `always(P ==> eventually(Q))`:',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `fn served() -> Temporal {
+    all p: Proc {
+        leads_to(
+            |s: State| s.pc[p] == Waiting,
+            |s: State| s.pc[p] == Critical,
+        )
+    }
+}`,
+      },
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Temporal Properties',
+      body: [
+        'Invariants judge single states; `Temporal` formulas (`always`, `eventually`, `leads_to`) judge whole infinite behaviors.',
+      ],
+    },
+
+    // --- Part 3: Stuttering ---
+    {
+      kind: 'qa',
+      id: 'f11',
+      q: ['Now take our atomic lock (`want`, `enter`, `leave`). Suppose `init` runs, and then `want(p1)` runs, leaving `p1: Waiting, p2: Idle, locked: false`. Can a valid behavior simply stand still in that state forever?'],
+      a: [
+        'Yes,',
+        'a step that leaves the state unchanged is called a **stuttering step**, and every specification allows stuttering.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f12',
+      q: ['Why would a specification allow stuttering at all?'],
+      a: [
+        'Because in a larger system, the rest of the world may take steps while this component sits idle — and stuttering is what allows a detailed implementation with extra internal steps to match an abstract specification.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f13',
+      q: ['In the infinite behavior `init → want(p1) → stutter → stutter → ...`, is `p1` ever `Critical`?'],
+      a: [
+        'No,',
+        'so without any fairness assumption, `served()` is violated in just `2` states, *then stutters forever*.',
       ],
     },
     {
       kind: 'law',
-      title: 'The Law of Stuttering and Fairness',
+      title: 'The Law of Stuttering',
       body: [
-        'Safety never needs fairness, because standing still cannot break an invariant.',
-        'Liveness always needs fairness: weak fairness (`WF`) defeats laziness, while strong fairness (`SF`) defeats conspiracy — and every fairness line is a promise you are asking reality to keep.',
+        'Every specification allows stuttering steps; without fairness, any behavior may stop moving at any state and stay there forever.',
+      ],
+    },
+
+    // --- Part 4: Weak Fairness (WF) & the Starvation Loop ---
+    {
+      kind: 'qa',
+      id: 'f14',
+      q: ['How do we forbid the system from staying frozen forever when an action stays ready to run?'],
+      a: [
+        'With **weak fairness** (`WF`): `weakly_fair(|s: State| s.step(p))`.',
+        'Weak fairness promises: if `step(p)` stays **continuously** enabled without ever turning off, then `step(p)` must eventually happen.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f15',
+      q: ['Under weak fairness for every process, is `init → want(p1) → stutter → stutter → ...` still allowed?'],
+      a: ['No,', 'because `enter(p1)` would stay continuously enabled forever without ever running, which `WF` forbids.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f16',
+      q: ['So under weak fairness for every process, does `served()` hold now?'],
+      a: ['Wait — let us trace what `p2` can do while `p1` is `Waiting`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f17',
+      q: ['Start at state 2: `p1: Waiting, p2: Idle, locked: false`. Suppose `want(p2)` runs (state 3), and then `enter(p2)` runs (state 4). What is state 4?'],
+      a: ['`p1: Waiting, p2: Critical, locked: true`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f18',
+      q: ['Look closely at state 4 (`locked: true`). Is `enter(p1)` enabled at state 4?'],
+      a: [
+        'No,',
+        'because `enter(p1)` requires `!self.locked`, and `locked` is `true`! `p1`’s `step(p1)` just turned **off**.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f19',
+      q: ['Now from state 4, suppose `leave(p2)` runs. Where does `leave(p2)` land?'],
+      a: ['Right back at state 2: `p1: Waiting, p2: Idle, locked: false`!'],
+    },
+    {
+      kind: 'qa',
+      id: 'f20',
+      q: ['If the system repeats `2 → 3 → 4 → 2 → 3 → 4 → ...` forever, was `step(p1)` ever **continuously** enabled from some point on?'],
+      a: [
+        'No,',
+        'every time `p2` entered `Critical` at state 4, `step(p1)` became disabled — resetting weak fairness’s clock! So weak fairness allows `p2` to starve `p1` forever.',
+      ],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Weak Fairness',
+      body: [
+        'Weak fairness (`WF`) defeats laziness: an action that stays **continuously** enabled must eventually step — but an action that keeps getting disabled can still starve.',
+      ],
+    },
+
+    // --- Part 5: Strong Fairness (SF) & Reality ---
+    {
+      kind: 'qa',
+      id: 'f21',
+      q: ['In that starvation cycle `2 → 3 → 4 → 2 → ...`, how many times does `step(p1)` become enabled?'],
+      a: ['**Infinitely often** — once every time `p2` leaves the griddle and returns to state 2.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f22',
+      q: ['What fairness rule forbids ignoring an action that becomes enabled infinitely often?'],
+      a: [
+        '**Strong fairness** (`SF`): `strongly_fair(|s: State| s.step(p))`.',
+        'Under `SF`, `p2` cannot hog the griddle forever, and `served()` holds.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f23',
+      q: ['If an agent makes your liveness property pass by switching `weakly_fair` to `strongly_fair`, does that mean your lock algorithm is now starvation-free?'],
+      a: [
+        'Not automatically!',
+        'Fairness is an **assumption about the environment**, not a change to your algorithm. Weak fairness says *"a ready thread eventually gets CPU time"* (realistic); strong fairness says *"a contested lock magically gives every waiter a turn"* (often false for a plain spin-lock).',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f24',
+      q: ['Then what should a human ask when weak fairness reveals a starvation cycle?'],
+      a: [
+        'Ask whether reality truly guarantees strong fairness — or whether the protocol itself needs a ticket or FIFO queue so liveness holds under weak fairness alone.',
+      ],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Strong Fairness',
+      body: [
+        'Strong fairness (`SF`) defeats conspiracy: an action enabled **infinitely often** must eventually step — but treat every `SF` line as a serious assumption you are asking reality to keep.',
       ],
     },
   ],

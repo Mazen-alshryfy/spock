@@ -68,35 +68,56 @@ export const ch8: Chapter = {
   number: 8,
   slug: '8-when-the-rubber-meets-the-spec',
   title: 'When the Rubber Meets the Spec',
-  subtitle: 'trace conformance, coverage gates, observability hooks, and fail-fast values',
+  subtitle: 'trace conformance, partial observation, coverage gates, fail-fast values, and hooks',
   summary:
-    'Keep real Rust and TypeScript code honest against the spec: replay NDJSON traces with spock trace, enforce coverage gates, attach dev-only observability hooks, and reject NaN/null fast.',
+    'Tie specifications back to real Rust and TypeScript code: NDJSON traces, frontier simulation, coverage gates, rejecting NaN/null fast, and zero-instrumentation test hooks.',
   blocks: [
+    // --- Part 1: Traces & Partial Observation ---
     {
       kind: 'qa',
       id: 'f1',
-      q: [
-        'Your spec passed `spock check` and `spock prove`. Months later, someone refactors the Rust or TypeScript code.',
-        'How do we know the real implementation still obeys the `.spock` file?',
-      ],
+      q: ['Your specification passed `spock check` and `spock prove`. Months later, someone refactors the Rust or TypeScript implementation. Does `spock prove` know whether the code still matches the spec?'],
       a: [
-        'Emit a line of NDJSON on each step of a test run and check it against the exact same `.spock` file with `spock trace`!',
+        'No,',
+        '`spock prove` verified the design, not the application code. To keep code and spec connected, we record a trace of the real program’s steps and check it with `spock trace`.',
       ],
     },
     {
       kind: 'qa',
       id: 'f2',
-      q: [
-        'Look at `good.jsonl`. Line 1 only logs `{"locked":false}` — it leaves out `pc`! Line 2 only logs `"pc[p1]": "Waiting"`.',
-        'Is that allowed?',
+      q: ['What does one line of a trace look like?'],
+      a: [
+        'One line of JSON (NDJSON): line 1 gives the initial state, and each later line names the action, its arguments, and whatever slice of state the code can observe right after the step — logged while holding the lock that makes the step atomic:',
       ],
-      qCode: {
+      aCode: {
         look: 'editor',
         text: GOOD_TRACE,
       },
+    },
+    {
+      kind: 'qa',
+      id: 'f3',
+      q: ['Look at line 1 of `good.jsonl`: `{"state":{"locked":false}}`. It never mentions `pc`! Does `spock trace` reject it for leaving `pc` out?'],
       a: [
-        'Yes, partial observation is built in.',
-        'Omitted fields act as wildcards, and `spock trace` tracks the **frontier** of all spec states consistent with what was logged:',
+        'No,',
+        'omitted fields act as wildcards. Real distributed processes rarely see the whole global state at once.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f4',
+      q: ['Look at line 2: `"pc[p1]": "Waiting"`. Do you have to log the entire `pc` map just to check one process?'],
+      a: [
+        'No,',
+        'a map path like `"pc[p1]"` constrains just that single entry while leaving every other key open.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f5',
+      q: ['How does `spock trace` check a trace when some fields are omitted?'],
+      a: [
+        'It tracks the **frontier** of all spec states consistent with the lines seen so far, advancing every candidate through the logged action (and also allowing stuttering when `"action"` is omitted, or unlogged internal steps listed in `hidden = [...]`):',
       ],
       aCode: {
         look: 'terminal',
@@ -105,17 +126,24 @@ two: ok, a behavior matches all 3 states of good.jsonl (at most 1 candidate stat
       },
     },
     {
-      kind: 'qa',
-      id: 'f3',
-      q: [
-        'Now suppose a buggy lock lets `p2` enter while `p1` still holds the lock (`bad.jsonl`, line 5). What does `spock trace` say?',
+      kind: 'law',
+      title: 'The Law of Partial Traces',
+      body: [
+        'Log only what the code can genuinely observe while holding its lock; frontier simulation fills in every consistent hidden state.',
       ],
+    },
+
+    // --- Part 2: Catching Real Code Divergences ---
+    {
+      kind: 'qa',
+      id: 'f6',
+      q: ['Suppose a buggy implementation lets `p2` enter the critical section on line 5 while `p1` still holds the lock (`bad.jsonl`). What happens?'],
       qCode: {
         look: 'editor',
         text: BAD_TRACE,
       },
       a: [
-        'Exit 14 — pointing straight at line 5 (`the spec\'s State::enter(p2) isn\'t enabled`) and printing the reconstructed spec state up through line 4:',
+        'The frontier becomes empty on line 5! `spock trace` exits `14`, points straight at line 5, explains `the spec\'s State::enter(p2) isn\'t enabled`, and prints the exact spec state reconstructed up through line 4:',
       ],
       aCode: {
         look: 'terminal',
@@ -124,16 +152,20 @@ error: no behavior of two matches line 5 of bad.jsonl
 the spec's State::enter(p2) isn't enabled`,
       },
     },
+
+    // --- Part 3: Coverage Gates ---
     {
       kind: 'qa',
-      id: 'f4',
-      q: [
-        'Notice `good.jsonl` passed even though `p1` never called `leave(p1)`.',
-        'How do we stop an under-exercised test trace from silently passing?',
-      ],
+      id: 'f7',
+      q: ['Look back at `good.jsonl`: it passed with exit `0`, even though `p1` never called `leave(p1)`. Could an almost-empty test trace falsely look green?'],
+      a: ['Yes,', 'a trace that only logs `init` conforms trivially without exercising any actions at all.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f8',
+      q: ['How do we force CI to verify that our tests actually exercised every action in the spec?'],
       a: [
-        'Pass `--require-all-actions` (and `--require-all-fields`, `--max-stutters`).',
-        'On `good.jsonl`, Spock exits 16 (`actions covered 2/3: missing State::leave`). Add `leave(p1)` (`full.jsonl`) and all 3/3 actions pass!',
+        'Pass `--require-all-actions` (and `--require-all-fields` or `--max-stutters`). On `good.jsonl`, Spock exits `16` (`missing State::leave`); add `leave(p1)` (`full.jsonl`) and all `3/3` actions pass:',
       ],
       aCode: {
         look: 'terminal',
@@ -146,29 +178,51 @@ two: ok, a behavior matches all 4 states of full.jsonl (at most 1 candidate stat
       },
     },
     {
-      kind: 'qa',
-      id: 'f5',
-      q: [
-        'Why must `NaN`, `±Infinity`, `undefined`, and stray JSON `null` fail fast in trace validation?',
+      kind: 'law',
+      title: 'The Law of Coverage',
+      body: [
+        'Silence must never pass: pair trace conformance with `--require-all-actions` and `--require-all-fields` so under-exercised tests fail loudly.',
       ],
+    },
+
+    // --- Part 4: Fail-Fast Values ---
+    {
+      kind: 'qa',
+      id: 'f9',
+      q: ['In JavaScript, what does `JSON.stringify({ count: NaN, locked: undefined })` silently return?'],
       a: [
-        'Because in JavaScript, `JSON.stringify` silently turns `NaN` into `null` and silently drops `undefined` keys — turning broken runtime values into wildcards that could falsely pass!',
-        'That is why `vitest-spock` rejects `NaN`, `±Infinity`, and `undefined` before serialization, and `spock trace` rejects `null` on any non-`Option` state field.',
+        '`"{\\"count\\":null}"` — it turns `NaN` (and `±Infinity`) into `null`, and quietly deletes the `undefined` key!',
       ],
     },
     {
       kind: 'qa',
-      id: 'f6',
-      q: [
-        'Do you need to link `spock_trace` into your production binary to record traces?',
-      ],
+      id: 'f10',
+      q: ['Why would that be dangerous in a trace checker?'],
       a: [
-        'No — zero production runtime dependency!',
-        'Production code emits ordinary `tracing` events, `log` records, `console` JSON, or OpenTelemetry spans; tests attach `spock_trace::tracing::capture()` or `vitest-spock` as dev-only hooks.',
+        'Because if `null` or a dropped key were silently treated as *"unobserved"*, a broken `NaN` or typo’d `undefined` field in your code would turn into a wildcard and make a failing test pass!',
+        'That is why `vitest-spock` rejects `NaN`, `±Infinity`, and `undefined` *before* serialization, and `spock trace` rejects JSON `null` on any non-`Option` state field.',
+      ],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Fail-Fast Values',
+      body: [
+        'A broken runtime value (`NaN`, `±Infinity`, `undefined`, or stray `null`) must fail immediately — never silently degrade into a wildcard.',
+      ],
+    },
+
+    // --- Part 5: Zero-Instrumentation Hooks ---
+    {
+      kind: 'qa',
+      id: 'f11',
+      q: ['Do you have to link `spock_trace` or Cranelift into your production binary to collect traces?'],
+      a: [
+        'No — zero production runtime dependency.',
+        'Production code emits ordinary `tracing` events, `log` records, `console` JSON, or OpenTelemetry spans; your tests attach `spock_trace::tracing::capture()` (Rust) or `vitest-spock` (TypeScript / Cloudflare Workers) as dev-only hooks:',
       ],
       aCode: {
         look: 'editor',
-        text: `// Rust cargo test (dev-dependency: spock_trace = { version = "0.10", features = ["tracing"] })
+        text: `// Rust cargo test (spock_trace = { version = "0.10", features = ["tracing"] })
 let run = spock_trace::tracing::capture();
 exercise_lock_scenario();
 run.check("specs/lock.spock", Some("two")).unwrap();
@@ -188,14 +242,14 @@ await expect(trace).toConformTo("specs/lock.spock", {
       kind: 'law',
       title: 'The Last Law — The Law of Reality',
       body: [
-        'A model that never meets your code is a bedtime story.',
-        'Replay real traces against the spec in CI, enforce coverage gates so silence cannot pass, and fail fast on `NaN`, `undefined`, and stray `null` so a broken value can never hide behind a wildcard.',
+        'A specification that never meets your code is a bedtime story.',
+        'Replay real traces against your spec in CI so design and implementation stay honest together.',
       ],
     },
     {
       kind: 'interlude',
       heading: 'You made it to the end of The Little Checker.',
-      note: 'Now go read a spec with clear eyes, help your agents write a sharper one, break a guard on purpose — and have another biscuit.',
+      note: 'Now go read a spec with clear eyes, help your agents write sharper ones, break a guard on purpose — and have another biscuit.',
       reserve: 'Live long, and check every world. 🖖',
     },
   ],

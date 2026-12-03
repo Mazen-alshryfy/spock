@@ -139,135 +139,339 @@ export const ch4: Chapter = {
   number: 4,
   slug: '4-pockets-and-pitfalls',
   title: 'Questions With No Answer',
-  subtitle: 'Set, Map, Option, require let, one_of, choose, and well-definedness (wd)',
+  subtitle: 'Set, all, any, Option, Map, one_of, choose, and well-definedness (wd)',
   summary:
-    'Meet finite sets, maps, Option, quantifiers, one_of, and deterministic choose one tiny step at a time — and learn why Typed TLA treats partial operations as loud well-definedness errors.',
+    'Meet finite sets, quantifiers, Option, maps, map sizes, one_of vs choose, and why Typed TLA treats division by zero, missing map keys, and empty choose as loud well-definedness errors.',
   blocks: [
+    // --- Part 1: Finite Sets ---
     {
       kind: 'qa',
       id: 'f1',
       q: ['Is `{0, 1, 2}` a `Set<Int>`?'],
-      a: ['Yes,', 'braces around comma-separated values make a finite set.'],
+      a: ['Yes,', 'braces around comma-separated values of the same type build a finite set.'],
     },
     {
       kind: 'qa',
       id: 'f2',
-      q: ['True or false?', '`2 in {0, 1, 2}`'],
-      a: ['True,', '`in` asks whether a value is a member of a set.'],
+      q: ['Is `{1, 2, 1}` the same set as `{2, 1}`?'],
+      a: ['Yes,', 'sets have no order and no duplicates.'],
     },
     {
       kind: 'qa',
       id: 'f3',
+      q: ['Is `2 in {0, 1, 2}` true?'],
+      a: ['Yes,', '`in` tests membership in a set.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f4',
+      q: ['Is `5 in {0, 1, 2}` true?'],
+      a: ['No,', '`5` is not in `{0, 1, 2}`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f5',
       q: ['What is `{0, 1, 2} - {1}`?'],
       a: ['`{0, 2}`.', '`-` is set difference. Notice `{1}` is a one-element set, not the bare integer `1`.'],
     },
     {
       kind: 'qa',
-      id: 'f4',
-      q: ['What is `{0, 1} | {1, 2}`?'],
-      a: ['`{0, 1, 2}`.', '`|` is set union; duplicates disappear. (`&` is intersection, `<=` is subset, and `.len()` is size.)'],
-    },
-    {
-      kind: 'qa',
-      id: 'f5',
-      q: ['True or false?', '`all x in {} { x > 10 }`'],
-      a: ['True!', 'Because the empty set `{}` has *no* element that breaks `x > 10`.'],
-    },
-    {
-      kind: 'qa',
       id: 'f6',
-      q: ['True or false?', '`any x in {} { x > 10 }`'],
-      a: ['False,', 'because there is no element in `{}` at all.'],
+      q: ['What is `{0, 1} | {1, 2}`?'],
+      a: ['`{0, 1, 2}`.', '`|` is set union.'],
     },
     {
       kind: 'qa',
       id: 'f7',
-      q: [
-        'Now suppose a worker is either holding nothing, or holding one `Job`.',
-        'What built-in type represents *"nothing, or one value of `T`"*?',
-      ],
-      a: ['`Option<T>` — its two cases are `None` and `Some(x)`.'],
+      q: ['What is `{0, 1} & {1, 2}`?'],
+      a: ['`{1}`.', '`&` is set intersection — only elements in both sets.'],
     },
     {
       kind: 'qa',
       id: 'f8',
-      q: [
-        'In an action, what does `require let Some(j) = self.doing[w];` do?',
-      ],
-      a: [
-        'Two things in one line!',
-        'If `self.doing[w]` is `None`, the action is **disabled** (zero next states). If it is `Some(0)`, the action continues with `j` bound to `0`.',
-      ],
+      q: ['Is `{0, 1} <= {0, 1, 2}` true?'],
+      a: ['Yes,', '`<=` means subset: every element on the left also lives on the right.'],
     },
     {
       kind: 'qa',
       id: 'f9',
-      q: [
-        'How do we build a `Map<Worker, Option<Job>>` that assigns `None` to every worker?',
-      ],
-      a: [
-        'With a map comprehension using `->` and `for`:',
-        '`{ w -> None for w: Worker }`',
-        'Read `m[w]` to look up worker `w`’s entry, `m.keys()` for the set of keys in `m`, and `m.update(w, Some(j))` for a new map with `w` updated.',
-      ],
+      q: ['What is `{0, 1, 2}.len()`, and what is `{}.len()`?'],
+      a: ['`3` and `0`.', '`.len()` returns the number of elements in a set.'],
     },
     {
       kind: 'qa',
       id: 'f10',
-      q: [
-        'Inside an action, what does `let j = one_of(self.todo);` do when `self.todo` is `{0, 1, 2}`?',
-      ],
+      q: ['What is `{ 1 + 1 }`?'],
       a: [
-        'It **forks** into three branches: one with `j = 0`, one with `j = 1`, and one with `j = 2`!',
-        'And when `self.todo` is `{}`, `one_of({})` cleanly produces **zero** branches (just like a false `require`).',
+        'The one-element set `{2}` — not the integer `2`.',
+        'Braces around one expression always make a singleton set. Use parentheses `(1 + 1)` to group expressions.',
       ],
     },
     {
+      kind: 'law',
+      title: 'The Law of Sets',
+      body: [
+        'A set is an unordered collection of distinct values of one type: `in`, `|`, `&`, `-`, `<=`, and `.len()`.',
+      ],
+    },
+
+    // --- Part 2: Quantifiers (all & any) ---
+    {
       kind: 'qa',
       id: 'f11',
-      q: [
-        'Now compare `one_of` with `choose`:',
-        'What is `choose x in {3, 1, 2} { x > 1 }`?',
-      ],
-      a: [
-        '`2`!',
-        '`choose` does **not** fork and is **not** random. It is a pure, deterministic expression that always returns the **least** element (in canonical order) matching the predicate.',
-        'In a 2-worker, 3-job pool (`pool.spock`), picking jobs with `one_of` explores `44` distinct states, while picking with `choose` always takes the smallest job first and explores only `22` — half as many!',
-      ],
+      q: ['Can we ask whether *every* element of a set satisfies a condition?'],
+      a: ['Yes,', 'with `all`:'],
+      aCode: {
+        look: 'editor',
+        text: `all x in {2, 4, 6} { x % 2 == 0 }`,
+      },
     },
     {
       kind: 'qa',
       id: 'f12',
-      q: ['And what is `choose x in {} { true }`?'],
-      a: [
-        'There is **no answer**!',
-        'No element of `{}` satisfies `true`, so `choose` has nothing to return. In Typed TLA, that is a **well-definedness (`wd`) error** — never a silent guess.',
-      ],
+      q: ['Is `all x in {2, 4, 6} { x % 2 == 0 }` true?'],
+      a: ['Yes,', 'every element in `{2, 4, 6}` is even.'],
     },
     {
       kind: 'qa',
       id: 'f13',
-      q: ['What is `10 / 0`?'],
-      a: [
-        'Also **no answer** — a `wd` error (`division by zero`).',
-        'If a logic silently invents an arbitrary number for `x / 0`, absurd formulas like `x / 0 == x / 0` can sneak through as "true". Typed TLA forbids that completely.',
-      ],
+      q: ['Is `all x in {2, 3, 4} { x % 2 == 0 }` true?'],
+      a: ['No,', 'because `3` breaks `x % 2 == 0`.'],
     },
     {
       kind: 'qa',
       id: 'f14',
-      q: ['What is `owner[2]` when `owner` is `{ 1 -> true }`?'],
-      a: [
-        'Also **no answer** — a `wd` error (`the key isn\'t in the map`), because `2` is not in `owner.keys()`.',
-      ],
+      q: ['Is `all x in {} { x > 10 }` true?'],
+      a: ['Yes,', 'because the empty set `{}` has no element that breaks `x > 10`.'],
     },
     {
       kind: 'qa',
       id: 'f15',
-      q: [
-        'Then how do we safely check `10 / self.n < 20` when `n` might be `0`, or `self.owner[2]` when `2` might be missing?',
+      q: ['Can we ask whether *at least one* element of a set satisfies a condition?'],
+      a: ['Yes,', 'with `any`:', 'Inside a `Bool` expression, `any` means *"there exists"*.'],
+      aCode: {
+        look: 'editor',
+        text: `any x in {1, 2, 5} { x % 2 == 0 }`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f16',
+      q: ['Is `any x in {1, 2, 5} { x % 2 == 0 }` true?'],
+      a: ['Yes,', 'because `2` is even.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f17',
+      q: ['Is `any x in {1, 3, 5} { x % 2 == 0 }` true?'],
+      a: ['No,', 'none of `1`, `3`, or `5` is even.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f18',
+      q: ['Is `any x in {} { x > 10 }` true?'],
+      a: ['No,', 'because `{}` has no element at all.'],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Empty Quantifiers',
+      body: [
+        '`all` over an empty set is always `true`; `any` over an empty set is always `false`.',
       ],
-      qCode: {
+    },
+
+    // --- Part 3: Option & require let ---
+    {
+      kind: 'qa',
+      id: 'f19',
+      q: ['What built-in or-type represents *"either nothing, or one value of `T`"*?'],
+      a: ['`Option<T>`, whose two cases are `None` and `Some(x)`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f20',
+      q: ['By the First Rule of Type Sizes, what is the size of `Option<Level>`?'],
+      a: ['`1 + 3 = 4`: `None`, `Some(1)`, `Some(2)`, and `Some(3)`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f21',
+      q: ['Inside an action, can we guard on a value being `Some(j)` and bind `j` in one step?'],
+      a: ['Yes,', 'with `require let`:'],
+      aCode: {
+        look: 'editor',
+        text: `require let Some(j) = self.doing[w];`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f22',
+      q: ['If `self.doing[w]` is `None`, what does `require let Some(j) = self.doing[w];` do?'],
+      a: ['It disables the action — zero next states, by the Law of Guards.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f23',
+      q: ['And if `self.doing[w]` is `Some(2)`, what does it do?'],
+      a: ['It lets the action continue with `j` bound to `2`.'],
+    },
+
+    // --- Part 4: Maps & Third Rule of Type Sizes ---
+    {
+      kind: 'qa',
+      id: 'f24',
+      q: ['Suppose we have a set of workers (`type Worker;`) and want each worker to have its own `Option<Job>` slot — without writing `w1_job`, `w2_job`, `w3_job` as separate fields. What type gives every key a value?'],
+      a: ['`Map<Worker, Option<Job>>`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f25',
+      q: ['How do we build a map that starts every worker `w` at `None`?'],
+      a: ['With a map comprehension using `->` and `for`:'],
+      aCode: {
+        look: 'editor',
+        text: `{ w -> None for w: Worker }`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f26',
+      q: ['If `m` is `{ w1 -> None, w2 -> Some(0) }`, what is `m[w2]`?'],
+      a: ['`Some(0)`.', 'Brackets look up a key in a map.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f27',
+      q: ['What is `m.keys()` for `{ w1 -> None, w2 -> Some(0) }`?'],
+      a: ['`{w1, w2}` — the set of all keys currently in the map.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f28',
+      q: ['How do we produce a new map identical to `m` except that `w1` now maps to `Some(2)`?'],
+      a: ['`m.update(w1, Some(2))`.', 'By the Law of Immutability, `m` itself is never mutated; `.update` returns a brand-new map.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f29',
+      q: ['How many total maps exist from `Bool` (`2` keys) to `Light` (`2` values)?'],
+      a: [
+        '`2 × 2 = 4`:',
+        '`false` has `2` choices (`Off` or `On`), **and** `true` has `2` choices (`Off` or `On`).',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f30',
+      q: ['How many total maps exist from `Light` (`2` keys) to `Biscuit` (`3` values)?'],
+      a: ['`3 × 3 = 9` (`3²`).', 'Each key independently picks one of the `3` values.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f31',
+      q: ['And how many total maps exist from `3` workers (`{w1, w2, w3}`) to `Light` (`2` values)?'],
+      a: ['`2 × 2 × 2 = 8` (`2³`).', 'Notice how fast maps grow when you add keys — that is why small models with `2` or `3` atoms are so fast!'],
+    },
+    {
+      kind: 'law',
+      title: 'The Third Rule of Type Sizes',
+      body: [
+        'A total map from `K` to `V` picks one `V` for every `K`, so its size is `|V|` multiplied by itself `|K|` times (`|V|^|K|`).',
+      ],
+    },
+
+    // --- Part 5: one_of vs choose ---
+    {
+      kind: 'qa',
+      id: 'f32',
+      q: ['Inside an action, can a worker pick *any* job from `self.todo: Set<Job>` by forking on every element?'],
+      a: ['Yes,', 'with `let j = one_of(self.todo);`.', 'When `self.todo` is `{0, 1, 2}`, the action forks into `3` branches: `j = 0`, `j = 1`, and `j = 2`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f33',
+      q: ['What does `one_of({})` produce?'],
+      a: ['Zero branches — cleanly disabling that step, just like a false `require`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f34',
+      q: ['What if instead of forking on every element, we want a pure expression that deterministically picks *one* element matching a predicate?'],
+      a: ['Use `choose`:', '`choose` always returns the **least** element in canonical order that satisfies the predicate.'],
+      aCode: {
+        look: 'editor',
+        text: `choose x in {3, 1, 2} { x > 1 }`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f35',
+      q: ['What does `choose x in {3, 1, 2} { x > 1 }` return?'],
+      a: ['`2`,', 'because both `2` and `3` satisfy `x > 1`, and `2` is the least of them.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f36',
+      q: ['What does `choose x in {3, 1, 2} { true }` return?'],
+      a: [
+        '`1`,',
+        'the least element of `{3, 1, 2}`. In a 2-worker, 3-job pool (`pool.spock`), `one_of` explores `44` distinct states while `choose` always picks the least job first and explores only `22` — half as many.',
+      ],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Choice',
+      body: [
+        '`one_of` forks nondeterministically across every element of a set; `choose` deterministically returns the single least matching element.',
+      ],
+    },
+
+    // --- Part 6: Partiality & Well-Definedness (wd) ---
+    {
+      kind: 'qa',
+      id: 'f37',
+      q: ['What does `choose x in {} { true }` return?'],
+      a: [
+        'It has **no answer**.',
+        'Unlike `one_of({})`, `choose` is a pure expression promising to return a value. When no element matches, the expression is **ill-defined** — a **well-definedness (`wd`) error**.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f38',
+      q: ['What is `10 / 2`?'],
+      a: ['`5`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f39',
+      q: ['What is `10 / 0`?'],
+      a: [
+        'It has **no answer** — a `wd` error (`division by zero`).',
+        'If a logic silently invented an arbitrary number for `x / 0`, absurd formulas like `x / 0 == x / 0` could sneak through as true. Typed TLA refuses that completely.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f40',
+      q: ['If `owner` is `{ 1 -> true }`, what is `owner[1]`?'],
+      a: ['`true`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f41',
+      q: ['And what is `owner[2]`?'],
+      a: ['It has **no answer** — a `wd` error (`the key isn\'t in the map`), because `2` is not in `owner.keys()`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f42',
+      q: ['How can we safely ask whether `10 / self.n < 20` when `self.n` might be `0`, or whether `self.owner[2]` is true when key `2` might be absent?'],
+      a: [
+        'Put the guard on the **left** of a short-circuiting operator (`||`, `&&`, or `==>`):',
+        'Boolean operators evaluate strictly left to right. When `self.n == 0` is `true`, `10 / self.n` is never evaluated; when `2 in self.owner.keys()` is `false`, `self.owner[2]` is never touched.',
+      ],
+      aCode: {
         look: 'editor',
         text: `fn safe_average(self) -> Bool {
     self.n == 0 || 10 / self.n < 20
@@ -277,32 +481,19 @@ fn safe_owner(self) -> Bool {
     2 in self.owner.keys() ==> self.owner[2]
 }`,
       },
-      a: [
-        'Put the guard on the **left** of `||`, `&&`, or `==>`!',
-        'Boolean operators short-circuit strictly left to right. When `self.n == 0` is `true`, `10 / self.n` is never evaluated. When `2 in self.owner.keys()` is `false`, `self.owner[2]` is never touched.',
-      ],
     },
     {
       kind: 'qa',
-      id: 'f16',
-      q: ['What if you flip the sides and write `10 / self.n < 20 || self.n == 0`?'],
-      a: ['Still a `wd` error!', 'Left-to-right evaluation tries `10 / 0` before it ever checks `self.n == 0`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f17',
-      q: ['One tiny syntax pebble to remember: what is `{ 1 + 1 }`?'],
-      a: [
-        'The one-element set `{2}` — **not** the integer `2`!',
-        'Braces around a single expression always make a singleton set. Use parentheses `(1 + 1)` to group expressions.',
-      ],
+      id: 'f43',
+      q: ['What if we swap the two sides and write `10 / self.n < 20 || self.n == 0`?'],
+      a: ['When `self.n` is `0`, it is still a `wd` error — because left-to-right evaluation hits `10 / 0` before ever checking `self.n == 0`.'],
     },
     {
       kind: 'law',
       title: 'The Law of Well-Definedness',
       body: [
         'Never ask a question that has no answer.',
-        'Guard every division, map lookup, sequence head, and `choose` on the left of a short-circuiting operator — because an undefined expression is a bug, never a convenient truth.',
+        'Guard every division, map lookup, sequence head, and `choose` on the left of a short-circuiting operator.',
       ],
     },
   ],
