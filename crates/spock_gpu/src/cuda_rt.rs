@@ -589,12 +589,15 @@ fn sha256_hex(chunks: &[&[u8]]) -> String {
     out
 }
 
+static PTX_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn compile_cuda_to_ptx(
-    src: String,
+    src: &str,
     sm_major: i32,
     sm_minor: i32,
     deadline: Instant,
-) -> Result<String, String> {
+    allow_cache: bool,
+) -> Result<(String, Option<std::path::PathBuf>, bool), String> {
     if src.len() > MAX_CUDA_BYTES {
         return Err(format!(
             "generated CUDA ({} bytes) exceeds GPU compile cap of {} bytes",
@@ -635,11 +638,12 @@ fn compile_cuda_to_ptx(
         ]);
         dir.join(format!("{key}.ptx"))
     });
-    if let Some(ref path) = cache_path
+    if allow_cache
+        && let Some(ref path) = cache_path
         && let Ok(cached) = std::fs::read_to_string(path)
         && !cached.is_empty()
     {
-        return Ok(cached);
+        return Ok((cached, cache_path, true));
     }
 
     let mut child = Command::new(clang)
@@ -662,9 +666,10 @@ fn compile_cuda_to_ptx(
         .spawn()
         .map_err(|e| format!("failed to spawn {clang}: {e}"))?;
 
+    let src_owned = src.to_owned();
     if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
-            let _ = stdin.write_all(src.as_bytes());
+            let _ = stdin.write_all(src_owned.as_bytes());
         });
     }
     let mut stdout = child.stdout.take().ok_or("missing clang++ stdout")?;
@@ -691,7 +696,7 @@ fn compile_cuda_to_ptx(
                     let _ = out_handle.join();
                     let _ = err_handle.join();
                     return Err(format!(
-                        "CUDA->PTX compile exceeded {COMPILE_DEADLINE_SECS}s deadline"
+                        "CUDA->PTX compile exceeded {COMPILE_DEADLINE_SECS}s compile budget"
                     ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -717,16 +722,60 @@ fn compile_cuda_to_ptx(
         && let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_ok()
     {
-        let tmp = path.with_extension(format!(
-            "ptx.tmp.{}.{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
+        let seq = PTX_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("ptx.tmp.{}.{seq}", std::process::id()));
         if std::fs::write(&tmp, ptx.as_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
     }
-    Ok(ptx)
+    Ok((ptx, cache_path, false))
+}
+
+/// Compiles CUDA source to PTX and loads it into `ctx`, deducting only compile+ptxas duration
+/// from `budget` (never BFS wall time) and self-healing corrupt cached PTX entries once.
+fn compile_and_load<'a>(
+    ctx: &'a CudaCtx,
+    src: &str,
+    budget: &mut std::time::Duration,
+) -> Result<(CudaMod<'a>, f64, f64, usize), String> {
+    if budget.is_zero() {
+        return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
+    }
+    let t_clang = Instant::now();
+    let (ptx, cache_path, from_cache) =
+        compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, t_clang + *budget, true)?;
+    let clang_dur = t_clang.elapsed();
+    let clang_ms = clang_dur.as_secs_f64() * 1000.0;
+    *budget = budget.saturating_sub(clang_dur);
+    if !from_cache && budget.is_zero() {
+        return Err(format!(
+            "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget before ptxas"
+        ));
+    }
+    let t_ptxas = Instant::now();
+    let (module, ptx_len) = match ctx.load_ptx(&ptx) {
+        Ok(m) => (m, ptx.len()),
+        Err(_) if from_cache => {
+            if let Some(ref path) = cache_path {
+                let _ = std::fs::remove_file(path);
+            }
+            if budget.is_zero() {
+                return Err(format!(
+                    "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"
+                ));
+            }
+            let t_retry = Instant::now();
+            let (fresh_ptx, _, _) =
+                compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, t_retry + *budget, false)?;
+            *budget = budget.saturating_sub(t_retry.elapsed());
+            (ctx.load_ptx(&fresh_ptx)?, fresh_ptx.len())
+        }
+        Err(e) => return Err(e),
+    };
+    let ptxas_dur = t_ptxas.elapsed();
+    let ptxas_ms = ptxas_dur.as_secs_f64() * 1000.0;
+    *budget = budget.saturating_sub(ptxas_dur);
+    Ok((module, clang_ms, ptxas_ms, ptx_len))
 }
 
 #[inline]
@@ -831,22 +880,15 @@ pub fn run_cuda(
 ) -> Result<(PackedOutcome, GpuStats), String> {
     let ctx = CudaCtx::new()?;
     let t_compile = Instant::now();
-    let deadline = t_compile + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
+    // Cumulative compile-only budget across tiers (never counts BFS wall time: P2-AQ).
+    let mut compile_budget = std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
     let src = emit_cuda(prog);
-    let t_clang = Instant::now();
-    let ptx = compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline)?;
-    let clang_ms = t_clang.elapsed().as_secs_f64() * 1000.0;
-    if Instant::now() >= deadline {
-        return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s deadline before ptxas"));
-    }
-    let t_ptxas = Instant::now();
-    let module = ctx.load_ptx(&ptx)?;
-    let ptxas_ms = t_ptxas.elapsed().as_secs_f64() * 1000.0;
+    let (module, clang_ms, ptxas_ms, ptx_len) = compile_and_load(&ctx, &src, &mut compile_budget)?;
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
     if std::env::var_os("SPOCK_CUDA_DEBUG").is_some() {
         eprintln!(
             "[cuda_rt] clang={clang_ms:.1}ms ptxas={ptxas_ms:.1}ms ptx={}KB sm={}.{} SMs={} L2={}KB free={}MB",
-            ptx.len() / 1024,
+            ptx_len / 1024,
             ctx.sm_major,
             ctx.sm_minor,
             ctx.sm_count,
@@ -856,31 +898,37 @@ pub fn run_cuda(
     }
 
     if prog.layout.total_bits <= 52 {
-        if let Some(res) =
-            run_quot32(&ctx, &module, prog, init_packed, init_generated, max_distinct, compile_ms)?
-        {
+        if let Some(res) = run_quot32(
+            &ctx,
+            &module,
+            prog,
+            init_packed,
+            init_generated,
+            max_distinct,
+            compile_ms,
+            &mut compile_budget,
+        )? {
             return Ok(res);
         }
         let t2 = Instant::now();
         let src2 = emit_cuda_inline63(prog);
-        let ptx2 = compile_cuda_to_ptx(src2, ctx.sm_major, ctx.sm_minor, deadline)?;
-        if Instant::now() >= deadline {
-            return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s deadline before ptxas"));
-        }
-        let mod2 = ctx.load_ptx(&ptx2)?;
+        let (mod2, _, _, _) = compile_and_load(&ctx, &src2, &mut compile_budget)?;
         let c2 = compile_ms + t2.elapsed().as_secs_f64() * 1000.0;
-        if let Some(res) =
-            run_inline63(&ctx, &mod2, prog, init_packed, init_generated, max_distinct, c2)?
-        {
+        if let Some(res) = run_inline63(
+            &ctx,
+            &mod2,
+            prog,
+            init_packed,
+            init_generated,
+            max_distinct,
+            c2,
+            &mut compile_budget,
+        )? {
             return Ok(res);
         }
         let t3 = Instant::now();
         let src3 = emit_cuda_slab(prog);
-        let ptx3 = compile_cuda_to_ptx(src3, ctx.sm_major, ctx.sm_minor, deadline)?;
-        if Instant::now() >= deadline {
-            return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s deadline before ptxas"));
-        }
-        let mod3 = ctx.load_ptx(&ptx3)?;
+        let (mod3, _, _, _) = compile_and_load(&ctx, &src3, &mut compile_budget)?;
         let c3 = c2 + t3.elapsed().as_secs_f64() * 1000.0;
         return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
     }
@@ -893,16 +941,13 @@ pub fn run_cuda(
             init_generated,
             max_distinct,
             compile_ms,
+            &mut compile_budget,
         )? {
             return Ok(res);
         }
         let t3 = Instant::now();
         let src3 = emit_cuda_slab(prog);
-        let ptx3 = compile_cuda_to_ptx(src3, ctx.sm_major, ctx.sm_minor, deadline)?;
-        if Instant::now() >= deadline {
-            return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s deadline before ptxas"));
-        }
-        let mod3 = ctx.load_ptx(&ptx3)?;
+        let (mod3, _, _, _) = compile_and_load(&ctx, &src3, &mut compile_budget)?;
         let c3 = compile_ms + t3.elapsed().as_secs_f64() * 1000.0;
         return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
     }
@@ -918,6 +963,7 @@ fn run_quot32(
     init_generated: u64,
     max_distinct: Option<u64>,
     compile_ms: f64,
+    compile_budget: &mut std::time::Duration,
 ) -> Result<Option<(PackedOutcome, GpuStats)>, String> {
     let (quot_part_k, tgs_per_part) = ctx.l2_part_params(4);
 
@@ -1165,10 +1211,8 @@ fn run_quot32(
         } else {
             if scatter_mod.is_none() {
                 let ts = Instant::now();
-                let d_sc = ts + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
                 let src_sc = emit_cuda_quot32_scatter(prog);
-                let ptx_sc = compile_cuda_to_ptx(src_sc, ctx.sm_major, ctx.sm_minor, d_sc)?;
-                let m = ctx.load_ptx(&ptx_sc)?;
+                let (m, _, _, _) = compile_and_load(ctx, &src_sc, compile_budget)?;
                 let fs = m.func("expand_scatter")?;
                 let fi = m.func("insert_partitions")?;
                 lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
@@ -1369,6 +1413,7 @@ fn run_inline63(
     init_generated: u64,
     max_distinct: Option<u64>,
     compile_ms: f64,
+    compile_budget: &mut std::time::Duration,
 ) -> Result<Option<(PackedOutcome, GpuStats)>, String> {
     let (i63_part_k, tgs_per_part) = ctx.l2_part_params(8);
 
@@ -1595,10 +1640,8 @@ fn run_inline63(
         } else {
             if scatter_mod.is_none() {
                 let ts = Instant::now();
-                let d_sc = ts + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
                 let src_sc = emit_cuda_inline63_scatter(prog);
-                let ptx_sc = compile_cuda_to_ptx(src_sc, ctx.sm_major, ctx.sm_minor, d_sc)?;
-                let m = ctx.load_ptx(&ptx_sc)?;
+                let (m, _, _, _) = compile_and_load(ctx, &src_sc, compile_budget)?;
                 let fs = m.func("expand_scatter_i63")?;
                 let fi = m.func("insert_partitions_i63")?;
                 lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
@@ -1944,15 +1987,19 @@ fn run_slab(
             };
 
             if cand_count > 0 {
-                // Ensure slab, table, and frontier_b have room using observed novelty ratio (3x
-                // safety margin); device-side bounds checks (fault 6/7) protect against bursts.
+                // Size `seen_slab` for the exact worst case (`seen_count + cand_count`, linear
+                // memory) so sudden novelty bursts after low-novelty levels never trip fault 6
+                // (P2-AR). Size `seen_table` with the observed novelty ratio (3x margin) while
+                // guaranteeing even a 100% novelty spike stays <= 75% load factor.
                 let est_new = (((cand_count as f64) * novel_ratio * 3.0).ceil() as usize)
                     .max(cand_count / 3)
                     .min(cand_count);
-                let needed_slab = seen_count.saturating_add(est_new);
-                if needed_slab > slab_cap {
+                let max_needed_slab = seen_count.saturating_add(cand_count);
+                let needed_table = seen_count.saturating_add(est_new);
+                if max_needed_slab > slab_cap {
                     let tg = Instant::now();
-                    let new_sc = needed_slab.max(slab_cap.saturating_mul(2)).next_power_of_two();
+                    let new_sc =
+                        max_needed_slab.max(slab_cap.saturating_mul(2)).next_power_of_two();
                     let new_slab = ctx.alloc(new_sc * w * 4)?;
                     if seen_count > 0 {
                         new_slab.copy_from_dev(&seen_slab, seen_count * w * 4)?;
@@ -1961,11 +2008,15 @@ fn run_slab(
                     slab_cap = new_sc;
                     stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
                 }
-                if needed_slab * 100 > table_cap * 58 || seen_count * 100 > table_cap * 52 {
+                if needed_table * 100 > table_cap * 58
+                    || max_needed_slab * 100 > table_cap * 75
+                    || seen_count * 100 > table_cap * 52
+                {
                     let tr = Instant::now();
                     let grow_mul = if est_new * 4 >= table_cap { 4 } else { 2 };
                     let mut new_cap = table_cap.saturating_mul(grow_mul);
-                    while needed_slab * 100 > new_cap * 50 {
+                    while needed_table * 100 > new_cap * 50 || max_needed_slab * 100 > new_cap * 75
+                    {
                         new_cap = new_cap.saturating_mul(2);
                     }
                     let new_table = ctx.alloc_zeroed(new_cap * 4)?;

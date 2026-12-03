@@ -1897,19 +1897,21 @@ fn run_slab_flat(
             };
 
             if cand_count > 0 {
-                // Use observed novelty ratio (with generous 2.5x safety margin) so high-duplicate
-                // models don't prematurely double seen_table/seen_slab past the 24 MiB SLC;
-                // device-side bounds checks (fault 6/7) guarantee 100% soundness on sudden bursts.
+                // Size `seen_slab` for the exact worst case (`seen_count + cand_count`) so sudden
+                // novelty spikes after low-novelty levels never trigger fault 6 (P2-AR). Size
+                // `seen_table` using the observed novelty ratio (2.5x margin) while guaranteeing
+                // even a 100% novelty spike stays <= 75% load factor.
                 let est_new = (((cand_count as f64) * novel_ratio * 2.5).ceil() as usize)
                     .max(cand_count / 4)
                     .min(cand_count);
-                let needed_slab = seen_count.saturating_add(est_new);
-                if needed_slab > SLAB_FLAT_MAX_STATES {
+                let max_needed_slab = seen_count.saturating_add(cand_count);
+                let needed_table = seen_count.saturating_add(est_new);
+                if max_needed_slab > SLAB_FLAT_MAX_STATES {
                     return Ok(None);
                 }
-                if needed_slab > slab_cap {
+                if max_needed_slab > slab_cap {
                     let tg = Instant::now();
-                    let new_sc = needed_slab
+                    let new_sc = max_needed_slab
                         .max(slab_cap.saturating_mul(2))
                         .next_power_of_two()
                         .min(SLAB_FLAT_MAX_STATES);
@@ -1919,11 +1921,15 @@ fn run_slab_flat(
                     slab_cap = new_sc;
                     stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
                 }
-                if needed_slab * 100 > table_cap * 60 || seen_count * 100 > table_cap * 52 {
+                if needed_table * 100 > table_cap * 60
+                    || max_needed_slab * 100 > table_cap * 75
+                    || seen_count * 100 > table_cap * 52
+                {
                     let tr = Instant::now();
                     let grow_mul = if est_new * 4 >= table_cap { 4 } else { 2 };
                     let mut new_cap = table_cap.saturating_mul(grow_mul);
-                    while needed_slab * 100 > new_cap * 52 {
+                    while needed_table * 100 > new_cap * 52 || max_needed_slab * 100 > new_cap * 75
+                    {
                         new_cap = new_cap.saturating_mul(2);
                     }
                     if new_cap > SLAB_FLAT_MAX_TABLE {
@@ -2336,10 +2342,20 @@ fn run_slab(
 
                 let st: StatusWords = read_pod(&status_buf);
                 if st.fault_kind == 6 {
-                    if cur_chunk <= 512 {
+                    // Grow per-partition slice capacity first when many states collide into one
+                    // hot partition (e.g. shared reset/abort successor: P2-AS), then halve chunk.
+                    if slice_cap < max_slice_cap {
+                        let tg = Instant::now();
+                        slice_cap = (slice_cap * 2).min(max_slice_cap);
+                        scatter_buf =
+                            try_alloc_uninit(device, SLAB_NUM_PARTS * slice_cap * state_bytes)?;
+                        stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                        continue;
+                    }
+                    if cur_chunk <= 128 {
                         return Err("slab scatter slice overflow at minimum chunk".to_owned());
                     }
-                    cur_chunk = (cur_chunk / 2).max(512);
+                    cur_chunk = (cur_chunk / 2).max(128);
                     chunk_limit = cur_chunk;
                     continue;
                 }
