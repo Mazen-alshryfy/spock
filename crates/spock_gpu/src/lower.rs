@@ -5,6 +5,8 @@
 //! can evaluate an `enabled_mask(state)` bitmask followed by a single shared `build_and_emit`
 //! path (avoiding GPU I-cache blowup across many action branches).
 
+use std::rc::Rc;
+
 use spock_ir::{
     BinOp, Builtin, Domain, Expr, ExprKind, FnId, LocalId, PathStep, Pattern, Program, Step, Ty,
     Type, TypeDefKind, UnOp, Value,
@@ -329,6 +331,10 @@ pub enum FieldWrite {
     ZeroBits { bit_offset: u32, width: u32 },
     /// Conditional block of field writes (`if (cond) { then } else { otherwise }`).
     Cond { cond: PExpr, then: Vec<FieldWrite>, otherwise: Vec<FieldWrite> },
+    /// Binds `var` to `val` for the writes after it in its block, so a value several writes
+    /// read, such as a sequence's new length, is computed once (P2-AV). Its errors are those
+    /// of the write it replaces, `field_name`'s.
+    Let { var: u32, val: PExpr, field_name: String },
 }
 
 /// One precondition step of a flattened action, evaluated left-to-right.
@@ -543,7 +549,7 @@ pub fn lower(
     // Lower `next` into flat ground actions.
     let next_action = &program.actions[program.model.next.index()];
     let mut env = vec![None; next_action.locals.len()];
-    env[0] = Some(Sym::State(StateRef::Cur));
+    env[0] = Some(Rc::new(Sym::State(StateRef::Cur)));
     let mut actions = Vec::new();
     let mut guards: Vec<PreStep> = Vec::new();
     ctx.lower_step(&next_action.body, &env, &next_action.name, &mut guards, &mut actions)?;
@@ -611,7 +617,12 @@ pub(crate) fn quant_range_is_dynamic(lo: &PExpr, hi: &PExpr) -> bool {
 }
 
 /// Intervals of the loop and `Let` variables in scope, for `value_range`; `None` is unknown.
-type VarRanges = Vec<(u32, Option<(i64, i64)>)>;
+pub(crate) type VarRanges = Vec<(u32, Option<(i64, i64)>)>;
+
+/// A local's symbolic value in a lowering environment, shared: lowering copies the environment
+/// at every binder, and copies that cloned the values took memory cubic in the depth of a nested
+/// tuple pattern, one `let` per level (P1-AC).
+type Binding = Option<Rc<Sym>>;
 
 /// The values a scalar slot of `kind` can hold.
 fn kind_range(kind: ScalarKind) -> Option<(i64, i64)> {
@@ -631,10 +642,14 @@ fn kind_range(kind: ScalarKind) -> Option<(i64, i64)> {
     }
 }
 
-/// A sound interval for the integer value of `e`, or `None` when none is known. Used only to
-/// bound loop trip counts for `program_work`; arithmetic that leaves `Val` faults at runtime,
-/// so exact interval arithmetic covers every value that evaluation can return.
-fn value_range(e: &PExpr, vars: &mut VarRanges) -> Option<(i64, i64)> {
+/// A sound interval for the integer value of `e`, or `None` when none is known, for a canonical
+/// state, one whose fields hold values of their kinds (`kind_range`): the initial states and
+/// every successor, since each write checks its value or is proven in range by this. It bounds
+/// loop trip counts for `program_work`, and the emitters drop the range check of a write whose
+/// value it proves fits (P2-AV). Arithmetic that leaves `Val` faults at runtime, and a faulting
+/// expression never reaches a write, so exact interval arithmetic covers every value that
+/// evaluation can return.
+pub(crate) fn value_range(e: &PExpr, vars: &mut VarRanges) -> Option<(i64, i64)> {
     let mag = |(lo, hi): (i64, i64)| lo.checked_abs().map(|l| l.max(hi.saturating_abs()));
     let fit = |lo: i128, hi: i128| -> Option<(i64, i64)> {
         Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
@@ -784,9 +799,9 @@ fn pexpr_work(e: &PExpr, vars: &mut VarRanges) -> u64 {
 }
 
 fn writes_work(writes: &[FieldWrite], vars: &mut VarRanges) -> u64 {
-    writes
-        .iter()
-        .map(|w| match w {
+    let mut work = 0u64;
+    for w in writes {
+        let n = match w {
             FieldWrite::Scalar { value, .. } => 1 + pexpr_work(value, vars),
             FieldWrite::Indexed { index, value, .. } => {
                 2 + pexpr_work(index, vars) + pexpr_work(value, vars)
@@ -796,8 +811,16 @@ fn writes_work(writes: &[FieldWrite], vars: &mut VarRanges) -> u64 {
             FieldWrite::Cond { cond, then, otherwise } => {
                 1 + pexpr_work(cond, vars) + writes_work(then, vars) + writes_work(otherwise, vars)
             }
-        })
-        .sum()
+            FieldWrite::Let { var, val, .. } => {
+                let n = 1 + pexpr_work(val, vars);
+                let r = value_range(val, vars);
+                vars.push((*var, r));
+                n
+            }
+        };
+        work = work.saturating_add(n);
+    }
+    work
 }
 
 /// An action's guards and `let`s run in order, and its writes see every `let`.
@@ -896,6 +919,7 @@ fn program_depth_over(prog: &PackedProgram, cap: usize) -> Option<usize> {
                 exprs.push((cond, d + 1));
                 writes.extend(then.iter().chain(otherwise).map(|w| (w, d + 1)));
             }
+            FieldWrite::Let { val, .. } => exprs.push((val, d + 1)),
         }
     }
     while let Some((e, d)) = exprs.pop() {
@@ -962,6 +986,7 @@ pub(crate) fn count_writes_nodes(writes: &[FieldWrite]) -> usize {
                     + count_writes_nodes(then)
                     + count_writes_nodes(otherwise)
             }
+            FieldWrite::Let { val, .. } => 1 + count_pexpr_nodes(val),
         })
         .sum()
 }
@@ -1109,14 +1134,14 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         args: &[Expr],
         locals: usize,
-        env: &[Option<Sym>],
+        env: &[Binding],
         depth: usize,
-    ) -> Result<(Vec<Option<Sym>>, Vec<(u32, PExpr)>, Vec<Sym>), Ineligible> {
+    ) -> Result<(Vec<Binding>, Vec<(u32, PExpr)>, Vec<Sym>), Ineligible> {
         let mut callee_env = vec![None; locals];
         let mut bound = Vec::new();
         let mut kept = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            callee_env[i] = Some(match self.lower_expr(a, env, depth)? {
+            callee_env[i] = Some(Rc::new(match self.lower_expr(a, env, depth)? {
                 // Bounded arithmetic stays inline: it cannot fail, and the callee may fold it
                 // (a recursive call's bound check, say). Packed composites stay inline too, as
                 // the callee may take them apart by shape; they are kept instead.
@@ -1141,7 +1166,7 @@ impl<'a> LowerCtx<'a> {
                     }
                     other
                 }
-            });
+            }));
         }
         Ok((callee_env, bound, kept))
     }
@@ -1275,12 +1300,12 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<PExpr, Ineligible> {
         let f = &self.program.fns[fid.index()];
         let mut env = vec![None; f.locals.len()];
-        env[0] = Some(Sym::State(cur));
+        env[0] = Some(Rc::new(Sym::State(cur)));
         if let Some(n) = next {
             if f.params < 2 {
                 return Err(Ineligible::new(format!("step predicate {} expects 2 params", f.name)));
             }
-            env[1] = Some(Sym::State(n));
+            env[1] = Some(Rc::new(Sym::State(n)));
         }
         let sym = self.lower_expr(&f.body, &env, 0)?;
         self.sym_to_expr(&sym)
@@ -1289,7 +1314,7 @@ impl<'a> LowerCtx<'a> {
     fn lower_step(
         &mut self,
         step: &Step,
-        env: &[Option<Sym>],
+        env: &[Binding],
         action_name: &str,
         guards: &mut Vec<PreStep>,
         out: &mut Vec<FlatAction>,
@@ -1300,7 +1325,7 @@ impl<'a> LowerCtx<'a> {
     fn lower_step_kind(
         &mut self,
         step: &Step,
-        env: &[Option<Sym>],
+        env: &[Binding],
         action_name: &str,
         guards: &mut Vec<PreStep>,
         out: &mut Vec<FlatAction>,
@@ -1391,7 +1416,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
                 let mut env2 = env.to_vec();
-                env2[local.index()] = Some(bound_v);
+                env2[local.index()] = Some(Rc::new(bound_v));
                 let res = self.lower_step(then, &env2, action_name, guards, out);
                 guards.truncate(saved);
                 res
@@ -1401,7 +1426,7 @@ impl<'a> LowerCtx<'a> {
                     let dom = finite_domain(self.program, self.consts, *ty, 64)?;
                     for val in dom {
                         let mut env2 = env.to_vec();
-                        env2[local.index()] = Some(Sym::Const(val));
+                        env2[local.index()] = Some(Rc::new(Sym::Const(val)));
                         self.lower_step(then, &env2, action_name, guards, out)?;
                     }
                     Ok(())
@@ -1461,7 +1486,7 @@ impl<'a> LowerCtx<'a> {
                                     }));
                                 }
                                 let mut env2 = env.to_vec();
-                                env2[local.index()] = Some(Sym::Const(Value::Int(v)));
+                                env2[local.index()] = Some(Rc::new(Sym::Const(Value::Int(v))));
                                 self.lower_step(then, &env2, action_name, guards, out)?;
                                 guards.truncate(saved);
                             }
@@ -1498,7 +1523,7 @@ impl<'a> LowerCtx<'a> {
                             }
                             if !dup {
                                 let mut env2 = env.to_vec();
-                                env2[local.index()] = Some(item_sym.clone());
+                                env2[local.index()] = Some(Rc::new(item_sym.clone()));
                                 self.lower_step(then, &env2, action_name, guards, out)?;
                             }
                             guards.truncate(saved);
@@ -1528,7 +1553,8 @@ impl<'a> LowerCtx<'a> {
                                         .map(|(_, v)| v.clone())
                                         .collect();
                                     let mut env2 = env.to_vec();
-                                    env2[local.index()] = Some(Sym::Const(canonical_set(sub)));
+                                    env2[local.index()] =
+                                        Some(Rc::new(Sym::Const(canonical_set(sub))));
                                     self.lower_step(then, &env2, action_name, guards, out)?;
                                 }
                                 return Ok(());
@@ -1551,7 +1577,8 @@ impl<'a> LowerCtx<'a> {
                                         .map(|(_, v)| v.clone())
                                         .collect();
                                     let mut env2 = env.to_vec();
-                                    env2[local.index()] = Some(Sym::Const(canonical_set(sub)));
+                                    env2[local.index()] =
+                                        Some(Rc::new(Sym::Const(canonical_set(sub))));
                                     self.lower_step(then, &env2, action_name, guards, out)?;
                                     if mask != 0 {
                                         guards.pop();
@@ -1579,7 +1606,7 @@ impl<'a> LowerCtx<'a> {
                             }
                             for val in vals {
                                 let mut env2 = env.to_vec();
-                                env2[local.index()] = Some(Sym::Const(val));
+                                env2[local.index()] = Some(Rc::new(Sym::Const(val)));
                                 self.lower_step(then, &env2, action_name, guards, out)?;
                             }
                             Ok(())
@@ -1598,7 +1625,7 @@ impl<'a> LowerCtx<'a> {
                                     pushed += 1;
                                 }
                                 let mut env2 = env.to_vec();
-                                env2[local.index()] = Some(elem.clone());
+                                env2[local.index()] = Some(Rc::new(elem.clone()));
                                 self.lower_step(then, &env2, action_name, guards, out)?;
                                 for _ in 0..pushed {
                                     guards.pop();
@@ -1639,7 +1666,7 @@ impl<'a> LowerCtx<'a> {
                                     guards.push(PreStep::Guard(mem));
                                 }
                                 let mut env2 = env.to_vec();
-                                env2[local.index()] = Some(Sym::Const(val));
+                                env2[local.index()] = Some(Rc::new(Sym::Const(val)));
                                 self.lower_step(then, &env2, action_name, guards, out)?;
                                 if pushed {
                                     guards.pop();
@@ -1695,7 +1722,7 @@ impl<'a> LowerCtx<'a> {
                 // one that can fail is bound once; the parts of any other are checked.
                 let saved_args = guards.len();
                 for (i, arg) in args.iter().enumerate() {
-                    callee_env[i] = Some(match self.lower_expr(arg, env, 0)? {
+                    callee_env[i] = Some(Rc::new(match self.lower_expr(arg, env, 0)? {
                         Sym::Expr(pe, ty)
                             if can_fail(&pe)
                                 && matches!(
@@ -1714,7 +1741,7 @@ impl<'a> LowerCtx<'a> {
                             }
                             other
                         }
-                    });
+                    }));
                 }
                 // Tail call (`then` is `Step::Yield(Local(local))`): inline directly!
                 if matches!(then.as_ref(), Step::Yield(Expr { kind: ExprKind::Local(id), .. }) if *id == *local)
@@ -1732,7 +1759,7 @@ impl<'a> LowerCtx<'a> {
                     let saved = guards.len();
                     guards.extend(yg.into_iter().map(PreStep::Guard));
                     let mut env2 = env.to_vec();
-                    env2[local.index()] = Some(ysym);
+                    env2[local.index()] = Some(Rc::new(ysym));
                     self.lower_step(then, &env2, action_name, guards, out)?;
                     guards.truncate(saved);
                 }
@@ -2203,6 +2230,16 @@ impl<'a> LowerCtx<'a> {
             }
             PackedTy::BoundedSeq { elem_ty, elem, cap, len_bits, stride_bits, .. } => {
                 let (_, len_expr, elems) = self.sym_as_seq(val, pf.ty_id)?;
+                // Every slot's write reads the length: a computed one (a tail's, a push's) is
+                // bound once, not copied into `cap` conditions (P2-AV).
+                let len_expr = if is_cheap_pexpr(&len_expr) {
+                    len_expr
+                } else {
+                    let var = self.alloc_var();
+                    let field_name = field_name.to_owned();
+                    writes.push(FieldWrite::Let { var, val: len_expr, field_name });
+                    PExpr::Var(var)
+                };
                 // Write checked length (0..=cap; > cap raises FLAG_SEQ_OVERFLOW -> auto-widens).
                 let checked_len = PExpr::CheckSeqCap { len: Box::new(len_expr.clone()), cap: *cap };
                 writes.push(FieldWrite::Scalar {
@@ -2290,7 +2327,7 @@ impl<'a> LowerCtx<'a> {
     fn lower_expr(
         &mut self,
         expr: &Expr,
-        env: &[Option<Sym>],
+        env: &[Binding],
         depth: usize,
     ) -> Result<Sym, Ineligible> {
         self.lower_calls += 1;
@@ -2305,7 +2342,7 @@ impl<'a> LowerCtx<'a> {
     fn lower_expr_kind(
         &mut self,
         expr: &Expr,
-        env: &[Option<Sym>],
+        env: &[Binding],
         depth: usize,
     ) -> Result<Sym, Ineligible> {
         match &expr.kind {
@@ -2315,7 +2352,7 @@ impl<'a> LowerCtx<'a> {
             ExprKind::Const(cid) => Ok(Sym::Const(self.consts[cid.index()].clone())),
             ExprKind::Local(lid) => env
                 .get(lid.index())
-                .and_then(|s| s.clone())
+                .and_then(|s| s.as_deref().cloned())
                 .ok_or_else(|| Ineligible::new(format!("unbound local #{}", lid.0))),
 
             ExprKind::Field(base, fi) => {
@@ -2522,7 +2559,7 @@ impl<'a> LowerCtx<'a> {
                 let mut all_const = true;
                 for k in &keys {
                     let mut env2 = env.to_vec();
-                    env2[local.index()] = Some(Sym::Const(k.clone()));
+                    env2[local.index()] = Some(Rc::new(Sym::Const(k.clone())));
                     let vs = self.lower_expr(value, &env2, depth)?;
                     if !matches!(vs, Sym::Const(_)) {
                         all_const = false;
@@ -2567,7 +2604,7 @@ impl<'a> LowerCtx<'a> {
                         }
                         if let Some(flt) = filter.as_deref() {
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(Sym::Const(v.clone()));
+                            env2[local.index()] = Some(Rc::new(Sym::Const(v.clone())));
                             match self.lower_expr(flt, &env2, depth)? {
                                 Sym::Const(Value::Bool(true)) => {
                                     keep_mask[i / 64] |= 1u64 << ((i % 64) as u32);
@@ -2951,7 +2988,7 @@ impl<'a> LowerCtx<'a> {
                         // never reads it.
                         let whole = (sym_is_composite(&v) && !is_bound(value)).then(|| v.clone());
                         let mut env2 = env.to_vec();
-                        env2[local.index()] = Some(v);
+                        env2[local.index()] = Some(Rc::new(v));
                         let b = self.lower_expr(body, &env2, depth)?;
                         match whole {
                             Some(v) => self.keep_errors(&[&v], b, expr.ty),
@@ -2963,14 +3000,14 @@ impl<'a> LowerCtx<'a> {
                             let lvar = self.alloc_var();
                             let whole = Sym::Seq { elem_ty, len: PExpr::Var(lvar), elems };
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(whole.clone());
+                            env2[local.index()] = Some(Rc::new(whole.clone()));
                             let b = self.lower_expr(body, &env2, depth)?;
                             let b = self.keep_errors(&[&whole], b, expr.ty)?;
                             self.bind_let(lvar, &len, b, expr.ty)
                         } else {
                             let whole = Sym::Seq { elem_ty, len, elems };
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(whole.clone());
+                            env2[local.index()] = Some(Rc::new(whole.clone()));
                             let b = self.lower_expr(body, &env2, depth)?;
                             if is_bound(value) {
                                 Ok(b)
@@ -2992,13 +3029,13 @@ impl<'a> LowerCtx<'a> {
                             }
                         }
                         let mut env2 = env.to_vec();
-                        env2[local.index()] = Some(Sym::WideSet {
+                        env2[local.index()] = Some(Rc::new(Sym::WideSet {
                             elem_ty,
                             domain,
                             chunks: new_chunks,
                             possible,
                             ir_ty,
-                        });
+                        }));
                         let mut b = self.lower_expr(body, &env2, depth)?;
                         for (v, ce) in bound.into_iter().rev() {
                             b = self.bind_let(v, &ce, b, expr.ty)?;
@@ -3008,7 +3045,7 @@ impl<'a> LowerCtx<'a> {
                     Sym::Expr(pe, ty) => {
                         let var = self.alloc_var();
                         let mut env2 = env.to_vec();
-                        env2[local.index()] = Some(Sym::Expr(PExpr::Var(var), ty));
+                        env2[local.index()] = Some(Rc::new(Sym::Expr(PExpr::Var(var), ty)));
                         let b = self.lower_expr(body, &env2, depth)?;
                         self.bind_let(var, &pe, b, expr.ty)
                     }
@@ -3129,7 +3166,7 @@ impl<'a> LowerCtx<'a> {
                         }
                     };
                     let mut env2 = env.to_vec();
-                    env2[local.index()] = Some(Sym::Const(v.clone()));
+                    env2[local.index()] = Some(Rc::new(Sym::Const(v.clone())));
                     let bs = self.lower_expr(body, &env2, depth)?;
                     match bs {
                         Sym::Const(Value::Bool(false)) => continue,
@@ -3823,7 +3860,7 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         b: Builtin,
         args: &[Expr],
-        env: &[Option<Sym>],
+        env: &[Binding],
         depth: usize,
         ret_ty: Ty,
     ) -> Result<Sym, Ineligible> {
@@ -4482,7 +4519,7 @@ impl<'a> LowerCtx<'a> {
         exists: bool,
         binders: &[(LocalId, Domain)],
         body: &Expr,
-        env: &[Option<Sym>],
+        env: &[Binding],
         depth: usize,
         ret_ty: Ty,
     ) -> Result<Sym, Ineligible> {
@@ -4497,7 +4534,7 @@ impl<'a> LowerCtx<'a> {
                 Domain::Set(e) => expr_mentions_local(e, *local),
                 Domain::Type(_) => false,
             });
-        let lower_rest = |this: &mut Self, env2: &[Option<Sym>]| -> Result<PExpr, Ineligible> {
+        let lower_rest = |this: &mut Self, env2: &[Binding]| -> Result<PExpr, Ineligible> {
             let s = if rest.is_empty() {
                 this.lower_expr(body, env2, depth)?
             } else {
@@ -4513,14 +4550,14 @@ impl<'a> LowerCtx<'a> {
                         return Ok(Sym::Expr(PExpr::Bool(!exists), ret_ty));
                     };
                     let mut env2 = env.to_vec();
-                    env2[local.index()] = Some(Sym::Const(v));
+                    env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                     return Ok(Sym::Expr(lower_rest(self, &env2)?, ret_ty));
                 }
                 let op = if exists { PBinOp::Or } else { PBinOp::And };
                 let mut items = Vec::with_capacity(vals.len());
                 for v in vals {
                     let mut env2 = env.to_vec();
-                    env2[local.index()] = Some(Sym::Const(v));
+                    env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                     let item = lower_rest(self, &env2)?;
                     self.charge_unroll(&item)?;
                     items.push(item);
@@ -4563,7 +4600,7 @@ impl<'a> LowerCtx<'a> {
                         }
                         if binder_unused {
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(Sym::Const(Value::Int(*a)));
+                            env2[local.index()] = Some(Rc::new(Sym::Const(Value::Int(*a))));
                             return Ok(Sym::Expr(lower_rest(self, &env2)?, ret_ty));
                         }
                         if span <= 64 {
@@ -4573,7 +4610,7 @@ impl<'a> LowerCtx<'a> {
                             self.quant_trip_budget = prod;
                             for v in *a..=hi_incl {
                                 let mut env2 = env.to_vec();
-                                env2[local.index()] = Some(Sym::Const(Value::Int(v)));
+                                env2[local.index()] = Some(Rc::new(Sym::Const(Value::Int(v))));
                                 let item = lower_rest(self, &env2)
                                     .and_then(|e| self.charge_unroll(&e).map(|()| e));
                                 match item {
@@ -4611,7 +4648,7 @@ impl<'a> LowerCtx<'a> {
                     let var = self.alloc_var();
                     let mut env2 = env.to_vec();
                     let int_ty = args[0].ty;
-                    env2[local.index()] = Some(Sym::Expr(PExpr::Var(var), int_ty));
+                    env2[local.index()] = Some(Rc::new(Sym::Expr(PExpr::Var(var), int_ty)));
                     let prev_budget = self.quant_trip_budget;
                     self.quant_trip_budget = next_budget;
                     let body_res = lower_rest(self, &env2);
@@ -4639,7 +4676,7 @@ impl<'a> LowerCtx<'a> {
                             return Ok(Sym::Expr(PExpr::Bool(!exists), ret_ty));
                         };
                         let mut env2 = env.to_vec();
-                        env2[local.index()] = Some(Sym::Const(v));
+                        env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                         return Ok(Sym::Expr(lower_rest(self, &env2)?, ret_ty));
                     }
                     if vals.len() > MAX_CONST_QUANT_UNROLL {
@@ -4652,7 +4689,7 @@ impl<'a> LowerCtx<'a> {
                     let mut items = Vec::with_capacity(vals.len());
                     for v in vals {
                         let mut env2 = env.to_vec();
-                        env2[local.index()] = Some(Sym::Const(v));
+                        env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                         let item = lower_rest(self, &env2)?;
                         self.charge_unroll(&item)?;
                         items.push(item);
@@ -4760,7 +4797,7 @@ impl<'a> LowerCtx<'a> {
                             })
                         };
                         let mut env2 = env.to_vec();
-                        env2[local.index()] = Some(Sym::Const(v));
+                        env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                         let body_e = lower_rest(self, &env2)?;
                         self.charge_unroll(&body_e)?;
                         if matches!(body_e, PExpr::Bool(false)) && exists {
@@ -4847,7 +4884,7 @@ impl<'a> LowerCtx<'a> {
                 self.quant_trip_budget = prod;
                 let var = self.alloc_var();
                 let mut env2 = env.to_vec();
-                env2[local.index()] = Some(Sym::Expr(PExpr::Var(var), elem_ty));
+                env2[local.index()] = Some(Rc::new(Sym::Expr(PExpr::Var(var), elem_ty)));
                 let body_res = lower_rest(self, &env2);
                 self.quant_trip_budget = prev_budget;
                 Ok(Sym::Expr(
@@ -4876,9 +4913,9 @@ impl<'a> LowerCtx<'a> {
         dom: &[Value],
         chunks: Vec<PExpr>,
         possible: &[u64],
-        env: &[Option<Sym>],
+        env: &[Binding],
         ret_ty: Ty,
-        lower_rest: impl Fn(&mut Self, &[Option<Sym>]) -> Result<PExpr, Ineligible>,
+        lower_rest: impl Fn(&mut Self, &[Binding]) -> Result<PExpr, Ineligible>,
     ) -> Result<Sym, Ineligible> {
         let mut static_nonempty = false;
         let mut lets = Vec::new();
@@ -4905,7 +4942,7 @@ impl<'a> LowerCtx<'a> {
         let mut inner = match dom.first() {
             Some(first) if static_nonempty || !tests.is_empty() => {
                 let mut env2 = env.to_vec();
-                env2[local.index()] = Some(Sym::Const(first.clone()));
+                env2[local.index()] = Some(Rc::new(Sym::Const(first.clone())));
                 let body_e = lower_rest(self, &env2)?;
                 if static_nonempty {
                     body_e
@@ -4931,7 +4968,7 @@ impl<'a> LowerCtx<'a> {
         base: Sym,
         path: &[PathStep],
         val: Sym,
-        env: &[Option<Sym>],
+        env: &[Binding],
         depth: usize,
     ) -> Result<Sym, Ineligible> {
         let Some((first, rest)) = path.split_first() else {
@@ -6590,7 +6627,7 @@ impl<'a> LowerCtx<'a> {
         value: &Expr,
         out_dom: &[Value],
         elem_ty: Ty,
-        env: &[Option<Sym>],
+        env: &[Binding],
         depth: usize,
         conds: &mut Vec<PExpr>,
         acc: &mut [PExpr],
@@ -6653,7 +6690,7 @@ impl<'a> LowerCtx<'a> {
                 let vals = finite_domain(self.program, self.consts, *ty, MAX_BITSET_ELEMS)?;
                 for v in vals {
                     let mut env2 = env.to_vec();
-                    env2[local.index()] = Some(Sym::Const(v));
+                    env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                     self.lower_set_of(
                         rest, filter, value, out_dom, elem_ty, &env2, depth, conds, acc,
                     )?;
@@ -6698,7 +6735,7 @@ impl<'a> LowerCtx<'a> {
                                     });
                                 }
                                 let mut env2 = env.to_vec();
-                                env2[local.index()] = Some(Sym::Const(Value::Int(v)));
+                                env2[local.index()] = Some(Rc::new(Sym::Const(Value::Int(v))));
                                 self.lower_set_of(
                                     rest, filter, value, out_dom, elem_ty, &env2, depth, conds, acc,
                                 )?;
@@ -6713,7 +6750,7 @@ impl<'a> LowerCtx<'a> {
                     Sym::Const(Value::Set(vals)) => {
                         for v in vals {
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(Sym::Const(v));
+                            env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                             self.lower_set_of(
                                 rest, filter, value, out_dom, elem_ty, &env2, depth, conds, acc,
                             )?;
@@ -6750,7 +6787,7 @@ impl<'a> LowerCtx<'a> {
                                 conds.push(mem);
                             }
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(Sym::Const(v));
+                            env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                             self.lower_set_of(
                                 rest, filter, value, out_dom, elem_ty, &env2, depth, conds, acc,
                             )?;
@@ -6771,7 +6808,7 @@ impl<'a> LowerCtx<'a> {
         binders: &[(LocalId, Domain)],
         filter: Option<&Expr>,
         value: &Expr,
-        env: &[Option<Sym>],
+        env: &[Binding],
         depth: usize,
         conds: &mut Vec<PExpr>,
         acc: &mut PExpr,
@@ -6828,7 +6865,7 @@ impl<'a> LowerCtx<'a> {
             Domain::Type(ty) => {
                 for v in finite_domain(self.program, self.consts, *ty, 64)? {
                     let mut env2 = env.to_vec();
-                    env2[local.index()] = Some(Sym::Const(v));
+                    env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                     self.lower_union_all_set_of(rest, filter, value, &env2, depth, conds, acc)?;
                 }
                 Ok(())
@@ -6870,7 +6907,7 @@ impl<'a> LowerCtx<'a> {
                                     });
                                 }
                                 let mut env2 = env.to_vec();
-                                env2[local.index()] = Some(Sym::Const(Value::Int(v)));
+                                env2[local.index()] = Some(Rc::new(Sym::Const(Value::Int(v))));
                                 self.lower_union_all_set_of(
                                     rest, filter, value, &env2, depth, conds, acc,
                                 )?;
@@ -6884,7 +6921,7 @@ impl<'a> LowerCtx<'a> {
                     Sym::Const(Value::Set(vals)) => {
                         for v in vals {
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(Sym::Const(v));
+                            env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                             self.lower_union_all_set_of(
                                 rest, filter, value, &env2, depth, conds, acc,
                             )?;
@@ -6905,7 +6942,7 @@ impl<'a> LowerCtx<'a> {
                                 domain_len: d_len,
                             });
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(Sym::Const(v));
+                            env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                             self.lower_union_all_set_of(
                                 rest, filter, value, &env2, depth, conds, acc,
                             )?;
@@ -6921,7 +6958,7 @@ impl<'a> LowerCtx<'a> {
     fn collect_step_yields(
         &mut self,
         step: &Step,
-        env: &[Option<Sym>],
+        env: &[Binding],
         guards: &mut Vec<PExpr>,
         out: &mut Vec<(Vec<PExpr>, Sym)>,
     ) -> Result<(), Ineligible> {
@@ -6931,7 +6968,7 @@ impl<'a> LowerCtx<'a> {
     fn collect_step_yields_kind(
         &mut self,
         step: &Step,
-        env: &[Option<Sym>],
+        env: &[Binding],
         guards: &mut Vec<PExpr>,
         out: &mut Vec<(Vec<PExpr>, Sym)>,
     ) -> Result<(), Ineligible> {
@@ -6989,7 +7026,7 @@ impl<'a> LowerCtx<'a> {
                     guards.extend(checks);
                 }
                 let mut env2 = env.to_vec();
-                env2[local.index()] = Some(v);
+                env2[local.index()] = Some(Rc::new(v));
                 let res = self.collect_step_yields(then, &env2, guards, out);
                 guards.truncate(saved);
                 res
@@ -6998,7 +7035,7 @@ impl<'a> LowerCtx<'a> {
                 Domain::Type(ty) => {
                     for v in finite_domain(self.program, self.consts, *ty, 64)? {
                         let mut env2 = env.to_vec();
-                        env2[local.index()] = Some(Sym::Const(v));
+                        env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                         self.collect_step_yields(then, &env2, guards, out)?;
                     }
                     Ok(())
@@ -7007,7 +7044,7 @@ impl<'a> LowerCtx<'a> {
                     Sym::Const(Value::Set(vs)) => {
                         for v in vs {
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(Sym::Const(v));
+                            env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                             self.collect_step_yields(then, &env2, guards, out)?;
                         }
                         Ok(())
@@ -7026,7 +7063,7 @@ impl<'a> LowerCtx<'a> {
                                 domain_len: dom_len,
                             });
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(Sym::Const(v));
+                            env2[local.index()] = Some(Rc::new(Sym::Const(v)));
                             self.collect_step_yields(then, &env2, guards, out)?;
                             guards.pop();
                         }
@@ -7050,7 +7087,7 @@ impl<'a> LowerCtx<'a> {
                         let checks = self.error_checks(&a);
                         guards.extend(checks);
                     }
-                    callee_env[i] = Some(a);
+                    callee_env[i] = Some(Rc::new(a));
                 }
                 let mut inner = Vec::new();
                 let mut ig = Vec::new();
@@ -7060,7 +7097,7 @@ impl<'a> LowerCtx<'a> {
                     let saved = guards.len();
                     guards.extend(yg);
                     let mut env2 = env.to_vec();
-                    env2[local.index()] = Some(ys);
+                    env2[local.index()] = Some(Rc::new(ys));
                     self.collect_step_yields(then, &env2, guards, out)?;
                     guards.truncate(saved);
                 }
@@ -7109,13 +7146,13 @@ impl<'a> LowerCtx<'a> {
         pat: &Pattern,
         scrut: PExpr,
         ty: Ty,
-        env: &[Option<Sym>],
-    ) -> Result<(Option<PExpr>, Vec<Option<Sym>>), Ineligible> {
+        env: &[Binding],
+    ) -> Result<(Option<PExpr>, Vec<Binding>), Ineligible> {
         let mut env2 = env.to_vec();
         match pat {
             Pattern::Wild => Ok((None, env2)),
             Pattern::Bind(id) => {
-                env2[id.index()] = Some(Sym::Expr(scrut, ty));
+                env2[id.index()] = Some(Rc::new(Sym::Expr(scrut, ty)));
                 Ok((None, env2))
             }
             Pattern::Bool(b) => Ok((
@@ -7478,11 +7515,11 @@ fn extract_map_keys(sym: &Sym) -> Result<(Ty, Vec<Value>), Ineligible> {
     }
 }
 
-fn match_const_pat(pat: &Pattern, val: &Value, env: &mut [Option<Sym>]) -> bool {
+fn match_const_pat(pat: &Pattern, val: &Value, env: &mut [Binding]) -> bool {
     match (pat, val) {
         (Pattern::Wild, _) => true,
         (Pattern::Bind(id), v) => {
-            env[id.index()] = Some(Sym::Const(v.clone()));
+            env[id.index()] = Some(Rc::new(Sym::Const(v.clone())));
             true
         }
         (Pattern::Bool(a), Value::Bool(b)) => a == b,

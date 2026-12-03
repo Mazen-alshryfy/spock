@@ -2689,3 +2689,82 @@ impl State {
         assert_parity(&format!("p2au residual::{m}"), &prog);
     }
 }
+
+/// P1-AC: a `let` that destructures a nested tuple lowers to one `let` per level, and each
+/// copied the whole environment of symbolic values, so lowering took memory cubic in the depth
+/// (1.3 GB at 200 levels, past 4 GB at 300). The environment now shares its values.
+#[test]
+fn p1ac_nested_tuple_pattern_lowers_in_linear_memory() {
+    fn spec(n: usize) -> String {
+        let pat = format!("{}a{}", "(".repeat(n), ", _)".repeat(n));
+        let val = format!("{}self.x{}", "(".repeat(n), ", 0)".repeat(n));
+        format!(
+            "struct State {{ x: 0..=3 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0 }} }}
+    action step(self) -> State {{ Self {{ x: (self.x + 1) % 4 }} }}
+    fn inv(self) -> Bool {{ let {pat} = {val}; a <= 3 }}
+}}
+model m {{ init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }}
+"
+        )
+    }
+    // The front end recurses too: give it the engine's stack.
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            let (elapsed, reason) = lower_only(&spec(400), "m");
+            assert_eq!(reason, None, "p1ac: 400 levels are ineligible");
+            assert_gave_up_within("p1ac::400", elapsed, 30.0);
+            assert_parity("p1ac::400", &load_src(&spec(400), "m"));
+        })
+        .expect("spawn")
+        .join()
+        .expect("p1ac thread");
+}
+
+/// P2-AV: a sequence's new length (a tail's, with its empty-sequence error, or a push's) was
+/// copied into the write of every slot, and every slot's write was range-checked with an early
+/// return. Metal's back end took 13 s to compile two copies of push and tail at capacity 15 and
+/// 50 s for three, past the 20 s deadline. The length is now bound once, and a write whose value
+/// provably fits its field has no check: the capacity adds no early returns to a kernel.
+#[test]
+fn p2av_seq_capacity_adds_no_early_returns() {
+    let src = r#"
+type Node;
+struct State { q: Seq<-1..=1>, x: 0..=1 }
+impl State {
+    action init() -> State { State { q: [], x: 0 } }
+    action put(self, n: Node) -> State { Self { ..self, q: self.q.push(0) } }
+    action get(self, n: Node) -> State { require self.q.len() > 0; Self { ..self, q: self.q.tail() } }
+    action next(self) -> State { any { any n: Node { self.put(n) }, any n: Node { self.get(n) } } }
+    fn short8(self) -> Bool { self.q.len() <= 8 }
+    fn inv(self) -> Bool { self.q.len() == 0 || (any n: Node { enabled(self.get(n)) }) }
+}
+model k1 { type Node = {n1}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short8]; deadlock = false; }
+model k3 { type Node = {n1, n2, n3}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short8]; deadlock = false; }
+"#;
+    for model in ["k1", "k3"] {
+        let prog = load_src(src, model);
+        let opts = Options::default();
+        let (consts, init_states) = match spock_engine::seed(&prog, &opts) {
+            spock_engine::Seed::Ready { consts, init_states, .. } => (consts, init_states),
+            spock_engine::Seed::Done(_) => panic!("{model}: unexpected Seed::Done"),
+        };
+        let returns: Vec<usize> = [3, 7, 15, 31]
+            .into_iter()
+            .map(|cap| {
+                let lowered = spock_gpu::lower::lower(&prog, &consts, &init_states, 6, cap, false)
+                    .unwrap_or_else(|e| panic!("p2av::{model}: cap {cap} ineligible: {e}"));
+                let msl = spock_gpu::msl::emit_msl(&lowered).expect("msl");
+                msl.matches("return false").count()
+            })
+            .collect();
+        // Past two state words the kernel drops its two-word variant, and some returns with it.
+        assert!(
+            returns.iter().all(|&r| r <= returns[0]),
+            "p2av::{model}: early returns per capacity 3, 7, 15, 31: {returns:?}"
+        );
+        assert_parity(&format!("p2av::{model}"), &prog);
+    }
+}

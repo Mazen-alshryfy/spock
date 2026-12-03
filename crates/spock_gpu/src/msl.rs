@@ -11,7 +11,8 @@ use std::fmt::Write;
 use crate::{
     cuda::CUDA_PREAMBLE,
     lower::{
-        FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef, count_action_nodes,
+        FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef, VarRanges,
+        count_action_nodes, value_range,
     },
 };
 
@@ -584,6 +585,7 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
         } else {
             &act.pre[..]
         };
+        let mut let_ranges = VarRanges::new();
         for step in pre_slice {
             match step {
                 PreStep::Guard(g) => {
@@ -599,6 +601,8 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
                         writeln!(s, "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}").unwrap();
                     }
                     writeln!(s, "    Val _v{var} = {v};").unwrap();
+                    let r = value_range(val, &mut let_ranges);
+                    let_ranges.push((*var, r));
                 }
             }
         }
@@ -607,7 +611,7 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
         } else {
             writeln!(s, "    for (uint _i = 0u; _i < STATE_WORDS; ++_i) next[_i] = cur[_i];")
                 .unwrap();
-            emit_writes_msl(&mut s, &mut eg, prog, &act.writes, use_i32, "    ");
+            emit_writes_msl(&mut s, &mut eg, prog, &act.writes, use_i32, "    ", &mut let_ranges);
             writeln!(s, "    return true;\n}}\n").unwrap();
         }
         check_cap(&s, target)?;
@@ -2296,6 +2300,13 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                     && check_writes(then, vars)
                     && check_writes(otherwise, vars)
             }
+            FieldWrite::Let { var, val, .. } => match expr_bound(val, vars) {
+                Some(b) => {
+                    vars.push((*var, b));
+                    true
+                }
+                None => false,
+            },
         })
     }
 
@@ -2343,6 +2354,7 @@ fn action_is_dead_end(act: &crate::lower::FlatAction) -> bool {
     act.pre.iter().any(|s| matches!(s, PreStep::Guard(g) if pexpr_statically_false(g)))
 }
 
+/// Emits `writes`; `vars` holds the intervals of the `let`s in scope, for `write_in_range`.
 fn emit_writes_msl(
     s: &mut String,
     eg: &mut ExprGen,
@@ -2350,20 +2362,22 @@ fn emit_writes_msl(
     writes: &[FieldWrite],
     use_i32: bool,
     ind: &str,
+    vars: &mut VarRanges,
 ) {
     for (wi, wr) in writes.iter().enumerate() {
-        let field_idx =
-            prog.layout
-                .fields
-                .iter()
-                .position(|f| match wr {
-                    FieldWrite::Scalar { field_name, .. }
-                    | FieldWrite::Indexed { field_name, .. } => f.name == *field_name,
-                    FieldWrite::RemoveKey { .. }
-                    | FieldWrite::ZeroBits { .. }
-                    | FieldWrite::Cond { .. } => false,
-                })
-                .unwrap_or(wi);
+        let field_idx = prog
+            .layout
+            .fields
+            .iter()
+            .position(|f| match wr {
+                FieldWrite::Scalar { field_name, .. }
+                | FieldWrite::Indexed { field_name, .. }
+                | FieldWrite::Let { field_name, .. } => f.name == *field_name,
+                FieldWrite::RemoveKey { .. }
+                | FieldWrite::ZeroBits { .. }
+                | FieldWrite::Cond { .. } => false,
+            })
+            .unwrap_or(wi);
         match wr {
             FieldWrite::Scalar { bit_offset, kind, value, .. } => {
                 let v = eg.emit(s, value, false, ind);
@@ -2374,9 +2388,14 @@ fn emit_writes_msl(
                     )
                     .unwrap();
                 }
-                emit_write_scalar(s, "next", &format!("{bit_offset}u"), *kind, &v, field_idx, ind);
-                if write_can_fail(*kind) {
-                    writeln!(s, "{ind}if (flags != 0u) return false;").unwrap();
+                let off = format!("{bit_offset}u");
+                if write_in_range(*kind, value, vars) {
+                    emit_write_scalar_in_range(s, "next", &off, *kind, &v, ind);
+                } else {
+                    emit_write_scalar(s, "next", &off, *kind, &v, field_idx, ind);
+                    if write_can_fail(*kind) {
+                        writeln!(s, "{ind}if (flags != 0u) return false;").unwrap();
+                    }
                 }
             }
             FieldWrite::Indexed {
@@ -2409,21 +2428,18 @@ fn emit_writes_msl(
                 let off = eg.fresh("off");
                 writeln!(s, "{ind}uint {off} = {base_offset}u + uint({iv}) * {stride_bits}u;")
                     .unwrap();
-                if *is_partial {
+                let slot = if *is_partial {
                     writeln!(s, "{ind}write_bits(next, {off}, 1u, 1u);").unwrap();
-                    emit_write_scalar(
-                        s,
-                        "next",
-                        &format!("({off} + 1u)"),
-                        *kind,
-                        &vv,
-                        field_idx,
-                        ind,
-                    );
+                    format!("({off} + 1u)")
                 } else {
-                    emit_write_scalar(s, "next", &off, *kind, &vv, field_idx, ind);
+                    off
+                };
+                if write_in_range(*kind, value, vars) {
+                    emit_write_scalar_in_range(s, "next", &slot, *kind, &vv, ind);
+                } else {
+                    emit_write_scalar(s, "next", &slot, *kind, &vv, field_idx, ind);
+                    writeln!(s, "{ind}if (flags != 0u) return false;").unwrap();
                 }
-                writeln!(s, "{ind}if (flags != 0u) return false;").unwrap();
             }
             FieldWrite::RemoveKey { base_offset, slot_bits, count, index } => {
                 let iv = eg.emit(s, index, false, ind);
@@ -2455,16 +2471,90 @@ fn emit_writes_msl(
                     writeln!(s, "{ind}if (flags != 0u) return false;").unwrap();
                 }
                 let inner = format!("{ind}    ");
+                let scope = vars.len();
                 writeln!(s, "{ind}if ({cv} != Val(0)) {{").unwrap();
-                emit_writes_msl(s, eg, prog, then, use_i32, &inner);
+                emit_writes_msl(s, eg, prog, then, use_i32, &inner, vars);
+                vars.truncate(scope);
                 if !otherwise.is_empty() {
                     writeln!(s, "{ind}}} else {{").unwrap();
-                    emit_writes_msl(s, eg, prog, otherwise, use_i32, &inner);
+                    emit_writes_msl(s, eg, prog, otherwise, use_i32, &inner, vars);
+                    vars.truncate(scope);
                 }
                 writeln!(s, "{ind}}}").unwrap();
             }
+            FieldWrite::Let { var, val, .. } => {
+                // The checks of the scalar write it stands in for.
+                let v = eg.emit(s, val, false, ind);
+                if !expr_is_pure(val, use_i32) {
+                    writeln!(
+                        s,
+                        "{ind}if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) range_id = {field_idx}u; return false; }}"
+                    )
+                    .unwrap();
+                }
+                writeln!(s, "{ind}Val _v{var} = {v};").unwrap();
+                let r = value_range(val, vars);
+                vars.push((*var, r));
+            }
         }
     }
+}
+
+/// The values a write of `kind` accepts, exactly as `emit_write_scalar` checks them, or `None`
+/// for a kind it writes unchecked.
+fn checked_write_range(kind: ScalarKind) -> Option<(i64, i64)> {
+    match kind {
+        ScalarKind::Range { lo, hi, .. } => Some((lo, hi)),
+        ScalarKind::SignedInt { bits } if (1..=63).contains(&bits) => {
+            let bias = 1i64 << (bits - 1);
+            Some((-bias, bias - 1))
+        }
+        ScalarKind::UnsignedInt { bits } if bits <= 62 => Some((0, (1i64 << bits) - 1)),
+        ScalarKind::Enum { count, .. } => (count > 0).then(|| (0, i64::from(count) - 1)),
+        ScalarKind::SignedInt { .. } | ScalarKind::UnsignedInt { .. } => None,
+        ScalarKind::Bool | ScalarKind::RawBits { .. } | ScalarKind::BitSet64 { .. } => None,
+    }
+}
+
+/// Whether `value` always fits a write of `kind`, so the write needs no range check and no
+/// early return after it (P2-AV). Metal's back end compiles each early return into the kernel's
+/// control flow: a sequence's unrolled slot writes, one checked write per slot, took AGX tens
+/// of seconds to compile with a few copies of push and tail in one kernel. Whether computing
+/// `value` failed is checked before the write either way.
+fn write_in_range(kind: ScalarKind, value: &PExpr, vars: &mut VarRanges) -> bool {
+    match (checked_write_range(kind), value_range(value, vars)) {
+        (Some((klo, khi)), Some((lo, hi))) => klo <= lo && hi <= khi,
+        _ => false,
+    }
+}
+
+/// `emit_write_scalar` for a value `write_in_range` proved fits `kind`.
+fn emit_write_scalar_in_range(
+    out: &mut String,
+    buf: &str,
+    off_expr: &str,
+    kind: ScalarKind,
+    val_expr: &str,
+    ind: &str,
+) {
+    let bits = match kind {
+        ScalarKind::Range { lo, bits, .. } => {
+            let v = format!("uint({val_expr} - Val({lo}))");
+            writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, {v});").unwrap();
+            return;
+        }
+        ScalarKind::SignedInt { bits } => {
+            let bias = 1i64 << (bits - 1);
+            let v = format!("uint({val_expr} + Val({bias}))");
+            writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, {v});").unwrap();
+            return;
+        }
+        ScalarKind::UnsignedInt { bits } | ScalarKind::Enum { bits, .. } => bits,
+        ScalarKind::Bool | ScalarKind::RawBits { .. } | ScalarKind::BitSet64 { .. } => {
+            unreachable!("write_in_range accepts only checked kinds")
+        }
+    };
+    writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, uint({val_expr}));").unwrap();
 }
 
 fn write_can_fail(kind: ScalarKind) -> bool {

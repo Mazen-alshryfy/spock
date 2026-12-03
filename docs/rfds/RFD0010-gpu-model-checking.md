@@ -169,6 +169,18 @@ Compiler & codegen highlights:
   updates, comparisons, `in`, `len`, `head`, `tail`, `slice`, `keys`) run the errors of the
   parts they drop; only the live slots of a sequence count. `&&`, `||`, `=>` and `if` stay lazy,
   as in the engine.
+- Checked writes only where a value can leave its field's type (P2-AV). Every state the GPU
+  holds is canonical, so the interval of a written value (`value_range`: reads give their
+  field's range, arithmetic is exact because overflow faults first) often proves it fits; such a
+  write has no range check and no early return after it, while an expression that can fail is
+  still checked before its write. A sequence's computed length (a `tail`'s, with its error on an
+  empty sequence, or a `push`'s) is bound once (`FieldWrite::Let`) instead of being copied into
+  each slot's write. Metal's back end compiles each early return into the kernel's control flow:
+  at capacity 15, three copies of push and tail took 50 s to compile, past the 20 s deadline, and
+  now take 0.3 s; the corpus has 23% fewer early returns and compiles 2–22% faster cold.
+- Shared lowering environments (P1-AC). A binder copies the environment of symbolic values, which
+  are now reference-counted: copying the values themselves took memory cubic in the depth of a
+  nested tuple pattern (one `let` per level), past 4 GB at 300 levels.
 - `PreStep::Let` common subexpression elimination, straight-line per-action `run_actions`
   (eliminating `enabled_mask` + `switch(k)` warp divergence), constant-indexed `get_word`/`set_word`
   switches (`w <= 16`) for Apple GPU LLVM SROA register promotion, automatic per-action `noinline`

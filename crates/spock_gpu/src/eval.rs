@@ -466,6 +466,10 @@ fn apply_writes(
                     apply_writes(otherwise, cur, next_state, vars)?;
                 }
             }
+            FieldWrite::Let { var, val, field_name } => {
+                let v = eval_expr(val, cur, None, vars).map_err(|f| (f, field_name.clone()))?;
+                vars.push((*var, v));
+            }
         }
     }
     Ok(())
