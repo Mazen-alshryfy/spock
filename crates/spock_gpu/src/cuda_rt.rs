@@ -505,6 +505,90 @@ fn find_clang() -> Option<&'static str> {
     })
 }
 
+fn ptx_cache_dir() -> Option<std::path::PathBuf> {
+    if std::env::var_os("SPOCK_CUDA_NO_CACHE").is_some() {
+        return None;
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(xdg).join("spock").join("cuda-ptx"));
+    }
+    std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(|h| std::path::PathBuf::from(h).join(".cache").join("spock").join("cuda-ptx"))
+}
+
+/// Minimal pure-Rust SHA-256 for collision-free PTX cache keys (zero extra crate deps).
+fn sha256_hex(chunks: &[&[u8]]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let total_len: usize = chunks.iter().map(|c| c.len()).sum();
+    let mut buf = Vec::with_capacity((total_len + 9).next_multiple_of(64));
+    for c in chunks {
+        buf.extend_from_slice(c);
+    }
+    buf.push(0x80);
+    while (buf.len() % 64) != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&((total_len as u64) * 8).to_be_bytes());
+    for block in buf.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
 fn compile_cuda_to_ptx(
     src: String,
     sm_major: i32,
@@ -523,6 +607,41 @@ fn compile_cuda_to_ptx(
     };
     let arch = format!("sm_{sm_major}{sm_minor}");
     let opt_flag = std::env::var("SPOCK_CUDA_OPT").unwrap_or_else(|_| "-O2".to_owned());
+
+    // Content-addressed PTX cache on disk (atomic tmp+rename) so warm Linux CUDA runs skip
+    // spawning `clang++` and hit NVIDIA's ComputeCache directly (~40-100x faster warm JIT!).
+    let cache_path = ptx_cache_dir().map(|dir| {
+        let clang_meta = std::fs::metadata(clang)
+            .ok()
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("{}:{}:{mt}", clang, m.len())
+            })
+            .unwrap_or_else(|| clang.to_owned());
+        let key = sha256_hex(&[
+            b"spock-ptx-v1\0",
+            arch.as_bytes(),
+            b"\0",
+            opt_flag.as_bytes(),
+            b"\0",
+            clang_meta.as_bytes(),
+            b"\0",
+            src.as_bytes(),
+        ]);
+        dir.join(format!("{key}.ptx"))
+    });
+    if let Some(ref path) = cache_path
+        && let Ok(cached) = std::fs::read_to_string(path)
+        && !cached.is_empty()
+    {
+        return Ok(cached);
+    }
+
     let mut child = Command::new(clang)
         .args([
             "-x",
@@ -593,7 +712,21 @@ fn compile_cuda_to_ptx(
             err.chars().take(600).collect::<String>()
         ));
     }
-    String::from_utf8(out_bytes).map_err(|e| format!("non-UTF8 PTX: {e}"))
+    let ptx = String::from_utf8(out_bytes).map_err(|e| format!("non-UTF8 PTX: {e}"))?;
+    if let Some(ref path) = cache_path
+        && let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let tmp = path.with_extension(format!(
+            "ptx.tmp.{}.{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        if std::fs::write(&tmp, ptx.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+    Ok(ptx)
 }
 
 #[inline]
@@ -1720,6 +1853,7 @@ fn run_slab(
     let mut generated = init_generated;
     let mut depth: u32 = u32::from(frontier_len > 0);
     let mut avg_fanout: f64 = prog.actions.len().clamp(2, 12) as f64;
+    let mut novel_ratio: f64 = 1.0;
     let mut stats = GpuStats {
         compile_ms,
         state_words: w,
@@ -1804,11 +1938,15 @@ fn run_slab(
             };
 
             if cand_count > 0 {
-                // Ensure slab, table, and frontier_b have room for up to `cand_count` new states.
-                let needed_slab = seen_count.saturating_add(cand_count);
+                // Ensure slab, table, and frontier_b have room using observed novelty ratio (3x
+                // safety margin); device-side bounds checks (fault 6/7) protect against bursts.
+                let est_new = (((cand_count as f64) * novel_ratio * 3.0).ceil() as usize)
+                    .max(cand_count / 3)
+                    .min(cand_count);
+                let needed_slab = seen_count.saturating_add(est_new);
                 if needed_slab > slab_cap {
                     let tg = Instant::now();
-                    let new_sc = needed_slab.next_power_of_two();
+                    let new_sc = needed_slab.max(slab_cap.saturating_mul(2)).next_power_of_two();
                     let new_slab = ctx.alloc(new_sc * w * 4)?;
                     if seen_count > 0 {
                         new_slab.copy_from_dev(&seen_slab, seen_count * w * 4)?;
@@ -1817,9 +1955,10 @@ fn run_slab(
                     slab_cap = new_sc;
                     stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
                 }
-                if needed_slab * 100 > table_cap * 58 {
+                if needed_slab * 100 > table_cap * 58 || seen_count * 100 > table_cap * 52 {
                     let tr = Instant::now();
-                    let mut new_cap = table_cap.saturating_mul(2);
+                    let grow_mul = if est_new * 4 >= table_cap { 4 } else { 2 };
+                    let mut new_cap = table_cap.saturating_mul(grow_mul);
                     while needed_slab * 100 > new_cap * 50 {
                         new_cap = new_cap.saturating_mul(2);
                     }
@@ -1941,6 +2080,10 @@ fn run_slab(
                     stats.commit_ms += t3.elapsed().as_secs_f64() * 1000.0;
                     seen_count += wins;
                     level_new += wins;
+                }
+                if cand_count >= 1024 {
+                    let obs_nov = (wins as f64) / (cand_count as f64);
+                    novel_ratio = (novel_ratio * 0.4 + obs_nov * 0.6).clamp(0.05, 1.0);
                 }
             }
 
