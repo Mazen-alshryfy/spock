@@ -8,6 +8,7 @@ pub mod seen;
 pub(crate) mod store;
 pub mod word;
 
+pub(crate) mod clock;
 pub(crate) mod code;
 pub(crate) mod compile;
 pub(crate) mod hoist;
@@ -19,6 +20,7 @@ pub(crate) mod rt;
 pub(crate) mod search;
 pub(crate) mod split;
 pub(crate) mod symmetry;
+pub(crate) mod threads;
 pub mod trace;
 pub(crate) mod types;
 pub(crate) mod vm;
@@ -26,10 +28,38 @@ pub(crate) mod vm;
 pub use report::{Ending, Options, Outcome, Report, State, Value};
 pub use search::Seed;
 
+/// What runs a model's compiled code (RFD0004, RFD0011). Both give the same answers; the
+/// machine code is faster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// Machine code, which Cranelift makes at run time. There is none in wasm, where no code
+    /// may be made at run time.
+    MachineCode,
+    /// The VM's loop, which runs the bytecode an instruction at a time.
+    Vm,
+}
+
+impl Default for Backend {
+    /// Machine code where it can be made, unless `SPOCK_VM` is set: then, and in wasm, the
+    /// VM's loop.
+    fn default() -> Backend {
+        if cfg!(target_family = "wasm") || std::env::var_os("SPOCK_VM").is_some() {
+            Backend::Vm
+        } else {
+            Backend::MachineCode
+        }
+    }
+}
+
 /// Checks `program` on `options.workers` cores. Everything the engine can't do, from a
 /// construct it doesn't compile yet to an error while checking, is an [`Outcome::Error`].
 pub fn check(program: &spock_ir::Program, options: &Options) -> Report {
-    search::check(program, options)
+    check_on(program, options, Backend::default())
+}
+
+/// [`check`], with the code run by `backend`.
+pub fn check_on(program: &spock_ir::Program, options: &Options, backend: Backend) -> Report {
+    search::check(program, options, backend)
 }
 
 /// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,
@@ -37,7 +67,7 @@ pub fn check(program: &spock_ir::Program, options: &Options) -> Report {
 /// either a finished [`Report`] or the decoded constants and initial frontier states for an
 /// alternate backend (such as `spock_gpu`).
 pub fn seed(program: &spock_ir::Program, options: &Options) -> Seed {
-    search::seed(program, options)
+    search::seed(program, options, Backend::default())
 }
 
 /// Checks a trace of a system's run against `program`'s model (RFD0008): whether some
@@ -49,5 +79,15 @@ pub fn validate(
     trace: &spock_ir::Trace,
     options: &trace::Options,
 ) -> trace::Report {
-    crate::trace::validate(program, trace, options)
+    validate_on(program, trace, options, Backend::default())
+}
+
+/// [`validate`], with the code run by `backend`.
+pub fn validate_on(
+    program: &spock_ir::Program,
+    trace: &spock_ir::Trace,
+    options: &trace::Options,
+    backend: Backend,
+) -> trace::Report {
+    crate::trace::validate(program, trace, options, backend)
 }

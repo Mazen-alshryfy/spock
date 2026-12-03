@@ -12,13 +12,15 @@
 //! it starts, and two interned values are equal exactly when their words are, so a state
 //! matches an event without being decoded.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
 
 use crate::{
+    Backend,
+    clock::Instant,
     code::{Arg, Compiled, Fields, Site},
     compile::compile,
     layout::Domain,
@@ -255,17 +257,16 @@ pub fn step_actions(program: &Program) -> Vec<String> {
 }
 
 /// Checks `trace` against `program`'s model: whether some behavior of the model matches it.
-pub(crate) fn validate(program: &Program, trace: &Trace, options: &Options) -> Report {
+pub(crate) fn validate(
+    program: &Program,
+    trace: &Trace,
+    options: &Options,
+    backend: Backend,
+) -> Report {
     let started = Instant::now();
     // As the search does: deep recursion in a spec needs a big stack, and a panic is a bug
     // in the engine, reported as an error.
-    let joined = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn_scoped(s, || run(program, trace, options, started))
-            .expect("a thread")
-            .join()
-    });
+    let joined = crate::threads::on_big_stack(|| run(program, trace, options, started, backend));
     joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
         failure(started, Outcome::Error { message, span: None, at: None, behavior: Vec::new() })
@@ -276,7 +277,13 @@ fn failure(started: Instant, outcome: Outcome) -> Report {
     Report { matched: 0, most: 0, generated: 0, elapsed: started.elapsed(), outcome }
 }
 
-fn run(program: &Program, trace: &Trace, options: &Options, started: Instant) -> Report {
+fn run(
+    program: &Program,
+    trace: &Trace,
+    options: &Options,
+    started: Instant,
+    backend: Backend,
+) -> Report {
     let error = |message: String, span: Option<Span>, at: Option<usize>| {
         failure(started, Outcome::Error { message, span, at, behavior: Vec::new() })
     };
@@ -287,7 +294,7 @@ fn run(program: &Program, trace: &Trace, options: &Options, started: Instant) ->
     let mut heap = Heap::new(store.writer(0));
     let lowered = properties::lower(program);
     let program = &lowered.program;
-    let compiled = match compile(program, &lowered.initial, &[], &mut heap) {
+    let compiled = match compile(program, &lowered.initial, &[], &mut heap, backend) {
         Ok(compiled) => compiled,
         Err(err) => return error(err.message, err.span, None),
     };

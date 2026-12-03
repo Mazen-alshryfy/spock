@@ -21,12 +21,15 @@ use std::{
         Arc, Barrier, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    thread::Scope,
+    time::Duration,
 };
 
 use spock_ir::{ActionId, FnId, Program};
 
 use crate::{
+    Backend,
+    clock::Instant,
     code::{Arg, Compiled, Fields, Predicate, Src},
     compile::compile,
     hash, live,
@@ -40,6 +43,7 @@ use crate::{
     split::Splitter,
     store::Store,
     symmetry::{Renamer, Symmetry},
+    threads,
     vm::Vm,
     word::Word,
 };
@@ -181,7 +185,7 @@ struct Shared<'a> {
     key_at: usize,
 }
 
-impl Shared<'_> {
+impl<'s> Shared<'s> {
     /// The fields of the state whose slots are `slots`.
     fn fields(&self, store: &Store, slots: &[Word]) -> Vec<Value> {
         decode_fields(self.program, &self.compiled.code.layout, store, slots)
@@ -225,6 +229,24 @@ impl Shared<'_> {
             let generation = state.2;
             while state.2 == generation {
                 state = self.grow.cv.wait(state).expect("the grow lock");
+            }
+        }
+    }
+
+    /// Has every worker do `task`, and waits until they have: each on its thread, or the one
+    /// worker `crew` on this one.
+    fn run_task<'c>(&'c self, task: Task, crew: Option<&mut Worker<'c, 's>>) {
+        *self.task.lock().expect("the task") = task.clone();
+        *self.grow.state.lock().expect("the grow lock") = (self.workers, 0, 0);
+        match crew {
+            None => {
+                self.start.wait();
+                self.end.wait();
+            }
+            Some(worker) => {
+                let found = worker.perform(self, &task);
+                self.found.lock().expect("found").push(found);
+                self.leave();
             }
         }
     }
@@ -361,17 +383,11 @@ fn overflowing(
 
 /// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
 /// temporal properties.
-pub(crate) fn check(program: &Program, options: &Options) -> Report {
+pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
     let started = Instant::now();
     let lowered = properties::lower(program);
     let (program, initial) = (&*lowered.program, &lowered.initial[..]);
-    let joined = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn_scoped(s, || run(program, initial, &lowered.live, options))
-            .expect("a thread")
-            .join()
-    });
+    let joined = threads::on_big_stack(|| run(program, initial, &lowered.live, options, backend));
     let (mut report, live) = joined.unwrap_or_else(|panic| {
         let report = Report {
             distinct: 0,
@@ -400,12 +416,12 @@ pub enum Seed {
     },
 }
 
-pub(crate) fn seed(program: &Program, options: &Options) -> Seed {
+pub(crate) fn seed(program: &Program, options: &Options, backend: Backend) -> Seed {
     let started = Instant::now();
     let lowered = properties::lower(program);
     let (program, initial) = (&*lowered.program, &lowered.initial[..]);
     let unchecked = &lowered.unchecked;
-    let workers = options.workers.clamp(1, 255);
+    let workers = threads::workers(options.workers);
     let store = Store::new(20, workers + 1);
     let mut heap = Heap::new(store.writer(0));
     let report = |distinct: usize, generated: u64, depth: u32, outcome: Outcome| Report {
@@ -416,7 +432,7 @@ pub(crate) fn seed(program: &Program, options: &Options) -> Seed {
         elapsed: started.elapsed(),
         unchecked: unchecked.clone(),
     };
-    let compiled = match compile(program, initial, &[], &mut heap) {
+    let compiled = match compile(program, initial, &[], &mut heap, backend) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome =
@@ -442,8 +458,8 @@ pub(crate) fn seed(program: &Program, options: &Options) -> Seed {
         compiled: &compiled,
         seen: &seen,
         store: &store,
-        start: Barrier::new(workers + 1),
-        end: Barrier::new(workers + 1),
+        start: Barrier::new(threads::parties(workers)),
+        end: Barrier::new(threads::parties(workers)),
         task: Mutex::new(Task::Init),
         init: InitUnits { next: AtomicU64::new(0), cut: AtomicU64::new(u64::MAX) },
         found: Mutex::new(Vec::new()),
@@ -457,17 +473,11 @@ pub(crate) fn seed(program: &Program, options: &Options) -> Seed {
         key_at: 0,
     };
     std::thread::scope(|s| {
-        for w in 0..workers {
-            let shared = &shared;
-            std::thread::Builder::new()
-                .stack_size(256 << 20)
-                .spawn_scoped(s, move || worker(shared, w))
-                .expect("a worker thread");
-        }
         let mut search = Search {
             shared: &shared,
             heap,
             walk: Vm::new(&compiled.code, vars),
+            crew: crew(s, &shared),
             frontiers: Vec::new(),
             steps: Vec::new(),
             distinct: 0,
@@ -518,9 +528,15 @@ pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// The report, and whether the liveness parts of the properties were checked.
-fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (Report, bool) {
+fn run(
+    program: &Program,
+    initial: &[FnId],
+    live: &Live,
+    options: &Options,
+    backend: Backend,
+) -> (Report, bool) {
     let started = Instant::now();
-    let workers = options.workers.clamp(1, 255);
+    let workers = threads::workers(options.workers);
     let store = Store::new(20, workers + 1);
     let mut heap = Heap::new(store.writer(0));
     let report = |distinct: usize, generated: u64, depth: u32, outcome: Outcome| Report {
@@ -531,7 +547,7 @@ fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (
         elapsed: started.elapsed(),
         unchecked: Vec::new(),
     };
-    let mut compiled = match compile(program, initial, &live.fns, &mut heap) {
+    let mut compiled = match compile(program, initial, &live.fns, &mut heap, backend) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome =
@@ -577,8 +593,8 @@ fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (
         compiled: &compiled,
         seen: &seen,
         store: &store,
-        start: Barrier::new(workers + 1),
-        end: Barrier::new(workers + 1),
+        start: Barrier::new(threads::parties(workers)),
+        end: Barrier::new(threads::parties(workers)),
         task: Mutex::new(Task::Init),
         init: InitUnits { next: AtomicU64::new(0), cut: AtomicU64::new(u64::MAX) },
         found: Mutex::new(Vec::new()),
@@ -592,17 +608,11 @@ fn run(program: &Program, initial: &[FnId], live: &Live, options: &Options) -> (
         key_at,
     };
     std::thread::scope(|s| {
-        for w in 0..workers {
-            let shared = &shared;
-            std::thread::Builder::new()
-                .stack_size(256 << 20)
-                .spawn_scoped(s, move || worker(shared, w))
-                .expect("a worker thread");
-        }
         let mut search = Search {
             shared: &shared,
             heap,
             walk: Vm::new(&compiled.code, vars),
+            crew: crew(s, &shared),
             frontiers: Vec::new(),
             steps: Vec::new(),
             distinct: 0,
@@ -660,6 +670,9 @@ struct Search<'a, 'm> {
     /// For finding the action that took each step of a trace, by running `next` again.
     heap: Heap<'m>,
     walk: Vm<'m, 'm>,
+    /// The one worker of a search with one, whose part of each task the coordinator does
+    /// itself (see [`threads`]). `None` when the workers have threads of their own.
+    crew: Option<Worker<'a, 'm>>,
     /// Every level's states, in TLC's order.
     frontiers: Vec<Arc<[StateId]>>,
     /// The steps explored, when recorded for the liveness check.
@@ -676,10 +689,7 @@ impl Search<'_, '_> {
     /// alone would find them. Returns the outcome if the check stops there.
     fn initial(&mut self) -> Option<(Outcome, u32)> {
         let shared = self.shared;
-        *shared.task.lock().expect("the task") = Task::Init;
-        *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
-        shared.start.wait();
-        shared.end.wait();
+        shared.run_task(Task::Init, self.crew.as_mut());
         if shared.needs_growth() {
             // SAFETY: the workers wait at the start barrier.
             unsafe { shared.grow_tables() };
@@ -815,10 +825,7 @@ impl Search<'_, '_> {
                 shared.leave();
                 vec![one]
             } else {
-                *shared.task.lock().expect("the task") = Task::Level(level.clone());
-                *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
-                shared.start.wait();
-                shared.end.wait();
+                shared.run_task(Task::Level(level.clone()), self.crew.as_mut());
                 std::mem::take(&mut *shared.found.lock().expect("found"))
             };
             if shared.needs_growth() {
@@ -944,7 +951,9 @@ impl Search<'_, '_> {
             Err(err) => return error(err),
         };
         let eval = Arc::new(live::Eval::new(&plan, graph));
-        if let Some(err) = run_live(shared, &eval, &ids, live::Job::formulas(&plan)) {
+        if let Some(err) =
+            run_live(shared, self.crew.as_mut(), &eval, &ids, live::Job::formulas(&plan))
+        {
             return error(err);
         }
         let values = eval.values();
@@ -953,7 +962,7 @@ impl Search<'_, '_> {
         for k in 0..plan.parts() {
             let part = live::PartSearch::new(&plan, k, &values, &initial);
             if let Some(job) = part.fairness()
-                && let Some(err) = run_live(shared, &eval, &ids, job)
+                && let Some(err) = run_live(shared, self.crew.as_mut(), &eval, &ids, job)
             {
                 return error(err);
             }
@@ -1169,52 +1178,81 @@ impl Search<'_, '_> {
     }
 }
 
+/// A worker's own writers and VMs.
+struct Worker<'c, 's> {
+    heap: Heap<'s>,
+    writer: crate::seen::Writer<'s>,
+    walk: Vm<'c, 's>,
+    checks: Vm<'c, 's>,
+    keys: Keys,
+}
+
+impl<'c, 's> Worker<'c, 's> {
+    fn new(shared: &'c Shared<'s>, w: usize) -> Self {
+        Worker {
+            heap: Heap::new(shared.store.writer(w + 1)),
+            writer: shared.seen.writer(w),
+            walk: Vm::new(&shared.compiled.code, shared.compiled.vars),
+            checks: Vm::new(&shared.compiled.code, shared.compiled.vars),
+            keys: Keys::default(),
+        }
+    }
+
+    /// Does this worker's part of `task`. A worker that panics still finishes the task with
+    /// the others, and its panic is the task's first problem.
+    fn perform(&mut self, shared: &'c Shared<'s>, task: &Task) -> Found {
+        let mut found = Found::default();
+        let Worker { heap, writer, walk, checks, keys } = self;
+        let done = std::panic::catch_unwind(AssertUnwindSafe(|| match task {
+            Task::Init => find_initial(shared, heap, writer, walk, checks, keys, &mut found),
+            Task::Level(level) => {
+                expand_level(shared, level, heap, writer, walk, checks, keys, &mut found)
+            }
+            Task::Live(task) => evaluate_live(shared, task, heap, checks),
+        }));
+        if let Err(panic) = done {
+            let Outcome::Error { message, .. } = failed(&*panic) else { unreachable!() };
+            found.event = Some((0, Problem::Error(Error::new(message))));
+            match task {
+                Task::Init => shared.init.cut.store(0, Ordering::Relaxed),
+                Task::Level(level) => level.cut.store(0, Ordering::Relaxed),
+                Task::Live(task) => task.job.stop(),
+            }
+        }
+        found
+    }
+}
+
+/// The workers of a search: a thread each, or the one worker the coordinator runs itself,
+/// which it returns.
+fn crew<'c, 's, 'scope>(
+    s: &'scope Scope<'scope, '_>,
+    shared: &'c Shared<'s>,
+) -> Option<Worker<'c, 's>>
+where
+    'c: 'scope,
+{
+    if threads::inline(shared.workers) {
+        return Some(Worker::new(shared, 0));
+    }
+    for w in 0..shared.workers {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(s, move || worker(shared, w))
+            .expect("a worker thread");
+    }
+    None
+}
+
 fn worker(shared: &Shared, w: usize) {
-    let mut heap = Heap::new(shared.store.writer(w + 1));
-    let mut writer = shared.seen.writer(w);
-    let mut walk = Vm::new(&shared.compiled.code, shared.compiled.vars);
-    let mut checks = Vm::new(&shared.compiled.code, shared.compiled.vars);
-    let mut keys = Keys::default();
+    let mut me = Worker::new(shared, w);
     loop {
         shared.start.wait();
         if shared.done.load(Ordering::Acquire) {
             return;
         }
         let task = shared.task.lock().expect("the task").clone();
-        let mut found = Found::default();
-        // A worker that panics still finishes the task with the others, and its panic is the
-        // task's first problem.
-        let done = std::panic::catch_unwind(AssertUnwindSafe(|| match &task {
-            Task::Init => find_initial(
-                shared,
-                &mut heap,
-                &mut writer,
-                &mut walk,
-                &mut checks,
-                &mut keys,
-                &mut found,
-            ),
-            Task::Level(level) => expand_level(
-                shared,
-                level,
-                &mut heap,
-                &mut writer,
-                &mut walk,
-                &mut checks,
-                &mut keys,
-                &mut found,
-            ),
-            Task::Live(task) => evaluate_live(shared, task, &mut heap, &mut checks),
-        }));
-        if let Err(panic) = done {
-            let Outcome::Error { message, .. } = failed(&*panic) else { unreachable!() };
-            found.event = Some((0, Problem::Error(Error::new(message))));
-            match &task {
-                Task::Init => shared.init.cut.store(0, Ordering::Relaxed),
-                Task::Level(level) => level.cut.store(0, Ordering::Relaxed),
-                Task::Live(task) => task.job.stop(),
-            }
-        }
+        let found = me.perform(shared, &task);
         shared.found.lock().expect("found").push(found);
         shared.leave();
         shared.end.wait();
@@ -1298,17 +1336,15 @@ fn find_initial<'c, 's>(
 
 #[allow(clippy::too_many_arguments)]
 /// Has the workers run `job`, and returns the first error.
-fn run_live(
-    shared: &Shared,
+fn run_live<'c, 's>(
+    shared: &'c Shared<'s>,
+    crew: Option<&mut Worker<'c, 's>>,
     eval: &Arc<live::Eval>,
     ids: &Arc<[StateId]>,
     job: live::Job,
 ) -> Option<Error> {
     let task = Arc::new(LiveTask { eval: eval.clone(), job, ids: ids.clone() });
-    *shared.task.lock().expect("the task") = Task::Live(task.clone());
-    *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
-    shared.start.wait();
-    shared.end.wait();
+    shared.run_task(Task::Live(task.clone()), crew);
     if shared.needs_growth() {
         // SAFETY: the workers wait at the start barrier.
         unsafe { shared.grow_tables() };

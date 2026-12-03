@@ -686,6 +686,11 @@ impl<'s> Heap<'s> {
         self.writer.intern(Kind::Tuple, fields)
     }
 
+    /// Field `i` of the struct or tuple `t`, as machine code's `Field` reads it.
+    pub fn field(&self, t: Word, i: u32) -> Word {
+        self.store.words(t)[i as usize]
+    }
+
     pub fn set_field(&mut self, t: Word, i: u32, v: Word) -> Word {
         let words = self.store.words(t);
         if words[i as usize] == v {

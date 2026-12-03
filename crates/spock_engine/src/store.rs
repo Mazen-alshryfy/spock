@@ -89,7 +89,8 @@ pub struct Store {
     capacity: AtomicUsize,
     arenas: Box<[Arena]>,
     /// Each arena's table of chunks, by writer, for machine code to read entries without a
-    /// call: the tables never move.
+    /// call: the tables never move. Wasm has no machine code to read it.
+    #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "only machine code reads it"))]
     tables: Box<[*const AtomicPtr<u64>]>,
     /// Set while `grow_live` is quiescing writers and rehashing `slots`.
     growing: AtomicBool,
@@ -146,6 +147,7 @@ impl Store {
     /// writer `id >> WRITER_SHIFT`, and its words after the header. A reader that has an
     /// entry's id may read the chunk's pointer without Acquire: the id came to it after the
     /// pointer was stored, by a load that did.
+    #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "only machine code reads it"))]
     pub(crate) fn chunk_tables(&self) -> *const *const AtomicPtr<u64> {
         self.tables.as_ptr()
     }
@@ -281,7 +283,8 @@ impl Drop for Store {
 pub(crate) const REHASH_RUN: usize = 1 << 14;
 
 /// Runs `job` on each of `0..jobs`, on up to `threads` threads, this one included: a table
-/// grows while every worker waits, so the waiting cores do the work. A few jobs run here.
+/// grows while every worker waits, so the waiting cores do the work. A few jobs run here, and
+/// all of them where there are no threads (RFD0011).
 pub(crate) fn in_parallel(threads: usize, jobs: usize, job: impl Fn(usize) + Sync) {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = || {
@@ -294,6 +297,9 @@ pub(crate) fn in_parallel(threads: usize, jobs: usize, job: impl Fn(usize) + Syn
         }
     };
     let threads = threads.min(jobs / 4).max(1);
+    if threads == 1 || !crate::threads::THREADS {
+        return work();
+    }
     std::thread::scope(|s| {
         for _ in 1..threads {
             s.spawn(work);

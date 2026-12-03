@@ -8,17 +8,20 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# Machine code for the compiled bytecode, at run time (RFD0004, slice 5).
-cranelift-codegen = { workspace = true }
-cranelift-frontend = { workspace = true }
-cranelift-jit = { workspace = true }
-cranelift-module = { workspace = true }
-cranelift-native = { workspace = true }
 # A fast hash for the symmetry's cache of renamed values, whose keys are words.
 rustc-hash = { workspace = true }
 # Reports serialize, so a cache can keep them (RFD0002).
 serde = { workspace = true }
 spock_ir = { workspace = true }
+
+# Machine code for the compiled bytecode, at run time (RFD0004, slice 5), where code may be made
+# at run time: not in wasm, where the VM's loop runs it (RFD0011).
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-jit = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-native = { workspace = true }
 
 [dev-dependencies]
 # The tests check the ports in specs/, lowered by the front end.

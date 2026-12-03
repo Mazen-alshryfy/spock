@@ -15,6 +15,7 @@ use spock_ir::{
 };
 
 use crate::{
+    Backend,
     code::*,
     hoist::Hoist,
     layout::Layout,
@@ -145,10 +146,29 @@ enum Yield {
     Flag { reg: Reg, mark: Reg, done: Label },
 }
 
-/// Machine code for `code`, run from the instructions `entries` (RFD0004, slice 5).
-fn machine_code(code: &Code, entries: &[usize], store: &crate::store::Store) -> R<Native> {
+/// Machine code for `code`, run from the instructions `entries` (RFD0004, slice 5), or none
+/// when `backend` is the VM's loop, which runs it then (RFD0011).
+fn machine_code(
+    backend: Backend,
+    code: &Code,
+    entries: &[usize],
+    store: &crate::store::Store,
+) -> R<Option<Native>> {
+    match backend {
+        Backend::Vm => Ok(None),
+        Backend::MachineCode => native(code, entries, store).map(Some),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn native(code: &Code, entries: &[usize], store: &crate::store::Store) -> R<Native> {
     Native::compile(code, entries, store)
         .map_err(|e| Error::new(format!("the engine couldn't make machine code: {e}")))
+}
+
+#[cfg(target_family = "wasm")]
+fn native(_: &Code, _: &[usize], _: &crate::store::Store) -> R<Native> {
+    Err(Error::new("wasm can't run machine code made at run time: check with the VM's loop"))
 }
 
 /// Compiles `program` for the search, with `initial` checked on every initial state, and
@@ -159,6 +179,7 @@ pub(crate) fn compile(
     initial: &[FnId],
     live: &[(FnId, usize, usize)],
     heap: &mut Heap,
+    backend: Backend,
 ) -> R<Compiled> {
     let model = &program.model;
     let unsupported = |what: &str| -> R<Compiled> {
@@ -188,7 +209,7 @@ pub(crate) fn compile(
             .at(k.span));
         }
     }
-    let mut c = Compiler::new(program, heap);
+    let mut c = Compiler::new(program, heap, backend);
     c.constants()?;
     c.hoist.ints = c.consts.iter().map(|w| w.as_small()).collect();
     c.code.layout = Layout::new(program, c.heap, &c.consts);
@@ -244,7 +265,7 @@ pub(crate) fn compile(
         .chain(params.values().map(|p| p.entry))
         .map(|e| c.code.pos(e.at))
         .collect::<Vec<_>>();
-    c.code.native = Some(machine_code(&c.code, &entries, c.heap.store)?);
+    c.code.native = machine_code(c.backend, &c.code, &entries, c.heap.store)?;
     let vars = c.code.layout.slots;
     Ok(Compiled {
         code: c.code,
@@ -294,13 +315,16 @@ struct Compiler<'p, 'h, 's> {
     inlined: usize,
     /// Whether the code being compiled is `init`'s, whose choices are split among workers.
     splits: bool,
+    /// What runs the code, its constants' too.
+    backend: Backend,
 }
 
 impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
-    fn new(p: &'p Program, heap: &'h mut Heap<'s>) -> Self {
+    fn new(p: &'p Program, heap: &'h mut Heap<'s>, backend: Backend) -> Self {
         Compiler {
             p,
             heap,
+            backend,
             code: Code::default(),
             consts: Vec::new(),
             fns: HashMap::new(),
@@ -425,7 +449,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let mut code = std::mem::replace(&mut self.code, main);
             self.fns = fns;
             self.pool = pool;
-            code.native = Some(machine_code(&code, &[code.pos(at)], self.heap.store)?);
+            code.native = machine_code(self.backend, &code, &[code.pos(at)], self.heap.store)?;
             let mut vm = Vm::new(&code, 0);
             vm.run(self.heap, &Entry { at, result }, &[], &mut |_, _, _| Ok(true))
                 .map_err(|e| e.context(&format!("the constant {}", k.name)))?;
@@ -1823,7 +1847,8 @@ mod tests {
         let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
         let store = Store::new(12, 1);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = compile(&program, &[], &[], &mut heap).expect("the spec compiles");
+        let compiled =
+            compile(&program, &[], &[], &mut heap, Backend::default()).expect("the spec compiles");
         compiled.code.insts.iter().any(|inst| {
             matches!(
                 inst,

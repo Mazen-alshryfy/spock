@@ -35,7 +35,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 
-use super::{Builder, Emitted, Iter, MAX_DEPTH, Sink, Vm, build, op1, op2};
+use super::{Builder, Iter, Sink, Vm, build, op1, op2, op3};
 use crate::{
     code::*,
     layout::Immediate,
@@ -1542,7 +1542,7 @@ fn src_of(src: i64) -> Src {
 
 extern "C" fn h_fresh(ctx: *mut Ctx) -> i64 {
     helper(ctx, |r| {
-        r.vm.next_overflow.clear();
+        r.vm.fresh();
         0
     })
 }
@@ -1600,31 +1600,16 @@ extern "C" fn h_push(ctx: *mut Ctx, ret: i64) -> i64 {
 
 /// The number to return to, or -1 when the run returns.
 extern "C" fn h_ret(ctx: *mut Ctx) -> i64 {
-    helper(ctx, |r| {
-        if r.vm.stack.len() == r.ctx.base {
-            return -1;
-        }
-        i64::from(r.vm.stack.pop().expect("a return address"))
-    })
+    helper(ctx, |r| r.vm.ret(r.ctx.base).map_or(-1, i64::from))
 }
 
 /// 0 to go on, `STOPPED` if the sink or the split stopped the run. Machine code has copied
 /// the slots of the instruction's mask.
 extern "C" fn h_emit(ctx: *mut Ctx, site: i64, at: i64) -> i64 {
     helper(ctx, |r| {
-        let mut pos = 0;
-        if let Some(split) = &mut r.vm.split {
-            match split.emit() {
-                Ok(p) => pos = p,
-                Err(Enter::Skip) => return 0,
-                Err(_) => return STOPPED,
-            }
-        }
-        let overflow = r.vm.next_overflow.fields();
-        let emitted = Emitted { site: site as u32, pos, overflow, regs: &r.vm.regs };
         // SAFETY: the run's sink, which lives until it returns.
         let emit = unsafe { &mut *r.ctx.emit.cast::<Sink<'static, 'static>>() };
-        match emit(r.heap, &r.vm.next, emitted) {
+        match r.vm.emit(r.heap, site as u32, &mut **emit) {
             Ok(true) => 0,
             Ok(false) => STOPPED,
             Err(e) => r.fail(e, at),
@@ -1634,32 +1619,24 @@ extern "C" fn h_emit(ctx: *mut Ctx, site: i64, at: i64) -> i64 {
 
 /// 0 to run the iteration, 1 to skip it, 2 to stop.
 extern "C" fn h_split(ctx: *mut Ctx, it: i64, nested: i64) -> i64 {
-    helper(ctx, |r| {
-        let n = r.vm.iters[it as usize].n;
-        match &mut r.vm.split {
-            Some(split) => match split.enter(n, nested != 0) {
-                Enter::Run => 0,
-                Enter::Skip => 1,
-                Enter::Stop => 2,
-            },
-            None => 0,
-        }
+    helper(ctx, |r| match r.vm.split(it as u32, nested != 0) {
+        Enter::Run => 0,
+        Enter::Skip => 1,
+        Enter::Stop => 2,
     })
 }
 
 extern "C" fn h_unsplit(ctx: *mut Ctx) -> i64 {
     helper(ctx, |r| {
-        if let Some(split) = &mut r.vm.split {
-            split.leave();
-        }
+        r.vm.unsplit();
         0
     })
 }
 
 extern "C" fn h_fail(ctx: *mut Ctx, message: i64, at: i64) -> i64 {
     helper(ctx, |r| {
-        let message = r.vm.code.messages[message as usize].clone();
-        r.fail(Error::new(message), at)
+        let e = r.vm.fail(message as u32);
+        r.fail(e, at)
     })
 }
 
@@ -1672,30 +1649,11 @@ extern "C" fn h_iter_range(
     at: i64,
 ) -> i64 {
     helper(ctx, |r| {
-        r.vm.epochs[it as usize] += 1;
         let (lo, hi) = (r.reg(lo), r.reg(hi));
-        let inclusive = inclusive != 0;
-        let iter = match (lo.as_small(), hi.as_small()) {
-            (Some(l), Some(h)) => {
-                let n = if inclusive {
-                    if h < l { 0 } else { (h - l + 1) as usize }
-                } else if h <= l {
-                    0
-                } else {
-                    (h - l) as usize
-                };
-                Iter::range(l, n)
-            }
-            _ => {
-                let set = if inclusive { r.heap.range(lo, hi) } else { r.heap.range_excl(lo, hi) };
-                match set {
-                    Ok(set) => Iter::slice(r.heap.store.words(set)),
-                    Err(e) => return r.fail(e, at),
-                }
-            }
-        };
-        r.vm.iters[it as usize] = iter;
-        0
+        match r.vm.iter_range(r.heap, it as u32, lo, hi, inclusive != 0) {
+            Ok(()) => 0,
+            Err(e) => r.fail(e, at),
+        }
     })
 }
 
@@ -1781,11 +1739,7 @@ const OP3S: [Op3; 3] = [Op3::Put, Op3::SetIndex, Op3::Slice];
 extern "C" fn h_op3(ctx: *mut Ctx, op: i64, dst: i64, a: i64, b: i64, c: i64, at: i64) -> i64 {
     helper(ctx, |r| {
         let (a, b, c) = (r.reg(a), r.reg(b), r.reg(c));
-        let w = match OP3S[op as usize] {
-            Op3::Put => Ok(r.heap.put(a, b, c)),
-            Op3::SetIndex => r.heap.set_index(a, b, c),
-            Op3::Slice => r.heap.slice(a, b, c),
-        };
+        let w = op3(r.heap, OP3S[op as usize], a, b, c);
         r.tri(w, dst, at)
     })
 }
@@ -1810,13 +1764,9 @@ extern "C" fn h_payload(ctx: *mut Ctx, dst: i64, src: i64, index: i64) -> i64 {
 /// Enters the function, as [`Vm::enter`] says; machine code then jumps to the body. The
 /// frame returns to the dispatch number `ret`.
 extern "C" fn h_call_fn(ctx: *mut Ctx, func: i64, args: i64, dst: i64, ret: i64, at: i64) -> i64 {
-    helper(ctx, |r| {
-        if r.vm.frames.len() >= MAX_DEPTH {
-            let e = Error::new(format!("a recursion deeper than {MAX_DEPTH} calls"));
-            return r.fail(e, at);
-        }
-        r.vm.enter(func as u32, args as u32, dst as Reg, ret as usize);
-        0
+    helper(ctx, |r| match r.vm.call_fn(func as u32, args as u32, dst as Reg, ret as usize) {
+        Ok(_) => 0,
+        Err(e) => r.fail(e, at),
     })
 }
 
@@ -1827,7 +1777,7 @@ extern "C" fn h_ret_fn(ctx: *mut Ctx, src: i64) -> i64 {
 
 extern "C" fn h_stack_mark(ctx: *mut Ctx, dst: i64) -> i64 {
     helper(ctx, |r| {
-        let w = Word::int(r.vm.stack.len() as i32);
+        let w = r.vm.stack_mark();
         r.set(dst, w);
         0
     })
@@ -1835,8 +1785,8 @@ extern "C" fn h_stack_mark(ctx: *mut Ctx, dst: i64) -> i64 {
 
 extern "C" fn h_stack_reset(ctx: *mut Ctx, src: i64) -> i64 {
     helper(ctx, |r| {
-        let depth = r.reg(src).as_small().expect("a stack depth");
-        r.vm.stack.truncate(depth as usize);
+        let depth = r.reg(src);
+        r.vm.stack_reset(depth);
         0
     })
 }

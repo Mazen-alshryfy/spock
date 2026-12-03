@@ -1,17 +1,44 @@
-//! Runs compiled code (RFD0004): a register machine over words, or the machine code
-//! Cranelift makes of it ([`native`]).
+//! Runs compiled code (RFD0004): the machine code Cranelift makes of it ([`native`]), or
+//! the VM's loop ([`Vm::exec`]), where no code may be made at run time (RFD0011).
+//!
+//! An instruction means the same on both because both do it with the same functions: the
+//! loop calls them, and machine code calls them through its helpers. What machine code does
+//! inline, such as moves, jumps and loops, the loop does in a line, and machine code's fast
+//! paths must agree with the functions they skip. `tests/backends.rs` compares the backends
+//! on the models in `specs/`, and `redteam/engine/backend_diff.py` on every one in full.
 
+#[cfg(not(target_family = "wasm"))]
 mod native;
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use native::Native;
 
 use crate::{
     code::*,
     layout::Domain,
     rt::{Arith, Error, Heap, Result, SetOp},
-    split::Splitter,
+    split::{Enter, Splitter},
     word::Word,
 };
+
+/// Machine code, which wasm can't make: there the loop runs everything.
+#[cfg(target_family = "wasm")]
+pub(crate) enum Native {}
+
+#[cfg(target_family = "wasm")]
+impl Native {
+    fn run<'c, 's>(
+        &self,
+        _: &mut Vm<'c, 's>,
+        _: &mut Heap<'s>,
+        _: usize,
+        _: &[Word],
+        _: Sink<'_, 's>,
+        _: usize,
+    ) -> Result<bool> {
+        match *self {}
+    }
+}
 
 /// The map fields of a state that hold a key outside their slots, each held whole. The
 /// state is outside its types then (`crate::layout`).
@@ -102,6 +129,23 @@ impl<'s> Iter<'s> {
         let _words = std::marker::PhantomData;
         Iter { pos: 0, n, words: std::ptr::null(), lo, _words }
     }
+
+    /// The next word, as machine code's `IterNext` steps: a store entry's next word, or the
+    /// next small integer.
+    #[inline]
+    fn next(&mut self) -> Option<Word> {
+        if self.pos == self.n {
+            return None;
+        }
+        let i = self.pos;
+        self.pos += 1;
+        Some(if self.words.is_null() {
+            Word::small(self.lo + i as i64).expect("a small integer")
+        } else {
+            // SAFETY: `words` holds `n` words of a store entry, which lives as long as `'s`.
+            unsafe { *self.words.add(i) }
+        })
+    }
 }
 
 /// A call: where to return, and, for a call to a function already running, the running
@@ -142,6 +186,11 @@ impl Default for Builder {
 }
 
 impl Builder {
+    /// Forgets the words pushed, as machine code's `BuildStart` does.
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
     #[inline]
     fn push(&mut self, w: Word) {
         if self.len == self.cap {
@@ -236,8 +285,10 @@ impl<'c, 's> Vm<'c, 's> {
         let base = self.stack.len();
         let code = self.code;
         let pc = code.pos(entry.at);
-        let native = code.native.as_ref().expect("the code was made machine code");
-        let r = native.run(self, heap, pc, cur, emit, base);
+        let r = match &code.native {
+            Some(native) => native.run(self, heap, pc, cur, emit, base),
+            None => self.exec(heap, pc, cur, emit, base),
+        };
         self.stack.truncate(base);
         for frame in self.frames.drain(..) {
             self.running[frame.func as usize] -= 1;
@@ -274,6 +325,107 @@ impl<'c, 's> Vm<'c, 's> {
             self.regs[*p as usize] = *v;
         }
         code.pos(f.at)
+    }
+
+    /// `CallFn`: [`Vm::enter`], unless the calls already go [`MAX_DEPTH`] deep.
+    fn call_fn(&mut self, func: u32, args: u32, dst: Reg, ret: usize) -> Result<usize> {
+        if self.frames.len() >= MAX_DEPTH {
+            return Err(Error::new(format!("a recursion deeper than {MAX_DEPTH} calls")));
+        }
+        Ok(self.enter(func, args, dst, ret))
+    }
+
+    /// `Ret`: where to return to, or `None` when the run returns, its subroutine stack back
+    /// at `base`.
+    fn ret(&mut self, base: usize) -> Option<u32> {
+        if self.stack.len() == base {
+            return None;
+        }
+        Some(self.stack.pop().expect("a return address"))
+    }
+
+    /// `Fail`: the instruction's error.
+    fn fail(&self, message: u32) -> Error {
+        Error::new(self.code.messages[message as usize].clone())
+    }
+
+    /// `Fresh`: the next state holds no map field whole.
+    fn fresh(&mut self) {
+        self.next_overflow.clear();
+    }
+
+    /// `Split`: whether this worker runs the iteration of loop `it` that starts, when `init`
+    /// is split among workers; it runs every one otherwise.
+    fn split(&mut self, it: u32, nested: bool) -> Enter {
+        let n = self.iters[it as usize].n;
+        match &mut self.split {
+            Some(split) => split.enter(n, nested),
+            None => Enter::Run,
+        }
+    }
+
+    /// `Unsplit`: the iteration `Split` entered is done.
+    fn unsplit(&mut self) {
+        if let Some(split) = &mut self.split {
+            split.leave();
+        }
+    }
+
+    /// `Emit`, once the slots of its mask are copied: hands the next state to `emit`.
+    /// Returns `false` if the sink or the split stopped the run.
+    fn emit(&mut self, heap: &mut Heap<'s>, site: u32, emit: Sink<'_, 's>) -> Result<bool> {
+        let mut pos = 0;
+        if let Some(split) = &mut self.split {
+            match split.emit() {
+                Ok(p) => pos = p,
+                Err(Enter::Skip) => return Ok(true),
+                Err(_) => return Ok(false),
+            }
+        }
+        let overflow = self.next_overflow.fields();
+        emit(heap, &self.next, Emitted { site, pos, overflow, regs: &self.regs })
+    }
+
+    /// `IterRange`: loop `it` goes over `lo..=hi` (`inclusive`) or `lo..hi`, as small
+    /// integers when both ends are, and as the set's words otherwise.
+    fn iter_range(
+        &mut self,
+        heap: &mut Heap<'s>,
+        it: u32,
+        lo: Word,
+        hi: Word,
+        inclusive: bool,
+    ) -> Result<()> {
+        self.epochs[it as usize] += 1;
+        let iter = match (lo.as_small(), hi.as_small()) {
+            (Some(l), Some(h)) => {
+                let n = if inclusive {
+                    if h < l { 0 } else { (h - l + 1) as usize }
+                } else if h <= l {
+                    0
+                } else {
+                    (h - l) as usize
+                };
+                Iter::range(l, n)
+            }
+            _ => {
+                let set = if inclusive { heap.range(lo, hi)? } else { heap.range_excl(lo, hi)? };
+                Iter::slice(heap.store.words(set))
+            }
+        };
+        self.iters[it as usize] = iter;
+        Ok(())
+    }
+
+    /// `StackMark`: the subroutine stack's depth, as a word.
+    fn stack_mark(&self) -> Word {
+        Word::int(self.stack.len() as i32)
+    }
+
+    /// `StackReset`: the subroutine stack back at the depth `StackMark` gave.
+    fn stack_reset(&mut self, depth: Word) {
+        let depth = depth.as_small().expect("a stack depth");
+        self.stack.truncate(depth as usize);
     }
 
     /// Returns from the last call with the result in `src`, and returns where to go on.
@@ -431,6 +583,171 @@ impl<'c, 's> Vm<'c, 's> {
         self.cur_overflow.clear();
         self.next_overflow.clear();
         result
+    }
+
+    /// Runs the code from instruction `pc` in the current state `cur`, the subroutine stack at
+    /// `base`: what machine code does, an instruction at a time. Returns `false` if `emit`
+    /// stopped it.
+    ///
+    /// Every field of every instruction is named, so a new instruction or a new field doesn't
+    /// build until the loop does it too.
+    fn exec(
+        &mut self,
+        heap: &mut Heap<'s>,
+        mut pc: usize,
+        cur: &[Word],
+        emit: Sink<'_, 's>,
+        base: usize,
+    ) -> Result<bool> {
+        let code = self.code;
+        loop {
+            let at = pc;
+            let inst = code.insts[pc];
+            pc += 1;
+            // An operation that fails reports where its instruction came from.
+            macro_rules! tri {
+                ($e:expr) => {
+                    match $e {
+                        Ok(v) => v,
+                        Err(e) => return Err(e.at(code.spans[at])),
+                    }
+                };
+            }
+            match inst {
+                Inst::Const { dst, w } => self.regs[dst as usize] = w,
+                Inst::Move { dst, src } => self.regs[dst as usize] = self.regs[src as usize],
+                Inst::LoadCur { dst, var } => self.regs[dst as usize] = cur[var as usize],
+                Inst::LoadNext { dst, var } => self.regs[dst as usize] = self.next[var as usize],
+                Inst::StoreNext { var, src } => self.next[var as usize] = self.regs[src as usize],
+                Inst::Fresh => self.fresh(),
+                Inst::GetSlot { dst, src, field, key } => {
+                    let key = self.regs[key as usize];
+                    self.regs[dst as usize] = tri!(self.get_slot(heap, cur, src, field, key));
+                }
+                Inst::HasSlot { dst, src, field, key } => {
+                    let key = self.regs[key as usize];
+                    let has = self.has_slot(heap, cur, src, field, key);
+                    self.regs[dst as usize] = Word::bool(has);
+                }
+                Inst::PutSlot { field, key, src } => {
+                    let (key, v) = (self.regs[key as usize], self.regs[src as usize]);
+                    self.put_slot(heap, field, key, v);
+                }
+                Inst::LoadField { dst, src, field } => {
+                    self.regs[dst as usize] = self.load_field(heap, cur, src, field);
+                }
+                Inst::StoreField { field, src } => {
+                    let map = self.regs[src as usize];
+                    self.store_field(heap, field, map);
+                }
+                Inst::CopyField { field } => {
+                    // Slot by slot, as machine code does: `Fresh` let go of every field held
+                    // whole, and a field is copied before anything writes it.
+                    let layout = &code.layout;
+                    let first = layout.fields[field as usize].slot as usize;
+                    let slots = first..first + layout.width(field as usize);
+                    self.next[slots.clone()].copy_from_slice(&cur[slots]);
+                }
+                Inst::Jump { to } => pc = to.0 as usize,
+                Inst::Test { cond, when, to } => {
+                    if (self.regs[cond as usize] == Word::TRUE) == when {
+                        pc = to.0 as usize;
+                    }
+                }
+                Inst::Call { to } => {
+                    self.stack.push(pc as u32);
+                    pc = to.0 as usize;
+                }
+                Inst::Ret => match self.ret(base) {
+                    Some(to) => pc = to as usize,
+                    None => return Ok(true),
+                },
+                Inst::Emit { mask, site } => {
+                    for &v in &code.masks[mask as usize] {
+                        self.next[v as usize] = cur[v as usize];
+                    }
+                    if !tri!(self.emit(heap, site, emit)) {
+                        return Ok(false);
+                    }
+                }
+                Inst::Split { it, nested, skip } => match self.split(it, nested) {
+                    Enter::Run => {}
+                    Enter::Skip => pc = skip.0 as usize,
+                    Enter::Stop => return Ok(false),
+                },
+                Inst::Unsplit => self.unsplit(),
+                Inst::Fail { message } => return Err(self.fail(message).at(code.spans[at])),
+                Inst::IterStart { it, src } => {
+                    self.epochs[it as usize] += 1;
+                    let words = heap.store.words(self.regs[src as usize]);
+                    self.iters[it as usize] = Iter::slice(words);
+                }
+                Inst::IterRange { it, lo, hi, inclusive } => {
+                    let (lo, hi) = (self.regs[lo as usize], self.regs[hi as usize]);
+                    tri!(self.iter_range(heap, it, lo, hi, inclusive));
+                }
+                Inst::IterNext { it, dst, done } => match self.iters[it as usize].next() {
+                    Some(w) => self.regs[dst as usize] = w,
+                    None => pc = done.0 as usize,
+                },
+                Inst::Cached { epoch, it, to } => {
+                    // A loop has started at least once inside it, and registers start as
+                    // false, raw 0: nothing is cached at first.
+                    if self.regs[epoch as usize] == Word::from_bits(self.epochs[it as usize]) {
+                        pc = to.0 as usize;
+                    }
+                }
+                Inst::Cache { dst, src, epoch, it } => {
+                    self.regs[dst as usize] = self.regs[src as usize];
+                    self.regs[epoch as usize] = Word::from_bits(self.epochs[it as usize]);
+                }
+                Inst::BuildStart { b } => self.builders[b as usize].clear(),
+                Inst::BuildPush { b, src } => {
+                    let w = self.regs[src as usize];
+                    self.builders[b as usize].push(w);
+                }
+                Inst::BuildFinish { b, dst, kind } => {
+                    let w = tri!(build(heap, kind, &mut self.builders[b as usize]));
+                    self.regs[dst as usize] = w;
+                }
+                Inst::Op1 { op, dst, a } => {
+                    self.regs[dst as usize] = tri!(op1(heap, op, self.regs[a as usize]));
+                }
+                Inst::Op2 { op, dst, a, b } => {
+                    let (a, b) = (self.regs[a as usize], self.regs[b as usize]);
+                    self.regs[dst as usize] = tri!(op2(heap, op, a, b));
+                }
+                Inst::Op3 { op, dst, a, b, c } => {
+                    let (a, b, c) =
+                        (self.regs[a as usize], self.regs[b as usize], self.regs[c as usize]);
+                    self.regs[dst as usize] = tri!(op3(heap, op, a, b, c));
+                }
+                Inst::Field { dst, src, index } => {
+                    self.regs[dst as usize] = heap.field(self.regs[src as usize], index);
+                }
+                Inst::SetField { dst, src, index, value } => {
+                    let (t, v) = (self.regs[src as usize], self.regs[value as usize]);
+                    self.regs[dst as usize] = heap.set_field(t, index, v);
+                }
+                Inst::Payload { dst, src, index } => {
+                    self.regs[dst as usize] = heap.payload(self.regs[src as usize], index);
+                }
+                Inst::CallFn { func, args, dst } => {
+                    pc = tri!(self.call_fn(func, args, dst, pc));
+                }
+                Inst::RetFn { src } => pc = self.leave(src),
+                Inst::StackMark { dst } => self.regs[dst as usize] = self.stack_mark(),
+                Inst::StackReset { src } => self.stack_reset(self.regs[src as usize]),
+            }
+        }
+    }
+}
+
+fn op3(heap: &mut Heap, op: Op3, a: Word, b: Word, c: Word) -> Result<Word> {
+    match op {
+        Op3::Put => Ok(heap.put(a, b, c)),
+        Op3::SetIndex => heap.set_index(a, b, c),
+        Op3::Slice => heap.slice(a, b, c),
     }
 }
 

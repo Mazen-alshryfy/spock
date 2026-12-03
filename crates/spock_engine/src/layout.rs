@@ -116,6 +116,7 @@ impl Layout {
 /// How a key's index follows from its word alone, without the store: the keys machine code
 /// finds slots for itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_family = "wasm", expect(dead_code, reason = "only machine code uses it"))]
 pub(crate) enum Immediate {
     /// A small integer: its distance from `lo`.
     Range { lo: i64 },
@@ -128,6 +129,7 @@ pub(crate) enum Immediate {
 
 impl Domain {
     /// How the index of a key follows from its word, if it does without the store.
+    #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "only machine code uses it"))]
     pub(crate) fn immediate(&self) -> Option<Immediate> {
         match self.index {
             Index::Range { lo } => Some(Immediate::Range { lo }),
