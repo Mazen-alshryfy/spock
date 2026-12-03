@@ -1186,6 +1186,28 @@ impl<'a> LowerCtx<'a> {
             let (elem_ty, len, elems) = self.sym_as_seq(&sym, *ir_ty)?;
             return Ok(wrap_let_sym(var, val, Sym::Seq { elem_ty, len, elems }));
         }
+        // A literal map, struct or tuple carries it in its first part.
+        let first_ty = match (&sym, self.program.ty(ty)) {
+            (Sym::MapOf { entries, .. }, Type::Map(_, v)) if !entries.is_empty() => Some(*v),
+            (Sym::Struct { fields }, Type::Tuple(tys)) if !fields.is_empty() => Some(tys[0]),
+            (Sym::Struct { fields }, Type::Def(id)) if !fields.is_empty() => {
+                match &self.program.def(*id).kind {
+                    TypeDefKind::Struct(fs) => Some(fs[0].ty),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(part_ty) = first_ty {
+            let mut sym = sym;
+            let (Sym::MapOf { entries: parts, .. } | Sym::Struct { fields: parts }) = &mut sym
+            else {
+                unreachable!()
+            };
+            let first = std::mem::replace(&mut parts[0], Sym::Const(Value::Bool(false)));
+            parts[0] = self.bind_let(var, val, first, part_ty)?;
+            return Ok(sym);
+        }
         Err(Ineligible::new("an unused value that can fail has no GPU expression to run in"))
     }
 
@@ -1195,10 +1217,25 @@ impl<'a> LowerCtx<'a> {
     /// ignored argument is never read. The engine evaluates literals, operands and arguments
     /// eagerly, and reports their errors whatever the result needs.
     fn keep_errors(&mut self, dropped: &[&Sym], result: Sym, ty: Ty) -> Result<Sym, Ineligible> {
-        let mut parts = Vec::new();
+        let mut checks = Vec::new();
         for d in dropped {
-            collect_live_parts(d, &PExpr::Bool(true), &mut parts);
+            checks.extend(self.error_checks(d));
         }
+        let Some(all) = checks.into_iter().reduce(|acc, c| PExpr::Bin {
+            op: PBinOp::And,
+            lhs: Box::new(acc),
+            rhs: Box::new(c),
+        }) else {
+            return Ok(result);
+        };
+        let var = self.alloc_var();
+        self.bind_let(var, &all, result, ty)
+    }
+
+    /// `Bool` checks, each `true`, that run the parts of `sym` that can fail (P2-AU).
+    fn error_checks(&mut self, sym: &Sym) -> Vec<PExpr> {
+        let mut parts = Vec::new();
+        collect_live_parts(sym, &PExpr::Bool(true), &mut parts);
         let mut checks = Vec::with_capacity(parts.len());
         for (live, part) in parts {
             // `true` once `part` ran: the variable is never read.
@@ -1216,15 +1253,7 @@ impl<'a> LowerCtx<'a> {
                 },
             });
         }
-        let Some(all) = checks.into_iter().reduce(|acc, c| PExpr::Bin {
-            op: PBinOp::And,
-            lhs: Box::new(acc),
-            rhs: Box::new(c),
-        }) else {
-            return Ok(result);
-        };
-        let var = self.alloc_var();
-        self.bind_let(var, &all, result, ty)
+        checks
     }
 
     /// Charges one unrolled quantifier body against `MAX_UNROLL_NODES`.
@@ -1662,18 +1691,43 @@ impl<'a> LowerCtx<'a> {
             Step::Bind { local, action, args, then } => {
                 let callee = &self.program.actions[action.index()];
                 let mut callee_env = vec![None; callee.locals.len()];
+                // Soundness (P2-AU): the engine evaluates every argument, read or not. A scalar
+                // one that can fail is bound once; the parts of any other are checked.
+                let saved_args = guards.len();
                 for (i, arg) in args.iter().enumerate() {
-                    callee_env[i] = Some(self.lower_expr(arg, env, 0)?);
+                    callee_env[i] = Some(match self.lower_expr(arg, env, 0)? {
+                        Sym::Expr(pe, ty)
+                            if can_fail(&pe)
+                                && matches!(
+                                    self.program.ty(arg.ty),
+                                    Type::Bool | Type::Int | Type::Range { .. }
+                                ) =>
+                        {
+                            let tmp = self.alloc_var();
+                            guards.push(PreStep::Let { var: tmp, val: pe });
+                            Sym::Expr(PExpr::Var(tmp), ty)
+                        }
+                        other => {
+                            if !is_bound(arg) {
+                                let checks = self.error_checks(&other);
+                                guards.extend(checks.into_iter().map(PreStep::Guard));
+                            }
+                            other
+                        }
+                    });
                 }
                 // Tail call (`then` is `Step::Yield(Local(local))`): inline directly!
                 if matches!(then.as_ref(), Step::Yield(Expr { kind: ExprKind::Local(id), .. }) if *id == *local)
                 {
-                    return self.lower_step(&callee.body, &callee_env, &callee.name, guards, out);
+                    let res = self.lower_step(&callee.body, &callee_env, &callee.name, guards, out);
+                    guards.truncate(saved_args);
+                    return res;
                 }
                 // Non-tail bind: collect yielded symbolic states from callee and continue into `then`.
                 let mut yields: Vec<(Vec<PExpr>, Sym)> = Vec::new();
                 let mut cguards = Vec::new();
                 self.collect_step_yields(&callee.body, &callee_env, &mut cguards, &mut yields)?;
+                let out_before = out.len();
                 for (yg, ysym) in yields {
                     let saved = guards.len();
                     guards.extend(yg.into_iter().map(PreStep::Guard));
@@ -1682,6 +1736,10 @@ impl<'a> LowerCtx<'a> {
                     self.lower_step(then, &env2, action_name, guards, out)?;
                     guards.truncate(saved);
                 }
+                if out.len() == out_before {
+                    emit_dead_end_if_fallible(guards, action_name, out);
+                }
+                guards.truncate(saved_args);
                 Ok(())
             }
             Step::Yield(expr) => {
@@ -2656,6 +2714,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let mut keys = Vec::with_capacity(pairs.len());
                 let mut entries = Vec::with_capacity(pairs.len());
+                let mut replaced = Vec::new();
                 let mut all_const = true;
                 for (ke, ve) in pairs {
                     let ks = self.lower_expr(ke, env, depth)?;
@@ -2669,7 +2728,7 @@ impl<'a> LowerCtx<'a> {
                         all_const = false;
                     }
                     if let Some(pos) = keys.iter().position(|k| k == &kv) {
-                        entries[pos] = vs;
+                        replaced.push(std::mem::replace(&mut entries[pos], vs));
                     } else {
                         keys.push(kv);
                         entries.push(vs);
@@ -2686,7 +2745,11 @@ impl<'a> LowerCtx<'a> {
                         .collect();
                     return Ok(Sym::Const(canonical_map(map_vals)));
                 }
-                Ok(Sym::MapOf { key_ty: *key_ty, keys, entries })
+                // Soundness (P2-AU): a later value for the same key replaces an earlier one,
+                // which the engine still evaluates.
+                let map = Sym::MapOf { key_ty: *key_ty, keys, entries };
+                let replaced: Vec<&Sym> = replaced.iter().collect();
+                self.keep_errors(&replaced, map, expr.ty)
             }
 
             ExprKind::Index(map_e, key_e) => {
@@ -6876,7 +6939,10 @@ impl<'a> LowerCtx<'a> {
             return Err(Ineligible::new("non-tail bind exceeded MAX_FLAT_ACTIONS"));
         }
         match step {
-            Step::Stop => Ok(()),
+            Step::Stop => {
+                yield_dead_end_if_fallible(guards, out);
+                Ok(())
+            }
             Step::Any(bs) => {
                 for b in bs {
                     self.collect_step_yields(b, env, guards, out)?;
@@ -6893,23 +6959,40 @@ impl<'a> LowerCtx<'a> {
                     };
                 }
                 let ce = self.sym_to_expr(&c)?;
+                let out_before = out.len();
                 if !matches!(then.as_ref(), Step::Stop) {
                     guards.push(ce.clone());
                     self.collect_step_yields(then, env, guards, out)?;
                     guards.pop();
                 }
                 if !matches!(otherwise.as_ref(), Step::Stop) {
-                    guards.push(PExpr::Not(Box::new(ce)));
+                    guards.push(PExpr::Not(Box::new(ce.clone())));
                     self.collect_step_yields(otherwise, env, guards, out)?;
                     guards.pop();
+                }
+                if out.len() == out_before && !pexpr_is_total(&ce) {
+                    guards.push(ce);
+                    yield_dead_end_if_fallible(guards, out);
+                    guards.pop();
+                } else if out.len() == out_before {
+                    yield_dead_end_if_fallible(guards, out);
                 }
                 Ok(())
             }
             Step::Let { local, value, then } => {
                 let v = self.lower_expr(value, env, 0)?;
+                // Soundness (P2-AU): the engine runs a `let` in statement order whether or not
+                // anything reads it, as `lower_step`'s `PreStep::Let` does.
+                let saved = guards.len();
+                if !is_bound(value) {
+                    let checks = self.error_checks(&v);
+                    guards.extend(checks);
+                }
                 let mut env2 = env.to_vec();
                 env2[local.index()] = Some(v);
-                self.collect_step_yields(then, &env2, guards, out)
+                let res = self.collect_step_yields(then, &env2, guards, out);
+                guards.truncate(saved);
+                res
             }
             Step::OneOf { local, domain, then } => match domain {
                 Domain::Type(ty) => {
@@ -6959,12 +7042,20 @@ impl<'a> LowerCtx<'a> {
             Step::Bind { local, action, args, then } => {
                 let callee = &self.program.actions[action.index()];
                 let mut callee_env = vec![None; callee.locals.len()];
+                // Soundness (P2-AU): the engine evaluates every argument, read or not.
+                let saved_args = guards.len();
                 for (i, arg) in args.iter().enumerate() {
-                    callee_env[i] = Some(self.lower_expr(arg, env, 0)?);
+                    let a = self.lower_expr(arg, env, 0)?;
+                    if !is_bound(arg) {
+                        let checks = self.error_checks(&a);
+                        guards.extend(checks);
+                    }
+                    callee_env[i] = Some(a);
                 }
                 let mut inner = Vec::new();
                 let mut ig = Vec::new();
                 self.collect_step_yields(&callee.body, &callee_env, &mut ig, &mut inner)?;
+                let out_before = out.len();
                 for (yg, ys) in inner {
                     let saved = guards.len();
                     guards.extend(yg);
@@ -6973,6 +7064,10 @@ impl<'a> LowerCtx<'a> {
                     self.collect_step_yields(then, &env2, guards, out)?;
                     guards.truncate(saved);
                 }
+                if out.len() == out_before {
+                    yield_dead_end_if_fallible(guards, out);
+                }
+                guards.truncate(saved_args);
                 Ok(())
             }
             Step::Match { scrutinee, arms } => {
@@ -7765,6 +7860,17 @@ fn emit_dead_end_if_fallible(guards: &[PreStep], action_name: &str, out: &mut Ve
         let mut pre = guards.to_vec();
         pre.push(PreStep::Guard(PExpr::Bool(false)));
         out.push(FlatAction { name: action_name.to_owned(), pre, writes: Vec::new() });
+    }
+}
+
+/// The same for `collect_step_yields` (P2-AU): a yield of the current state that ends in
+/// `false`, so `enabled()` and a non-tail bind still raise the errors of the guards and `let`s
+/// before a dead end, in order.
+fn yield_dead_end_if_fallible(guards: &[PExpr], out: &mut Vec<(Vec<PExpr>, Sym)>) {
+    if guards.iter().any(|g| !pexpr_is_total(g)) {
+        let mut pre = guards.to_vec();
+        pre.push(PExpr::Bool(false));
+        out.push((pre, Sym::State(StateRef::Cur)));
     }
 }
 

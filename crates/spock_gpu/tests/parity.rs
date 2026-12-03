@@ -2600,3 +2600,73 @@ model m {{ init = State::init; next = State::step; invariants = [State::f]; dead
         .join()
         .expect("p1y thread");
 }
+
+/// P2-AU residual: a duplicate map-literal key replaced the earlier value, error check and all;
+/// `enabled()` and a non-tail bind dropped a `let` or argument that fails before a dead end,
+/// which `lower_step` keeps as a never-enabled branch (P2-AK); and an action call's ignored
+/// argument was never evaluated. The `ctl_*` and `dup_last`/`false_first` controls must stay as
+/// the CPU has them.
+#[test]
+fn parity_p2au_residual_dupkey_enabled_let() {
+    let src = r#"
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { k: 0..=2, x: 0..=3 }
+impl State {
+    action init() -> State { State { k: 0, x: 0 } }
+    action let_then_false(self) -> State { let t = 1 / self.k; require false; Self { ..self, x: 3 } }
+    action req_true_let_false(self) -> State { require self.x == 0; let t = 1 / self.k; require false; Self { ..self, x: 3 } }
+    action false_then_let(self) -> State { require false; let t = 1 / self.k; Self { ..self, x: 3 } }
+    action step(self) -> State { require self.x == 0; Self { ..self, x: 1 } }
+    action use_arg(self, v: 0..=3) -> State { Self { ..self, x: 2 } }
+    action use_q(self, q: Q) -> State { Self { ..self, x: 2 } }
+    action arg_false(self, v: 0..=3) -> State { require false; Self { ..self, x: 2 } }
+    action letq(self) -> State { let q = Q { a: 1, c: (1 / self.k) }; Self { ..self, x: 3 } }
+    action p_dupkey(self) -> State { require self.x == 0 && ({0 -> (1 / self.k), 0 -> 1}[0] == 1); Self { ..self, x: 1 } }
+    action p_dup_last(self) -> State { require self.x == 0 && ({0 -> 1, 0 -> (1 / self.k)}[0] == 1); Self { ..self, x: 1 } }
+    action p_enab_let(self) -> State { require self.x == 0 && !enabled(self.let_then_false()); Self { ..self, x: 1 } }
+    action p_enab_req_let(self) -> State { require self.x == 0 && !enabled(self.req_true_let_false()); Self { ..self, x: 1 } }
+    action p_ctl_false_first(self) -> State { require self.x == 0 && !enabled(self.false_then_let()); Self { ..self, x: 1 } }
+    action p_next_let(self) -> State { any { self.step(), self.let_then_false() } }
+    action p_tailarg(self) -> State { self.use_arg(1 / self.k) }
+    action p_tailq(self) -> State { self.use_q(Q { a: 1, c: (1 / self.k) }) }
+    action p_tailfalse(self) -> State { self.arg_false(1 / self.k) }
+    action p_bindarg(self) -> State { let s = self.use_arg(1 / self.k); Self { ..s, x: 1 } }
+    action p_enab_bind(self) -> State { require !enabled(self.p_tailfalse()); Self { ..self, x: 1 } }
+    action p_enab_letq(self) -> State { require enabled(self.letq()); Self { ..self, x: 1 } }
+    action p_ctl_tail(self) -> State { require self.k > 0; self.use_arg(1 / self.k) }
+}
+"#;
+    let actions = [
+        "dupkey",
+        "dup_last",
+        "enab_let",
+        "enab_req_let",
+        "ctl_false_first",
+        "next_let",
+        "tailarg",
+        "tailq",
+        "tailfalse",
+        "bindarg",
+        "enab_bind",
+        "enab_letq",
+        "ctl_tail",
+    ];
+    let mut src = src.to_owned();
+    for a in actions {
+        src.push_str(&format!(
+            "model {a} {{ init = State::init; next = State::p_{a}; deadlock = false; }}\n"
+        ));
+    }
+    let opts = Options::default();
+    for m in actions {
+        let prog = load_src(&src, m);
+        let cpu = cpu_check(&prog, &opts);
+        assert_eq!(
+            matches!(cpu.outcome, Outcome::Error { .. }),
+            !m.starts_with("ctl_"),
+            "p2au residual::{m}: cpu {:?}",
+            cpu.outcome
+        );
+        assert_parity(&format!("p2au residual::{m}"), &prog);
+    }
+}
