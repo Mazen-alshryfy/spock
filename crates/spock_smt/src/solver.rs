@@ -433,10 +433,60 @@ impl Session {
             log.push_str(commands);
         }
         self.dirty = true;
-        self.stdin
-            .write_all(commands.as_bytes())
-            .map_err(|err| format!("writing to solver: {err}"))?;
-        self.stdin.flush().map_err(|err| format!("flushing solver: {err}"))
+        if let Err(err) = self.stdin.write_all(commands.as_bytes()) {
+            return Err(self.write_failed("writing to solver", err));
+        }
+        self.stdin.flush().map_err(|err| self.write_failed("flushing solver", err))
+    }
+
+    /// How the solver exited, once its pipe closed: it has exited or is exiting, and one that
+    /// hasn't within a second is stopped (`None`), so this never waits on it.
+    fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    self.kill_and_reap();
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Why a write to the solver failed. A broken pipe means the solver exited before it had
+    /// read its input, so this says how it exited and what it printed, not that a pipe broke:
+    /// z3 crashes, for one, on a spec nested some thousands of levels deep.
+    fn write_failed(&mut self, doing: &str, err: std::io::Error) -> String {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            return format!("{doing}: {err}");
+        }
+        let status = self.exit_status();
+        let solver = self.solver.binary();
+        // z3 exits cleanly when its process time limit (`-T`) runs out, which can happen while
+        // it is still taking in a large query: nothing bounds a write but that limit.
+        let hard = Duration::from_secs(Self::z3_hard_secs(self.timeout));
+        if self.solver == Solver::Z3
+            && !self.timeout.is_zero()
+            && status.is_some_and(|s| s.success())
+            && self.spawned_at.elapsed() >= hard
+        {
+            let secs = hard.as_secs();
+            return format!(
+                "z3 ran out of time while reading the query (its process limit is {secs} s; \
+                 raise --timeout to give it more)"
+            );
+        }
+        let how = status.map_or_else(|| "and was stopped".to_owned(), |s| format!("({s})"));
+        let printed = self.drain_stderr_after_exit();
+        if printed.is_empty() {
+            format!("{solver} exited {how} while reading the query")
+        } else {
+            format!("{solver} exited {how} while reading the query: {printed}")
+        }
     }
 
     /// Runs `(check-sat)` and parses `sat`, `unsat`, or `unknown` (with `(get-info :reason-unknown)`).
@@ -465,15 +515,21 @@ impl Session {
 
         let resp = match resp {
             Ok(r) => r,
-            Err(err) if self.solver == Solver::Z3 && err == "solver exited unexpectedly" => {
-                // Z3's `-T` process-wide timeout exits cleanly with `timeout` or EOF.
-                self.respawn()?;
-                return Ok(CheckSat::Unknown("timeout".to_owned()));
-            }
             Err(err) => {
                 let detail = if err == "solver exited unexpectedly" {
+                    let status = self.exit_status();
+                    // Z3's `-T` process-wide timeout exits cleanly with `timeout` or EOF; a z3
+                    // that crashed is an error, not a timeout.
+                    if self.solver == Solver::Z3 && status.is_some_and(|s| s.success()) {
+                        self.respawn()?;
+                        return Ok(CheckSat::Unknown("timeout".to_owned()));
+                    }
                     let stderr = self.drain_stderr_after_exit();
-                    if stderr.is_empty() { err } else { format!("solver error: {stderr}") }
+                    match status {
+                        _ if !stderr.is_empty() => format!("solver error: {stderr}"),
+                        Some(status) => format!("{} exited ({status})", self.solver.binary()),
+                        None => err,
+                    }
                 } else {
                     err
                 };
