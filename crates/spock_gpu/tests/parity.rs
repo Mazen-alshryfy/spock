@@ -1828,3 +1828,85 @@ model bind_2e31 { init = State::init; next = State::n_bind; deadlock = false; }
         );
     }
 }
+
+#[test]
+fn parity_p0v_canonical_constant_sets() {
+    use spock_gpu::eval::{PackedOutcome, run_packed_cpu};
+    use spock_gpu::lower::lower;
+    #[cfg(target_os = "macos")]
+    use spock_gpu::metal_rt::run_metal;
+
+    let src = r#"
+type Phase = | A | B | C
+struct State { a: 0..=7, k: 0..=1 }
+impl State {
+    action init() -> State { State { a: 0, k: 0 } }
+    action step(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    action step_choose(self) -> State { require self.k == 0; Self { ..self, k: 1, a: choose q in {3, 1, 2} { true } } }
+    fn enum_lit(self) -> Bool { self.k == 0 || (choose q in {C, A, B} { true }) != A }
+    fn int_lit(self) -> Bool { self.k == 0 || (choose q in {4, 1, 0} { true }) != 0 }
+    fn pred(self) -> Bool { self.k == 0 || (choose q in {6, 2, 5, 3} { q > 2 }) != 3 }
+    fn union(self) -> Bool { self.k == 0 || (choose q in ({3} | {1}) { true }) != 1 }
+    fn diff(self) -> Bool { self.k == 0 || (choose q in ({3, 2, 1} - {2}) { true }) != 1 }
+    fn not_one(self) -> Bool { self.a != 1 }
+    fn any_err(self) -> Bool { self.k == 0 || (any q in {4, 1, -1} { 10 / (q + 1) >= 0 }) }
+    fn subset_order(self) -> Bool {
+        self.k == 0 || (choose s: Set<0..=3> { s.len() == 2 && s != {0, 1} && s != {0, 2} }) == {0, 3}
+    }
+    fn struct_set_eq(self) -> Bool {
+        self.k == 0 || ({3, 1}, 0) == ({1, 3}, 0)
+    }
+}
+model enum_lit { init = State::init; next = State::step; invariants = [State::enum_lit]; deadlock = false; }
+model int_lit { init = State::init; next = State::step; invariants = [State::int_lit]; deadlock = false; }
+model pred { init = State::init; next = State::step; invariants = [State::pred]; deadlock = false; }
+model union { init = State::init; next = State::step; invariants = [State::union]; deadlock = false; }
+model diff { init = State::init; next = State::step; invariants = [State::diff]; deadlock = false; }
+model succ { init = State::init; next = State::step_choose; invariants = [State::not_one]; deadlock = false; }
+model any_err { init = State::init; next = State::step; invariants = [State::any_err]; deadlock = false; }
+model subset_order { init = State::init; next = State::step; invariants = [State::subset_order]; deadlock = false; }
+model struct_set_eq { init = State::init; next = State::step; invariants = [State::struct_set_eq]; deadlock = false; }
+"#;
+    let run_raw = |mname: &str| -> (Outcome, PackedOutcome, PackedOutcome) {
+        let prog = load_src(src, mname);
+        let opts = Options::default();
+        let cpu = spock_engine::check(&prog, &opts);
+        let spock_engine::Seed::Ready { consts, init_states, init_generated } =
+            spock_engine::seed(&prog, &opts)
+        else {
+            panic!("{mname}: unexpected Seed::Done");
+        };
+        let pp = lower(&prog, &consts, &init_states, 6, 3, false)
+            .unwrap_or_else(|e| panic!("{mname}: unexpectedly ineligible: {e}"));
+        let init_packed: Vec<Vec<u32>> =
+            init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
+        let packed = run_packed_cpu(&pp, &init_packed, init_generated, None);
+        #[cfg(target_os = "macos")]
+        let metal = run_metal(&pp, &init_packed, init_generated, None).expect("run metal").0;
+        #[cfg(not(target_os = "macos"))]
+        let metal = packed.clone();
+        (cpu.outcome, packed, metal)
+    };
+
+    for m in ["enum_lit", "int_lit", "pred", "union", "diff", "succ"] {
+        let (cpu, packed, metal) = run_raw(m);
+        assert!(matches!(cpu, Outcome::InvariantViolated { .. }), "P0-V {m}: cpu={cpu:?}");
+        assert!(
+            matches!(packed, PackedOutcome::InvariantViolated { .. }),
+            "P0-V {m}: packed={packed:?}"
+        );
+        assert!(
+            matches!(metal, PackedOutcome::InvariantViolated { .. }),
+            "P0-V {m}: metal={metal:?}"
+        );
+    }
+    {
+        let (cpu, packed, metal) = run_raw("any_err");
+        assert!(matches!(cpu, Outcome::Error { .. }), "P0-V any_err: cpu={cpu:?}");
+        assert_eq!(packed, PackedOutcome::EvalError, "P0-V any_err: packed={packed:?}");
+        assert_eq!(metal, PackedOutcome::EvalError, "P0-V any_err: metal={metal:?}");
+    }
+    for m in ["subset_order", "struct_set_eq"] {
+        assert_parity(&format!("p0v/{m}"), &load_src(src, m));
+    }
+}

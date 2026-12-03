@@ -4,12 +4,83 @@
 //! mapping into `[u32; W]` words. Unbounded `Type::Int` fields are stored as signed biased
 //! `int_bits`-wide integers with runtime overflow detection so values never wrap silently.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use spock_ir::{ConstId, Program, Ty, Type, TypeDefKind, TypeId, Value};
 
 /// Maximum universe size for a finite `Set<T>` bitset or finite `Map<K, V>` key domain.
 pub const MAX_BITSET_ELEMS: usize = 512;
+
+/// Spock's canonical total order on `Value` (matches `spock_engine::order::cmp`, RFD0001):
+/// `false < true`; integers by value; atoms/ctors by index then fields; structs/tuples field by
+/// field; sets, seqs, and maps shorter-first then element-by-element.
+pub fn cmp_value(a: &Value, b: &Value) -> Ordering {
+    let rank = |v: &Value| -> u8 {
+        match v {
+            Value::Bool(_) => 0,
+            Value::Int(_) => 1,
+            Value::Atom(_, _) => 2,
+            Value::Ctor(_, _, _) => 3,
+            Value::Struct(_, _) => 4,
+            Value::Tuple(_) => 5,
+            Value::Set(_) => 6,
+            Value::Seq(_) => 7,
+            Value::Map(_) => 8,
+        }
+    };
+    let cmp_slice = |xs: &[Value], ys: &[Value]| -> Ordering {
+        for (x, y) in xs.iter().zip(ys) {
+            let o = cmp_value(x, y);
+            if o.is_ne() {
+                return o;
+            }
+        }
+        xs.len().cmp(&ys.len())
+    };
+    match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Atom(_, x), Value::Atom(_, y)) => x.cmp(y),
+        (Value::Ctor(_, cx, fx), Value::Ctor(_, cy, fy)) => {
+            cx.cmp(cy).then_with(|| cmp_slice(fx, fy))
+        }
+        (Value::Struct(_, fx), Value::Struct(_, fy)) | (Value::Tuple(fx), Value::Tuple(fy)) => {
+            cmp_slice(fx, fy)
+        }
+        (Value::Set(xs), Value::Set(ys)) | (Value::Seq(xs), Value::Seq(ys)) => {
+            xs.len().cmp(&ys.len()).then_with(|| cmp_slice(xs, ys))
+        }
+        (Value::Map(xs), Value::Map(ys)) => xs.len().cmp(&ys.len()).then_with(|| {
+            for ((kx, vx), (ky, vy)) in xs.iter().zip(ys) {
+                let o = cmp_value(kx, ky).then_with(|| cmp_value(vx, vy));
+                if o.is_ne() {
+                    return o;
+                }
+            }
+            Ordering::Equal
+        }),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+/// Construct a canonically sorted and deduplicated `Value::Set` (P0-V).
+pub fn canonical_set(mut vals: Vec<Value>) -> Value {
+    vals.sort_by(cmp_value);
+    vals.dedup();
+    Value::Set(vals)
+}
+
+/// Construct a canonically key-sorted `Value::Map`.
+pub fn canonical_map(mut pairs: Vec<(Value, Value)>) -> Value {
+    pairs.sort_by(|(kx, _), (ky, _)| cmp_value(kx, ky));
+    Value::Map(pairs)
+}
+
+/// Check that a `Value::Set` payload is strictly sorted in Spock's canonical order.
+pub fn is_canonical_set(vals: &[Value]) -> bool {
+    vals.windows(2).all(|w| cmp_value(&w[0], &w[1]) == Ordering::Less)
+}
 /// Maximum number of entries in a packed map.
 pub const MAX_MAP_KEYS: usize = 64;
 /// Maximum packed state size in 32-bit words (128 words = 512 bytes = 4,096 bits).
@@ -382,8 +453,9 @@ pub fn finite_domain(
                 }
                 subsets.push(s);
             }
-            subsets.sort_by_key(|a| a.len());
-            Ok(subsets.into_iter().map(Value::Set).collect())
+            let mut out: Vec<Value> = subsets.into_iter().map(canonical_set).collect();
+            out.sort_by(cmp_value);
+            Ok(out)
         }
         other => Err(Ineligible::new(format!("type {other:?} does not have a finite GPU domain"))),
     }

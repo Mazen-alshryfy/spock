@@ -11,8 +11,8 @@ use spock_ir::{
 };
 
 use crate::layout::{
-    Ineligible, IntHint, MAX_BITSET_ELEMS, PackedField, PackedTy, StateLayout, const_int,
-    finite_domain, pack_value, plan_ty,
+    Ineligible, IntHint, MAX_BITSET_ELEMS, PackedField, PackedTy, StateLayout, canonical_map,
+    canonical_set, const_int, finite_domain, is_canonical_set, pack_value, plan_ty,
 };
 
 /// Maximum number of flattened ground actions supported in one GPU kernel.
@@ -881,7 +881,7 @@ impl<'a> LowerCtx<'a> {
                                         .map(|(_, v)| v.clone())
                                         .collect();
                                     let mut env2 = env.to_vec();
-                                    env2[local.index()] = Some(Sym::Const(Value::Set(sub)));
+                                    env2[local.index()] = Some(Sym::Const(canonical_set(sub)));
                                     self.lower_step(then, &env2, action_name, guards, out)?;
                                 }
                                 return Ok(());
@@ -904,7 +904,7 @@ impl<'a> LowerCtx<'a> {
                                         .map(|(_, v)| v.clone())
                                         .collect();
                                     let mut env2 = env.to_vec();
-                                    env2[local.index()] = Some(Sym::Const(Value::Set(sub)));
+                                    env2[local.index()] = Some(Sym::Const(canonical_set(sub)));
                                     self.lower_step(then, &env2, action_name, guards, out)?;
                                     if mask != 0 {
                                         guards.pop();
@@ -917,6 +917,10 @@ impl<'a> LowerCtx<'a> {
                     let s = self.lower_expr(set_expr, env, 0)?;
                     match s {
                         Sym::Const(Value::Set(vals)) => {
+                            debug_assert!(
+                                is_canonical_set(&vals),
+                                "OneOf constant set must be canonically sorted"
+                            );
                             if vals.len() > MAX_FLAT_ACTIONS {
                                 return Err(Ineligible::new(format!(
                                     "OneOf over {} elements exceeds GPU limit {MAX_FLAT_ACTIONS}",
@@ -1825,7 +1829,7 @@ impl<'a> LowerCtx<'a> {
                             _ => unreachable!(),
                         })
                         .collect();
-                    return Ok(Sym::Const(Value::Map(pairs)));
+                    return Ok(Sym::Const(canonical_map(pairs)));
                 }
                 Ok(Sym::MapOf { key_ty: *key_ty, keys, entries })
             }
@@ -1931,15 +1935,14 @@ impl<'a> LowerCtx<'a> {
                     syms.push(s);
                 }
                 if all_const {
-                    let mut vals = Vec::new();
-                    for s in syms {
-                        if let Sym::Const(v) = s
-                            && !vals.contains(&v)
-                        {
-                            vals.push(v);
-                        }
-                    }
-                    return Ok(Sym::Const(Value::Set(vals)));
+                    let vals: Vec<Value> = syms
+                        .into_iter()
+                        .map(|s| match s {
+                            Sym::Const(v) => v,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    return Ok(Sym::Const(canonical_set(vals)));
                 }
                 if matches!(self.program.ty(*elem_ty), Type::Set(_)) {
                     return Ok(Sym::SetElems { elem_ty: *elem_ty, elems: syms, ir_ty: expr.ty });
@@ -2022,7 +2025,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 if all_const {
-                    let mut map_vals: Vec<(Value, Value)> = keys
+                    let map_vals: Vec<(Value, Value)> = keys
                         .into_iter()
                         .zip(entries)
                         .map(|(k, s)| match s {
@@ -2030,12 +2033,7 @@ impl<'a> LowerCtx<'a> {
                             _ => unreachable!(),
                         })
                         .collect();
-                    if let Ok(dom) = finite_domain(self.program, self.consts, *key_ty, 64) {
-                        map_vals.sort_by_key(|(k, _)| {
-                            dom.iter().position(|d| d == k).unwrap_or(usize::MAX)
-                        });
-                    }
-                    return Ok(Sym::Const(Value::Map(map_vals)));
+                    return Ok(Sym::Const(canonical_map(map_vals)));
                 }
                 Ok(Sym::MapOf { key_ty: *key_ty, keys, entries })
             }
@@ -2727,7 +2725,13 @@ impl<'a> LowerCtx<'a> {
                         None,
                     ),
                     Domain::Set(se) => match self.lower_expr(se, env, depth)? {
-                        Sym::Const(Value::Set(vs)) => (vs, None, None),
+                        Sym::Const(Value::Set(vs)) => {
+                            debug_assert!(
+                                is_canonical_set(&vs),
+                                "Choose constant set must be canonically sorted"
+                            );
+                            (vs, None, None)
+                        }
                         other => {
                             let (_, dom, chunks, poss) =
                                 self.sym_as_set_chunks(&other, se.ty, false)?;
@@ -3223,10 +3227,10 @@ impl<'a> LowerCtx<'a> {
                 let m = self.lower_expr(&args[0], env, depth)?;
                 match m {
                     Sym::Const(Value::Map(entries)) => {
-                        Ok(Sym::Const(Value::Set(entries.into_iter().map(|(k, _)| k).collect())))
+                        Ok(Sym::Const(canonical_set(entries.into_iter().map(|(k, _)| k).collect())))
                     }
                     Sym::Slice { ty: PackedTy::TotalMap { keys, .. }, .. }
-                    | Sym::MapOf { keys, .. } => Ok(Sym::Const(Value::Set(keys))),
+                    | Sym::MapOf { keys, .. } => Ok(Sym::Const(canonical_set(keys))),
                     Sym::Slice {
                         which,
                         bit_offset,
@@ -3442,7 +3446,7 @@ impl<'a> LowerCtx<'a> {
                             uniq.push(v.clone());
                         }
                     }
-                    return Ok(Sym::Const(Value::Set(uniq)));
+                    return Ok(Sym::Const(canonical_set(uniq)));
                 }
                 let (elem_ty, len, elems) = self.sym_as_seq(&s, args[0].ty)?;
                 let dom = finite_domain(self.program, self.consts, elem_ty, 64)?;
@@ -3531,7 +3535,7 @@ impl<'a> LowerCtx<'a> {
                             }
                         }
                     }
-                    return Ok(Sym::Const(Value::Set(out)));
+                    return Ok(Sym::Const(canonical_set(out)));
                 }
                 let Type::Set(outer_elem_ty) = self.program.ty(args[0].ty) else {
                     return Err(Ineligible::new("UnionAll argument is not a Set"));
@@ -3757,6 +3761,10 @@ impl<'a> LowerCtx<'a> {
                 }
                 let s = self.lower_expr(set_expr, env, depth)?;
                 if let Sym::Const(Value::Set(vals)) = s {
+                    debug_assert!(
+                        is_canonical_set(&vals),
+                        "quantifier constant set must be canonically sorted"
+                    );
                     if vals.len() > MAX_CONST_QUANT_UNROLL {
                         return Err(Ineligible::new(format!(
                             "quantifier over {} constant elements exceeds GPU unroll limit {MAX_CONST_QUANT_UNROLL}",
@@ -6837,18 +6845,14 @@ fn fold_const_bin(op: BinOp, l: &Sym, r: &Sym) -> Result<Option<Value>, Ineligib
         }
         (BinOp::Union, Value::Set(a), Value::Set(b)) => {
             let mut out = a.clone();
-            for x in b {
-                if !out.contains(x) {
-                    out.push(x.clone());
-                }
-            }
-            Value::Set(out)
+            out.extend(b.iter().cloned());
+            canonical_set(out)
         }
         (BinOp::Intersect, Value::Set(a), Value::Set(b)) => {
-            Value::Set(a.iter().filter(|x| b.contains(x)).cloned().collect())
+            canonical_set(a.iter().filter(|x| b.contains(x)).cloned().collect())
         }
         (BinOp::Diff, Value::Set(a), Value::Set(b)) => {
-            Value::Set(a.iter().filter(|x| !b.contains(x)).cloned().collect())
+            canonical_set(a.iter().filter(|x| !b.contains(x)).cloned().collect())
         }
         _ => return Ok(None),
     };
