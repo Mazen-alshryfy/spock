@@ -354,7 +354,7 @@ A model picks the values to check with and what must hold. A file may have sever
 | `spock` | defaults to `spock test` across `.` (skips dotfiles, `target`, `node_modules`, `dist`) |
 | `spock check FILE` | checks the file's only model |
 | `spock check FILE --model NAME` | checks one model of several |
-| `spock check FILE --gpu` | GPU-accelerated exact-state check when eligible (falls back to CPU otherwise) |
+| `spock check FILE --gpu` | GPU-accelerated exact-state check (Apple Silicon Metal / Linux CUDA; automatic CPU fallback) |
 | `spock check FILE --symbolic --depth N` | bounded symbolic model checking via SMT up to N steps |
 | `spock prove FILE [--model NAME]` | automatic inductive proof (pure-Rust EPR + Z3/cvc5) |
 | `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect` |
@@ -379,6 +379,9 @@ A model picks the values to check with and what must hold. A file may have sever
 | 150 | an error in the spec or the trace, or while checking |
 | 2 | the command line is wrong |
 
+- `spock check --gpu` JIT-compiles bit-packed exact-state kernels to Apple Silicon Metal
+  (macOS) or zero-SDK NVIDIA CUDA/PTX (Linux) with zero lossy fingerprints, replaying
+  violations on CPU for shortest traces and falling back to CPU when a model is ineligible.
 - A check of the same model with the same options by the same build answers from the cache,
   and says so on stderr. Use `--no-cache` when timing.
 - `--json` prints `version`, `spec`, `model`, `outcome`, `distinct`, `generated`, `depth`,
@@ -427,8 +430,8 @@ initial, hidden and logged state or step along the trace (exiting 12 or 13 on a 
 
 - A line without an action is any step, or none. Leave a field out to say it wasn't
   observed; `null` is `None` in an `Option` (and an unknown positional argument in `args`),
-  and an error for any other state field. A line may give one key of a map as a path:
-  `{"status[w1]": "Idle"}`.
+  and both `null` for a non-`Option` field and `{}` for a non-empty struct are errors. A
+  line may give one key of a map as a path: `{"status[w1]": "Idle"}`.
 - Steps the system can't log, such as a lost message, go in the model's `hidden`. Any
   number of them may come between two lines.
 - Log a step while the code still holds what makes it atomic, such as its lock. Otherwise
@@ -436,13 +439,14 @@ initial, hidden and logged state or step along the trace (exiting 12 or 13 on a 
 - A behavior that `spock check` prints is a trace too. Pass `-` as the trace path
   (`spock trace jobs.spock - --model finishes --json`) to read a trace from stdin.
 - Enforce trace coverage with `--require-all-actions`, `--require-actions a,b`,
-  `--require-all-fields`, `--require-fields f,g`, and `--max-stutters N` (exit 16 on a
-  coverage failure; `--json` always includes `"coverage"`).
+  `--require-all-fields` (expanding nested struct fields as `p.a`, `p.b`),
+  `--require-fields f,g`, and `--max-stutters N` (exit 16 on a coverage failure; `--json`
+  always includes `"coverage"`).
 - On a failed `spock prove`, spock automatically triages CTI pre-states up to
   `--triage-depth N` (default 6; 0 disables) to tell you whether a pre-state is reachable
   (real bug, with witness trace) or unreachable within N steps (strengthen `inductive`).
 
-In a Rust test, with `spock_trace = "0.10"` and `serde_json = "1"`:
+In a Rust test, with `spock_trace = "0.11"` and `serde_json = "1"`:
 
 ```rust
 use serde_json::json;

@@ -14,18 +14,26 @@ the spec in a language that reads like a little Rust. Live long and prosper.
   under weak and strong fairness, refinement between specs, and symmetry. On 180 models from
   the TLA+ examples, spock gives the same answers as TLC, or as the TLC-compatible
   [everystate](https://github.com/mattzcarey/everystate) where TLC takes hours.
-- **Fast.** Specs compile to machine code and use every core. In
-  [our benchmarks](docs/rfds/RFD0004-compiled-engine.md), spock is about 10 times faster than
-  TLC on the same cores, and it checks a model with 59 million states in 36 seconds on a
-  12-core laptop.
+- **Fast — on CPU and GPU.** Specs compile to machine code via Cranelift and use every core.
+  In [our benchmarks](docs/rfds/RFD0004-compiled-engine.md), spock is about 10 times faster
+  than TLC on the same cores, checking 59 million states in 36 seconds on a 12-core laptop.
+- **Exact-state GPU model checking (`--gpu`).** `spock check --gpu` JIT-compiles bit-packed
+  exact-state kernels directly to Apple Silicon Metal 3.2 (macOS) and NVIDIA CUDA/PTX
+  (Linux, zero-SDK dynamic `libcuda` with PTX disk cache), scaling from inline hash tables
+  to flat-to-partitioned exact `SLAB` with **zero lossy fingerprints** and automatic CPU
+  fallback for ineligible models (or violation replay for shortest traces). Verified exact
+  runs: EWD998 N=4 (248M exact states in 0.70 s BFS on RTX 2080 Ti CUDA / 1.33 s on Apple
+  M4 Pro Metal), LamportMutex N=4 (561.7M exact states in 13.17 s on M4 Pro), and
+  PaxosCommit `two_rms` (1.32M exact 6-word states in 22.4 ms CUDA / 45 ms Metal).
 - **Never checks the same thing twice.** If nothing changed, the answer comes from the cache.
 - **Proves invariants for all sizes.** `spock prove` verifies inductive invariants across
   unbounded types (`type RM;`) and constants (`const N: Int;`), using a built-in EPR prover
-  and Z3/cvc5, and decodes failures into concrete two-state counterexamples. `spock check
-  --symbolic --depth N` runs bounded symbolic checking via SMT.
+  and Z3/cvc5, decodes failures into concrete two-state counterexamples, and automatically
+  triages whether each CTI pre-state is reachable (real bug) or unreachable (strengthen
+  `inductive`). `spock check --symbolic --depth N` runs bounded symbolic checking via SMT.
 - **Checks your code against the spec.** `spock trace` reads a log of a real run (from a
-  file or stdin `-`) and finds a behavior of the spec that matches it, or the first step
-  the spec doesn't allow.
+  file or stdin `-`), checks conformance and invariants, and enforces action/field/stutter
+  coverage gates (`--require-all-actions`, `--require-all-fields`, `--max-stutters`).
 - **Ready for CI.** Running `spock` (or `spock test specs/`) checks every model in parallel
   against its `expect` setting (including bug models that must fail), exit codes say what
   was found, and `--json` gives the full report.
@@ -250,17 +258,18 @@ events, checking them in-process or writing `<test>.jsonl` files via `SPOCK_TRAC
 - [The language guide](docs/rfds/RFD0001-spock-language.md#guide-level-explanation) covers
   types, functions, actions, properties, fairness and models.
 - `spock --help`, `spock check --help`, `spock prove --help`, `spock test --help` and
-  `spock trace --help` list the options: `--model`, `--symbolic`, `--depth`, `--filter`,
-  `--workers`, `--json`, `--no-cache` and more. Running bare `spock` defaults to
+  `spock trace --help` list the options: `--model`, `--gpu`, `--symbolic`, `--depth`,
+  `--filter`, `--workers`, `--json`, `--no-cache` and more. Running bare `spock` defaults to
   `spock test`.
 - The exit code is 0 when everything holds, 10 for a false assumption, 11 for a deadlock, 12
   for an invariant, 13 for a property, 15 when an SMT solver returns unknown, and 150 for an
   error in the spec. `spock trace` exits 0 when a behavior matches, 12 or 13 when it
-  violates an invariant or step property, and 14 when none matches. `spock test` exits 0
-  when every model matches its `expect`, and 1 otherwise.
+  violates an invariant or step property, 14 when none matches, and 16 when a coverage gate
+  fails. `spock test` exits 0 when every model matches its `expect`, and 1 otherwise.
 - [Trace validation](docs/rfds/RFD0008-trace-validation.md) says how `spock trace` matches
-  a run against the spec, and [proofs & symbolic checking](docs/rfds/RFD0009-contracts-and-proofs.md)
-  covers `spock prove` and `spock check --symbolic`.
+  a run against the spec, [proofs & symbolic checking](docs/rfds/RFD0009-contracts-and-proofs.md)
+  covers `spock prove` and `spock check --symbolic`, and
+  [GPU model checking](docs/rfds/RFD0010-gpu-model-checking.md) covers `spock check --gpu`.
 - `spock skill` prints a skill that teaches coding agents to write, check and trace specs.
   Install it with `mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.md`.
 
