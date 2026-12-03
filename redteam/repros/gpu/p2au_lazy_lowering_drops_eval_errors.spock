@@ -1,0 +1,73 @@
+// P2-AU: the GPU lowering drops an evaluation error that the CPU engine raises: `spock check`
+// reports "error: ... division by zero" and `spock check --gpu` reports ok (exit 0), on Metal,
+// CUDA and PackedCpu alike. Lowering is symbolic: a sub-expression's Sym is emitted only where
+// its value is used, so one that is short-circuited or dropped never runs, and its error check
+// goes with it. The engine evaluates operands, literals and arguments eagerly. Each model below
+// is one shape; k = 0, so (1 / self.k) fails in the first state's guard (the inv_* models fail
+// in an invariant at depth 2). The 13 shapes, and where they're lowered (lower.rs at 333dfcc):
+//   rin_hi     x in lo..=hi: lo <= x && x <= hi (lower.rs:2422-2451)
+//   rin_ex     x in lo..hi, the same
+//   rin_var    a runtime lower bound, the same
+//   setlit     x in {e0, e1}: x == e0 || x == e1 (2454-2474)
+//   structeq   struct ==, field by field with && (lower_eq, 5148-5178)
+//   tupproj    a tuple literal's component (1811)
+//   fieldproj  a struct literal's field (1749)
+//   updover    an update that overwrites the failing field (2387)
+//   ctoreq     variant ==: the tags differ, the payload is skipped (lower_variant_eq)
+//   maplit     a map literal's other values
+//   ifsame     if with equal branches: the condition is dropped (2721-2733)
+//   fnarg      an argument the fn ignores: parameters bind lazily (Call, 2802-2813)
+//   enab       the same through enabled() (2975)
+// The P0-U fix shows the remedy: Let-bind every part that isn't total (pexpr_is_total) so it is
+// evaluated whatever the result needs. GPU-side extra errors are harmless (check() replays them).
+// Found by gpu_fuzz.py --focus d6 on CUDA (seed 42246, rin_hi's shape) at 7b6d966.
+type Opt = | No | Yes(0..=3)
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { k: 0..=2, x: 0..=3, s: Set<0..=3> }
+impl State {
+    action init() -> State { State { k: 0, x: 0, s: {1, 2} } }
+    action init1() -> State { State { k: 1, x: 0, s: {1, 2} } }
+    action dec(self) -> State { require self.k > 0; Self { ..self, k: self.k - 1, x: 1 } }
+    fn ign(self, v: 0..=3) -> Bool { true }
+    action use_arg(self, v: 0..=3) -> State { Self { ..self, x: 2 } }
+    fn inv_set(self) -> Bool { 1 in {1, (1 / self.k)} }
+    fn inv_rin(self) -> Bool { !((0 - 1) in 4..=(1 / self.k)) }
+    fn inv_proj(self) -> Bool { Q { a: 1, c: (1 / self.k) }.a == 1 }
+    fn inv_ign(self) -> Bool { self.ign(1 / self.k) }
+    action p_rin_hi(self) -> State { require (0 - 1) in 4..=(1 / self.k); Self { ..self, x: 1 } }
+    action p_rin_ex(self) -> State { require (0 - 1) in 4..(1 / self.k); Self { ..self, x: 1 } }
+    action p_rin_var(self) -> State { require self.x in (self.x + 1)..=(1 / self.k); Self { ..self, x: 1 } }
+    action p_setlit(self) -> State { require 1 in {1, (1 / self.k)}; Self { ..self, x: 1 } }
+    action p_structeq(self) -> State { require !(Q { a: 0, c: (1 / self.k) } == Q { a: 1, c: 0 }); Self { ..self, x: 1 } }
+    action p_tupproj(self) -> State { require (1, (1 / self.k)).0 == 1; Self { ..self, x: 1 } }
+    action p_fieldproj(self) -> State { require Q { a: 1, c: (1 / self.k) }.a == 1; Self { ..self, x: 1 } }
+    action p_updover(self) -> State { require Q { ..Q { a: 0, c: (1 / self.k) }, c: 1 }.c == 1; Self { ..self, x: 1 } }
+    action p_ctoreq(self) -> State { require !(Opt::Yes((1 / self.k)) == Opt::No); Self { ..self, x: 1 } }
+    action p_maplit(self) -> State { require {0 -> 1, 1 -> (1 / self.k)}[0] == 1; Self { ..self, x: 1 } }
+    action p_ifsame(self) -> State { require (if (1 / self.k) == 0 { 1 } else { 1 }) == 1; Self { ..self, x: 1 } }
+    action p_fnarg(self) -> State { require self.ign((1 / self.k)); Self { ..self, x: 1 } }
+    action p_enab(self) -> State { require enabled(self.use_arg((1 / self.k))); Self { ..self, x: 1 } }
+    action p_rin_lo(self) -> State { require 9 in (1 / self.k)..=4; Self { ..self, x: 1 } }
+    action p_setlit2(self) -> State { require 3 in {1, (1 / self.k)}; Self { ..self, x: 1 } }
+    action p_ctl_or(self) -> State { require (self.k == 0) || ((1 / self.k) == 0); Self { ..self, x: 1 } }
+}
+model rin_hi { init = State::init; next = State::p_rin_hi; deadlock = false; }
+model rin_ex { init = State::init; next = State::p_rin_ex; deadlock = false; }
+model rin_var { init = State::init; next = State::p_rin_var; deadlock = false; }
+model setlit { init = State::init; next = State::p_setlit; deadlock = false; }
+model structeq { init = State::init; next = State::p_structeq; deadlock = false; }
+model tupproj { init = State::init; next = State::p_tupproj; deadlock = false; }
+model fieldproj { init = State::init; next = State::p_fieldproj; deadlock = false; }
+model updover { init = State::init; next = State::p_updover; deadlock = false; }
+model ctoreq { init = State::init; next = State::p_ctoreq; deadlock = false; }
+model maplit { init = State::init; next = State::p_maplit; deadlock = false; }
+model ifsame { init = State::init; next = State::p_ifsame; deadlock = false; }
+model fnarg { init = State::init; next = State::p_fnarg; deadlock = false; }
+model enab { init = State::init; next = State::p_enab; deadlock = false; }
+model rin_lo { init = State::init; next = State::p_rin_lo; deadlock = false; }
+model setlit2 { init = State::init; next = State::p_setlit2; deadlock = false; }
+model ctl_or { init = State::init; next = State::p_ctl_or; deadlock = false; }
+model inv_set { init = State::init1; next = State::dec; invariants = [State::inv_set]; deadlock = false; }
+model inv_rin { init = State::init1; next = State::dec; invariants = [State::inv_rin]; deadlock = false; }
+model inv_proj { init = State::init1; next = State::dec; invariants = [State::inv_proj]; deadlock = false; }
+model inv_ign { init = State::init1; next = State::dec; invariants = [State::inv_ign]; deadlock = false; }

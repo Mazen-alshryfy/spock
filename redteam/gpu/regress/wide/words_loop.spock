@@ -1,0 +1,58 @@
+// 333dfcc's multi-word QuantBits loop (P1-V): one runtime loop over the words of a set of 65 to
+// 512 elements, ascending, the body emitted once. Each model checks one edge against the engine:
+// bits 63/64, 127/128 and 511; an offset (5..=104) and a negative (-50..=49) domain; the 65th
+// bit of Set<0..=64>; `all` stopping at false before an error in the next word (err_all_stop)
+// and erroring after a true (err_all_hit); `any` stopping before an error (err_any_stop) and
+// finding its witness in the last word (any_last); nesting with the binder in the inner body;
+// a guard (guarded), a comprehension count (cnt) and a step property over `next` (sp_next).
+type Neg = -50..=49;
+struct State { k: 0..=3, f: Set<0..=127>, g: Set<5..=104>, h: Set<Neg>, w: Set<0..=511>, p: Set<0..=64> }
+impl State {
+    action init() -> State { State { k: 0, f: {}, g: {}, h: {}, w: {}, p: {} } }
+    action step(self) -> State {
+        require self.k < 3;
+        if self.k == 0 {
+            Self { ..self, k: 1, f: {63, 64}, g: {68, 69}, h: {13, 14}, w: {63, 64, 127, 128, 511}, p: {64} }
+        } else if self.k == 1 {
+            Self { ..self, k: 2, f: {0, 127}, g: {5, 104}, h: {(0 - 50), 49}, w: {0, 255, 256, 384, 510}, p: {0, 63} }
+        } else {
+            Self { ..self, k: 3, f: {1, 65, 126}, g: {6, 70, 103}, h: {(0 - 49), 15, 48}, w: {1, 129, 300, 509}, p: {1, 62} }
+        }
+    }
+    action guarded(self) -> State { require any x in self.w { x == 128 }; Self { ..self, k: 3, f: {} } }
+    action next(self) -> State { any { self.step(), self.guarded() } }
+    fn err_all_stop(self) -> Bool { all x in self.f { if x >= 64 { (1 / (self.k - self.k)) == 0 } else { x != 63 } } }
+    fn err_all_hit(self) -> Bool { all x in self.f { if x >= 64 { (1 / (self.k - self.k)) == 0 } else { x != 62 } } }
+    fn err_any_stop(self) -> Bool { !(any x in self.f { if x >= 64 { (1 / (self.k - self.k)) == 0 } else { x == 63 } }) || self.k != 1 }
+    fn any_last(self) -> Bool { self.k != 1 || (any x in self.w { x == 511 }) }
+    fn any_last_miss(self) -> Bool { self.k != 2 || (any x in self.w { x == 511 }) }
+    fn off_ok(self) -> Bool { all x in self.g { x >= 5 && x <= 104 } }
+    fn off_hit(self) -> Bool { all x in self.g { x != 69 } }
+    fn neg_hit(self) -> Bool { all x in self.h { x != 14 } }
+    fn neg_lo(self) -> Bool { all x in self.h { x != (0 - 50) } }
+    fn neg_sum(self) -> Bool { all x in self.h { x + 60 > 0 } }
+    fn nest_hit(self) -> Bool { all x in self.f { all y in self.g { x + y != 132 } } }
+    fn nest_ok(self) -> Bool { all x in self.f { all y in self.g { x + y != 300 } } }
+    fn nest_dep(self) -> Bool { all x in self.w { any y in self.f { y <= x || x < 64 } } }
+    fn last_bit(self) -> Bool { all x in self.p { x != 64 } }
+    fn last_any(self) -> Bool { self.k != 1 || (any x in self.p { x == 64 }) }
+    fn cnt(self) -> Bool { ({ x for x in self.w if x > 100 }).len() <= 3 }
+    fn sp_next(self, next: State) -> Bool { all x in next.w { x != 256 } }
+}
+model err_all_stop { init = State::init; next = State::next; invariants = [State::err_all_stop]; deadlock = false; }
+model err_all_hit { init = State::init; next = State::next; invariants = [State::err_all_hit]; deadlock = false; }
+model err_any_stop { init = State::init; next = State::next; invariants = [State::err_any_stop]; deadlock = false; }
+model any_last { init = State::init; next = State::next; invariants = [State::any_last]; deadlock = false; }
+model any_last_miss { init = State::init; next = State::next; invariants = [State::any_last_miss]; deadlock = false; }
+model off_ok { init = State::init; next = State::next; invariants = [State::off_ok]; deadlock = false; }
+model off_hit { init = State::init; next = State::next; invariants = [State::off_hit]; deadlock = false; }
+model neg_hit { init = State::init; next = State::next; invariants = [State::neg_hit]; deadlock = false; }
+model neg_lo { init = State::init; next = State::next; invariants = [State::neg_lo]; deadlock = false; }
+model neg_sum { init = State::init; next = State::next; invariants = [State::neg_sum]; deadlock = false; }
+model nest_hit { init = State::init; next = State::next; invariants = [State::nest_hit]; deadlock = false; }
+model nest_ok { init = State::init; next = State::next; invariants = [State::nest_ok]; deadlock = false; }
+model nest_dep { init = State::init; next = State::next; invariants = [State::nest_dep]; deadlock = false; }
+model last_bit { init = State::init; next = State::next; invariants = [State::last_bit]; deadlock = false; }
+model last_any { init = State::init; next = State::next; invariants = [State::last_any]; deadlock = false; }
+model cnt { init = State::init; next = State::next; invariants = [State::cnt]; deadlock = false; }
+model sp_next { init = State::init; next = State::next; step_properties = [State::sp_next]; deadlock = false; }

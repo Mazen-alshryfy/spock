@@ -1,0 +1,23 @@
+// P1-V residual, recursion: Call (lower.rs:2802-2813 at 333dfcc) inlines the callee's body at
+// every call site and charges nothing against MAX_UNROLL_NODES; MAX_REC_DEPTH (16) bounds the
+// depth, not the number of calls. With a constant argument the base case folds, so a k-way
+// recursion of depth d lowers k^d copies of the body before anything can reject it (here a
+// bounds fold reduces `t(n) >= 0` to true only at the end, so the program itself is tiny).
+// 4 states each. M4 Pro, 333dfcc, `spock check` against `spock check --gpu`:
+//   q12  4^12 = 16.8M leaves  CPU 4.0 s, 24 MB;  --gpu 35.2 s of lowering at a 4.1 GB peak, then the GPU
+//   q13  4^13 = 67M leaves    CPU 16.0 s, 24 MB; --gpu killed at 60 s, 5.2 GB and growing
+//   r15  3^15 = 14.3M leaves  CPU about 8 s;     --gpu 27.7 s, 3.55 GB
+// Not in regress.py's groups (p1v_*): run it by hand with capped_diff.py.
+struct State { x: 0..=3, k: 0..=3 }
+impl State {
+    action init() -> State { State { x: 1, k: 0 } }
+    action b(self) -> State { require self.k < 3; Self { ..self, k: self.k + 1 } }
+    fn t4(self, n: 0..=15) -> Int { if n == 0 { self.x } else { self.t4(n - 1) + self.t4(n - 1) + self.t4(n - 1) + self.t4(n - 1) } }
+    fn t3(self, n: 0..=15) -> Int { if n == 0 { self.x } else { self.t3(n - 1) + self.t3(n - 1) + self.t3(n - 1) } }
+    fn inv_r15(self) -> Bool { self.t3(15) >= 0 }
+    fn inv12(self) -> Bool { self.t4(12) >= 0 }
+    fn inv13(self) -> Bool { self.t4(13) >= 0 }
+}
+model q12 { init = State::init; next = State::b; invariants = [State::inv12]; deadlock = false; }
+model q13 { init = State::init; next = State::b; invariants = [State::inv13]; deadlock = false; }
+model r15 { init = State::init; next = State::b; invariants = [State::inv_r15]; deadlock = false; }

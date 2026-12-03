@@ -27,7 +27,9 @@ cargo gc build --release -p spock_gpu --example gpucheck --example mslcompile
 # target/release/examples/gpucheck; copy it to ~/.cache/spock/ before long runs
 ```
 
-The same command builds the CUDA backend on Linux. `mslcompile` is macOS only.
+The same command builds the CUDA backend on Linux. `mslcompile` is macOS only. `metalinit.rs`
+(copy it the same way) times what every `--gpu` run pays before its first kernel on Metal:
+device creation (28-34 ms on an M4 Pro), the queue, a buffer and a cached library.
 
 `gpucheck FILE [--model M] [--backends cpu,packed,metal,cuda,api,lower] [--workers N] [--dump-msl PREFIX]
 [--safety-only] [--drop-step-properties] [--max-distinct N]` prints one JSON line per backend.
@@ -71,6 +73,13 @@ shape of large level on Metal:
 
 `regress.py --big` holds the models that hung Metal before 39cc560.
 
+A dispatch that ends can still be too long. One invariant whose loops nest past the per-thread
+budget keeps one GPU thread busy for as long as its iterations take (about 60 ns each on the M4
+Pro and the RTX 2080 Ti): P1-W's heavy2 runs 268M of them, 13.9 s in one CUDA kernel. Estimate a
+new heavy shape from a 64x lighter one first. A spec that holds the marker `GPU-UNSAFE-ON-METAL`
+is skipped on macOS by `cli_speed.py` and `capped_diff.py` (unless `--force`) and left out of
+`regress.py`'s groups.
+
 ## Tools
 
 | Tool | Oracle | Found |
@@ -83,6 +92,8 @@ shape of large level on Metal:
 | `scale.py [--flagships]` | Synthetic models in `models/` with answers known in closed form, for every Metal table (QUOT32 ≤ 52 bits, INLINE62 53–62, SLAB above), table growth, rehashes and the paged slab; conv512 and conv540 sit at 16 and 17 words, either side of the register-promoted `get_word`/`set_word` switch. `--flagships` adds LamportMutex N=4 against TLC's 561,679,480 (~25 GB). `models/chain_tiers.spock` is chain20000 on every table, for the cost of a level (P2-AT). | (exact) |
 | `bench/gpu_bench.py --cases bench/cases_main.json` | Wall-clock benchmark following the leo-code-bench rules. Every run is in the slot, with one warm-up, then alternating backends. It records provenance (snapshot, WIP diff hash, binary hash, machine), the load per run, and gpucheck's breakdown (seed, JIT, BFS, expand, claim, rehash). The answers must agree in every run. | below |
 | `mslcompile.rs FILE.metal [--front-end-only \| --warm]` | The cold Metal JIT time of one dumped MSL file (`gpucheck --dump-msl`), front end (library) and back end (pipeline) apart. Every repeat adds `if (gid == NONCE) return;` to each kernel, so both the front end's cache and the back end's compiled-pipeline cache miss: what a first `spock check --gpu` pays. A comment nonce (`--front-end-only`) defeats only the front end's cache, which hid most of P2-AO. Never clear the shared shader cache. | the JIT numbers below; P2-AO |
+| `cli_speed.py SPOCK SPECS OUT [--rounds 3] [--workers 12]` | What `spock check --gpu` costs or saves end to end, per model: warm wall clock against the CPU engine, rounds alternated, the --gpu runs in the slot; the JSON must agree. Sorted so the models where --gpu loses come first. | the gpu/cpu table in the results |
+| `capped_diff.py SPOCK SPEC[:M,...]... [--cap-mb 4000] [--secs 60]` | For specs whose lowering or emission may blow up (P1-V): each model through `spock check --json` and `--gpu --json`, the GPU run in the slot under `rsscap.py` (kills its process group past the cap or the deadline). Wall clocks, peak RSS, the `spock:` note, whether the JSON agrees. | exit 1 if a run was killed or disagrees |
 | `msl_looprun.py IN.metal OUT.metal` | Rewrites a dumped MSL's straight-line `run_actions<Sink>` (one block per action with its own fault handling and an inlined `sink.emit`) into a loop over the action index with a `switch` dispatch, for comparing JIT times with `mslcompile`. | P2-AO's fix, measured |
 
 ## Results at c765f59 and 7b6d966 (2026-12-03): Metal (M4 Pro) and CUDA (RTX 2080 Ti)
@@ -92,6 +103,15 @@ P2-AI residual's 6 compiler crashes, CPU fallback, and e_any_order_err) or CUDA 
 the `TypeOK (field)` naming is fixed since c765f59, leaving the i_20k_two_viol race). No Metal
 hang on the flat SLAB's kernels: every probe loop is capped (`claim_candidates_flat` 511,
 `rehash_table_flat` 1,023, fault 7), and `SlabFlatSink::emit` raises fault 6 past its buffer.
+
+**CLI and engine** (`spock check --json` against `--gpu`, timeout 120 s): Metal, all 184 models, 0
+differences on the 182 that finish (ewd998 four and mc_reachability graph_7 fall back for liveness
+and time out on both sides), 52 on the GPU and 7 decided at the initial states; CUDA, 179 models
+(the 5 largest skipped), 0 differences, 50 on the GPU. The engine at cde0a43 against c765f59
+(v0.11.0's), 4 and 1 workers: 183 models, 0 differences (graph_7 passes 26 GB on the CPU).
+c765f59's inline-gate cap (200 us a level) takes specs/inner_serial mc from 1.72-1.74 s to
+1.34-1.38 s at 12 workers and leaves narrow_branchy, wide_branchy and chain20000 as they were
+(`perf/engine_ab.py`).
 
 **Fixed in this window, verified at 7b6d966:**
 - P2-AR (bbe00c5, and 08618aa's flat SLAB): the SLAB slab was sized from the observed novelty, so
@@ -105,7 +125,28 @@ hang on the flat SLAB's kernels: every probe loop is capped (`claim_candidates_f
 - The PTX cache (bbe00c5) heals a truncated or garbage entry: the next run deletes it,
   recompiles and rewrites it.
 
-**Open:** P2-AT (deep, narrow models: Metal's INLINE62 and SLAB and every CUDA tier pay a host
+**Fixed in 333dfcc, verified at 333dfcc:** P1-V for `all`/`any` (a runtime loop over the words of
+a multi-word set, a binder-free body lowered once, a 4M-node unroll budget, emission stopping at
+the source cap). `capped_diff.py` over the 17 P1-V models (`repros/gpu/p1v_*` and the fuzz seeds):
+the same JSON as the CPU on Metal and CUDA, peak RSS at most 61 MB (Metal) and 127 MB (CUDA); d4
+falls back on the trip product in 0.1 s (33.9 s and 2.0 GB at 7b6d966), step3 and nest m3 run on
+the GPU (both passed 8 GB before). The flat 205-action shape runs on the GPU, after a 12.35 s cold
+Metal JIT at load 20 (warm 30-34 ms). `regress/wide/words_loop` probes the new loop (word
+boundaries, offset and negative domains, a partial last word, error and false order across
+words, nesting, `next`): 17 models, 0 mismatches on Metal and CUDA. regress.py at 333dfcc: 0 new
+on darwin and on linux. gpu_fuzz.py at 333dfcc, 400 seeds each: Metal default (249 eligible: QUOT32 73,
+INLINE62 31, SLAB 145) and wide (105 eligible), CUDA wide (91) and d6 (55): no findings but one
+expected fallback (seed 44229, 402 flat actions past the 8 MiB source cap). `--gpu --max-distinct`
+stops at the same state as the CPU at every limit tried (two_rms: 100,000, 1,000,000, the full
+1,321,761), with no replay.
+
+**Open:** P1-W: one-word set loops (17 to 64 elements) escape the per-thread loop budget, so one
+invariant can keep a GPU thread busy for minutes (`repros/gpu/p1w_*`: heavy2 takes 13.9 s in one
+CUDA kernel; NEVER run it on Metal, where a dispatch that long is P0-X's reboot). P1-V's residual: 333dfcc bounds `all`/`any` over multi-word sets, but nested `choose` and set
+comprehensions still lower their body once per element and charge nothing (ch4 past 2.5 GB at 60 s;
+`repros/gpu/p1v_residual_*`, by hand with `capped_diff.py`; recursion with constant arguments and nested map comprehensions too, in the same files). P1-Y: the 16 MiB `spock-gpu-lower` thread aborts with a stack overflow where the CPU checks fine: a 2,750-branch `else if` chain on Metal, 3,000 on CUDA, with default stacks (`frontend/deep_nesting.py --gpu --shapes elif`); `||` chains past 2,500 terms once the front end's own abort, P1-X, is fixed. A latent P3: CUDA's SLAB table tags a claim with bit 31, so ids past 2^31 would alias (a 40 GB+ card). P2-AU: the lowering drops evaluation errors
+the engine raises, so `--gpu` says ok where `spock check` reports a division by zero (13 shapes in
+`repros/gpu/p2au_*`; KNOWN in regress.py until fixed). P2-AT (deep, narrow models: Metal's INLINE62 and SLAB and every CUDA tier pay a host
 round trip a level, 255-274 us on Metal and 44-56 us on CUDA; chain_tiers' 20,001 levels take
 5.1-5.5 s on Metal against 0.02-0.08 s for the CPU engine's whole check), and the cascade
 restarting from the initial states (chain20k_big2 10 s on Metal). P3s: since 5bbd6e4, Metal's
@@ -113,6 +154,24 @@ flat SLAB hands any level of 4M+ successors to the partitioned SLAB, duplicates 
 (`regress/slab_flat/dup_wide`: 278,528 states, BFS 48-53 -> 93-118 ms); the PTX cache key holds
 the string "clang++", not clang's size and mtime, when clang is found on PATH; and every CUDA
 compile spawns `clang++ --version` (25-33 ms, most of a warm JIT) before the cache lookup.
+
+**End to end** (`cli_speed.py`, `spock check` at 12 workers against `--gpu`, warm, 3 rounds
+alternated, the 52 corpus models the GPU takes; M4 Pro, load 6-18): 43 are slower with `--gpu`,
+by 30-70 ms (CPU 11-45 ms, GPU 49-107 ms; Metal device creation alone is 28-34 ms). Break-even
+is about 70 ms of CPU time. The 9 faster: simple_regular eight 1.0x, lamport_mutex three_procs
+3.4x, ewd998 small 6.9x, pcon_proof mc 7.3x, paxos_commit two_rms 9.2x, dijkstra_mutex four 27x,
+key_value_store small 31x, elevator safety_large 35x (56.1 -> 1.6 s), safety_medium 62x. On CUDA
+(RTX 2080 Ti) the fixed cost is ~0.3 s (dlopen libcuda 94 ms, cuInit 18 ms, cuCtxCreate 160 ms,
+plus the `clang++ --version` spawn): tiny models 0.01 -> 0.31 s, lamport three_procs 0.72-0.86 ->
+0.36-0.38 s, two_rms 2.6-2.8 -> 0.41 s.
+
+A violation the GPU finds is replayed by running the whole check again on the CPU (lib.rs:438-449),
+so `--gpu` never speeds up a failing check: burst/big2_q32 one_viol (20,248,639 states, depth 21)
+takes 1.24 s on 12 CPU workers and 1.44 s with `--gpu`, the same JSON.
+
+**Metal flagships at 7b6d966** (raw BFS, a Mac in desktop use, load 4-6.5): EWD998 N=4 1.85-2.84 s
+over 8 runs (RFD0010 and the paper give 1.326 s on an idle machine); tcommit RM=14 74-96 ms;
+PaxosCommit two_rms 50-69 ms through `spock check --gpu`.
 
 **CUDA flagships at 7b6d966** (RTX 2080 Ti, raw, warm, exact): EWD998 N=4 BFS 0.70-0.72 s
 (1.05-1.11 s in all), KeyValueStore k2v2t4 1.93 s (2.29-2.34 s), tcommit RM=14 26.0-26.6 ms,

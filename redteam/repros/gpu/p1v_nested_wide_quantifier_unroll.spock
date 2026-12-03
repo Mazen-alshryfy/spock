@@ -1,0 +1,33 @@
+// P1-V: `spock check --gpu` grows without bound lowering nested quantifiers over a multi-word set
+// (a Set<lo..=hi> of 65 to 512 elements). The multi-word path of lower_quant (lower.rs:3874-3929
+// at v0.11.0) lowers the body once per element of the domain, with the binder as a constant, so
+// nested quantifiers cost 100^depth lowerings here, and nothing bounds the product
+// (MAX_CONST_QUANT_UNROLL, 512, covers constant sets, one quantifier at a time). The 8 MiB cap
+// on MSL and CUDA is checked only after emit_msl / emit_cuda has built the whole program
+// (metal_rt.rs:325, cuda_rt.rs:601). The bodies don't even use the binders here.
+// Each model has 4 or 11 states, and the CPU engine checks each in 0.01 s and 24 MB. With
+// `--gpu` (M4 Pro, v0.11.0; the same at cde0a43):
+//   d4     lowering alone 29.3 s and 943 MB; 33.9 s, 2.0 GB and 1.11 GB of MSL, then the CPU
+//   step2  6.7 s, 1.44 GB and 699 MB of MSL, then the CPU
+//   step3  past 8 GB of RSS in 60.5 s (killed by an RSS cap); it runs until memory runs out
+//   dep3, dep4  the bodies use the binders and the state (no hoisting applies): dep3 builds
+//          9.5 MB of MSL in 0.5 s, just past the cap; dep4 grows like d4
+// Found by gpu_fuzz.py --focus wide (seed 31102: 919 MB of MSL, 6.3 s, 1.7 GB).
+// Not in regress.py's groups (it would exhaust memory): run it by hand under an RSS cap.
+struct State { f: Set<0..=99>, k: 0..=3 }
+impl State {
+    action init() -> State { State { f: {0, 49, 63, 95}, k: 0 } }
+    action a(self) -> State { require (all x in self.f { (0 in self.f) }); Self { ..self, f: (0..=99) } }
+    action b(self) -> State { require self.k < 3; Self { ..self, k: self.k + 1, f: (self.f - {49}) | {self.k + 10} } }
+    action next(self) -> State { any { self.a(), self.b() } }
+    fn d4(self) -> Bool { all a in self.f { all b in self.f { all c in self.f { all d in self.f { a + b + c + d >= 0 } } } } }
+    fn step2(self, next: State) -> Bool { any x in next.f { all y in next.f { enabled(self.a()) } } }
+    fn step3(self, next: State) -> Bool { any x in next.f { all y in next.f { any z in next.f { enabled(self.a()) } } } }
+    fn dep3(self) -> Bool { all a in self.f { all b in self.f { all c in self.f { a + b + c + self.k >= 0 } } } }
+    fn dep4(self) -> Bool { all a in self.f { all b in self.f { all c in self.f { all d in self.f { a + b + c + d + self.k >= 0 } } } } }
+}
+model d4 { init = State::init; next = State::b; invariants = [State::d4]; deadlock = false; }
+model step2 { init = State::init; next = State::next; step_properties = [State::step2]; deadlock = false; }
+model step3 { init = State::init; next = State::next; step_properties = [State::step3]; deadlock = false; }
+model dep3 { init = State::init; next = State::b; invariants = [State::dep3]; deadlock = false; }
+model dep4 { init = State::init; next = State::b; invariants = [State::dep4]; deadlock = false; }

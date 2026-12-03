@@ -1,0 +1,36 @@
+// P1-V residual: 333dfcc bounds `all`/`any` (a runtime loop over multi-word sets, the binder-free
+// body lowered once, MAX_UNROLL_NODES 4M), but `choose` and set comprehensions still lower their
+// body once per element of a multi-word domain with the binder as a constant, and charge nothing:
+// Choose at lower.rs:2888-2918, lower_set_of at 5958/6018/6045 and lower_union_all_set_of at
+// 6188/6204 (at 333dfcc). Nesting costs 100^depth lowerings here. MAX_PROGRAM_NODES (1M) is
+// counted only after lowering finishes (lower.rs:560), and the source cap only while emitting.
+// Each model has 4 states; the CPU engine checks each in 0.004 s. With `--gpu` (M4 Pro, 333dfcc):
+//   ch2  27.9 MB of MSL (emission stops past the cap at the end of the predicate), 0.5 s; CPU
+//   ch3  3.1 s and 353 MB, then "lowered GPU program has 2676540 expression nodes"; CPU
+//        (at 7b6d966: 4.76 GB of MSL and 4.6 GB of RSS in 2.4 s)
+//   ch4  past 2.5 GB of RSS at 60 s (killed by an RSS cap), still lowering
+//   so2  on the GPU; so3 12.7 MB of MSL in 1.2 s, then the CPU
+//   so4  past 1.0 GB of RSS at 60 s (killed by an RSS cap), still lowering
+//   mo4  a map comprehension (MapOf, lower.rs:1949) lowers its value once per key, uncharged too:
+//        four nested levels over a 64-value type take 6.1 s and 4.4 GB to lower; CPU 0.48 s, 29 MB
+// Not in regress.py's groups (it would exhaust memory): run it by hand under an RSS cap.
+type R = 0..=63;
+struct State { f: Set<0..=99>, k: 0..=3 }
+impl State {
+    action init() -> State { State { f: {0, 49, 63, 95}, k: 0 } }
+    action b(self) -> State { require self.k < 3; Self { ..self, k: self.k + 1, f: (self.f - {49}) | {self.k + 10} } }
+    fn mo4(self) -> Bool { ({ a -> ({ b -> ({ c -> ({ d -> (a + b + c + d + self.k) for d: R }) for c: R }) for b: R }) for a: R })[3][4][5][6] >= 0 }
+    fn ch2(self) -> Bool { (choose a in self.f { (choose b in self.f { b >= a }) >= a }) >= 0 }
+    fn ch3(self) -> Bool { (choose a in self.f { (choose b in self.f { (choose c in self.f { c >= b }) >= a }) >= a }) >= 0 }
+    fn ch4(self) -> Bool { (choose a in self.f { (choose b in self.f { (choose c in self.f { (choose d in self.f { d >= c }) >= b }) >= a }) >= a }) >= 0 }
+    fn so2(self) -> Bool { ({ a for a in self.f if ({ b for b in self.f if b >= a }).len() > 0 }).len() >= 0 }
+    fn so3(self) -> Bool { ({ a for a in self.f if ({ b for b in self.f if ({ c for c in self.f if c >= b }).len() > 0 && b >= a }).len() > 0 }).len() >= 0 }
+    fn so4(self) -> Bool { ({ a for a in self.f if ({ b for b in self.f if ({ c for c in self.f if ({ d for d in self.f if d >= c }).len() > 0 && c >= b }).len() > 0 && b >= a }).len() > 0 }).len() >= 0 }
+}
+model ch2 { init = State::init; next = State::b; invariants = [State::ch2]; deadlock = false; }
+model ch3 { init = State::init; next = State::b; invariants = [State::ch3]; deadlock = false; }
+model ch4 { init = State::init; next = State::b; invariants = [State::ch4]; deadlock = false; }
+model so2 { init = State::init; next = State::b; invariants = [State::so2]; deadlock = false; }
+model so3 { init = State::init; next = State::b; invariants = [State::so3]; deadlock = false; }
+model so4 { init = State::init; next = State::b; invariants = [State::so4]; deadlock = false; }
+model mo4 { init = State::init; next = State::b; invariants = [State::mo4]; deadlock = false; }

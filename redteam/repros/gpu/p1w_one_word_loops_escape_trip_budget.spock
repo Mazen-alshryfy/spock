@@ -1,0 +1,32 @@
+// P1-W: the per-thread loop budget doesn't count one-word set loops, so one invariant can keep a
+// single GPU thread busy for minutes. MAX_QUANT_RANGE_SPAN (65,536) is there so "a GPU thread
+// cannot trip the OS watchdog" (lower.rs:3844 at 333dfcc): it bounds the product of nested
+// QuantRange spans (3868) and, since 333dfcc, multi-word QuantBits loops (4151), but a one-word
+// QuantBits loop (a Set of 17 to 64 elements) "keeps its old, unbudgeted behaviour" (4149): each
+// nested one adds a factor of up to 64, inside a 65,536-step range.
+// State 2 holds all 64 elements; its invariant runs 65,536 x 64^k bodies in one thread:
+//   heavy1  4.2M   CUDA claim 267 ms, Metal 249-271 ms (about 60 ns a body); CPU 0.01 s
+//   heavy2  268M   CUDA 13.9 s in one kernel (RTX 2080 Ti, 333dfcc); CPU 0.77 s
+//   heavy3  17.2G  (one more `all c in self.s`; not shipped) about 15 min on CUDA and 18 min on
+//                  Metal at the same rate; CPU about 50 s
+//   tA2     a quantifier over a 64-value type unrolls at lowering time and costs no trips, but its
+//           whole body runs each iteration: 65,536 x 64 x 64 unrolled bodies, 2,964 ms of BFS on
+//           CUDA (11 ns a body; CPU 7.1 s for both states). 64 x 64 x 16 stays under the 1M
+//           program-node cap and would be about 47 s a thread. The budget has to count work.
+// On Metal a dispatch that long is P0-X's failure mode: WindowServer's watchdog rebooted the Mac
+// about 40 s after the GPU stopped answering. DO NOT run heavy2 on Metal (about 17 s in one
+// dispatch by heavy1's rate).
+// Not in regress.py's groups. GPU-UNSAFE-ON-METAL: cli_speed.py and capped_diff.py skip a spec
+// holding this marker on macOS unless given --force.
+type R64 = 0..=63;
+struct State { k: 0..=1, s: Set<0..=63>, z: 0..=20000 }
+impl State {
+    action init() -> State { State { k: 0, s: {}, z: 15000 } }
+    action fill(self) -> State { require self.k == 0; Self { ..self, k: 1, s: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63} } }
+    fn heavy1(self) -> Bool { all i in 0..=65535 { all a in self.s { a + i >= 0 } } }
+    fn tA2(self) -> Bool { all i in 0..=65535 { all a: R64 { all b: R64 { (a * 31 + b * 17 + i) % 9973 != self.z } } } }
+    fn heavy2(self) -> Bool { all i in 0..=65535 { all a in self.s { all b in self.s { a + b + i >= 0 } } } }
+}
+model heavy1 { init = State::init; next = State::fill; invariants = [State::heavy1]; deadlock = false; }
+model heavy2 { init = State::init; next = State::fill; invariants = [State::heavy2]; deadlock = false; }
+model tA2 { init = State::init; next = State::fill; invariants = [State::tA2]; deadlock = false; }

@@ -10,8 +10,10 @@ and makes the exit status 1. So are a group that times out and a model that does
 GPU rows are Metal on macOS and CUDA on Linux (gpucheck labels both `metal`).
 
 Groups, under redteam/:
-  repros      repros/gpu, repros/engine (but P0-X's 34.6M-state repro, which is in `big`, and
-              P2-AQ's, which takes minutes on either GPU: run it by hand)
+  repros      repros/gpu, repros/engine (but P0-X's 34.6M-state repro, which is in `big`;
+              P2-AQ's, which takes minutes on either GPU; and P1-V's and its residual's,
+              which exhaust memory: run those by hand, with capped_diff.py; and P1-W's, which keeps
+              one GPU thread busy for minutes: never on Metal)
   probes      gpu/probes/*.spock and the conv52 scale model
   batch_init  gpu/probes/deep_batch, gpu/probes/init_pack
   burst       gpu/probes/burst: levels far past the GPU's growth estimate, on every table
@@ -45,6 +47,8 @@ KNOWN = [
      "not a bug: depth 2 holds both a violation and a division by zero; the engine reports the "
      "first in TLC's order, the GPU whichever its threads meet; check() replays"),
     ("e_any_order_err.spock", "*", "*", "DIFF", "not a bug: as set_elems.spock e_any_order_err"),
+    ("p2au_lazy_lowering_drops_eval_errors.spock", "*", "*", "DIFF",
+     "P2-AU (open): the lowering drops an evaluation error the engine raises (ok, not error)"),
     ("i_20k_two_viol.spock", "*", "*", "DIFF-NAME",
      "not a bug: two invariants fail at depth 2 in different states; the GPU may meet either first"),
 ]
@@ -53,7 +57,7 @@ KNOWN = [
 def groups(big):
     gs = [
         ("repros", ["repros/gpu/*.spock", "repros/engine/*.spock"],
-         ["repros/gpu/p0x_*", "repros/gpu/p2aq_*"], None),
+         ["repros/gpu/p0x_*", "repros/gpu/p2aq_*", "repros/gpu/p1v_*", "repros/gpu/p1w_*"], None),
         ("probes", ["gpu/probes/*.spock", "gpu/models/conv52.spock"], [], None),
         ("batch_init", ["gpu/probes/deep_batch/*.spock", "gpu/probes/init_pack/*.spock"], [], None),
         ("burst", ["gpu/probes/burst/*.spock"], [], None),
