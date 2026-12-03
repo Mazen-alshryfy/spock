@@ -17,8 +17,9 @@ with the same functions machine code calls, and natively it gives the same answe
 model in `specs/`. It takes 2.3 times as long as machine code, at the median of RFD0004's
 benchmark models, and a third of the time Pulley, Cranelift's interpreter, takes. A check
 in wasm has one worker and no clock, so its budgets count states. The engine's part is
-implemented (08419fc). The wasm crate, its JavaScript API and the tests in workerd are
-next.
+implemented (08419fc), and so are the crate's `check` and `trace`, with a JavaScript wrapper
+that replaces the module's instance after a call that doesn't return (214acd4, 3f3ee09,
+66b78bb). `TraceSession`, the budgets and the tests in workerd are next.
 
 ## Motivation
 
@@ -81,12 +82,15 @@ Three facts constrain the design.
 A Worker imports the module and checks a spec:
 
 ```ts
-import { check } from "spock-wasm";
+import { check, initSync } from "spock-wasm";
+import wasm from "spock-wasm/spock_wasm_bg.wasm";
 import source from "./counter.spock";
+
+initSync({ module: wasm });
 
 export default {
   async fetch(): Promise<Response> {
-    const report = check(source, "small", { maxDistinct: 200_000 });
+    const report = check(source, { model: "small", maxDistinct: 200_000 });
     return Response.json(report);
   },
 };
@@ -123,8 +127,8 @@ left as it was before the step.
 Natively nothing changes. Machine code runs everything, and `SPOCK_VM=1` runs the loop
 instead, for comparing the two.
 
-The JavaScript API above is this RFD's design. Its names may change while the
-`spock_wasm` crate is written.
+`check` and `trace` are the crate's wrapper's, `spock.js` (The crate). `TraceSession` is
+this RFD's design, and its names may change while it is written.
 
 ## Reference-level explanation
 
@@ -209,28 +213,70 @@ small check, vote_proof's 6,962 states, takes 36 MiB. A state's words are 64-bit
 hold between about 100,000 and 700,000 states. The seen set and the store start with
 2^20 slots each. In wasm, smaller tables would leave more room for states.
 
-### Panics and traps (planned)
+### Calls that don't return (implemented, 66b78bb)
 
-In wasm, a panic aborts and the instance traps. JavaScript sees a
-`WebAssembly.RuntimeError`, and the instance's memory can't be trusted after it. The
-JavaScript wrapper catches the trap and makes a fresh instance for the next call. A
-Durable Object keeps one instance and replaces it after a trap. Rust's default stack in
-wasm is 1 MiB, too little for a spec's deep recursion, so the module is linked with
-`-zstack-size=67108864`, 64 MiB, as everystate's is.
+A call into the module can stop without returning: at a trap, a `WebAssembly.RuntimeError`
+to JavaScript, which is what a panic is in wasm, or when V8 runs out of its own stack and
+throws a `RangeError`. Either way V8 unwinds the module's frames without their epilogues,
+and the module's memory stays as the call left it. The stack pointer isn't restored, and
+the allocator, or whatever else the call was changing, may be half done. The audit found
+the first (P1-Z): at 3f3ee09, in node 26, a few checks too deep for V8's stack left every
+later check on the instance throwing "memory access out of bounds". The second could make
+a later check answer wrong.
 
-### The crate (planned)
+So no call runs on an instance after one that stopped:
+
+- **`spock.js` replaces the instance.** After any exception from the bindings but a
+  `SpockError`, the module's own error for options it can't read, thrown once the call has
+  returned, it makes a new instance of the compiled module with wasm-bindgen's
+  `__wbg_reset_state`, and then rethrows. That takes under 0.1 ms at the median in node
+  (0.06 to 0.10 ms in four runs of 50), and the old instance's memory goes with it: after
+  garbage collection, node's resident memory is 62.2 MiB after 100 new instances, each
+  checking a spec, and 64.1 MiB after 2,500. Until V8 collects it, though, a replaced
+  instance keeps its memory, so calls failing in a burst hold more for a while.
+  wasm-bindgen's glue keeps one instance per JavaScript module, so whatever imports
+  `spock.js` in an isolate shares it, and a replacement is for all of them.
+- **The module refuses a call into an instance that wasn't replaced.** A flag is set as a
+  call starts and cleared as it returns, so a call that stopped leaves it set. The next
+  call is refused with an error that says why, and asks wasm-bindgen for a new instance
+  after it (`handler::schedule_reinit`). Code that calls the bindings itself gets one
+  refused call, never an answer from memory that can't be trusted. Where the stack pointer
+  has left the stack, a call traps before the module can refuse it, and only the host can
+  replace the instance.
+
+A deep spec was the audit's way to stop a call so. At dec9423, in node 26, a fresh instance
+checked chains of `||`, `&&` and `+` up to 2,075 levels deep, of `else if` up to 2,074,
+nested parentheses up to 2,225, and `0 - (0 - ..)` up to 1,519, and threw a `RangeError` a
+level deeper. The front end grows its stack natively (dec9423), which it can't in wasm, so
+there it limits nesting to 512 levels, with an error the report gives (f5d9673), and each of
+those shapes stops at it. A call still runs out of V8's stack where its caller has used
+most of it: the crate's tests check a spec nested 100 deep from as deep in JavaScript as
+they can go, and some of the calls overflow in the front end's frames. The module's stack
+is 8 MiB (`.cargo/config.toml`), where Rust's default in wasm is 1 MiB, and not the 64 MiB
+first planned: it is part of the module's memory, which a Worker's 128 MB includes. At each
+of the depths above, V8's stack, about 1 MB, ran out first.
+
+A `TraceSession` lives in its instance, so a replacement loses it. wasm-bindgen marks each
+object with the instance it came from, so a lost session's finalizer doesn't free memory in
+the new instance. A Durable Object would open a new session on the events it has.
+
+### The crate (in part: 214acd4, 3f3ee09, 66b78bb)
 
 `crates/spock_wasm` is a `cdylib` built with wasm-bindgen (decided by Leo, 2026-12-03). It
-exports `check`, `trace` and `TraceSession`. It parses and type-checks a spec with
-`spock_syntax` and `spock_types`, which read no files, and checks it with `spock_engine`.
-Its reports are `spock check --json`'s and `spock trace --json`'s, written by the same code:
-the JSON moves from `crates/spock/src/json.rs` to `spock_report::json`, which both use. A
-Worker loads the module with Wrangler's static import, `import wasm from "./spock.wasm"`. A
-`wasm-release` profile builds it small: `opt-level = "z"`, fat LTO, `panic = "abort"`.
+parses and type-checks a spec with `spock_syntax` and `spock_types`, which read no files,
+and checks it with `spock_engine`. Its reports are `spock check --json`'s and
+`spock trace --json`'s, written by the same code, `spock_report::json`, which the JSON moved
+to from `crates/spock/src/json.rs` (c6db20f). Its bindings, `check` and `trace`, take and
+give JSON text. `js/spock.js` wraps them for JavaScript: options as an object, the report
+parsed, and a new instance after a call that doesn't return. A Worker loads the module with
+Wrangler's static import, `import wasm from "./spock_wasm_bg.wasm"`. The `wasm-release`
+profile builds it: release, with fat LTO, and `strip = false`, since stripping drops the
+`target_features` section wasm-bindgen reads. At 66b78bb the module is 1.55 MB, and 505 KB
+gzipped.
 
-`TraceSession` is RFD0008's validation, a step at a time. `trace::validate` matches a whole
-trace, line by line. A session keeps the frontier after the lines pushed so far, and
-`push` takes the next line's step from it.
+`TraceSession` (planned) is RFD0008's validation, a step at a time. `trace::validate`
+matches a whole trace, line by line. A session keeps the frontier after the lines pushed so
+far, and `push` takes the next line's step from it.
 
 ### Validation (planned)
 
@@ -332,7 +378,8 @@ Object couldn't validate its steps synchronously, inside its own transaction.
   and runs closures it compiles from the spec, on one thread. It exports a plain C ABI
   (`es_alloc`, `es_add_module`, `es_check`, `es_conform`), imports `env.es_print` and
   `env.es_now`, makes a fresh instance per call, links with a 64 MiB stack, and weighs
-  2.6 MB. spock takes the stack size and the fresh instance after a trap from it.
+  2.6 MB. spock takes the fresh instance from it, after a call that doesn't return rather
+  than for each call.
 - **spock_gpu's CPU evaluator** (`crates/spock_gpu/src/eval.rs`, RFD0010) is a second
   evaluator in the tree, kept equal to the engine by comparing answers, as the loop is.
 - **RFD0004's VM.** The loop ran everything until 2026-11-30, and machine code was checked
@@ -348,7 +395,7 @@ Object couldn't validate its steps synchronously, inside its own transaction.
 ### During implementation
 
 - **The loop's speed in V8.**
-- **The `.wasm`'s size** with `opt-level = "z"`, and its instantiation time.
+- **The `.wasm`'s size** with `opt-level = "z"`, against release's 1.55 MB.
 - **Memory in wasm:** states per megabyte, the initial tables' sizes, and whether 128 MB
   holds the estimate above.
 - **The session's frontier.** A trace with hidden steps may keep many states between lines.
