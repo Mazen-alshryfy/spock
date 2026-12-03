@@ -196,8 +196,8 @@ export const ch1: Chapter = {
     {
       kind: 'qa',
       id: 'f11',
-      q: ['How many values fit inside `0..=3`?'],
-      a: ['`4`: `0`, `1`, `2`, and `3`.', 'We say the **size** of `0..=3` is `4`.'],
+      q: ['What is the size of `0..=3`?'],
+      a: ['`4`: `0`, `1`, `2`, and `3`.'],
     },
     {
       kind: 'qa',
@@ -208,33 +208,53 @@ export const ch1: Chapter = {
     {
       kind: 'qa',
       id: 'f13',
-      q: ['Then what is the size of `0..3`?'],
+      q: ['What is the size of `0..3`?'],
       a: ['`3`: only `0`, `1`, and `2`.'],
     },
     {
       kind: 'qa',
       id: 'f14',
-      q: [
-        'We can give a range a name using the keyword `type`:',
-        '`type Level = 1..=3;`',
-        'Is `2` a `Level`?',
-      ],
-      a: ['Yes,', 'and what is the size of `Level`? `3` (`1`, `2`, and `3`).'],
+      q: ['Can we give a type a name?'],
+      a: ['Yes,', 'using the keyword `type`:'],
+      aCode: {
+        look: 'editor',
+        text: `type Level = 1..=3;`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f15',
+      q: ['Is `2` a `Level`?'],
+      a: ['Yes,', 'because `2` is in `1..=3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f16',
+      q: ['Is `0` a `Level`?'],
+      a: ['No,', 'because `Level` starts at `1`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f17',
+      q: ['What is the size of `Level`?'],
+      a: ['`3`: `1`, `2`, and `3`.'],
     },
 
     // --- Part 2: Or-Types (Enums) and Addition ---
     {
       kind: 'qa',
-      id: 'f15',
-      q: [
-        'Now look at the lamp on your desk. It can be off, or it can be on.',
-        'Could we write `"off"` and `"on"` as strings?',
-      ],
+      id: 'f18',
+      q: ['Could we use strings like `"off"` and `"on"` for a lamp?'],
       a: [
         'No,',
         'there is no string type here. Strings let typos like `"of"` or `"ON"` slip right past.',
-        'Instead, we name the exact possibilities using `|`:',
       ],
+    },
+    {
+      kind: 'qa',
+      id: 'f19',
+      q: ['Then how do we make a type whose values are just `Off` or `On`?'],
+      a: ['With `|` to list the named cases — an **enum**:'],
       aCode: {
         look: 'editor',
         text: `type Light = | Off | On`,
@@ -242,29 +262,26 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f16',
-      q: ['Given `type Light = | Off | On`, is `Off` a `Light`?'],
+      id: 'f20',
+      q: ['Is `Off` a `Light`?'],
       a: ['Yes,', 'and `On` is the only other `Light`.'],
     },
     {
       kind: 'qa',
-      id: 'f17',
+      id: 'f21',
       q: ['Can a `Light` be `Off` and `On` at the same time?'],
       a: ['No,', 'it is `Off` **or** `On` — never both. That is why we call an enum an **or-type**.'],
     },
     {
       kind: 'qa',
-      id: 'f18',
+      id: 'f22',
       q: ['What is the size of `Light`?'],
       a: ['`2`: `1` for `Off`, plus `1` for `On`.'],
     },
     {
       kind: 'qa',
-      id: 'f19',
-      q: [
-        'Let’s open a biscuit tin:',
-        'What is the size of `Biscuit`?',
-      ],
+      id: 'f23',
+      q: ['What is the size of `Biscuit`?'],
       qCode: {
         look: 'editor',
         text: `type Biscuit =
@@ -276,14 +293,12 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f20',
-      q: [
-        'Now suppose our desk lamp has a dimmer: when it is on, it also has a brightness `Level` (`1..=3`). When it is off, there is no brightness at all.',
-        'How can `On` carry a `Level` inside it?',
-      ],
+      id: 'f24',
+      q: ['Can one case of an enum carry another value inside it — like a brightness `Level` when a lamp is on?'],
       a: [
-        'Put the type in parentheses right after `On`:',
-        '`Off` carries nothing, while `On(2)` carries the `Level` `2`.',
+        'Yes,',
+        'put the type in parentheses right after the case name:',
+        '`Off` carries nothing, while `On(2)` carries a `Level`.',
       ],
       aCode: {
         look: 'editor',
@@ -292,41 +307,38 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f21',
+      id: 'f25',
       q: ['Is `On(2)` a `Lamp`?'],
       a: ['Yes,', 'because `2` is a `Level`.'],
     },
     {
       kind: 'qa',
-      id: 'f22',
+      id: 'f26',
       q: ['Is `On(0)` a `Lamp`?'],
       a: ['No,', 'because `Level` is `1..=3`, and `0` is not in `1..=3`.'],
     },
     {
       kind: 'qa',
-      id: 'f23',
-      q: ['Let’s count the size of `Lamp`! How many `Lamp` values are `Off`?'],
+      id: 'f27',
+      q: ['How many `Lamp` values are `Off`?'],
       a: ['`1`: just `Off`.'],
     },
     {
       kind: 'qa',
-      id: 'f24',
-      q: ['And how many `Lamp` values have the shape `On(Level)`?'],
+      id: 'f28',
+      q: ['How many `Lamp` values have the shape `On(Level)`?'],
       a: ['`3`: `On(1)`, `On(2)`, and `On(3)` — one for each value of `Level`.'],
     },
     {
       kind: 'qa',
-      id: 'f25',
-      q: ['So how many values does `Lamp` have in total?'],
+      id: 'f29',
+      q: ['So what is the size of `Lamp`?'],
       a: ['`1 + 3 = 4`.', 'Because a `Lamp` is `Off` **or** `On(Level)`, we **add** the sizes of its cases.'],
     },
     {
       kind: 'qa',
-      id: 'f26',
-      q: [
-        'Try one more! Suppose a snack plate holds either nothing, a `Biscuit`, or a cup of tea at a `Level` of sweetness:',
-        'What is the size of `Snack`?',
-      ],
+      id: 'f30',
+      q: ['What is the size of `Snack`?'],
       qCode: {
         look: 'editor',
         text: `type Snack =
@@ -351,36 +363,32 @@ export const ch1: Chapter = {
     // --- Part 3: And-Types (Structs) and Multiplication ---
     {
       kind: 'qa',
-      id: 'f27',
-      q: [
-        'Now suppose we want to remember **two** things about the lamp on your desk at the same time: whether its `light` is `Off` or `On`, and how many `presses` (`0..=3`) it has had.',
-        'Can a single `Light` remember both?',
-      ],
+      id: 'f31',
+      q: ['Can a single `Light` remember both whether a lamp is on and how many times (`0..=3`) it was pressed?'],
       a: ['No,', 'a `Light` only remembers `Off` or `On`.'],
     },
     {
       kind: 'qa',
-      id: 'f28',
+      id: 'f32',
       q: ['Can a single `0..=3` remember both?'],
       a: ['No,', 'a `0..=3` only remembers a number from `0` to `3`.'],
     },
     {
       kind: 'qa',
-      id: 'f29',
-      q: [
-        'Could an enum (`| A(Light) | B(0..=3)`) hold both at once?',
-      ],
+      id: 'f33',
+      q: ['Can an enum hold both a `Light` and a `0..=3` at the same time?'],
       a: [
         'No,',
-        'an enum holds one case **or** the other, never both together. We need a box that holds a `Light` **and** a `0..=3`.',
+        'an enum holds one case **or** the other, never both together.',
       ],
     },
     {
       kind: 'qa',
-      id: 'f30',
-      q: ['How do we define a box with labeled compartments that holds several values at once?'],
+      id: 'f34',
+      q: ['Can we make a box that holds a `Light` **and** a `0..=3` at the same time, each with its own label?'],
       a: [
-        'With a `struct`:',
+        'Yes,',
+        'with a `struct`:',
         'Think of `DeskLamp` as a box with two labeled compartments.',
       ],
       aCode: {
@@ -393,7 +401,7 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f31',
+      id: 'f35',
       q: ['What are `light` and `presses` inside `struct DeskLamp`?'],
       a: [
         'They are the **fields** of `DeskLamp`.',
@@ -402,8 +410,8 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f32',
-      q: ['How do we build one `DeskLamp` value — say, off with zero presses?'],
+      id: 'f36',
+      q: ['How do we make one `DeskLamp` value — off, with zero presses?'],
       a: [
         'Write the struct’s name and give a value to every field inside `{ ... }`:',
         '`DeskLamp { light: Off, presses: 0 }`',
@@ -411,19 +419,19 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f33',
+      id: 'f37',
       q: ['Is `DeskLamp { light: On, presses: 2 }` a valid `DeskLamp`?'],
       a: ['Yes,', 'because `On` is a `Light` and `2` is in `0..=3`.'],
     },
     {
       kind: 'qa',
-      id: 'f34',
+      id: 'f38',
       q: ['Is `DeskLamp { light: Off }` a valid `DeskLamp`?'],
       a: ['No,', 'because it left out `presses`. Every field of a `struct` must be filled.'],
     },
     {
       kind: 'qa',
-      id: 'f35',
+      id: 'f39',
       q: ['Is `DeskLamp { light: Off, presses: 4 }` a valid `DeskLamp`?'],
       a: [
         'No,',
@@ -432,20 +440,16 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f36',
+      id: 'f40',
       q: [
-        'Suppose `d` is `DeskLamp { light: On, presses: 2 }`.',
-        'What is `d.light`, and what is `d.presses`?',
+        'If `d` is `DeskLamp { light: On, presses: 2 }`, how do we read its `light` field?',
       ],
-      a: ['`d.light` is `On`, and `d.presses` is `2`.', 'A dot reads one field out of a `struct`.'],
+      a: ['Write `d.light`, which is `On`.', 'In the same way, `d.presses` is `2`. A dot reads one field out of a `struct`.'],
     },
     {
       kind: 'qa',
-      id: 'f37',
-      q: [
-        'Now let’s count the size of `DeskLamp` slowly!',
-        'First, keep `light` fixed at `Off`. How many `DeskLamp` values have `light: Off`?',
-      ],
+      id: 'f41',
+      q: ['How many `DeskLamp` values have `light: Off`?'],
       a: [
         '`4`:',
         '`DeskLamp { light: Off, presses: 0 }`',
@@ -456,8 +460,8 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f38',
-      q: ['Now keep `light` fixed at `On`. How many `DeskLamp` values have `light: On`?'],
+      id: 'f42',
+      q: ['How many `DeskLamp` values have `light: On`?'],
       a: [
         '`4` more:',
         '`DeskLamp { light: On, presses: 0 }` through `DeskLamp { light: On, presses: 3 }`.',
@@ -465,8 +469,8 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f39',
-      q: ['So how many `DeskLamp` values exist in total?'],
+      id: 'f43',
+      q: ['So what is the size of `DeskLamp`?'],
       a: [
         '`4 + 4 = 2 × 4 = 8`.',
         'Each of the `2` choices of `light` pairs with all `4` choices of `presses`. Because a `struct` holds one field **and** another, its size **multiplies**.',
@@ -474,11 +478,8 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f40',
-      q: [
-        'Try a second one! Suppose a tea tray carries one `Biscuit` **and** one mug of tea at a `Level`:',
-        'How many `TeaTray` values have `biscuit: Digestive`?',
-      ],
+      id: 'f44',
+      q: ['How many `TeaTray` values have `biscuit: Digestive`?'],
       qCode: {
         look: 'editor',
         text: `struct TeaTray {
@@ -490,17 +491,14 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f41',
-      q: ['And across all three biscuits (`Digestive`, `Hobnob`, `Shortbread`), what is the size of `TeaTray`?'],
+      id: 'f45',
+      q: ['What is the size of `TeaTray`?'],
       a: ['`3 × 3 = 9`.', 'Three biscuits, times three tea levels.'],
     },
     {
       kind: 'qa',
-      id: 'f42',
-      q: [
-        'Now combine **both** laws at once! Look at `Desk`:',
-        'What is the size of `Desk`?',
-      ],
+      id: 'f46',
+      q: ['What is the size of `Desk`?'],
       qCode: {
         look: 'editor',
         text: `struct Desk {
@@ -510,21 +508,16 @@ export const ch1: Chapter = {
       },
       a: [
         '`20`.',
-        'First, `Lamp` is an or-type (`Off` or `On(Level)`), so its size is `1 + 3 = 4`.',
-        'Second, `0..=4` has size `5` (`0, 1, 2, 3, 4`).',
-        'Finally, `Desk` is an and-type (`lamp` and `flips`), so its size is `4 × 5 = 20`.',
+        '`Lamp` is an or-type of size `1 + 3 = 4`. `0..=4` has size `5`. Because `Desk` is an and-type, its size is `4 × 5 = 20`.',
       ],
     },
     {
       kind: 'qa',
-      id: 'f43',
-      q: [
-        'What if we add one more `Bool` field `dusty: Bool` to `Desk`?',
-        'How much bigger does `Desk` get?',
-      ],
+      id: 'f47',
+      q: ['If we add `dusty: Bool` to `Desk`, what is the new size of `Desk`?'],
       a: [
-        'Twice as big: `20 × 2 = 40`.',
-        'Every extra field multiplies the size of the whole box — and a field of raw `Int` makes the box enormous. That is why we keep every type as small and honest as we can.',
+        '`20 × 2 = 40`.',
+        'Every extra field multiplies the size of the whole box. Keeping each field small keeps the whole world small.',
       ],
     },
     {
@@ -539,56 +532,55 @@ export const ch1: Chapter = {
     // --- Part 4: Atoms ---
     {
       kind: 'qa',
-      id: 'f44',
-      q: [
-        'One more kind of type! Suppose we want to talk about workers — or servers, or tea drinkers — without hard-coding how many there are:',
+      id: 'f48',
+      q: ['Can we declare a type of distinct names — like workers or servers — without listing how many there are yet?'],
+      a: [
+        'Yes,',
+        'write `type Worker;` with a semicolon and no `=`:',
+        'That declares an **atom sort**. Its values are distinct names (such as `w1`, `w2`, `w3`) chosen later.',
       ],
-      qCode: {
+      aCode: {
         look: 'editor',
         text: `type Worker;`,
       },
-      a: [
-        'Notice the semicolon right after `Worker` — no `=`, no cases.',
-        'That declares an **atom sort**. Its values are just distinct names, such as `w1`, `w2`, and `w3`, chosen when we pick a model size.',
-      ],
     },
     {
       kind: 'qa',
-      id: 'f45',
-      q: ['Suppose `w1` and `w2` are two distinct values of `Worker`.', 'Can we ask `w1 == w2`?'],
+      id: 'f49',
+      q: ['If `w1` and `w2` are two distinct values of `Worker`, can we ask `w1 == w2`?'],
       a: ['Yes,', 'and the answer is `false`.'],
     },
     {
       kind: 'qa',
-      id: 'f46',
+      id: 'f50',
       q: ['Can we ask `w1 == w1`?'],
       a: ['Yes,', 'and the answer is `true`.'],
     },
     {
       kind: 'qa',
-      id: 'f47',
+      id: 'f51',
       q: ['Can we ask `w1 != w2`?'],
       a: ['Yes,', 'and the answer is `true`.'],
     },
     {
       kind: 'qa',
-      id: 'f48',
+      id: 'f52',
       q: ['Can we ask `w1 + w2`?'],
       a: ['No,', 'because workers are not numbers — you cannot add two workers together.'],
     },
     {
       kind: 'qa',
-      id: 'f49',
+      id: 'f53',
       q: ['Can we ask `w1 < w2`?'],
       a: ['No,', 'because atoms have no order. One worker is not smaller than another.'],
     },
     {
       kind: 'qa',
-      id: 'f50',
+      id: 'f54',
       q: ['Can we ask `w1 == 1`?'],
       a: [
         'No,',
-        'by the Law of Values: `w1` is a `Worker` and `1` is an `Int`, so they cannot even be compared.',
+        'by the Law of Values: `w1` is a `Worker` and `1` is an `Int`, so they cannot be compared.',
       ],
     },
     {
@@ -603,10 +595,9 @@ export const ch1: Chapter = {
     // --- Part 5: States ---
     {
       kind: 'qa',
-      id: 'f51',
+      id: 'f55',
       q: [
-        'Now step back and look at `DeskLamp { light: Off, presses: 0 }`, or `TeaTray { biscuit: Hobnob, tea: 2 }`.',
-        'When a `struct` holds everything a system remembers at one instant, what do we call one of its values?',
+        'When a `struct` value like `DeskLamp { light: Off, presses: 0 }` holds everything a system remembers at one instant, what do we call it?',
       ],
       a: [
         'A **state**.',
