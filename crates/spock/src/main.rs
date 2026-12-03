@@ -262,6 +262,16 @@ fn check(args: CheckArgs) -> ExitCode {
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
 }
 
+fn gpu_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Metal GPU"
+    } else if cfg!(target_os = "linux") {
+        "CUDA GPU"
+    } else {
+        "GPU"
+    }
+}
+
 fn run_check(
     program: &Program,
     options: &Options,
@@ -269,17 +279,18 @@ fn run_check(
     gpu: bool,
 ) -> spock_engine::Report {
     if gpu {
-        match spock_gpu::check(program, options, spock_gpu::Backend::Metal) {
+        let label = gpu_label();
+        match spock_gpu::check(program, options, spock_gpu::Backend::Auto) {
             Ok(spock_gpu::GpuCheckResult::Checked { report, stats, int_bits, replayed_on_cpu }) => {
                 let words = if stats.state_words == 1 { "word" } else { "words" };
                 if replayed_on_cpu {
                     eprintln!(
-                        "spock: checked on Metal GPU ({} {words}, {}b ints; replayed violation on CPU)",
+                        "spock: checked on {label} ({} {words}, {}b ints; replayed violation on CPU)",
                         stats.state_words, int_bits
                     );
                 } else {
                     eprintln!(
-                        "spock: checked on Metal GPU ({} {words}, {}b ints, jit {:.1} ms, bfs {:.1} ms)",
+                        "spock: checked on {label} ({} {words}, {}b ints, jit {:.1} ms, bfs {:.1} ms)",
                         stats.state_words, int_bits, stats.compile_ms, stats.bfs_ms
                     );
                 }
