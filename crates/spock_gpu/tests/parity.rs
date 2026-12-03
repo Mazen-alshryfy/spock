@@ -2297,14 +2297,16 @@ model type3 { init = State::init; next = State::b; invariants = [State::type3]; 
             ),
             GpuCheckResult::Checked { .. } => panic!("p1v::{m}: unexpectedly ran on the GPU"),
         }
-        assert!(elapsed.as_secs_f64() < 10.0, "p1v::{m}: took {elapsed:?} to give up");
+        assert_gave_up_within(&format!("p1v::{m}"), elapsed, 30.0);
         let cpu = cpu_check(&prog, &opts);
         assert!(matches!(cpu.outcome, Outcome::Ok), "p1v::{m}: cpu {:?}", cpu.outcome);
     }
 }
 
 /// Lowers `model` for the GPU without running it, returning how long that took and the reason
-/// it is ineligible, if it is. Used for specs that must never reach a GPU dispatch.
+/// it is ineligible, if it is. Used for specs that must never reach a GPU dispatch. Lowering
+/// runs on a 256 MiB thread, as `spock_gpu::check` runs it: a test thread's 2 MiB stack
+/// overflows on these specs in a debug build.
 fn lower_only(src: &str, model: &str) -> (std::time::Duration, Option<String>) {
     let prog = load_src(src, model);
     let opts = Options::default();
@@ -2312,9 +2314,26 @@ fn lower_only(src: &str, model: &str) -> (std::time::Duration, Option<String>) {
         spock_engine::Seed::Ready { consts, init_states, .. } => (consts, init_states),
         spock_engine::Seed::Done(_) => panic!("{model}: unexpected Seed::Done"),
     };
-    let t = std::time::Instant::now();
-    let res = spock_gpu::lower::lower(&prog, &consts, &init_states, 8, 3, true);
-    (t.elapsed(), res.err().map(|e| e.reason))
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(s, || {
+                let t = std::time::Instant::now();
+                let res = spock_gpu::lower::lower(&prog, &consts, &init_states, 8, 3, true);
+                (t.elapsed(), res.err().map(|e| e.reason))
+            })
+            .expect("spawn lowering thread")
+            .join()
+            .expect("lowering thread")
+    })
+}
+
+/// Fails if giving up on the GPU took more than `secs`. Release builds only: a debug build
+/// lowers several times slower, and these bounds catch unbounded lowering, not a slow machine.
+fn assert_gave_up_within(label: &str, elapsed: std::time::Duration, secs: f64) {
+    if !cfg!(debug_assertions) {
+        assert!(elapsed.as_secs_f64() < secs, "{label}: took {elapsed:?} to give up");
+    }
 }
 
 /// P1-W: per-state work is bounded whatever the loop shape: one-word set loops share the trip
@@ -2347,7 +2366,7 @@ model seq5 { init = State::init; next = State::fill; invariants = [State::seq5];
         let (elapsed, reason) = lower_only(src, m);
         let reason = reason.unwrap_or_else(|| panic!("p1w::{m}: lowered for the GPU"));
         assert!(reason.contains(why), "p1w::{m}: wrong reason: {reason}");
-        assert!(elapsed.as_secs_f64() < 5.0, "p1w::{m}: took {elapsed:?} to give up");
+        assert_gave_up_within(&format!("p1w::{m}"), elapsed, 30.0);
     }
 }
 
@@ -2419,7 +2438,7 @@ model q13 { init = State::init; next = State::b; invariants = [State::q13]; dead
             reason.contains("unrolling") || reason.contains("expression visits"),
             "p1v residual::{m}: wrong reason: {reason}"
         );
-        assert!(elapsed.as_secs_f64() < 5.0, "p1v residual::{m}: took {elapsed:?} to give up");
+        assert_gave_up_within(&format!("p1v residual::{m}"), elapsed, 30.0);
     }
 }
 

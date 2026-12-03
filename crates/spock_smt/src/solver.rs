@@ -141,6 +141,8 @@ mod unix_proc {
 struct WatchdogEntry {
     id: u64,
     deadline: Instant,
+    // Read only where the watchdog can kill the solver process (`unix_proc`).
+    #[cfg_attr(not(unix), allow(dead_code))]
     pid: u32,
     timed_out: Arc<AtomicBool>,
 }
