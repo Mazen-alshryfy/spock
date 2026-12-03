@@ -21,7 +21,7 @@ use crate::{
     lower::PackedProgram,
     msl::{
         emit_msl, emit_msl_inline62, emit_msl_inline62_scatter, emit_msl_quot32_scatter,
-        emit_msl_slab,
+        emit_msl_slab_partitioned,
     },
 };
 
@@ -440,7 +440,7 @@ pub fn run_metal(
         )? {
             return Ok(res);
         }
-        let msl3 = emit_msl_slab(prog);
+        let msl3 = emit_msl_slab_partitioned(prog);
         let pipes3 = compile_pipelines_with_deadline(
             msl3,
             &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
@@ -484,7 +484,7 @@ pub fn run_metal(
         )? {
             return Ok(res);
         }
-        let msl3 = emit_msl_slab(prog);
+        let msl3 = emit_msl_slab_partitioned(prog);
         let pipes3 = compile_pipelines_with_deadline(
             msl3,
             &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
@@ -505,11 +505,35 @@ pub fn run_metal(
             p_rehash,
         )
     } else {
-        let pipes = compile_pipelines_with_deadline(
+        // Fast flat direct SLAB up to 4M states (zero 2048-partition scatter/page-fault overhead);
+        // lazily compiles and hands off to 2048-partition paged SLC-resident SLAB above 4M states.
+        let (lib, pipes) = compile_library_with_deadline(
             msl,
+            &["expand_frontier_flat", "claim_candidates_flat", "commit_winners_flat"],
+        )?;
+        let [p_expand, p_claim, p_commit] = pipes.as_slice() else { unreachable!() };
+        let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+        if let Some(res) = run_slab_flat(
+            &device,
+            &queue,
+            &lib,
+            prog,
+            init_packed,
+            init_generated,
+            max_distinct,
+            compile_ms,
+            p_expand,
+            p_claim,
+            p_commit,
+        )? {
+            return Ok(res);
+        }
+        let msl_p = emit_msl_slab_partitioned(prog);
+        let pipes_p = compile_pipelines_with_deadline(
+            msl_p,
             &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
         )?;
-        let [p_expand, p_claim, p_commit, p_rehash] = pipes.as_slice() else { unreachable!() };
+        let [p_expand, p_claim, p_commit, p_rehash] = pipes_p.as_slice() else { unreachable!() };
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         run_slab(
             &device,
@@ -1660,6 +1684,401 @@ fn run_inline62(
     stats.compile_ms += lazy_compile_ms;
     stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
     stats.table_cap = table_cap;
+    Ok(Some((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats)))
+}
+
+/// Fast flat direct exact-state SLAB for models up to 4M states (`table_cap <= 8M` = 32 MiB).
+/// Avoids the 2,048-partition scatter/page-fault overhead of `run_slab` on small/medium wide-state
+/// specs, returning `Ok(None)` to hand off cleanly to `run_slab` above 4M states.
+#[allow(clippy::too_many_arguments)]
+fn run_slab_flat(
+    device: &Device,
+    queue: &metal::CommandQueue,
+    lib: &metal::Library,
+    prog: &PackedProgram,
+    init_packed: &[Vec<u32>],
+    init_generated: u64,
+    max_distinct: Option<u64>,
+    compile_ms: f64,
+    p_expand: &ComputePipelineState,
+    p_claim: &ComputePipelineState,
+    p_commit: &ComputePipelineState,
+) -> Result<Option<(PackedOutcome, GpuStats)>, String> {
+    const SLAB_FLAT_MAX_STATES: usize = 1 << 22; // 4,194,304 states (hands off to 2048-part above!)
+    const SLAB_FLAT_MAX_TABLE: usize = 1 << 23; // 8,388,608 slots = 32 MiB (near M4 Pro 24 MiB SLC)
+    const SLAB_FLAT_SID_MASK: u32 = 0x007F_FFFF;
+    const SLAB_FLAT_TAG_MASK: u32 = 0x7F80_0000;
+
+    if init_packed.len() > SLAB_FLAT_MAX_STATES {
+        return Ok(None);
+    }
+
+    let t_bfs = Instant::now();
+    let w = prog.layout.words;
+    let state_bytes = w.checked_mul(4).ok_or_else(|| "slab_flat state_bytes overflow".to_owned())?;
+    let mut table_cap =
+        init_packed.len().saturating_mul(4).max(1 << 16).next_power_of_two();
+    if table_cap > SLAB_FLAT_MAX_TABLE {
+        return Ok(None);
+    }
+    let mut slab_cap = init_packed.len().saturating_mul(4).max(1 << 16).next_power_of_two();
+    let max_cand_cap =
+        (128usize << 20).div_ceil(state_bytes).clamp(1 << 16, 1 << 23).next_power_of_two();
+    let mut cand_cap = init_packed.len().saturating_mul(8).max(1 << 16).next_power_of_two().min(max_cand_cap);
+    let mut front_a_cap = init_packed.len().max(1 << 16).next_power_of_two();
+    let mut front_b_cap = front_a_cap;
+    let mut win_cap = cand_cap;
+
+    let mut seen_table = try_alloc_zeroed(device, table_cap * 4)?;
+    let mut seen_slab = try_alloc_uninit(device, slab_cap * state_bytes)?;
+    let mut candidates = try_alloc_uninit(device, cand_cap * state_bytes)?;
+    let mut winner_slots = try_alloc_uninit(device, win_cap * 4)?;
+    let mut winner_vals = try_alloc_uninit(device, win_cap * 4)?;
+    let mut frontier_a = try_alloc_uninit(device, front_a_cap * 4)?;
+    let mut frontier_b = try_alloc_uninit(device, front_b_cap * 4)?;
+    let status_buf = try_alloc_zeroed(device, mem::size_of::<StatusWords>())?;
+    let params_buf = try_alloc_zeroed(device, mem::size_of::<ParamsWords>())?;
+
+    // Seed initial states into flat seen_table + seen_slab + frontier_a.
+    let mut seen_count: usize = 0;
+    let mask = (table_cap - 1) as u32;
+    // SAFETY: all Metal buffers are `StorageModeShared` and idle during host seeding; indices
+    // are strictly within `table_cap`, `slab_cap`, and `front_a_cap`.
+    unsafe {
+        let tbl = seen_table.contents().cast::<u32>();
+        let slab = seen_slab.contents().cast::<u32>();
+        let fa = frontier_a.contents().cast::<u32>();
+        for st in init_packed {
+            let h = hash_state64_cpu(&st[..w]);
+            let h2_shifted = (((h >> 32) as u32) & 0xFF) << 23;
+            let mut slot = (h as u32) & mask;
+            loop {
+                let entry = *tbl.add(slot as usize);
+                if entry == 0 {
+                    let sid = seen_count;
+                    ptr::copy_nonoverlapping(st.as_ptr(), slab.add(sid * w), w);
+                    *tbl.add(slot as usize) = h2_shifted | ((sid + 1) as u32);
+                    *fa.add(sid) = sid as u32;
+                    seen_count += 1;
+                    break;
+                }
+                if (entry & SLAB_FLAT_TAG_MASK) == h2_shifted {
+                    let osid = ((entry & SLAB_FLAT_SID_MASK) - 1) as usize;
+                    let op = slab.add(osid * w);
+                    let mut eq = true;
+                    for (i, &sw) in st.iter().enumerate().take(w) {
+                        if *op.add(i) != sw {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if eq {
+                        break;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+
+    let mut frontier_len = seen_count;
+    let mut generated = init_generated;
+    let mut depth: u32 = u32::from(frontier_len > 0);
+    let mut avg_fanout: f64 = prog.actions.len().clamp(2, 12) as f64;
+    let mut novel_ratio: f64 = 1.0;
+    let mut stats = GpuStats {
+        compile_ms,
+        state_words: w,
+        flat_actions: prog.actions.len(),
+        table_cap,
+        slab_cap,
+        max_tg_expand: p_expand.max_total_threads_per_threadgroup() as usize,
+        ..GpuStats::default()
+    };
+
+    if let Some(max) = max_distinct
+        && seen_count as u64 > max
+    {
+        stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+        return Ok(Some((
+            PackedOutcome::MaxDistinctExceeded { distinct: seen_count as u64, generated, depth },
+            stats,
+        )));
+    }
+
+    let mut p_rehash_slot: Option<ComputePipelineState> = None;
+    let mut lazy_compile_ms: f64 = 0.0;
+
+    while frontier_len > 0 {
+        stats.levels += 1;
+        // Grow `candidates` lazily as levels widen so medium specs run 1 chunk/level while tiny
+        // specs never fault 64 MiB of unused pages.
+        let est_level_gen = ((frontier_len as f64) * avg_fanout * 1.4).ceil() as usize;
+        if est_level_gen * 100 > cand_cap * 70 && cand_cap < max_cand_cap {
+            let tg = Instant::now();
+            let new_cc = est_level_gen.saturating_mul(2).next_power_of_two().min(max_cand_cap);
+            if new_cc > cand_cap {
+                candidates = try_alloc_uninit(device, new_cc * state_bytes)?;
+                cand_cap = new_cc;
+                if cand_cap > win_cap {
+                    win_cap = cand_cap;
+                    winner_slots = try_alloc_uninit(device, win_cap * 4)?;
+                    winner_vals = try_alloc_uninit(device, win_cap * 4)?;
+                }
+                stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        let safe_cand = ((cand_cap as f64) * 0.72) as usize;
+        let mut chunk_limit =
+            ((safe_cand as f64) / avg_fanout.max(1.0)).floor().max(256.0) as usize;
+        let mut chunk_start: usize = 0;
+        let mut level_gen: u64 = 0;
+        let mut level_new: usize = 0;
+
+        while chunk_start < frontier_len {
+            let mut cur_chunk = (frontier_len - chunk_start).min(chunk_limit);
+            let (chunk_gen, cand_count) = loop {
+                let t1 = Instant::now();
+                write_pod(&status_buf, StatusWords::default());
+                write_pod(
+                    &params_buf,
+                    ParamsWords {
+                        frontier_len: checked_u32(cur_chunk, "slab_flat chunk_len")?,
+                        frontier_base: checked_u32(chunk_start, "slab_flat frontier_base")?,
+                        cand_cap: checked_u32(cand_cap, "slab_flat cand_cap")?,
+                        ..ParamsWords::default()
+                    },
+                );
+                let cmd = queue.new_command_buffer();
+                dispatch_1d(cmd, p_expand, cur_chunk, |enc| {
+                    enc.set_buffer(0, Some(&frontier_a), 0);
+                    enc.set_buffer(1, Some(&seen_slab), 0);
+                    enc.set_buffer(2, Some(&candidates), 0);
+                    enc.set_buffer(3, Some(&status_buf), 0);
+                    enc.set_buffer(4, Some(&params_buf), 0);
+                });
+                wait_cmd(cmd)?;
+                stats.expand_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+                let st: StatusWords = read_pod(&status_buf);
+                if st.fault_kind == 6 {
+                    if cand_cap < max_cand_cap {
+                        let new_cc = (st.cand_count as usize)
+                            .max(cand_cap.saturating_mul(2))
+                            .next_power_of_two()
+                            .min(max_cand_cap);
+                        let tg = Instant::now();
+                        candidates = try_alloc_uninit(device, new_cc * state_bytes)?;
+                        cand_cap = new_cc;
+                        if cand_cap > win_cap {
+                            win_cap = cand_cap;
+                            winner_slots = try_alloc_uninit(device, win_cap * 4)?;
+                            winner_vals = try_alloc_uninit(device, win_cap * 4)?;
+                        }
+                        stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                    } else if cur_chunk <= 64 {
+                        return Ok(None);
+                    } else {
+                        cur_chunk /= 2;
+                        chunk_limit = cur_chunk;
+                    }
+                    continue;
+                }
+                if let Some(out) = decode_fault(prog, st, depth) {
+                    stats.compile_ms += lazy_compile_ms;
+                    stats.bfs_ms =
+                        (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                    stats.table_cap = table_cap;
+                    stats.slab_cap = slab_cap;
+                    return Ok(Some((out, stats)));
+                }
+                break (
+                    (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo),
+                    st.cand_count as usize,
+                );
+            };
+
+            if cand_count > 0 {
+                // Use observed novelty ratio (with generous 2.5x safety margin) so high-duplicate
+                // models don't prematurely double seen_table/seen_slab past the 24 MiB SLC;
+                // device-side bounds checks (fault 6/7) guarantee 100% soundness on sudden bursts.
+                let est_new = (((cand_count as f64) * novel_ratio * 2.5).ceil() as usize)
+                    .max(cand_count / 4)
+                    .min(cand_count);
+                let needed_slab = seen_count.saturating_add(est_new);
+                if needed_slab > SLAB_FLAT_MAX_STATES {
+                    return Ok(None);
+                }
+                if needed_slab > slab_cap {
+                    let tg = Instant::now();
+                    let new_sc = needed_slab
+                        .max(slab_cap.saturating_mul(2))
+                        .next_power_of_two()
+                        .min(SLAB_FLAT_MAX_STATES);
+                    let new_slab = try_alloc_uninit(device, new_sc * state_bytes)?;
+                    copy_buffer_gpu(queue, &seen_slab, &new_slab, seen_count * state_bytes)?;
+                    seen_slab = new_slab;
+                    slab_cap = new_sc;
+                    stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                }
+                if needed_slab * 100 > table_cap * 60 || seen_count * 100 > table_cap * 52 {
+                    let tr = Instant::now();
+                    let grow_mul = if est_new * 4 >= table_cap { 4 } else { 2 };
+                    let mut new_cap = table_cap.saturating_mul(grow_mul);
+                    while needed_slab * 100 > new_cap * 52 {
+                        new_cap = new_cap.saturating_mul(2);
+                    }
+                    if new_cap > SLAB_FLAT_MAX_TABLE {
+                        return Ok(None);
+                    }
+                    let new_table = try_alloc_zeroed_gpu(device, queue, new_cap * 4)?;
+                    let old_u32 = checked_u32(table_cap, "slab_flat rehash old_cap")?;
+                    write_pod(&status_buf, StatusWords::default());
+                    write_pod(
+                        &params_buf,
+                        ParamsWords {
+                            seen_count: old_u32,
+                            new_mask: (new_cap - 1) as u32,
+                            ..ParamsWords::default()
+                        },
+                    );
+                    let p_rehash = lazy_pipeline(
+                        &mut p_rehash_slot,
+                        device,
+                        lib,
+                        "rehash_table_flat",
+                        &mut lazy_compile_ms,
+                    )?;
+                    let cmd = queue.new_command_buffer();
+                    dispatch_1d(cmd, p_rehash, table_cap, |enc| {
+                        enc.set_buffer(0, Some(&seen_table), 0);
+                        enc.set_buffer(1, Some(&seen_slab), 0);
+                        enc.set_buffer(2, Some(&new_table), 0);
+                        enc.set_buffer(3, Some(&status_buf), 0);
+                        enc.set_buffer(4, Some(&params_buf), 0);
+                    });
+                    wait_cmd(cmd)?;
+                    let rst: StatusWords = read_pod(&status_buf);
+                    if rst.fault_kind != 0 {
+                        return Ok(None);
+                    }
+                    seen_table = new_table;
+                    table_cap = new_cap;
+                    stats.rehashes += 1;
+                    stats.rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
+                }
+                let needed_fb = level_new.saturating_add(cand_count);
+                if needed_fb > front_b_cap {
+                    let tg = Instant::now();
+                    let new_fc = needed_fb.next_power_of_two();
+                    let new_fb = try_alloc_uninit(device, new_fc * 4)?;
+                    copy_buffer_gpu(queue, &frontier_b, &new_fb, level_new * 4)?;
+                    frontier_b = new_fb;
+                    front_b_cap = new_fc;
+                    stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                }
+                if cand_count > win_cap {
+                    let tg = Instant::now();
+                    win_cap = cand_count.next_power_of_two();
+                    winner_slots = try_alloc_uninit(device, win_cap * 4)?;
+                    winner_vals = try_alloc_uninit(device, win_cap * 4)?;
+                    stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                }
+
+                let t2 = Instant::now();
+                write_pod(&status_buf, StatusWords::default());
+                write_pod(
+                    &params_buf,
+                    ParamsWords {
+                        seen_count: checked_u32(seen_count, "slab_flat seen_count")?,
+                        table_mask: (table_cap - 1) as u32,
+                        cand_cap: checked_u32(front_b_cap, "slab_flat front_b_cap")?,
+                        cand_count: checked_u32(cand_count, "slab_flat cand_count")?,
+                        new_k: checked_u32(slab_cap, "slab_flat slab_cap")?,
+                        front_out_base: checked_u32(level_new, "slab_flat front_out_base")?,
+                        slice_cap: checked_u32(win_cap, "slab_flat win_cap")?,
+                        ..ParamsWords::default()
+                    },
+                );
+                let cmd2 = queue.new_command_buffer();
+                dispatch_1d(cmd2, p_claim, cand_count, |enc| {
+                    enc.set_buffer(0, Some(&candidates), 0);
+                    enc.set_buffer(1, Some(&seen_table), 0);
+                    enc.set_buffer(2, Some(&seen_slab), 0);
+                    enc.set_buffer(3, Some(&winner_slots), 0);
+                    enc.set_buffer(4, Some(&winner_vals), 0);
+                    enc.set_buffer(5, Some(&frontier_b), 0);
+                    enc.set_buffer(6, Some(&status_buf), 0);
+                    enc.set_buffer(7, Some(&params_buf), 0);
+                });
+                dispatch_1d(cmd2, p_commit, cand_count, |enc| {
+                    enc.set_buffer(0, Some(&seen_table), 0);
+                    enc.set_buffer(1, Some(&winner_slots), 0);
+                    enc.set_buffer(2, Some(&winner_vals), 0);
+                    enc.set_buffer(3, Some(&status_buf), 0);
+                });
+                wait_cmd(cmd2)?;
+                stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
+
+                let st: StatusWords = read_pod(&status_buf);
+                if st.fault_kind == 6 || st.fault_kind == 7 {
+                    return Ok(None);
+                }
+                if let Some(out) = decode_fault(prog, st, depth) {
+                    stats.compile_ms += lazy_compile_ms;
+                    stats.bfs_ms =
+                        (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                    stats.table_cap = table_cap;
+                    stats.slab_cap = slab_cap;
+                    return Ok(Some((out, stats)));
+                }
+                let wins = st.next_count as usize;
+                if cand_count >= 1024 {
+                    let obs_nov = (wins as f64) / (cand_count as f64);
+                    novel_ratio = (novel_ratio * 0.4 + obs_nov * 0.6).clamp(0.05, 1.0);
+                }
+                seen_count += wins;
+                level_new += wins;
+            }
+
+            level_gen += chunk_gen;
+            chunk_start += cur_chunk;
+        }
+
+        generated += level_gen;
+        if frontier_len >= 512 {
+            let obs_fan = (level_gen as f64) / (frontier_len as f64);
+            avg_fanout = (avg_fanout * 0.4 + obs_fan * 0.6).clamp(1.0, 64.0);
+        }
+        if level_new == 0 {
+            break;
+        }
+        depth += 1;
+        if let Some(max) = max_distinct
+            && seen_count as u64 > max
+        {
+            stats.compile_ms += lazy_compile_ms;
+            stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+            stats.table_cap = table_cap;
+            stats.slab_cap = slab_cap;
+            return Ok(Some((
+                PackedOutcome::MaxDistinctExceeded {
+                    distinct: seen_count as u64,
+                    generated,
+                    depth,
+                },
+                stats,
+            )));
+        }
+        mem::swap(&mut frontier_a, &mut frontier_b);
+        mem::swap(&mut front_a_cap, &mut front_b_cap);
+        frontier_len = level_new;
+    }
+
+    stats.compile_ms += lazy_compile_ms;
+    stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+    stats.table_cap = table_cap;
+    stats.slab_cap = slab_cap;
     Ok(Some((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats)))
 }
 

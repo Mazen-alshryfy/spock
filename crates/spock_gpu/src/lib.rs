@@ -353,6 +353,27 @@ pub fn check_with_options(
             }
         };
 
+        if std::env::var_os("SPOCK_GPU_DEBUG").is_some() {
+            eprintln!(
+                "spock_gpu debug: total_bits={} words={} acts={} max_tg={} levels={} rehashes={} table_cap={} slab_cap={} | jit={:.1}ms bfs={:.1}ms (expand={:.1} claim={:.1} commit={:.1} rehash={:.1} grow={:.1})",
+                prog.layout.total_bits,
+                stats.state_words,
+                stats.flat_actions,
+                stats.max_tg_expand,
+                stats.levels,
+                stats.rehashes,
+                stats.table_cap,
+                stats.slab_cap,
+                stats.compile_ms,
+                stats.bfs_ms,
+                stats.expand_ms,
+                stats.claim_ms,
+                stats.commit_ms,
+                stats.rehash_ms,
+                stats.grow_ms,
+            );
+        }
+
         match outcome {
             PackedOutcome::IntOverflow => {
                 if int_idx + 1 < int_widths.len() {

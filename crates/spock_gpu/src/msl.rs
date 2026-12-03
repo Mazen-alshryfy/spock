@@ -26,7 +26,9 @@ pub(crate) enum CodegenTarget {
 /// instantiation of `run_actions`). Partitioned `expand_scatter` + `insert_partitions` are
 /// emitted lazily via [`emit_msl_quot32_scatter`] only when a model grows past 64 MiB.
 pub fn emit_msl(prog: &PackedProgram) -> String {
-    let loop_switch = prog.layout.total_bits <= 62 || prog.actions.len() > 24;
+    let loop_switch = prog.layout.total_bits <= 62
+        || prog.actions.len() > 48
+        || (prog.actions.len() > 32 && prog.layout.words >= 8);
     let mut s = emit_body(prog, CodegenTarget::Msl, loop_switch);
     if prog.layout.total_bits <= 52 {
         s.push_str(QUOT32_COMMON);
@@ -37,8 +39,16 @@ pub fn emit_msl(prog: &PackedProgram) -> String {
         s.push_str(INLINE62_DIRECT_KERNELS);
         s.push_str(INLINE62_AUX_KERNELS);
     } else {
-        s.push_str(SLAB_KERNELS);
+        s.push_str(SLAB_FLAT_KERNELS);
     }
+    s
+}
+
+/// Emits the 2048-partition paged SLC-resident SLAB kernels lazily when a SLAB model exceeds 4M states.
+pub fn emit_msl_slab_partitioned(prog: &PackedProgram) -> String {
+    let loop_switch = prog.actions.len() > 48;
+    let mut s = emit_body(prog, CodegenTarget::Msl, loop_switch);
+    s.push_str(SLAB_KERNELS);
     s
 }
 
@@ -684,13 +694,6 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
 pub fn emit_msl_inline62(prog: &PackedProgram) -> String {
     let mut tmp = prog.clone();
     tmp.layout.total_bits = 53;
-    emit_msl(&tmp)
-}
-
-/// Emits the SLAB MSL explicitly (used as the rare fallback if INLINE62 overflows table/partition).
-pub fn emit_msl_slab(prog: &PackedProgram) -> String {
-    let mut tmp = prog.clone();
-    tmp.layout.total_bits = 63;
     emit_msl(&tmp)
 }
 
@@ -1572,6 +1575,208 @@ kernel void rehash_table(
             return;
         }
         new_lslot = (new_lslot + 1u) & new_pmask;
+    }
+    record_fault(status, 7u, 0u);
+}
+"#;
+
+const SLAB_FLAT_KERNELS: &str = r#"// FLAT DIRECT EXACT-STATE SLAB (<= 4M states, zero 2048-partition scatter/page overhead!):
+// Table entry (32-bit atomic_uint, 4 bytes/slot):
+//   - 0                          : empty
+//   - 0x80000000 | cand_idx      : uncommitted claim in `candidates`
+//   - (h2 << 23) | (sid + 1)     : committed exact state (`h2` = 8-bit tag filters 99.6% of slab reads;
+//                                  `sid` in 0..8,388,606 in flat `seen_slab`)
+constant uint SLAB_FLAT_SID_MASK = 0x007FFFFFu;
+constant uint SLAB_FLAT_TAG_MASK = 0x7F800000u;
+
+struct SlabFlatSink {
+    device uint*   candidates;
+    device Status* status;
+    uint           cand_cap;
+    uint           lane_id;
+
+    __attribute__((noinline)) void emit(thread const uint* next, thread uint&, thread bool&) {
+        uint64_t active = uint64_t(simd_vote::vote_t(simd_ballot(true)));
+        uint count = uint(popcount(active));
+        uint rank = uint(popcount(active & ((1ULL << lane_id) - 1ULL)));
+        uint leader = uint(ctz(active));
+        uint base = 0u;
+        if (lane_id == leader) {
+            base = atomic_fetch_add_explicit(&status->cand_count, count, memory_order_relaxed);
+        }
+        base = simd_broadcast(base, ushort(leader));
+        uint ci = base + rank;
+        if (ci < cand_cap) {
+            size_t off = size_t(ci) * size_t(STATE_WORDS);
+            for (uint w = 0u; w < STATE_WORDS; ++w) candidates[off + w] = next[w];
+        } else {
+            record_fault(status, 6u, 0u);
+        }
+    }
+
+    inline void finish(thread uint&, thread bool&) {}
+};
+
+kernel void expand_frontier_flat(
+    device const uint* frontier_in [[buffer(0)]],
+    device const uint* seen_slab   [[buffer(1)]],
+    device uint*       candidates  [[buffer(2)]],
+    device Status*     status      [[buffer(3)]],
+    constant Params&   params      [[buffer(4)]],
+    uint               gid         [[thread_position_in_grid]],
+    uint               lane_id     [[thread_index_in_simdgroup]])
+{
+    uint local_gen = 0u;
+    if (gid < params.frontier_len) {
+        uint sid = frontier_in[params.frontier_base + gid];
+        size_t off = size_t(sid) * size_t(STATE_WORDS);
+        uint cur[STATE_WORDS];
+        for (uint w = 0u; w < STATE_WORDS; ++w) cur[w] = seen_slab[off + w];
+
+        SlabFlatSink sink;
+        sink.candidates = candidates;
+        sink.status     = status;
+        sink.cand_cap   = params.cand_cap;
+        sink.lane_id    = lane_id;
+        run_actions(cur, status, local_gen, sink);
+    }
+
+    uint sg_gen = simd_sum(local_gen);
+    if (simd_is_first() && sg_gen > 0u) {
+        uint prev = atomic_fetch_add_explicit(&status->gen_lo, sg_gen, memory_order_relaxed);
+        if (prev + sg_gen < prev) {
+            atomic_fetch_add_explicit(&status->gen_hi, 1u, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void claim_candidates_flat(
+    device const uint*  candidates   [[buffer(0)]],
+    device atomic_uint* seen_table   [[buffer(1)]],
+    device uint*        seen_slab    [[buffer(2)]],
+    device uint*        winner_slots [[buffer(3)]],
+    device uint*        winner_vals  [[buffer(4)]],
+    device uint*        frontier_out [[buffer(5)]],
+    device Status*      status       [[buffer(6)]],
+    constant Params&    params       [[buffer(7)]],
+    uint                gid          [[thread_position_in_grid]])
+{
+    uint won = 0u;
+    uint win_slot = 0u;
+    uint h2_shifted = 0u;
+    uint c[STATE_WORDS];
+
+    if (gid < params.cand_count) {
+        size_t coff = size_t(gid) * size_t(STATE_WORDS);
+        for (uint w = 0u; w < STATE_WORDS; ++w) c[w] = candidates[coff + w];
+
+        uint64_t h = hash_state64(c);
+        uint mask = params.table_mask;
+        uint slot = uint(h) & mask;
+        h2_shifted = (uint(h >> 32u) & 0xFFu) << 23u;
+        uint claim_tag = 0x80000000u | gid;
+        bool found_dup = false;
+        uint max_probe = min(mask, 511u);
+
+        for (uint probe = 0u; probe <= max_probe; ++probe) {
+            uint entry = atomic_load_explicit(&seen_table[slot], memory_order_relaxed);
+            if (entry == 0u) {
+                uint obs = 0u;
+                if (cas_empty(&seen_table[slot], claim_tag, obs)) {
+                    won = 1u;
+                    win_slot = slot;
+                    break;
+                }
+                entry = obs;
+            }
+            if ((entry & 0x80000000u) != 0u) {
+                size_t ooff = size_t(entry & 0x7FFFFFFFu) * size_t(STATE_WORDS);
+                bool eq = true;
+                for (uint w = 0u; w < STATE_WORDS; ++w) {
+                    if (candidates[ooff + w] != c[w]) { eq = false; break; }
+                }
+                if (eq) { found_dup = true; break; }
+            } else if ((entry & SLAB_FLAT_TAG_MASK) == h2_shifted) {
+                size_t ooff = size_t((entry & SLAB_FLAT_SID_MASK) - 1u) * size_t(STATE_WORDS);
+                bool eq = true;
+                for (uint w = 0u; w < STATE_WORDS; ++w) {
+                    if (seen_slab[ooff + w] != c[w]) { eq = false; break; }
+                }
+                if (eq) { found_dup = true; break; }
+            }
+            slot = (slot + 1u) & mask;
+        }
+        if (won == 0u && !found_dup) {
+            record_fault(status, 7u, 0u);
+        }
+    }
+
+    uint lane_off = simd_prefix_exclusive_sum(won);
+    uint sg_wins = simd_sum(won);
+    uint wi_base = 0u;
+    if (simd_is_first() && sg_wins > 0u) {
+        wi_base = atomic_fetch_add_explicit(&status->next_count, sg_wins, memory_order_relaxed);
+    }
+    wi_base = simd_broadcast_first(wi_base);
+    if (won != 0u) {
+        uint wi = wi_base + lane_off;
+        uint sid = params.seen_count + wi;
+        uint out_i = params.front_out_base + wi;
+        if (wi < params.slice_cap && out_i < params.cand_cap && sid < params.new_k) {
+            size_t dst = size_t(sid) * size_t(STATE_WORDS);
+            for (uint w = 0u; w < STATE_WORDS; ++w) seen_slab[dst + w] = c[w];
+            winner_slots[wi] = win_slot;
+            winner_vals[wi]  = h2_shifted | (sid + 1u);
+            frontier_out[out_i] = sid;
+        } else {
+            record_fault(status, 6u, 0u);
+        }
+
+        uint flags = 0u;
+        int inv = check_invariants(c, flags);
+        if (flags != 0u) {
+            record_fault(status, fault_code_for(flags), 0u);
+        } else if (inv >= 0) {
+            record_fault(status, 1u, uint(inv));
+        }
+    }
+}
+
+kernel void commit_winners_flat(
+    device uint*       seen_table   [[buffer(0)]],
+    device const uint* winner_slots [[buffer(1)]],
+    device const uint* winner_vals  [[buffer(2)]],
+    device Status*     status       [[buffer(3)]],
+    uint               gid          [[thread_position_in_grid]])
+{
+    uint n = atomic_load_explicit(&status->next_count, memory_order_relaxed);
+    if (gid >= n) return;
+    seen_table[winner_slots[gid]] = winner_vals[gid];
+}
+
+kernel void rehash_table_flat(
+    device const uint*  old_table [[buffer(0)]],
+    device const uint*  seen_slab [[buffer(1)]],
+    device atomic_uint* new_table [[buffer(2)]],
+    device Status*      status    [[buffer(3)]],
+    constant Params&    params    [[buffer(4)]],
+    uint                gid       [[thread_position_in_grid]])
+{
+    if (gid >= params.seen_count) return;
+    uint entry = old_table[gid];
+    if (entry == 0u) return;
+    uint sid = (entry & SLAB_FLAT_SID_MASK) - 1u;
+    size_t off = size_t(sid) * size_t(STATE_WORDS);
+    uint s[STATE_WORDS];
+    for (uint w = 0u; w < STATE_WORDS; ++w) s[w] = seen_slab[off + w];
+    uint64_t h = hash_state64(s);
+    uint mask = params.new_mask;
+    uint slot = uint(h) & mask;
+    uint max_probe = min(mask, 1023u);
+    for (uint probe = 0u; probe <= max_probe; ++probe) {
+        uint obs = 0u;
+        if (cas_empty(&new_table[slot], entry, obs)) return;
+        slot = (slot + 1u) & mask;
     }
     record_fault(status, 7u, 0u);
 }

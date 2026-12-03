@@ -933,7 +933,17 @@ const CUDA_SLAB_KERNELS: &str = r#"struct SlabExpandSink {
     uint    cand_cap;
 
     __device__ __attribute__((noinline)) void emit(const uint* next, uint&, bool&) {
-        uint ci = atomic_add32(&status->cand_count, 1u);
+        uint am = active_mask();
+        uint lid = lane_id();
+        uint rank = popcount(am & ((1u << lid) - 1u));
+        uint count = popcount(am);
+        uint leader = ctz(am);
+        uint base = 0u;
+        if (lid == leader) {
+            base = atomic_add32(&status->cand_count, count);
+        }
+        base = shfl_idx32(am, base, leader);
+        uint ci = base + rank;
         if (ci < cand_cap) {
             size_t off = size_t(ci) * size_t(STATE_WORDS);
             for (uint w = 0u; w < STATE_WORDS; ++w) candidates[off + w] = next[w];
