@@ -314,3 +314,19 @@ fn i64_min_parses_in_exprs_patterns_and_changes() {
         parse("fn f(x: Int) -> Bool { match x { -9223372036854775808 => true, _ => false } }");
     assert!(pat.is_ok(), "{pat:?}");
 }
+
+#[test]
+fn deep_types_and_patterns_return_a_diagnostic() {
+    let n = 13_000;
+    let deep_type = format!("struct State {{ x: {}0..=1{} }}", "Set<".repeat(n), ">".repeat(n));
+    let err = parse(&deep_type).expect_err("deep type should error");
+    assert!(err.message.contains("type is nested deeper than"), "{}", err.message);
+
+    let deep_pat = format!(
+        "fn f(x: Int) -> Bool {{ match x {{ {}x{} => true }} }}",
+        "Some(".repeat(n),
+        ")".repeat(n)
+    );
+    let err = parse(&deep_pat).expect_err("deep pattern should error");
+    assert!(err.message.contains("pattern is nested deeper than"), "{}", err.message);
+}

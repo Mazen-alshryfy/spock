@@ -71,13 +71,18 @@ impl Parser {
         Parser { tokens, pos: 0, depth: 0 }
     }
 
-    fn too_deep(&self, span: Span) -> Diagnostic {
-        Diagnostic::new(span, format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"))
+    fn too_deep(&self, span: Span, what: &str) -> Diagnostic {
+        Diagnostic::new(span, format!("{what} is nested deeper than {MAX_EXPR_DEPTH} levels"))
     }
 
-    fn with_depth<T>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    fn with_depth<T>(
+        &mut self,
+        span: Span,
+        what: &str,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         if self.depth >= MAX_EXPR_DEPTH {
-            return Err(self.too_deep(span));
+            return Err(self.too_deep(span, what));
         }
         self.depth += 1;
         let res = grow_stack(|| f(self));
@@ -567,6 +572,11 @@ impl Parser {
     // Types.
 
     fn type_expr(&mut self) -> Result<TypeExpr> {
+        let span = self.span();
+        self.with_depth(span, "type", |p| p.type_expr_inner())
+    }
+
+    fn type_expr_inner(&mut self) -> Result<TypeExpr> {
         if let Some(range) = self.try_range_type() {
             return Ok(range);
         }
@@ -679,7 +689,7 @@ impl Parser {
     /// An expression whose operators are all at `min_level` or tighter.
     fn binary(&mut self, min_level: u8, r: Restrict) -> Result<Expr> {
         let span = self.span();
-        self.with_depth(span, |p| p.binary_inner(min_level, r))
+        self.with_depth(span, "expression", |p| p.binary_inner(min_level, r))
     }
 
     fn binary_inner(&mut self, min_level: u8, r: Restrict) -> Result<Expr> {
@@ -692,7 +702,7 @@ impl Parser {
             }
             chain += 1;
             if self.depth + chain > MAX_EXPR_DEPTH {
-                return Err(self.too_deep(self.span()));
+                return Err(self.too_deep(self.span(), "expression"));
             }
             if assoc == Assoc::None && last_level == Some(level) {
                 let what = if level == 4 { "comparisons" } else { "ranges" };
@@ -730,7 +740,7 @@ impl Parser {
             let end = self.bump().span;
             return Ok(Expr { kind: ExprKind::Int(i64::MIN), span: start.to(end) });
         }
-        self.with_depth(start, |p| {
+        self.with_depth(start, "expression", |p| {
             let operand = p.binary_inner(PREFIX_LEVEL, r)?;
             Ok(Expr {
                 span: start.to(operand.span),
@@ -1025,7 +1035,7 @@ impl Parser {
         let mut acc: Option<Expr> = None;
         loop {
             if self.depth + branches.len() >= MAX_EXPR_DEPTH {
-                return Err(self.too_deep(self.span()));
+                return Err(self.too_deep(self.span(), "expression"));
             }
             let start = self.expect_kw(Keyword::If)?;
             let cond = self.expr_restricted(NO_STRUCT)?;
@@ -1109,6 +1119,11 @@ impl Parser {
 
     /// A pattern, with alternatives: `A | B`.
     fn pattern(&mut self) -> Result<Pattern> {
+        let span = self.span();
+        self.with_depth(span, "pattern", |p| p.pattern_inner())
+    }
+
+    fn pattern_inner(&mut self) -> Result<Pattern> {
         let first = self.pattern_one()?;
         if !self.at(Punct::Pipe) {
             return Ok(first);
