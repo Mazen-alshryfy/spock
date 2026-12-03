@@ -1205,7 +1205,7 @@ fn bench_key_value_store_small() {
 #[test]
 #[ignore]
 fn bench_key_value_store_large() {
-    // Matches TLA+ MCKVSSafetyLarge (Key={k1,k2}, Val={v1,v2}, TxId={t1,t2,t3,t4} -> 594,616,815 distinct states).
+    // Custom no-symmetry k2v2t4 config (Key={k1,k2}, Val={v1,v2}, TxId={t1..t4} -> 343,576,953 exact distinct states, 40-bit QUOT32).
     let base = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/key_value_store.spock"),
     )
@@ -1220,7 +1220,7 @@ fn bench_key_value_store_large() {
         GpuCheckResult::Ineligible(e) => panic!("key_value_store::large ineligible: {e}"),
     };
     eprintln!(
-        "key_value_store::large (MCKVSSafetyLarge): distinct={} gen={} depth={} outcome={:?} | total={:.3}s bfs={:.3}s jit={:.1}ms expand={:.1}ms claim={:.1}ms rehash={:.1}ms ({}x) grow={:.1}ms max_tg={} | {:.2}M distinct/s",
+        "key_value_store (k2v2t4): distinct={} gen={} depth={} outcome={:?} | total={:.3}s bfs={:.3}s jit={:.1}ms expand={:.1}ms claim={:.1}ms rehash={:.1}ms ({}x) grow={:.1}ms max_tg={} | {:.2}M distinct/s",
         gpu.distinct,
         gpu.generated,
         gpu.depth,

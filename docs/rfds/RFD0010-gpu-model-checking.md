@@ -28,7 +28,7 @@ core-count bound on CPUs because:
 Unlike untyped TLA+ tools (which must infer fixed shapes from `TypeOK` and shell out to `rustc` on
 every edit), `spock_ir` already carries first-class static types (`Bool`, `lo..=hi`, finite atom
 sorts, algebraic sums, structs, and 1D/2D total maps), and Apple Silicon provides unified memory
-between CPU and GPU (48 GB on M4 Pro, zero PCIe copy overhead) plus ~40 ms in-process Metal MSL
+between CPU and GPU (48 GB on M4 Pro, zero PCIe copy overhead) plus sub-second in-process Metal MSL (warm ~7–40 ms; cold ~0.2–1.1 s with loop+switch dispatch) and Linux NVIDIA CUDA/PTX
 JIT compilation.
 
 ## Core Design
@@ -150,18 +150,23 @@ Compiler & codegen highlights:
   outlining for large models (`tcp.spock`), and a fail-closed 8 MiB / 20 s compile cap that falls
   back cleanly to `spock_engine`.
 
-### Verified Exact-State Benchmarks (Apple M4 Pro, 16 GPU Cores, 48 GiB Unified Memory)
+### Verified Exact-State Benchmarks (Apple M4 Pro Metal & NVIDIA RTX 2080 Ti CUDA)
 
-Head-to-head on the same M4 Pro against `warpspec` v0.1.0 Metal (64-bit lossy fingerprints) and
-TLC 1.8.0 (24 workers):
+Head-to-head on the same 12-core Apple M4 Pro (16 GPU cores, 48 GiB Unified Memory) against
+`warpspec` v0.1.0 Metal (BFS, 64-bit lossy fingerprints) and TLC 1.8.0 (12 workers, total wall),
+plus Linux NVIDIA GeForce RTX 2080 Ti (68 SMs, 11 GiB GDDR6, `sm_75`, 616 GB/s):
 
-| Model | Distinct states | Generated | TLC (24w) | `warpspec` Metal (fp64) | `spock_gpu` Metal (100% exact) |
-|---|---:|---:|---:|---:|---:|
-| `ewd998` (`N = 4`) | 248,006,200 | 2.61B / 2.70B | 401.5 s | 1.873 s (def) / 2.082 s (`--slots`) | **1.326 s BFS** (187.1M dist/s, 1.97B gen/s) |
-| `key_value_store::large` | 343,576,953 | 7,532,235,001 | — | 74.2M dist/s (`MediumNoSym` 34.4M) | **3.35–3.63 s BFS** (94.8–102.4M dist/s, 2.1–2.2B gen/s) |
-| `lamport_mutex` (`N = 4, MAX_CLOCK = 5`) | 561,679,480 | 4,003,020,830 | 1,824 s | 19.175 s (def) / 13.506 s (`--slots 2^31`) | **13.172 s BFS** (42.6M dist/s, 12-word exact slab) |
-| `paxos_commit::two_rms` (`108`-bit `Phase1b`) | 1,321,761 | 15,242,979 | — | 30.2 ms | **85.4 ms BFS** (27x vs 12-core CPU) |
+| Model | Tier | Distinct | TLC (12w total) | `warpspec` Metal (fp64 BFS) | `spock_gpu` M4 Pro Metal (exact) | `spock_gpu` RTX 2080 Ti CUDA (exact) |
+|---|---|---:|---:|---:|---:|---:|
+| `paxos_commit::two_rms` | `SLAB` (6w) | 1,321,761 | 22.88 s | **30.2 ms** | 85.4 ms BFS (~0.23 s warm CLI) | — |
+| `tcommit` (`RM = 14`) | `QUOT32` (28b) | 4,799,352 | — | — | 76.0 ms BFS (0.65 s cold) | **32.1 ms BFS** (2.37 s cold) |
+| `ewd998` (`N = 4`, safety)* | `QUOT32` (49b) | 248,006,200 | 401.5 s* | 1.873 s (def) / 2.082 s (`--slots`) | 1.326 s BFS (2.2 s cold) | **0.755 s BFS** (2.01 s cold, 328.5M/s) |
+| `key_value_store` (`k2v2t4`, no sym) | `QUOT32` (40b) | 343,576,953 | — | — | 3.310 s BFS (4.5 s cold) | **1.916 s BFS** (3.21 s cold, 179.3M/s) |
+| `lamport_mutex` (`N = 4, C = 5`) | `SLAB` (12w) | 561,679,480 | 1,824 s | 19.175 s (def) / 13.506 s (`2^31`) | **13.172 s BFS** (42.6M/s) | OOM (>11 GiB VRAM) |
 
-Corpus coverage (`specs/` safety-only): **92 / 184 (50.0%) eligible**, **0 parity failures** across
-all checked corpus models and 657+ fuzzed specs.
+*TLC's `EWD998.cfg` checks temporal properties `Liveness` and `TDSpec`; GPU runs check safety only (`skip_liveness = true`).
+
+Corpus coverage: **100 / 184 (54.3%)** safety-eligible (0 parity failures on both Metal and CUDA);
+**56 / 179** models run directly on GPU under default `spock check --gpu` (temporal models fall back
+to CPU for Tarjan liveness; 0 JSON-output differences against CPU across all 179 models).
 
