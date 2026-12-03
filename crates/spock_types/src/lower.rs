@@ -1263,23 +1263,18 @@ impl<'a> Lowerer<'a> {
                     span,
                 )
             }
-            (Type::Map(fk, fv), Type::Map(_, tv)) => {
-                self.coerce_map_expr(b, expr, fk, fv, tv, want, span)
-            }
+            (Type::Map(_, _), Type::Map(_, _)) => self.coerce_map_expr(b, expr, want),
             _ => expr,
         }
     }
 
-    fn coerce_map_expr(
-        &mut self,
-        b: &mut Body,
-        expr: ir::Expr,
-        fk: Ty,
-        fv: Ty,
-        tv: Ty,
-        want: Ty,
-        span: Span,
-    ) -> ir::Expr {
+    fn coerce_map_expr(&mut self, b: &mut Body, expr: ir::Expr, want: Ty) -> ir::Expr {
+        let span = expr.span.into_syntax();
+        let (Type::Map(fk, fv), Type::Map(_, tv)) =
+            (self.program.ty(expr.ty).clone(), self.program.ty(want).clone())
+        else {
+            return expr;
+        };
         let map_local = b.bind("(map)", expr.ty, span);
         let map_ref_keys = self.mk(ir::ExprKind::Local(map_local), expr.ty, span);
         let keys_ty = self.intern(Type::Set(fk));
