@@ -5,9 +5,9 @@ use std::{collections::BTreeSet, io::Read as _, process::ExitCode};
 
 use spock_engine::trace::{Matched, Options, Outcome};
 use spock_ir::{Program, Seen, Trace, Ty, Type, TypeDefKind};
-use spock_report::{Sources, TraceFile};
+use spock_report::{Sources, TraceFile, json, json::TraceCoverage};
 
-use crate::{SPEC_ERROR, in_color, json, json::TraceCoverage, load, location};
+use crate::{SPEC_ERROR, in_color, load, location};
 
 /// The exit code for a trace that no behavior of the model matches.
 const DIVERGES: u8 = 14;

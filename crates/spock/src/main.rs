@@ -23,7 +23,6 @@
 //! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
 //! it from the user's cache directory.
 
-mod json;
 mod prove;
 mod test_cmd;
 mod trace;
@@ -34,7 +33,7 @@ use clap::Parser as _;
 use spock_check::Cache;
 use spock_engine::{Options, Outcome};
 use spock_ir::Program;
-use spock_report::Sources;
+use spock_report::{Sources, json};
 use spock_syntax::{Span, line_col};
 
 /// The exit code for an error in the spec, as TLC's.

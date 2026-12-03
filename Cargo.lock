@@ -1097,6 +1097,8 @@ dependencies = [
 name = "spock_report"
 version = "0.11.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "spock_engine",
  "spock_ir",
  "spock_smt",

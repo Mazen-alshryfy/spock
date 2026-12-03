@@ -3,13 +3,13 @@
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use spock_ir::Program;
-use spock_report::Sources;
+use spock_report::{Sources, json};
 use spock_smt::{
     ProveOptions, ProveOutcome, Solver, SymbolicOptions, SymbolicOutcome, TriageOptions,
     check_symbolic, prove, triage_failure_ctis,
 };
 
-use crate::{SPEC_ERROR, in_color, json, load_abstract, span_location};
+use crate::{SPEC_ERROR, in_color, load_abstract, span_location};
 
 /// Which external SMT solver to run.
 #[derive(Clone, Copy, Default, clap::ValueEnum)]

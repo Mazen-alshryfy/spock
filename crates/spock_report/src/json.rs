@@ -2,13 +2,13 @@
 //! Objects keep declared order: a state's fields are in the order the state struct declares
 //! them.
 
+use crate::show;
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use spock_engine::{
     Ending, Outcome, Report, State, Value,
     trace::{self, Difference, Matched, Miss, Why},
 };
 use spock_ir::{Field, Program, TypeDefKind, positional};
-use spock_report::show;
 use spock_smt::{
     CtiReachability, DecodedState, Failure, ObligationKind, ProveOutcome, ProveReport,
     SymbolicOutcome, SymbolicReport, UnknownObligation,
@@ -240,7 +240,7 @@ pub fn symbolic_report(
         outcome,
         depth_checked: report.depth_checked,
         seconds: report.elapsed.as_secs_f64(),
-        unchecked: spock_report::smt_unchecked(program),
+        unchecked: crate::smt_unchecked(program),
         trace,
     })
 }
@@ -425,7 +425,7 @@ pub fn prove_report(
         failed: report.failed,
         unknown: report.unknown,
         seconds: report.elapsed.as_secs_f64(),
-        unchecked: spock_report::smt_unchecked(program),
+        unchecked: crate::smt_unchecked(program),
         failures,
         unknowns,
     })

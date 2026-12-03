@@ -1,8 +1,10 @@
 //! What spock prints for people: the report of a check (RFD0001), the report of a trace's
 //! check (RFD0008), and the values, behaviors and errors in them. The `spock` command prints
 //! these, and spock_trace's rejections are these, so a test that checks a trace fails with
-//! what `spock trace` would print.
+//! what `spock trace` would print. [`json`] is the same reports for programs, as
+//! `spock check --json` and the wasm module (RFD0011) give them.
 
+pub mod json;
 pub mod quote;
 pub mod show;
 mod smt;
