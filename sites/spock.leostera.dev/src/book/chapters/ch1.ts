@@ -178,54 +178,87 @@ export const ch1: Chapter = {
     {
       kind: 'qa',
       id: 'f8',
-      q: ['Can we declare a type of pure names — like workers or servers — without listing how many there are yet?'],
+      q: ['What is the type of `bread`?'],
+      a: ['`bread` does not have a type yet.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f8b',
+      q: ['Why not?'],
       a: [
-        'Yes,',
-        'write `type Worker;` with a semicolon and no `=`:',
-        'That declares an **atom sort**. Its values are distinct names, such as `w1`, `w2`, and `w3`, chosen later.',
+        'Because so far we have only seen `Bool` and `Int`, and `bread` is neither a truth value nor a whole number.',
       ],
+    },
+    {
+      kind: 'qa',
+      id: 'f8c',
+      q: ['How does one create new types for new things?'],
+      a: ['We use the keyword `type` to name a new one, ending with a semicolon:'],
       aCode: {
         look: 'editor',
-        text: `type Worker;`,
+        text: `type Food;`,
       },
     },
     {
       kind: 'qa',
+      id: 'f8d',
+      q: ['Is `bread` of type `Food`?'],
+      a: ['It can be.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f8e',
+      q: ['Then what *is* `bread`?'],
+      a: [
+        '`bread` is a value — an **atom** — and it can be of type `Food`. We just have not said yet which atoms live inside `Food`.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f8f',
+      q: ['Could `butter` and `jam` also be of type `Food`?'],
+      a: ['Yes,', 'any distinct names we choose later — such as `bread`, `butter`, and `jam` — can live in `Food`.'],
+    },
+    {
+      kind: 'qa',
       id: 'f9',
-      q: ['If `w1` and `w2` are two distinct values of `Worker`, can we ask `w1 == w2`?'],
+      q: ['If `bread` and `butter` are two distinct values of `Food`, can we ask `bread == butter`?'],
       a: ['Yes,', 'and the answer is `false`.'],
     },
     {
       kind: 'qa',
       id: 'f10',
-      q: ['Can we ask `w1 == w1`?'],
+      q: ['Can we ask `bread == bread`?'],
       a: ['Yes,', 'and the answer is `true`.'],
     },
     {
       kind: 'qa',
       id: 'f11',
-      q: ['Can we ask `w1 != w2`?'],
+      q: ['Can we ask `bread != butter`?'],
       a: ['Yes,', 'and the answer is `true`.'],
     },
     {
       kind: 'qa',
       id: 'f12',
-      q: ['Can we ask `w1 + w2`?'],
-      a: ['No,', 'because workers are not numbers — you cannot add two workers together.'],
+      q: ['Can we ask `bread + butter`?'],
+      a: [
+        'No,',
+        'delicious as they are together, atoms are not numbers — you cannot add `bread` and `butter`.',
+      ],
     },
     {
       kind: 'qa',
       id: 'f13',
-      q: ['Can we ask `w1 < w2`?'],
-      a: ['No,', 'because atoms have no order. One worker is not smaller than another.'],
+      q: ['Can we ask `bread < butter`?'],
+      a: ['No,', 'because atoms have no order. `bread` is not smaller than `butter`.'],
     },
     {
       kind: 'qa',
       id: 'f14',
-      q: ['Can we ask `w1 == 1`?'],
+      q: ['Can we ask `bread == 1`?'],
       a: [
         'No,',
-        'by the Law of Values: `w1` is a `Worker` and `1` is an `Int`, so they cannot be compared.',
+        'by the Law of Values: `bread` is a `Food` and `1` is an `Int`, so they cannot be compared.',
       ],
     },
     {
@@ -240,8 +273,14 @@ export const ch1: Chapter = {
     // --- Part 2: Bounded Or-Values (Enums) & First Rule of Type Sizes ---
     {
       kind: 'qa',
+      id: 'f15a',
+      q: ['With `type Food;`, did we say exactly which foods exist?'],
+      a: ['No,', 'we left `Food` open so we can decide later whether there are two foods or twenty.'],
+    },
+    {
+      kind: 'qa',
       id: 'f15',
-      q: ['Could we use strings like `"off"` and `"on"` for a lamp?'],
+      q: ['What if we *do* know every single value a type can have — like a lamp that can only be off or on? Could we use strings like `"off"` and `"on"`?'],
       a: [
         'No,',
         'there is no string type here. Strings let typos like `"of"` or `"ON"` slip right past.',
