@@ -380,4 +380,40 @@ model m {{ init = State::init; next = State::b; invariants = [State::inv]; deadl
     let run = spock(dir.path(), &["check", "too_deep.spock", "--no-cache"]);
     assert_eq!(run.code, 150, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(run.stderr.contains("expression is nested deeper than"), "stderr:\n{}", run.stderr);
+
+    // P1-X residual: long `let` statement chains in actions (`steplets`) and functions (`lets`)
+    // work up to the depth limit and return a clean diagnostic above it.
+    let steplets_ok: String = (0..8_000).map(|i| format!("let v{i} = self.x;\n")).collect();
+    let spec_ok = format!(
+        "struct State {{ x: 0..=1, k: 0..=1 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0, k: 0 }} }}
+    action b(self) -> State {{
+        require self.k < 1;
+        {steplets_ok}
+        Self {{ ..self, k: 1 }}
+    }}
+}}
+model m {{ init = State::init; next = State::b; deadlock = false; }}"
+    );
+    fs::write(dir.path().join("steplets_ok.spock"), spec_ok).unwrap();
+    let run = spock(dir.path(), &["check", "steplets_ok.spock", "--no-cache"]);
+    assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+
+    let steplets_big: String = (0..13_000).map(|i| format!("let v{i} = self.x;\n")).collect();
+    let spec_big = format!(
+        "struct State {{ x: 0..=1, k: 0..=1 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0, k: 0 }} }}
+    action b(self) -> State {{
+        {steplets_big}
+        Self {{ ..self, k: 1 }}
+    }}
+}}
+model m {{ init = State::init; next = State::b; deadlock = false; }}"
+    );
+    fs::write(dir.path().join("steplets_big.spock"), spec_big).unwrap();
+    let run = spock(dir.path(), &["check", "steplets_big.spock", "--no-cache"]);
+    assert_eq!(run.code, 150, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("expression is nested deeper than"), "stderr:\n{}", run.stderr);
 }

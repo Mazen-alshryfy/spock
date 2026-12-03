@@ -639,6 +639,9 @@ impl Parser {
     fn block_rest(&mut self, start: Span) -> Result<Block> {
         let mut stmts = Vec::new();
         loop {
+            if self.depth + stmts.len() >= MAX_EXPR_DEPTH {
+                return Err(self.too_deep(self.span(), "expression"));
+            }
             if self.at_kw(Keyword::Let) {
                 let let_start = self.bump().span;
                 let pattern = self.pattern()?;

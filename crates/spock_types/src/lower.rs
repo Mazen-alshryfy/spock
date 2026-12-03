@@ -2825,22 +2825,37 @@ impl<'a> Lowerer<'a> {
         tail: &Expr,
         want: Option<Ty>,
     ) -> R<ir::Expr> {
-        let Some((first, rest)) = stmts.split_first() else { return self.expr(b, tail, want) };
-        match first {
-            Stmt::Require { span, .. } | Stmt::RequireLet { span, .. } => {
-                err(*span, "`require` is a guard of an action; a function has no guards")
+        let mut all_lets = Vec::new();
+        for stmt in stmts {
+            let span = stmt_span(stmt);
+            if self.depth + all_lets.len() >= MAX_EXPR_DEPTH {
+                return err(
+                    span,
+                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
+                );
             }
-            Stmt::Let { pattern, ty, value, span } => {
-                let ty = match ty {
-                    Some(t) => Some(self.ty(t)?),
-                    None => None,
-                };
-                let value = self.expr(b, value, ty)?;
-                let lets = self.let_pattern(b, pattern, value, *span)?;
-                let body = self.stmts(b, rest, tail, want)?;
-                Ok(with_lets(&lets, body))
+            match stmt {
+                Stmt::Require { span, .. } | Stmt::RequireLet { span, .. } => {
+                    return err(
+                        *span,
+                        "`require` is a guard of an action; a function has no guards",
+                    );
+                }
+                Stmt::Let { pattern, ty, value, span } => {
+                    let ty = match ty {
+                        Some(t) => Some(self.ty(t)?),
+                        None => None,
+                    };
+                    let value = self.expr(b, value, ty)?;
+                    all_lets.extend(self.let_pattern(b, pattern, value, *span)?);
+                }
             }
         }
+        let added = all_lets.len();
+        self.depth += added;
+        let body = self.expr(b, tail, want);
+        self.depth -= added;
+        Ok(with_lets(&all_lets, body?))
     }
 
     /// The bindings of `let pattern = value`, in order: a name, or a tuple of them.
@@ -3340,13 +3355,34 @@ impl<'a> Lowerer<'a> {
     }
 
     fn step_stmts(&mut self, b: &mut Body, stmts: &[Stmt], tail: &Expr, state: Ty) -> R<ir::Step> {
-        let Some((first, rest)) = stmts.split_first() else { return self.step(b, tail, state) };
-        match first {
+        let mut prefixes = Vec::new();
+        for stmt in stmts {
+            let span = stmt_span(stmt);
+            if self.depth + prefixes.len() >= MAX_EXPR_DEPTH {
+                return err(
+                    span,
+                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
+                );
+            }
+            self.lower_step_stmt(b, stmt, &mut prefixes)?;
+        }
+        let added = prefixes.len();
+        self.depth += added;
+        let then = self.step(b, tail, state);
+        self.depth -= added;
+        let mut out = then?;
+        for prefix in prefixes.into_iter().rev() {
+            out = prefix.wrap(out);
+        }
+        Ok(out)
+    }
+
+    fn lower_step_stmt(&mut self, b: &mut Body, stmt: &Stmt, out: &mut Vec<StepPrefix>) -> R<()> {
+        match stmt {
             Stmt::Require { cond, .. } => {
                 let bool_ty = self.bool_ty();
                 let cond = self.expr(b, cond, Some(bool_ty))?;
-                let then = self.step_stmts(b, rest, tail, state)?;
-                Ok(ir::Step::If { cond, then: Box::new(then), otherwise: Box::new(ir::Step::Stop) })
+                out.push(StepPrefix::If(cond));
             }
             Stmt::RequireLet { pattern, value, .. } => {
                 let scrutinee = self.expr(b, value, None)?;
@@ -3357,11 +3393,7 @@ impl<'a> Lowerer<'a> {
                         "this pattern matches every value, so it guards nothing; write `let`",
                     );
                 }
-                let then = self.step_stmts(b, rest, tail, state)?;
-                Ok(ir::Step::Match {
-                    scrutinee,
-                    arms: vec![(pattern, then), (ir::Pattern::Wild, ir::Step::Stop)],
-                })
+                out.push(StepPrefix::Match(scrutinee, pattern));
             }
             Stmt::Let { pattern, ty, value, span } => {
                 let want = match ty {
@@ -3385,36 +3417,24 @@ impl<'a> Lowerer<'a> {
                         return err(pattern.span, "one_of binds a name");
                     };
                     let local = b.bind(&name.text(), elem, pattern.span);
-                    let then = self.step_stmts(b, rest, tail, state)?;
-                    return Ok(ir::Step::OneOf {
-                        local,
-                        domain: ir::Domain::Set(set),
-                        then: Box::new(then),
-                    });
+                    out.push(StepPrefix::OneOf(local, set));
+                    return Ok(());
                 }
                 if let Some(call) = self.action_call(b, value)? {
                     let PatternKind::Path(name) = &pattern.kind else {
                         return err(pattern.span, "a step binds a name");
                     };
                     let local = b.bind(&name.text(), call.state, pattern.span);
-                    let then = self.step_stmts(b, rest, tail, state)?;
-                    return Ok(ir::Step::Bind {
-                        local,
-                        action: call.action,
-                        args: call.args,
-                        then: Box::new(then),
-                    });
+                    out.push(StepPrefix::Bind(local, call.action, call.args));
+                    return Ok(());
                 }
                 let value = self.expr(b, value, want)?;
-                let lets = self.let_pattern(b, pattern, value, *span)?;
-                let then = self.step_stmts(b, rest, tail, state)?;
-                Ok(lets.into_iter().rev().fold(then, |then, (local, value)| ir::Step::Let {
-                    local,
-                    value,
-                    then: Box::new(then),
-                }))
+                for (local, value) in self.let_pattern(b, pattern, value, *span)? {
+                    out.push(StepPrefix::Let(local, value));
+                }
             }
         }
+        Ok(())
     }
 
     fn step_branch(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {
@@ -4505,6 +4525,43 @@ fn pattern_names(p: &ast::Pattern) -> Vec<String> {
 }
 
 /// `body` inside `let`s, the first outermost.
+enum StepPrefix {
+    If(ir::Expr),
+    Match(ir::Expr, ir::Pattern),
+    OneOf(LocalId, ir::Expr),
+    Bind(LocalId, ActionId, Vec<ir::Expr>),
+    Let(LocalId, ir::Expr),
+}
+
+impl StepPrefix {
+    fn wrap(self, then: ir::Step) -> ir::Step {
+        match self {
+            StepPrefix::If(cond) => {
+                ir::Step::If { cond, then: Box::new(then), otherwise: Box::new(ir::Step::Stop) }
+            }
+            StepPrefix::Match(scrutinee, pattern) => ir::Step::Match {
+                scrutinee,
+                arms: vec![(pattern, then), (ir::Pattern::Wild, ir::Step::Stop)],
+            },
+            StepPrefix::OneOf(local, set) => {
+                ir::Step::OneOf { local, domain: ir::Domain::Set(set), then: Box::new(then) }
+            }
+            StepPrefix::Bind(local, action, args) => {
+                ir::Step::Bind { local, action, args, then: Box::new(then) }
+            }
+            StepPrefix::Let(local, value) => ir::Step::Let { local, value, then: Box::new(then) },
+        }
+    }
+}
+
+fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::Let { span, .. } | Stmt::Require { span, .. } | Stmt::RequireLet { span, .. } => {
+            *span
+        }
+    }
+}
+
 fn with_lets(lets: &[(LocalId, ir::Expr)], body: ir::Expr) -> ir::Expr {
     lets.iter().rev().fold(body, |body, (local, value)| {
         let (ty, span) = (body.ty, body.span);
