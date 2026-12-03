@@ -1,0 +1,51 @@
+// Folds: a failing operand under an operator whose value doesn't depend on it. The engine
+// evaluates left to right, short-circuiting only ||, && and ==> on their left, so every model
+// errs but the f_ctl_* controls.
+// ae92daa and 90b1f53: no deviation.
+type Opt = | No | Yes(0..=3)
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { k: 0..=2, x: 0..=3 }
+impl State {
+    action init() -> State { State { k: 0, x: 0 } }
+    fn ign(self, v: 0..=3) -> Bool { true }
+    action p_f_or_true(self) -> State { require self.x == 0 && (((1 / self.k) == 0) || true); Self { ..self, x: 2 } }
+    action p_f_and_false(self) -> State { require self.x == 0 && (!(((1 / self.k) == 0) && false)); Self { ..self, x: 2 } }
+    action p_f_impl_true(self) -> State { require self.x == 0 && (((1 / self.k) == 0) ==> true); Self { ..self, x: 2 } }
+    action p_f_mul_zero(self) -> State { require self.x == 0 && ((1 / self.k) * 0 == 0); Self { ..self, x: 2 } }
+    action p_f_zero_mul(self) -> State { require self.x == 0 && (0 * (1 / self.k) == 0); Self { ..self, x: 2 } }
+    action p_f_sub_self(self) -> State { require self.x == 0 && ((1 / self.k) - (1 / self.k) == 0); Self { ..self, x: 2 } }
+    action p_f_eq_self(self) -> State { require self.x == 0 && ((1 / self.k) == (1 / self.k)); Self { ..self, x: 2 } }
+    action p_f_le_big(self) -> State { require self.x == 0 && ((1 / self.k) <= 50); Self { ..self, x: 2 } }
+    action p_f_ge_small(self) -> State { require self.x == 0 && ((1 / self.k) >= (0 - 50)); Self { ..self, x: 2 } }
+    action p_f_ne_far(self) -> State { require self.x == 0 && ((1 / self.k) != 99); Self { ..self, x: 2 } }
+    action p_f_mod_one(self) -> State { require self.x == 0 && ((1 / self.k) % 1 == 0); Self { ..self, x: 2 } }
+    action p_f_add_zero(self) -> State { require self.x == 0 && ((1 / self.k) + 0 == (1 / self.k)); Self { ..self, x: 2 } }
+    action p_f_tuple_ne(self) -> State { require self.x == 0 && (!(((1 / self.k), 2) == (0, 3))); Self { ..self, x: 2 } }
+    action p_f_struct_ne(self) -> State { require self.x == 0 && (!(Q { a: (1 / self.k), c: 2 } == Q { a: 0, c: 3 })); Self { ..self, x: 2 } }
+    action p_f_in_cover(self) -> State { require self.x == 0 && ((1 / self.k) in {(0 - 1), 0, 1}); Self { ..self, x: 2 } }
+    action p_f_in_range(self) -> State { require self.x == 0 && ((1 / self.k) in (0 - 5)..=5); Self { ..self, x: 2 } }
+    action p_f_ign_cmp(self) -> State { require self.x == 0 && (self.ign((1 / self.k)) || false); Self { ..self, x: 2 } }
+    action p_f_ctl_true_or(self) -> State { require self.x == 0 && (true || ((1 / self.k) == 0)); Self { ..self, x: 2 } }
+    action p_f_ctl_false_and(self) -> State { require self.x == 0 && (!(false && ((1 / self.k) == 0))); Self { ..self, x: 2 } }
+    action p_f_ctl_false_impl(self) -> State { require self.x == 0 && (false ==> ((1 / self.k) == 0)); Self { ..self, x: 2 } }
+}
+model f_or_true { init = State::init; next = State::p_f_or_true; invariants = []; deadlock = false; }
+model f_and_false { init = State::init; next = State::p_f_and_false; invariants = []; deadlock = false; }
+model f_impl_true { init = State::init; next = State::p_f_impl_true; invariants = []; deadlock = false; }
+model f_mul_zero { init = State::init; next = State::p_f_mul_zero; invariants = []; deadlock = false; }
+model f_zero_mul { init = State::init; next = State::p_f_zero_mul; invariants = []; deadlock = false; }
+model f_sub_self { init = State::init; next = State::p_f_sub_self; invariants = []; deadlock = false; }
+model f_eq_self { init = State::init; next = State::p_f_eq_self; invariants = []; deadlock = false; }
+model f_le_big { init = State::init; next = State::p_f_le_big; invariants = []; deadlock = false; }
+model f_ge_small { init = State::init; next = State::p_f_ge_small; invariants = []; deadlock = false; }
+model f_ne_far { init = State::init; next = State::p_f_ne_far; invariants = []; deadlock = false; }
+model f_mod_one { init = State::init; next = State::p_f_mod_one; invariants = []; deadlock = false; }
+model f_add_zero { init = State::init; next = State::p_f_add_zero; invariants = []; deadlock = false; }
+model f_tuple_ne { init = State::init; next = State::p_f_tuple_ne; invariants = []; deadlock = false; }
+model f_struct_ne { init = State::init; next = State::p_f_struct_ne; invariants = []; deadlock = false; }
+model f_in_cover { init = State::init; next = State::p_f_in_cover; invariants = []; deadlock = false; }
+model f_in_range { init = State::init; next = State::p_f_in_range; invariants = []; deadlock = false; }
+model f_ign_cmp { init = State::init; next = State::p_f_ign_cmp; invariants = []; deadlock = false; }
+model f_ctl_true_or { init = State::init; next = State::p_f_ctl_true_or; invariants = []; deadlock = false; }
+model f_ctl_false_and { init = State::init; next = State::p_f_ctl_false_and; invariants = []; deadlock = false; }
+model f_ctl_false_impl { init = State::init; next = State::p_f_ctl_false_impl; invariants = []; deadlock = false; }

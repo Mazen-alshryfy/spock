@@ -1,0 +1,48 @@
+// Step-level shapes (match, if, one_of, any, binds) with a failing part that every path drops,
+// in the next action itself (s_*) and under enabled() (e_*).
+// ae92daa: s_bind_dead and 7 of the e_* models said ok on Metal and PackedCpu; 90b1f53 fixed them
+// (e_pick_dead is ineligible).
+type Opt = | No | Yes(0..=3)
+struct State { k: 0..=2, x: 0..=3 }
+impl State {
+    action init() -> State { State { k: 0, x: 0 } }
+    fn ign(self, v: 0..=3) -> Bool { true }
+    action m_dead(self) -> State { match Opt::Yes((1 / self.k)) { Opt::Yes(_) => { require false; self }, Opt::No => { require false; self } } }
+    action m_dead_v(self) -> State { match Opt::Yes((1 / self.k)) { Opt::Yes(v) => { require false; self }, Opt::No => { require false; self } } }
+    action if_dead(self) -> State { if self.ign((1 / self.k)) { require false; self } else { require false; self } }
+    action if_dead_const(self) -> State { if ((1 / self.k) == 0) || true { require false; self } else { require false; self } }
+    action pick_dead(self) -> State { let v = one_of({1, (1 / self.k)}); require false; self }
+    action pick_dead2(self) -> State { let v = one_of({1, 2}); let t = (1 / self.k) + v; require false; self }
+    action any_dead(self) -> State { let t = (1 / self.k); any { { require false; self }, { require false; self } } }
+    action bind_dead(self) -> State { let s = self.m_dead(); Self { ..s, x: 2 } }
+    action p_s_match_wild(self) -> State { require self.x == 0; match Opt::Yes((1 / self.k)) { Opt::Yes(_) => Self { ..self, x: 2 }, Opt::No => Self { ..self, x: 3 } } }
+    action p_s_match_dead(self) -> State { require self.x == 0; match Opt::Yes((1 / self.k)) { Opt::Yes(_) => { require false; self }, Opt::No => Self { ..self, x: 3 } } }
+    action p_s_if_ign(self) -> State { require self.x == 0; if self.ign((1 / self.k)) { Self { ..self, x: 2 } } else { Self { ..self, x: 3 } } }
+    action p_s_pick_unused(self) -> State { require self.x == 0; let v = one_of({1, (1 / self.k)}); Self { ..self, x: 2 } }
+    action p_s_pick_dead(self) -> State { require self.x == 0; let v = one_of({1, (1 / self.k)}); require false; self }
+    action p_s_bind_dead(self) -> State { require self.x == 0; self.bind_dead() }
+    action p_s_any_dead(self) -> State { require self.x == 0; self.any_dead() }
+    action p_e_m_dead(self) -> State { require self.x == 0 && (!enabled(self.m_dead())); Self { ..self, x: 2 } }
+    action p_e_m_dead_v(self) -> State { require self.x == 0 && (!enabled(self.m_dead_v())); Self { ..self, x: 2 } }
+    action p_e_if_dead(self) -> State { require self.x == 0 && (!enabled(self.if_dead())); Self { ..self, x: 2 } }
+    action p_e_if_dead_const(self) -> State { require self.x == 0 && (!enabled(self.if_dead_const())); Self { ..self, x: 2 } }
+    action p_e_pick_dead(self) -> State { require self.x == 0 && (!enabled(self.pick_dead())); Self { ..self, x: 2 } }
+    action p_e_pick_dead2(self) -> State { require self.x == 0 && (!enabled(self.pick_dead2())); Self { ..self, x: 2 } }
+    action p_e_any_dead(self) -> State { require self.x == 0 && (!enabled(self.any_dead())); Self { ..self, x: 2 } }
+    action p_e_bind_dead(self) -> State { require self.x == 0 && (!enabled(self.bind_dead())); Self { ..self, x: 2 } }
+}
+model s_match_wild { init = State::init; next = State::p_s_match_wild; invariants = []; deadlock = false; }
+model s_match_dead { init = State::init; next = State::p_s_match_dead; invariants = []; deadlock = false; }
+model s_if_ign { init = State::init; next = State::p_s_if_ign; invariants = []; deadlock = false; }
+model s_pick_unused { init = State::init; next = State::p_s_pick_unused; invariants = []; deadlock = false; }
+model s_pick_dead { init = State::init; next = State::p_s_pick_dead; invariants = []; deadlock = false; }
+model s_bind_dead { init = State::init; next = State::p_s_bind_dead; invariants = []; deadlock = false; }
+model s_any_dead { init = State::init; next = State::p_s_any_dead; invariants = []; deadlock = false; }
+model e_m_dead { init = State::init; next = State::p_e_m_dead; invariants = []; deadlock = false; }
+model e_m_dead_v { init = State::init; next = State::p_e_m_dead_v; invariants = []; deadlock = false; }
+model e_if_dead { init = State::init; next = State::p_e_if_dead; invariants = []; deadlock = false; }
+model e_if_dead_const { init = State::init; next = State::p_e_if_dead_const; invariants = []; deadlock = false; }
+model e_pick_dead { init = State::init; next = State::p_e_pick_dead; invariants = []; deadlock = false; }
+model e_pick_dead2 { init = State::init; next = State::p_e_pick_dead2; invariants = []; deadlock = false; }
+model e_any_dead { init = State::init; next = State::p_e_any_dead; invariants = []; deadlock = false; }
+model e_bind_dead { init = State::init; next = State::p_e_bind_dead; invariants = []; deadlock = false; }

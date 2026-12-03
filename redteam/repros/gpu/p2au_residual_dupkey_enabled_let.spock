@@ -1,0 +1,33 @@
+// P2-AU residual (ae92daa): two shapes where `spock check --gpu` still says ok, exit 0, while
+// `spock check` reports "computing the successors of a state: division by zero", exit 150, on
+// Metal and PackedCpu. k = 0, so (1 / self.k) fails in the first state's guard.
+//   dupkey        a map literal with a duplicate key: the later entry replaces the earlier one's
+//                 Sym, and its error check goes with it (lower.rs:2672 at ae92daa,
+//                 `entries[pos] = vs`); the engine evaluates every value
+//   enab_let      enabled() of an action whose `let` fails before a false `require`:
+//   enab_req_let  collect_step_yields binds a `let` without a guard (lower.rs:6908-6913), where
+//                 lower_step pushes a PreStep::Let (1325-1333), so the engine's
+//                 statement-order evaluation of the `let` is lost
+// Controls: dup_last (the failing value is the one kept: both error), action_let (the same
+// action as `next`, through lower_step: both error), enab_false_first (`require false` before
+// the `let`: ok on both).
+struct State { k: 0..=2, x: 0..=3 }
+impl State {
+    action init() -> State { State { k: 0, x: 0 } }
+    action let_then_false(self) -> State { let t = 1 / self.k; require false; Self { ..self, x: 3 } }
+    action req_true_let_false(self) -> State { require self.x == 0; let t = 1 / self.k; require false; Self { ..self, x: 3 } }
+    action false_then_let(self) -> State { require false; let t = 1 / self.k; Self { ..self, x: 3 } }
+    action step(self) -> State { require self.x == 0; Self { ..self, x: 1 } }
+    action p_dupkey(self) -> State { require self.x == 0 && ({0 -> (1 / self.k), 0 -> 1}[0] == 1); Self { ..self, x: 1 } }
+    action p_dup_last(self) -> State { require self.x == 0 && ({0 -> 1, 0 -> (1 / self.k)}[0] == 1); Self { ..self, x: 1 } }
+    action p_enab_let(self) -> State { require self.x == 0 && !enabled(self.let_then_false()); Self { ..self, x: 1 } }
+    action p_enab_req_let(self) -> State { require self.x == 0 && !enabled(self.req_true_let_false()); Self { ..self, x: 1 } }
+    action p_enab_false_first(self) -> State { require self.x == 0 && !enabled(self.false_then_let()); Self { ..self, x: 1 } }
+    action next_let_false(self) -> State { any { self.step(), self.let_then_false() } }
+}
+model dupkey { init = State::init; next = State::p_dupkey; invariants = []; deadlock = false; }
+model enab_let { init = State::init; next = State::p_enab_let; invariants = []; deadlock = false; }
+model enab_req_let { init = State::init; next = State::p_enab_req_let; invariants = []; deadlock = false; }
+model dup_last { init = State::init; next = State::p_dup_last; invariants = []; deadlock = false; }
+model action_let { init = State::init; next = State::next_let_false; invariants = []; deadlock = false; }
+model enab_false_first { init = State::init; next = State::p_enab_false_first; invariants = []; deadlock = false; }

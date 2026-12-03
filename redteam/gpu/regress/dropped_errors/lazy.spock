@@ -1,0 +1,35 @@
+// P2-AU's other side (ae92daa): a failing part inside an untaken branch, the right of a
+// short-circuit, or the body of a quantifier over an empty set must not fail on the GPU either;
+// every model is ok on both.
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { k: 0..=2, x: 0..=3, s: Set<0..=3> }
+impl State {
+    action init() -> State { State { k: 0, x: 0, s: {} } }
+    fn ign(self, v: 0..=3) -> Bool { true }
+    fn iflet(self) -> Bool { if self.x == 1 { let t = 1 / self.k; t == 0 } else { true } }
+    action let_then_false(self) -> State { let t = 1 / self.k; require false; Self { ..self, x: 3 } }
+    action p_l_if_let(self) -> State { require self.x == 0 && (self.iflet()); Self { ..self, x: 2 } }
+    action p_l_if_arg(self) -> State { require self.x == 0 && (if self.x == 1 { self.ign(1 / self.k) } else { true }); Self { ..self, x: 2 } }
+    action p_l_if_proj(self) -> State { require self.x == 0 && (if self.x == 1 { Q { a: 1, c: (1 / self.k) }.a == 1 } else { true }); Self { ..self, x: 2 } }
+    action p_l_and_proj(self) -> State { require self.x == 0 && (!(self.x == 1 && Q { a: 1, c: (1 / self.k) }.a == 1)); Self { ..self, x: 2 } }
+    action p_l_or_tuple(self) -> State { require self.x == 0 && (self.x == 0 || (1, (1 / self.k)).0 == 1); Self { ..self, x: 2 } }
+    action p_l_impl_map(self) -> State { require self.x == 0 && (self.x == 1 ==> {0 -> 1, 1 -> (1 / self.k)}[0] == 1); Self { ..self, x: 2 } }
+    action p_l_empty_all(self) -> State { require self.x == 0 && (all z in self.s { (1 / self.k) == 0 }); Self { ..self, x: 2 } }
+    action p_l_empty_any(self) -> State { require self.x == 0 && (!(any z in self.s { (1 / self.k) == 0 })); Self { ..self, x: 2 } }
+    action p_l_empty_comp(self) -> State { require self.x == 0 && ({ (1 / (self.k + z - z)) for z in self.s }.len() == 0); Self { ..self, x: 2 } }
+    action p_l_empty_bind(self) -> State { require self.x == 0 && (all z in self.s { self.ign(1 / self.k) }); Self { ..self, x: 2 } }
+    action p_l_if_rin(self) -> State { require self.x == 0 && (if self.x == 1 { (0 - 1) in 4..=(1 / self.k) } else { true }); Self { ..self, x: 2 } }
+    action p_l_if_enab(self) -> State { require self.x == 0 && (if self.x == 1 { enabled(self.let_then_false()) } else { true }); Self { ..self, x: 2 } }
+}
+model l_if_let { init = State::init; next = State::p_l_if_let; invariants = []; deadlock = false; }
+model l_if_arg { init = State::init; next = State::p_l_if_arg; invariants = []; deadlock = false; }
+model l_if_proj { init = State::init; next = State::p_l_if_proj; invariants = []; deadlock = false; }
+model l_and_proj { init = State::init; next = State::p_l_and_proj; invariants = []; deadlock = false; }
+model l_or_tuple { init = State::init; next = State::p_l_or_tuple; invariants = []; deadlock = false; }
+model l_impl_map { init = State::init; next = State::p_l_impl_map; invariants = []; deadlock = false; }
+model l_empty_all { init = State::init; next = State::p_l_empty_all; invariants = []; deadlock = false; }
+model l_empty_any { init = State::init; next = State::p_l_empty_any; invariants = []; deadlock = false; }
+model l_empty_comp { init = State::init; next = State::p_l_empty_comp; invariants = []; deadlock = false; }
+model l_empty_bind { init = State::init; next = State::p_l_empty_bind; invariants = []; deadlock = false; }
+model l_if_rin { init = State::init; next = State::p_l_if_rin; invariants = []; deadlock = false; }
+model l_if_enab { init = State::init; next = State::p_l_if_enab; invariants = []; deadlock = false; }

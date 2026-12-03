@@ -873,9 +873,10 @@ def classify(rows, backends):
             findings.append(("P2 GPU-RUN-ERROR", f"{b}: {g['run_error'][:300]}"))
             continue
         go = g.get("outcome", "")
-        # Both fall back to the CPU in spock_gpu::check: an Int past 32 bits, and a runtime set
-        # element outside its finite GPU domain (SetDomainExceeded).
-        if go in ("overflow_32", "set_domain"):
+        # All fall back to the CPU in spock_gpu::check: an Int past 32 bits, a runtime set
+        # element outside its finite GPU domain (SetDomainExceeded), and a loop with runtime
+        # bounds wider than the per-thread budget (LoopBudgetExceeded, fault 10).
+        if go in ("overflow_32", "set_domain", "loop_budget"):
             continue
         gkind = go.split(":")[0].split("@")[0]
         if gkind == "ok":

@@ -44,8 +44,8 @@ for r in rows:
     if "seed_done" in g or "outcome" not in g:
         other.append((r["file"], r["model"], "no-gpu-outcome", json.dumps(g)[:160]))
         continue
-    if g.get("outcome") in ("overflow_32", "set_domain"):
-        # spock_gpu::check falls back to the CPU (Ineligible) for both.
+    if g.get("outcome") in ("overflow_32", "set_domain", "loop_budget"):
+        # spock_gpu::check falls back to the CPU (Ineligible) for each.
         inel["fallback: " + g["outcome"]] += 1
         continue
     for b in ("packed", "metal"):

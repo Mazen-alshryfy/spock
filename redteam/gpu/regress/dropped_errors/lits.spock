@@ -1,0 +1,34 @@
+// Literals whose consumer needs fewer than all their parts. The engine builds the whole literal,
+// so every model errs but l_ctl_seq.
+// ae92daa and 90b1f53: no deviation (l_set_len and l_set_min are ineligible).
+type Opt = | No | Yes(0..=3)
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { k: 0..=2, x: 0..=3 }
+impl State {
+    action init() -> State { State { k: 0, x: 0 } }
+    fn ign(self, v: 0..=3) -> Bool { true }
+    action p_l_seq_len(self) -> State { require self.x == 0 && ([1, (1 / self.k)].len() == 2); Self { ..self, x: 2 } }
+    action p_l_seq_head(self) -> State { require self.x == 0 && ([1, (1 / self.k)].head() == 1); Self { ..self, x: 2 } }
+    action p_l_seq_tail(self) -> State { require self.x == 0 && ([(1 / self.k), 1].tail().len() == 1); Self { ..self, x: 2 } }
+    action p_l_seq_idx(self) -> State { require self.x == 0 && ([1, (1 / self.k)][0] == 1); Self { ..self, x: 2 } }
+    action p_l_seq_push(self) -> State { require self.x == 0 && ([1].push((1 / self.k)).len() == 2); Self { ..self, x: 2 } }
+    action p_l_seq_ne(self) -> State { require self.x == 0 && ([1, (1 / self.k)] != [1]); Self { ..self, x: 2 } }
+    action p_l_set_len(self) -> State { require self.x == 0 && ({1, (1 / self.k)}.len() >= 1); Self { ..self, x: 2 } }
+    action p_l_set_min(self) -> State { require self.x == 0 && ({1, 2 + (1 / self.k)}.min() <= 3); Self { ..self, x: 2 } }
+    action p_l_opt_wild(self) -> State { require self.x == 0 && (match Opt::Yes((1 / self.k)) { Opt::Yes(_) => true, Opt::No => false }); Self { ..self, x: 2 } }
+    action p_l_opt_ne(self) -> State { require self.x == 0 && (Opt::Yes((1 / self.k)) != Opt::No); Self { ..self, x: 2 } }
+    action p_l_tuple_in(self) -> State { require self.x == 0 && (!((1, (1 / self.k)) in {(2, 0)})); Self { ..self, x: 2 } }
+    action p_l_ctl_seq(self) -> State { require self.x == 0 && ([1, 2].len() == 2); Self { ..self, x: 2 } }
+}
+model l_seq_len { init = State::init; next = State::p_l_seq_len; invariants = []; deadlock = false; }
+model l_seq_head { init = State::init; next = State::p_l_seq_head; invariants = []; deadlock = false; }
+model l_seq_tail { init = State::init; next = State::p_l_seq_tail; invariants = []; deadlock = false; }
+model l_seq_idx { init = State::init; next = State::p_l_seq_idx; invariants = []; deadlock = false; }
+model l_seq_push { init = State::init; next = State::p_l_seq_push; invariants = []; deadlock = false; }
+model l_seq_ne { init = State::init; next = State::p_l_seq_ne; invariants = []; deadlock = false; }
+model l_set_len { init = State::init; next = State::p_l_set_len; invariants = []; deadlock = false; }
+model l_set_min { init = State::init; next = State::p_l_set_min; invariants = []; deadlock = false; }
+model l_opt_wild { init = State::init; next = State::p_l_opt_wild; invariants = []; deadlock = false; }
+model l_opt_ne { init = State::init; next = State::p_l_opt_ne; invariants = []; deadlock = false; }
+model l_tuple_in { init = State::init; next = State::p_l_tuple_in; invariants = []; deadlock = false; }
+model l_ctl_seq { init = State::init; next = State::p_l_ctl_seq; invariants = []; deadlock = false; }

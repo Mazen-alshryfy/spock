@@ -19,7 +19,8 @@ wrongly thinks is out of type), but it can be legitimate when several properties
 same depth, since the GPU may reach another violating state first; recheck it with the
 property alone. A row that is ineligible, overflows 32 bits or stops at a seed is listed but
 isn't a mismatch (spock_gpu falls back to the CPU), and so is `set_domain`: a runtime set element
-outside its finite GPU domain (SetDomainExceeded, which check() turns into Ineligible). The last lines are `MISMATCHES N` and
+outside its finite GPU domain (SetDomainExceeded, which check() turns into Ineligible), and
+`loop_budget`: a loop with runtime bounds wider than the per-thread budget (fault 10, ae92daa). The last lines are `MISMATCHES N` and
 `NAME_MISMATCHES N`; the exit status is 1 if either is non-zero."""
 import json, os, subprocess, sys
 
@@ -86,7 +87,7 @@ def main():
                     out.append(f"{b}={tag}" + (f"({g.get('run_error', '')[:80]})" if tag == "run_error" else ""))
                     bad += tag == "run_error"
                     continue
-                if g["outcome"] in ("overflow_32", "set_domain"):
+                if g["outcome"] in ("overflow_32", "set_domain", "loop_budget"):
                     out.append(f"{b}={g['outcome']}")
                     continue
                 verdict = compare(cpu, g)

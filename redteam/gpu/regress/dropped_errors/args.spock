@@ -1,0 +1,70 @@
+// Action-call arguments the callee ignores (P2-AU class): the engine evaluates every argument at
+// the call, so each errs with division by zero but the a_ctl_* controls.
+// ae92daa: 19 of the 21 erring models said ok on Metal and PackedCpu; 90b1f53 fixed them all.
+type Opt = | No | Yes(0..=3)
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { k: 0..=2, x: 0..=3 }
+impl State {
+    action init() -> State { State { k: 0, x: 0 } }
+    fn ign(self, v: 0..=3) -> Bool { true }
+    action use_arg(self, v: 0..=3) -> State { Self { ..self, x: 1 } }
+    action use_q(self, q: Q) -> State { Self { ..self, x: 1 } }
+    action use_b(self, b: Bool) -> State { Self { ..self, x: 1 } }
+    action use_t(self, t: (0..=4, 0..=4)) -> State { Self { ..self, x: 1 } }
+    action use_s(self, s: Set<0..=3>) -> State { Self { ..self, x: 1 } }
+    action use_sq(self, s: Seq<0..=3>) -> State { Self { ..self, x: 1 } }
+    action use_o(self, o: Opt) -> State { Self { ..self, x: 1 } }
+    action use_m(self, m: Map<0..=1, 0..=3>) -> State { Self { ..self, x: 1 } }
+    action never(self, v: 0..=3) -> State { require false; Self { ..self, x: 1 } }
+    action req_after(self, v: 0..=3) -> State { require self.x == 3; Self { ..self, x: v } }
+    action cond_arg(self, v: 0..=3) -> State { if self.x == 3 { Self { ..self, x: v } } else { Self { ..self, x: 1 } } }
+    action pass(self, v: 0..=3) -> State { self.use_arg(v) }
+    action calls_never(self) -> State { self.never((1 / self.k)) }
+    action calls_use(self) -> State { self.use_arg((1 / self.k)) }
+    action p_a_enab_arg(self) -> State { require self.x == 0 && (!enabled(self.never((1 / self.k)))); Self { ..self, x: 2 } }
+    action p_a_enab_call(self) -> State { require self.x == 0 && (!enabled(self.calls_never())); Self { ..self, x: 2 } }
+    action p_a_enab_use(self) -> State { require self.x == 0 && (enabled(self.calls_use())); Self { ..self, x: 2 } }
+    action p_a_enab_req(self) -> State { require self.x == 0 && (!enabled(self.req_after((1 / self.k)))); Self { ..self, x: 2 } }
+    action p_a_tail(self) -> State { require self.x == 0; self.use_arg((1 / self.k)) }
+    action p_a_tail_q(self) -> State { require self.x == 0; self.use_q(Q { a: 1, c: (1 / self.k) }) }
+    action p_a_tail_b(self) -> State { require self.x == 0; self.use_b((1 / self.k) == 0) }
+    action p_a_tail_t(self) -> State { require self.x == 0; self.use_t((1, (1 / self.k))) }
+    action p_a_tail_s(self) -> State { require self.x == 0; self.use_s({1, (1 / self.k)}) }
+    action p_a_tail_sq(self) -> State { require self.x == 0; self.use_sq([1, (1 / self.k)]) }
+    action p_a_tail_o(self) -> State { require self.x == 0; self.use_o(Opt::Yes((1 / self.k))) }
+    action p_a_tail_m(self) -> State { require self.x == 0; self.use_m({0 -> (1 / self.k)}) }
+    action p_a_never(self) -> State { require self.x == 0; self.never((1 / self.k)) }
+    action p_a_req_after(self) -> State { require self.x == 0; self.req_after((1 / self.k)) }
+    action p_a_cond(self) -> State { require self.x == 0; self.cond_arg((1 / self.k)) }
+    action p_a_pass(self) -> State { require self.x == 0; self.pass((1 / self.k)) }
+    action p_a_bind(self) -> State { require self.x == 0; let s = self.use_arg((1 / self.k)); Self { ..s, x: 2 } }
+    action p_a_bind_never(self) -> State { require self.x == 0; let s = self.never((1 / self.k)); Self { ..s, x: 2 } }
+    action p_a_any(self) -> State { require self.x == 0; any { self.use_arg(0), self.use_arg((1 / self.k)) } }
+    action p_a_any_rev(self) -> State { require self.x == 0; any { self.use_arg((1 / self.k)), self.use_arg(0) } }
+    action p_a_nested(self) -> State { require self.x == 0; self.calls_use() }
+    action p_a_ctl_const(self) -> State { require self.x == 0; self.use_arg(1) }
+    action p_a_ctl_lazy(self) -> State { require self.x == 0; self.use_arg(if self.x == 0 { 1 } else { (1 / self.k) }) }
+}
+model a_enab_arg { init = State::init; next = State::p_a_enab_arg; invariants = []; deadlock = false; }
+model a_enab_call { init = State::init; next = State::p_a_enab_call; invariants = []; deadlock = false; }
+model a_enab_use { init = State::init; next = State::p_a_enab_use; invariants = []; deadlock = false; }
+model a_enab_req { init = State::init; next = State::p_a_enab_req; invariants = []; deadlock = false; }
+model a_tail { init = State::init; next = State::p_a_tail; invariants = []; deadlock = false; }
+model a_tail_q { init = State::init; next = State::p_a_tail_q; invariants = []; deadlock = false; }
+model a_tail_b { init = State::init; next = State::p_a_tail_b; invariants = []; deadlock = false; }
+model a_tail_t { init = State::init; next = State::p_a_tail_t; invariants = []; deadlock = false; }
+model a_tail_s { init = State::init; next = State::p_a_tail_s; invariants = []; deadlock = false; }
+model a_tail_sq { init = State::init; next = State::p_a_tail_sq; invariants = []; deadlock = false; }
+model a_tail_o { init = State::init; next = State::p_a_tail_o; invariants = []; deadlock = false; }
+model a_tail_m { init = State::init; next = State::p_a_tail_m; invariants = []; deadlock = false; }
+model a_never { init = State::init; next = State::p_a_never; invariants = []; deadlock = false; }
+model a_req_after { init = State::init; next = State::p_a_req_after; invariants = []; deadlock = false; }
+model a_cond { init = State::init; next = State::p_a_cond; invariants = []; deadlock = false; }
+model a_pass { init = State::init; next = State::p_a_pass; invariants = []; deadlock = false; }
+model a_bind { init = State::init; next = State::p_a_bind; invariants = []; deadlock = false; }
+model a_bind_never { init = State::init; next = State::p_a_bind_never; invariants = []; deadlock = false; }
+model a_any { init = State::init; next = State::p_a_any; invariants = []; deadlock = false; }
+model a_any_rev { init = State::init; next = State::p_a_any_rev; invariants = []; deadlock = false; }
+model a_nested { init = State::init; next = State::p_a_nested; invariants = []; deadlock = false; }
+model a_ctl_const { init = State::init; next = State::p_a_ctl_const; invariants = []; deadlock = false; }
+model a_ctl_lazy { init = State::init; next = State::p_a_ctl_lazy; invariants = []; deadlock = false; }

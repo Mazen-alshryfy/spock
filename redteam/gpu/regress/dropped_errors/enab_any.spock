@@ -1,0 +1,33 @@
+// enabled() of an action whose any { } has a failing branch, before or after an enabled one.
+// Whatever the engine answers, the GPU must too (an error it adds is replayed; one it drops is not).
+// The engine's enabled() stops at the first enabled branch, so e_ok_first and e_ok_first_req
+// are ok on the CPU. ae92daa: e_bad_first and e_off_first said ok on the GPU (a `let` under
+// enabled(), the P2-AU residual); 90b1f53 fixed them.
+type Opt = | No | Yes(0..=3)
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { k: 0..=2, x: 0..=3 }
+impl State {
+    action init() -> State { State { k: 0, x: 0 } }
+    fn ign(self, v: 0..=3) -> Bool { true }
+    action let_bad(self) -> State { let t = (1 / self.k); Self { ..self, x: 2 } }
+    action req_bad(self) -> State { require (1 / self.k) == 0; Self { ..self, x: 2 } }
+    action ok1(self) -> State { Self { ..self, x: 1 } }
+    action ok_first(self) -> State { any { self.ok1(), self.let_bad() } }
+    action bad_first(self) -> State { any { self.let_bad(), self.ok1() } }
+    action ok_first_req(self) -> State { any { self.ok1(), self.req_bad() } }
+    action bad_first_req(self) -> State { any { self.req_bad(), self.ok1() } }
+    action off_first(self) -> State { any { self.offs(), self.let_bad() } }
+    action offs(self) -> State { require false; self }
+    action p_e_ok_first(self) -> State { require self.x == 0 && (enabled(self.ok_first())); Self { ..self, x: 2 } }
+    action p_e_bad_first(self) -> State { require self.x == 0 && (enabled(self.bad_first())); Self { ..self, x: 2 } }
+    action p_e_ok_first_req(self) -> State { require self.x == 0 && (enabled(self.ok_first_req())); Self { ..self, x: 2 } }
+    action p_e_bad_first_req(self) -> State { require self.x == 0 && (enabled(self.bad_first_req())); Self { ..self, x: 2 } }
+    action p_e_off_first(self) -> State { require self.x == 0 && (enabled(self.off_first())); Self { ..self, x: 2 } }
+    action p_e_ctl_ok(self) -> State { require self.x == 0 && (enabled(self.ok1())); Self { ..self, x: 2 } }
+}
+model e_ok_first { init = State::init; next = State::p_e_ok_first; invariants = []; deadlock = false; }
+model e_bad_first { init = State::init; next = State::p_e_bad_first; invariants = []; deadlock = false; }
+model e_ok_first_req { init = State::init; next = State::p_e_ok_first_req; invariants = []; deadlock = false; }
+model e_bad_first_req { init = State::init; next = State::p_e_bad_first_req; invariants = []; deadlock = false; }
+model e_off_first { init = State::init; next = State::p_e_off_first; invariants = []; deadlock = false; }
+model e_ctl_ok { init = State::init; next = State::p_e_ctl_ok; invariants = []; deadlock = false; }

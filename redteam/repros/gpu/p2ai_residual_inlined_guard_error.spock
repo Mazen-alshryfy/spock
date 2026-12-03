@@ -10,6 +10,7 @@
 //
 // expected (spock check), every model: error: computing the successors of a state (the Seq is empty)
 // e8c8096 raw gpucheck: packed agrees; metal run_error (the crash above)
+// ae92daa raw gpucheck: packed and metal agree (no crash; 333dfcc still crashed), on the same macOS
 struct State { s: Seq<0..=3>, n: 0..=3 }
 
 impl State {

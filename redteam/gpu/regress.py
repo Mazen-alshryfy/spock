@@ -13,16 +13,21 @@ Groups, under redteam/:
   repros      repros/gpu, repros/engine (but P0-X's 34.6M-state repro, which is in `big`;
               P2-AQ's, which takes minutes on either GPU; and P1-V's and its residual's,
               which exhaust memory: run those by hand, with capped_diff.py; and P1-W's, which keeps
-              one GPU thread busy for minutes: never on Metal)
+              one GPU thread busy for minutes: never on Metal; and P2-AV's, whose Metal
+              compiles wait out the 20 s deadline)
   probes      gpu/probes/*.spock and the conv52 scale model
   batch_init  gpu/probes/deep_batch, gpu/probes/init_pack
   burst       gpu/probes/burst: levels far past the GPU's growth estimate, on every table
   <dir>       each directory of gpu/regress: the probe sets that found P0-P ... P0-V and
-              P2-AD ... P2-AN, as the audits ran them, and slab_flat (08618aa's flat SLAB:
-              novelty swings, a shared successor, deadlock, candidate chunking)
+              P2-AD ... P2-AN, as the audits ran them, slab_flat (08618aa's flat SLAB:
+              novelty swings, a shared successor, deadlock, candidate chunking), and
+              dropped_errors (P2-AU: the failing parts a binder, a literal's consumer or an
+              enabled() drops, and the untaken branches that must not fail)
   big         (--big only) gpu/probes/burst/big and P0-X's repro: 1M to 35M states (bursts,
               the flat-to-partitioned SLAB handoff, shared successors, a cascade after a deep
-              chain), the GPU row only, ~5 GB of CPU memory for the engine's side
+              chain), the GPU row only, ~5 GB of CPU memory for the engine's side. It runs one
+              file per slot job, each with its own --deadline: as one job it took 263 s of 290
+              on CUDA at 333dfcc and timed out at ae92daa, losing every row
 
 WARNING: on Metal, run --big only with spock_gpu at 39cc560 or later. Before it, P0-X's model
 hangs the GPU, and macOS's watchdog reboots the machine about 40 s later; a hung Metal
@@ -39,16 +44,10 @@ PLATFORM = "darwin" if sys.platform == "darwin" else "linux"
 
 # (file pattern, model pattern, platform or "*", text in the GPU column, reason)
 KNOWN = [
-    ("p2ai_residual_inlined_guard_error.spock", "*", "darwin", "run_error",
-     "P2-AI residual (open): Apple's Metal compiler crashes on the inlined guard error; "
-     "spock_gpu::check falls back to the CPU"),
-    ("guard_first_*.spock", "*", "darwin", "run_error", "P2-AI residual: its originals"),
     ("set_elems.spock", "e_any_order_err", "*", "DIFF",
      "not a bug: depth 2 holds both a violation and a division by zero; the engine reports the "
      "first in TLC's order, the GPU whichever its threads meet; check() replays"),
     ("e_any_order_err.spock", "*", "*", "DIFF", "not a bug: as set_elems.spock e_any_order_err"),
-    ("p2au_lazy_lowering_drops_eval_errors.spock", "*", "*", "DIFF",
-     "P2-AU (open): the lowering drops an evaluation error the engine raises (ok, not error)"),
     ("i_20k_two_viol.spock", "*", "*", "DIFF-NAME",
      "not a bug: two invariants fail at depth 2 in different states; the GPU may meet either first"),
 ]
@@ -57,16 +56,17 @@ KNOWN = [
 def groups(big):
     gs = [
         ("repros", ["repros/gpu/*.spock", "repros/engine/*.spock"],
-         ["repros/gpu/p0x_*", "repros/gpu/p2aq_*", "repros/gpu/p1v_*", "repros/gpu/p1w_*"], None),
-        ("probes", ["gpu/probes/*.spock", "gpu/models/conv52.spock"], [], None),
-        ("batch_init", ["gpu/probes/deep_batch/*.spock", "gpu/probes/init_pack/*.spock"], [], None),
-        ("burst", ["gpu/probes/burst/*.spock"], [], None),
+         ["repros/gpu/p0x_*", "repros/gpu/p2aq_*", "repros/gpu/p1v_*", "repros/gpu/p1w_*",
+          "repros/gpu/p2av_*"], None, False),
+        ("probes", ["gpu/probes/*.spock", "gpu/models/conv52.spock"], [], None, False),
+        ("batch_init", ["gpu/probes/deep_batch/*.spock", "gpu/probes/init_pack/*.spock"], [], None, False),
+        ("burst", ["gpu/probes/burst/*.spock"], [], None, False),
     ]
     for d in sorted(os.listdir(os.path.join(HERE, "regress"))):
         if os.path.isdir(os.path.join(HERE, "regress", d)):
-            gs.append((d, [f"gpu/regress/{d}/*.spock"], [], None))
+            gs.append((d, [f"gpu/regress/{d}/*.spock"], [], None, False))
     if big:
-        gs.append(("big", ["gpu/probes/burst/big/*.spock", "repros/gpu/p0x_*.spock"], [], "metal"))
+        gs.append(("big", ["gpu/probes/burst/big/*.spock", "repros/gpu/p0x_*.spock"], [], "metal", True))
     return gs
 
 
@@ -111,7 +111,7 @@ def main():
     want = set(a.groups.split(",")) if a.groups else None
     log = open(a.log, "a") if a.log else None
     new = 0
-    for name, pats, excl, backends in groups(a.big or bool(want and "big" in want)):
+    for name, pats, excl, backends, per_file in groups(a.big or bool(want and "big" in want)):
         if want and name not in want:
             continue
         fs = files(pats, excl)
@@ -120,29 +120,36 @@ def main():
         env = dict(os.environ, GPUCHECK=os.path.abspath(a.gpucheck), EXTRA=f"--workers {a.workers}")
         if backends:
             env["BACKENDS"] = backends
-        cmd = slot.wrap(f"regress {name}", a.deadline, [sys.executable, os.path.join(HERE, "verify.py")] + fs)
-        p = subprocess.run(cmd, capture_output=True, text=True, env=env)
-        out = p.stdout
-        if log:
-            log.write(f"=== {name}\n{out}{p.stderr}rc={p.returncode}\n")
-            log.flush()
-        lines = out.splitlines()
-        mism = next((l.split()[1] for l in lines if l.startswith("MISMATCHES ")), "?")
-        names = next((l.split()[1] for l in lines if l.startswith("NAME_MISMATCHES ")), "?")
+        kn, nw, lines, mism, names, wall = [], [], [], 0, 0, 0.0
+        for chunk in ([[f] for f in fs] if per_file else [fs]):
+            label = f"regress {name}" + (f" {os.path.basename(chunk[0])}" if per_file else "")
+            # -u: the rows a timed-out job finished still reach us.
+            cmd = slot.wrap(label, a.deadline, [sys.executable, "-u", os.path.join(HERE, "verify.py")] + chunk)
+            p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            out = p.stdout
+            if log:
+                log.write(f"=== {label}\n{out}{p.stderr}rc={p.returncode}\n")
+                log.flush()
+            ls = out.splitlines()
+            lines += ls
+            m = next((l.split()[1] for l in ls if l.startswith("MISMATCHES ")), None)
+            n = next((l.split()[1] for l in ls if l.startswith("NAME_MISMATCHES ")), None)
+            wall += float(slot.wall_ms(p.stderr) or 0)
+            if p.returncode == 124 or m is None:
+                nw.append(f"{label} gave no summary (rc={p.returncode}): timed out or crashed; "
+                          f"stderr: {p.stderr.strip()[-200:]}")
+            else:
+                mism, names = mism + int(m), names + int(n or 0)
         models = sum(1 for l in lines if " cpu=" in l or " LOAD " in l)
-        kn, nw = [], []
         for l in lines:
             if " LOAD " in l:
                 nw.append(l)
             elif " | " in l and ("DIFF" in l or "run_error" in l):
                 r = known(l)
                 (kn if r else nw).append((l, r) if r else l)
-        if p.returncode == 124 or mism == "?":
-            nw.append(f"group {name} gave no summary (rc={p.returncode}): timed out or crashed; "
-                      f"stderr: {p.stderr.strip()[-200:]}")
         new += len(nw)
         print(f"{name:16s} models={models:4d} mismatches={mism} name_mismatches={names} "
-              f"known={len(kn)} NEW={len(nw)} wall_ms={slot.wall_ms(p.stderr)}", flush=True)
+              f"known={len(kn)} NEW={len(nw)} wall_ms={round(wall, 1)}", flush=True)
         for l, r in kn:
             print(f"    known: {l.split(' | ')[0][:70]}  ({r[:90]})")
         for l in nw:

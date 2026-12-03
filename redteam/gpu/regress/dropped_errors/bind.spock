@@ -1,0 +1,40 @@
+// P2-AU (fixed in ae92daa): parts a binder or a literal's consumer drops, through fns,
+// shadowed lets, nested ignored arguments, struct arguments, match bindings and action lets;
+// b_ctl_if and b_ctl_and are ok on both. The duplicate-key and enabled-let shapes are in
+// repros/gpu/p2au_residual_dupkey_enabled_let.spock (open).
+type Opt = | No | Yes(0..=3)
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { k: 0..=2, x: 0..=3 }
+impl State {
+    action init() -> State { State { k: 0, x: 0 } }
+    fn shadow(self) -> Bool { let a = 1 / self.k; let a = 1; a == 1 }
+    fn mk(self) -> Q { Q { a: 1, c: (1 / self.k) } }
+    fn mkt(self) -> (0..=4, 0..=4) { (1, (1 / self.k)) }
+    fn f(self, v: Bool) -> Bool { true }
+    fn g(self, v: 0..=3) -> Bool { true }
+    fn geta(self, q: Q) -> 0..=4 { q.a }
+    fn lu2(self) -> Bool { let t = 1 / self.k; let u = t + 1; true }
+    action let_then_false(self) -> State { let t = 1 / self.k; require false; Self { ..self, x: 3 } }
+    action a_let_unused(self) -> State { require self.x == 0; let t = 1 / self.k; Self { ..self, x: 1 } }
+    action p_b_shadow(self) -> State { require self.x == 0 && (self.shadow()); Self { ..self, x: 1 } }
+    action p_b_fn_struct(self) -> State { require self.x == 0 && (self.mk().a == 1); Self { ..self, x: 1 } }
+    action p_b_fn_tuple(self) -> State { require self.x == 0 && (self.mkt().0 == 1); Self { ..self, x: 1 } }
+    action p_b_nested_ign(self) -> State { require self.x == 0 && (self.f(self.g(1 / self.k))); Self { ..self, x: 1 } }
+    action p_b_struct_arg(self) -> State { require self.x == 0 && (self.geta(Q { a: 1, c: (1 / self.k) }) == 1); Self { ..self, x: 1 } }
+    action p_b_let_unused2(self) -> State { require self.x == 0 && (self.lu2()); Self { ..self, x: 1 } }
+    action p_b_if_then_let(self) -> State { require self.x == 0 && (if self.x == 0 { self.lu2() } else { true }); Self { ..self, x: 1 } }
+    action p_b_match_bind(self) -> State { require self.x == 0 && (match Opt::Yes(1 / self.k) { Opt::Yes(v) => true, Opt::No => true }); Self { ..self, x: 1 } }
+    action p_b_ctl_if(self) -> State { require self.x == 0 && (if true { true } else { (1 / self.k) == 0 }); Self { ..self, x: 1 } }
+    action p_b_ctl_and(self) -> State { require self.x == 0 && (self.x == 1 && (1 / self.k) == 0 || true); Self { ..self, x: 1 } }
+}
+model b_shadow { init = State::init; next = State::p_b_shadow; invariants = []; deadlock = false; }
+model b_fn_struct { init = State::init; next = State::p_b_fn_struct; invariants = []; deadlock = false; }
+model b_fn_tuple { init = State::init; next = State::p_b_fn_tuple; invariants = []; deadlock = false; }
+model b_nested_ign { init = State::init; next = State::p_b_nested_ign; invariants = []; deadlock = false; }
+model b_struct_arg { init = State::init; next = State::p_b_struct_arg; invariants = []; deadlock = false; }
+model b_let_unused2 { init = State::init; next = State::p_b_let_unused2; invariants = []; deadlock = false; }
+model b_if_then_let { init = State::init; next = State::p_b_if_then_let; invariants = []; deadlock = false; }
+model b_match_bind { init = State::init; next = State::p_b_match_bind; invariants = []; deadlock = false; }
+model b_ctl_if { init = State::init; next = State::p_b_ctl_if; invariants = []; deadlock = false; }
+model b_ctl_and { init = State::init; next = State::p_b_ctl_and; invariants = []; deadlock = false; }
+model b_action_let { init = State::init; next = State::a_let_unused; invariants = []; deadlock = false; }

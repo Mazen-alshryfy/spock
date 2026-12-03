@@ -140,13 +140,26 @@ expected fallback (seed 44229, 402 flat actions past the 8 MiB source cap). `--g
 stops at the same state as the CPU at every limit tried (two_rms: 100,000, 1,000,000, the full
 1,321,761), with no replay.
 
-**Open:** P1-W: one-word set loops (17 to 64 elements) escape the per-thread loop budget, so one
-invariant can keep a GPU thread busy for minutes (`repros/gpu/p1w_*`: heavy2 takes 13.9 s in one
-CUDA kernel; NEVER run it on Metal, where a dispatch that long is P0-X's reboot). P1-V's residual: 333dfcc bounds `all`/`any` over multi-word sets, but nested `choose` and set
-comprehensions still lower their body once per element and charge nothing (ch4 past 2.5 GB at 60 s;
-`repros/gpu/p1v_residual_*`, by hand with `capped_diff.py`; recursion with constant arguments and nested map comprehensions too, in the same files). P1-Y: the 16 MiB `spock-gpu-lower` thread aborts with a stack overflow where the CPU checks fine: a 2,750-branch `else if` chain on Metal, 3,000 on CUDA, with default stacks (`frontend/deep_nesting.py --gpu --shapes elif`); `||` chains past 2,500 terms once the front end's own abort, P1-X, is fixed. A latent P3: CUDA's SLAB table tags a claim with bit 31, so ids past 2^31 would alias (a 40 GB+ card). P2-AU: the lowering drops evaluation errors
-the engine raises, so `--gpu` says ok where `spock check` reports a division by zero (13 shapes in
-`repros/gpu/p2au_*`; KNOWN in regress.py until fixed). P2-AT (deep, narrow models: Metal's INLINE62 and SLAB and every CUDA tier pay a host
+**Fixed in ae92daa:** P1-W (every set loop shares the 65,536-trip budget, a state of more than 4M
+evaluations is Ineligible, a loop with runtime bounds faults to the CPU: `loop_budget` in
+gpucheck; verify it on Metal with `--backends lower` only, and the end-to-end runs, tA2
+included, on CUDA), the P1-V residual (a 2M-visit lowering budget; `choose` and comprehension
+leaves charged; `capped_diff.py` gives the CPU's JSON at 138 MB on Metal and 124 MB on CUDA),
+P1-Y (a 256 MiB lowering thread that gives up past 2,000 levels), P2-AU (binders run every
+fallible part; consumers keep the errors of what they drop) and CUDA's SLAB ids at 2^31.
+**Fixed in 90b1f53:** the P2-AU residual (a duplicate map key, `enabled()` with a failing `let`,
+action-call arguments the callee ignores); `regress/dropped_errors` (155 models) holds the probes.
+**Fixed in 2ba44b0:** P1-AB, `spock_engine::seed` on the caller's stack (`--gpu` aborted at 10,000
+nested steps). The P2-AI residual no longer reproduces at ae92daa, so its KNOWN entries are gone.
+
+**Open:** P1-AC: `check --gpu` takes memory cubic in the depth of a tuple pattern, since
+`ExprKind::Let` copies its whole environment at each `let` (`frontend/deep_nesting.py --gpu
+--shapes pattern --max-rss-mb 3000`: 300 levels pass 4 GB). P2-AV (Metal, perf): AGX's cold JIT
+of a Seq's push and tail grows superlinearly with the capacity and the action instances, so seed
+55028 waits out the 20 s compile deadline on every run (`repros/gpu/p2av_*`, time it with
+mslcompile). Double work: `--gpu` seeds on the CPU, and a fallback after lowering or a replay runs
+`spock_engine::check` again (tA2 20.1 s against 10.2 s, q13 25.1 s against 18.7 s). P2-AT (deep,
+narrow models: Metal's INLINE62 and SLAB and every CUDA tier pay a host
 round trip a level, 255-274 us on Metal and 44-56 us on CUDA; chain_tiers' 20,001 levels take
 5.1-5.5 s on Metal against 0.02-0.08 s for the CPU engine's whole check), and the cascade
 restarting from the initial states (chain20k_big2 10 s on Metal). P3s: since 5bbd6e4, Metal's

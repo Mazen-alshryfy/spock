@@ -11,12 +11,27 @@
 // Build node bindings first:
 //   cargo gc build -p spock_wasm --target wasm32-unknown-unknown --profile wasm-release
 //   wasm-bindgen --target nodejs --out-dir PKG target/wasm32-unknown-unknown/wasm-release/spock_wasm.wasm
-// usage: reuse_after_overflow.js PKG SPEC:MODEL...   (exit 1 if a good spec's report changes)
+// Since f5d9673 the front end stops expressions at 512 levels in wasm ("expression is nested deeper
+// than 512 levels", an error report), so the built-in `||` chain no longer overflows; a chain of
+// `let`s, which the limit doesn't count, still does (RangeError at about 5,000 lets in node 26).
+// --deep FILE makes FILE the deep spec (redteam/frontend/deep_nesting.py --out DIR writes them).
+// Each RangeError leaks a little of the shadow stack, so a shallower overflow takes more rounds
+// (--rounds, default 3): at 77e3b1f a fn of 5,000 lets poisons the instance at the 21st.
+//
+// usage: reuse_after_overflow.js [--deep FILE] [--rounds N] PKG SPEC:MODEL...
+//        (exit 1 if a good spec's report changes)
 const fs = require("fs");
 const path = require("path");
-const [pkg, ...cases] = process.argv.slice(2);
+const args = process.argv.slice(2);
+let deepFile = null, rounds = 3;
+for (;;) {
+  if (args[0] === "--deep") { deepFile = args[1]; args.splice(0, 2); }
+  else if (args[0] === "--rounds") { rounds = parseInt(args[1], 10); args.splice(0, 2); }
+  else break;
+}
+const [pkg, ...cases] = args;
 if (!pkg || cases.length === 0) {
-  console.error("usage: reuse_after_overflow.js PKG SPEC:MODEL...");
+  console.error("usage: reuse_after_overflow.js [--deep FILE] [--rounds N] PKG SPEC:MODEL...");
   process.exit(2);
 }
 const { check } = require(path.resolve(pkg, "spock_wasm.js"));
@@ -49,14 +64,17 @@ const good = cases.map(c => {
 });
 for (const g of good) g.before = call(g.src, g.opts);
 let bad = 0;
-for (let round = 1; round <= 3; round++) {
-  console.log(`overflow #${round}: ${call(deep(3000), "{}").slice(0, 80)}`);
+for (let round = 1; round <= rounds; round++) {
+  const src = deepFile ? fs.readFileSync(deepFile, "utf8") : deep(3000);
+  const r = call(src, "{}");
+  if (round <= 3 || round === rounds || !r.startsWith("THREW RangeError")) console.log(`overflow #${round}: ${r.slice(0, 80)}`);
   for (const g of good) {
     const after = call(g.src, g.opts);
     const same = after === g.before;
     if (!same) bad++;
-    console.log(`  ${same ? "same" : "DIFF"} ${g.name}${same ? "" : ": " + after.slice(0, 100)}`);
+    if (!same || round <= 3 || round === rounds) console.log(`  ${same ? "same" : "DIFF"} ${g.name}${same ? "" : ": " + after.slice(0, 100)}`);
   }
+  if (bad) break;
 }
 console.log(`REUSE_AFTER_OVERFLOW ${bad} changed report(s)`);
 process.exit(bad ? 1 : 0);

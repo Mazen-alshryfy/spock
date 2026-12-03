@@ -1,0 +1,36 @@
+// P2-AV: Metal's cold JIT grows superlinearly with a Seq's capacity and the copies of push and
+// tail in one kernel. A queue of Seq<-1..=1> that grows to 9 elements (capacity 15) with put and
+// get actions over a node parameter: expand_frontier_flat's pipeline (Apple's AGX back end, cold,
+// mslcompile --kernels) takes 0.6 s with one node, 13.3 s with two, 50.3 s with three and 76.4 s
+// with four (M4 Pro, 77e3b1f). Past 20 s, spock gives up on the compile and checks on the CPU:
+// `spock check --gpu` on seed 55028 (redteam gpu_fuzz, 6 such actions) takes 20.2-20.7 s every
+// time, where the CPU takes 0.01 s. With capacity 7 (k2_cap7) two nodes compile in 1.7 s, with 3
+// (k2_cap3) in 0.18 s. CUDA compiles seed 55028 in 0.5-0.7 s.
+//
+// lower.rs (77e3b1f): Builtin::Tail (4146) builds the new length as one PExpr
+// (let l = len; if l > 0 { l - 1 } else { division by zero }), and Builtin::Push (4190) clones
+// `len` into each slot's condition; the Sym::Seq keeps them as expressions, so every slot's write
+// re-runs the whole length computation with its error branch and early returns: 15 copies per
+// operation at capacity 15. Binding the length once would leave one copy per operation.
+//
+// Not in regress.py's groups (each Metal run waits out the 20 s deadline); time it with
+//   gpucheck p2av_seq_push_tail_metal_jit.spock --model k2 --backends packed --max-distinct 200000 --dump-msl /tmp/k2
+//   mslcompile /tmp/k2.6.metal --kernels expand_frontier_flat
+// All models: ok, 9 distinct states (k2_cap7: 6, k2_cap3: 3).
+type Node;
+struct State { q: Seq<-1..=1>, x: 0..=1, pad0: 0..=1073741823, pad1: 0..=1073741823, pad2: 0..=1073741823, pad3: 0..=1023 }
+impl State {
+    action init() -> State { State { q: [], x: 0, pad0: 180382227, pad1: 161285320, pad2: 242336818, pad3: 134 } }
+    action put(self, n: Node) -> State { Self { ..self, q: self.q.push(0) } }
+    action get(self, n: Node) -> State { require self.q.len() > 0; Self { ..self, q: self.q.tail() } }
+    action next(self) -> State { any { any n: Node { self.put(n) }, any n: Node { self.get(n) } } }
+    fn short8(self) -> Bool { self.q.len() <= 8 }
+    fn short5(self) -> Bool { self.q.len() <= 5 }
+    fn short2(self) -> Bool { self.q.len() <= 2 }
+    fn inv(self) -> Bool { self.q.len() == 0 || (any n: Node { enabled(self.get(n)) }) }
+}
+model k1 { type Node = {n1}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short8]; deadlock = false; }
+model k2 { type Node = {n1, n2}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short8]; deadlock = false; }
+model k3 { type Node = {n1, n2, n3}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short8]; deadlock = false; }
+model k2_cap7 { type Node = {n1, n2}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short5]; deadlock = false; }
+model k2_cap3 { type Node = {n1, n2}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short2]; deadlock = false; }

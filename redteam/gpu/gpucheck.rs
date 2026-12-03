@@ -72,6 +72,9 @@ fn raw_tag(o: &PackedOutcome) -> (String, Option<(u64, u64, u32)>) {
         // check() falls back to the CPU at once (Ineligible: "runtime set element exceeded finite GPU bitset domain").
         PackedOutcome::SetDomainExceeded => ("set_domain".into(), None),
         PackedOutcome::EvalError => ("eval_error".into(), None),
+        // check() falls back to the CPU at once (Ineligible: "a loop with runtime bounds exceeded
+        // the GPU per-thread loop budget"): fault 10, since ae92daa (P1-W).
+        PackedOutcome::LoopBudgetExceeded => ("loop_budget".into(), None),
         PackedOutcome::MaxDistinctExceeded { distinct, generated, depth } => {
             ("max_distinct".into(), Some((*distinct, *generated, *depth)))
         }

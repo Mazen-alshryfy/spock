@@ -1,0 +1,58 @@
+// P2-AV: gpu_fuzz seed 55028 (Metal, default focus, 77e3b1f): expand_frontier_flat compiles in 38-46 s cold, past the 20 s deadline, so `spock check --gpu` takes 20.2-20.7 s every time for a model the CPU checks in 0.01 s (ok, 9 distinct states). See p2av_seq_push_tail_metal_jit.spock.
+type R1 = 0..=1;
+type R3 = 0..=3;
+type R20 = 0..=20;
+type V = | Nil | Val(0..=19)
+struct Q { a: 0..=4, c: 0..=4 }
+type Phase = | A | B | C
+type Opt = | No | Yes(0..=2)
+type Node;
+struct Pair { a: 0..=3, b: Bool }
+const SUCC: Map<0..=3, Set<0..=3>> = { 0 -> {1, 2}, 1 -> {3}, 2 -> {}, 3 -> {0, 3} };
+
+struct State {
+    f0: Bool,
+    f1: Map<Phase, Phase>,
+    f2: Seq<-1..=1>,
+    pad0: 0..=1073741823,
+    pad1: 0..=1073741823,
+    pad2: 0..=1073741823,
+    pad3: 0..=1023,
+}
+
+impl State {
+    action init() -> State { State { f0: true, f1: { k -> A for k: Phase }, f2: [], pad0: 180382227, pad1: 161285320, pad2: 242336818, pad3: 134 } }
+    action a0(self, n: Node) -> State {
+        require (self.f1 == self.f1.update(C, B));
+        Self { ..self, f2: self.f2.tail() }
+    }
+    action a1(self) -> State {
+        require (all n: Node { (1 in 1..-1) });
+        require (self.f2 != self.f2);
+        require (self.f1.len() < (2 - 0));
+        Self { ..self, f1: { k -> A for k: Phase }, f2: [] }
+    }
+    action a2(self, n: Node) -> State {
+        require !(2 in -1..0);
+        Self { ..self, f1: self.f1.update(A, A), f2: self.f2.push(0) }
+    }
+    action next(self) -> State { any { any n: Node { self.a0(n) }, self.a1(), any n: Node { self.a2(n) } } }
+    fn inv0(self) -> Bool { (any n: Node { !(1 < 1) }) }
+    fn inv1(self) -> Bool { !((any ne: Node { enabled(self.a0(ne)) }) && (self.f1 == self.f1.update(A, A)) && !(self.f0 && self.f0)) }
+    fn inv2(self) -> Bool { self.f1.contains_key(if !self.f0 { if false { B } else { C } } else { A }) }
+    fn sp0(self, next: State) -> Bool { self.f0 }
+    fn c0(self) -> Bool { self.f1.contains_key(B) }
+    fn blen_f2(self) -> Bool { self.f2.len() <= 8 }
+    fn sc0(self, next: State) -> Bool { (all n: Node { next.f1.contains_key(A) }) }
+}
+
+model m {
+    type Node = {n1, n2, n3};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv0, State::inv1, State::inv2];
+    step_properties = [State::sp0];
+    constraints = [State::c0, State::blen_f2];
+    step_constraints = [State::sc0];
+    deadlock = false;
+}

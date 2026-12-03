@@ -1,0 +1,28 @@
+// P2-AU probes from 333dfcc (fixed in ae92daa): range and set-literal membership, projections,
+// equality, update, fn args and builtins over a failing part.
+type Opt = | No | Yes(0..=3)
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { k: 0..=2, x: 0..=3, s: Set<0..=3> }
+impl State {
+    action init() -> State { State { k: 0, x: 0, s: {1, 2} } }
+    fn ign(self, v: 0..=3) -> Bool { true }
+    fn inv_ign(self) -> Bool { self.ign(1 / self.k) }
+    fn inv_set(self) -> Bool { 1 in {1, (1 / self.k)} }
+    action use_arg(self, v: 0..=3) -> State { Self { ..self, x: 2 } }
+    action bump(self) -> State { require self.x < 3; Self { ..self, x: self.x + 1 } }
+    action p_tupproj(self) -> State { require (1, (1 / self.k)).0 == 1; Self { ..self, x: 1 } }
+    action p_maplit(self) -> State { require {0 -> 1, 1 -> (1 / self.k)}[0] == 1; Self { ..self, x: 1 } }
+    action p_mapkey(self) -> State { require {0 -> (1 / self.k)}.contains_key(0); Self { ..self, x: 1 } }
+    action p_matchwild(self) -> State { require match Opt::Yes((1 / self.k)) { Opt::Yes(_) => true, Opt::No => false }; Self { ..self, x: 1 } }
+    action p_updover(self) -> State { require Q { ..Q { a: 0, c: (1 / self.k) }, c: 1 }.c == 1; Self { ..self, x: 1 } }
+    action p_enab(self) -> State { require enabled(self.use_arg((1 / self.k))); Self { ..self, x: 1 } }
+    action p_fnarg_inv(self) -> State { require true; Self { ..self, x: 1 } }
+}
+model tupproj { init = State::init; next = State::p_tupproj; deadlock = false; }
+model maplit { init = State::init; next = State::p_maplit; deadlock = false; }
+model mapkey { init = State::init; next = State::p_mapkey; deadlock = false; }
+model matchwild { init = State::init; next = State::p_matchwild; deadlock = false; }
+model updover { init = State::init; next = State::p_updover; deadlock = false; }
+model enab { init = State::init; next = State::p_enab; deadlock = false; }
+model inv_ign { init = State::init; next = State::bump; invariants = [State::inv_ign]; deadlock = false; }
+model inv_set { init = State::init; next = State::bump; invariants = [State::inv_set]; deadlock = false; }
