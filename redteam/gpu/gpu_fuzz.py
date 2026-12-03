@@ -4,7 +4,7 @@ checked by the CPU engine and by spock_gpu's packed CPU and Metal backends. The 
 are compared RAW, before spock_gpu::check would replay a violation on the CPU, since that
 replay hides every wrong GPU violation and the packed backend shares the lowering.
 
-It needs the gpucheck driver (redteam/gpu/gpucheck.rs, built as an example of spock_gpu; see
+It needs the gpucheck driver (crates/spock_gpu/examples/gpucheck.rs, an example of spock_gpu; see
 redteam/README.md).
 
 Rules (only failing seeds are kept, each with its spec):
@@ -920,7 +920,7 @@ def main():
     a = ap.parse_args()
     a.out = common.out_dir("gpu_fuzz", a.out)
     if not os.path.exists(a.gpucheck):
-        ap.error(f"no gpucheck at {a.gpucheck}: build redteam/gpu/gpucheck.rs as an example of spock_gpu "
+        ap.error(f"no gpucheck at {a.gpucheck}: build it with `cargo gc build --release -p spock_gpu --example gpucheck` "
                  "(see redteam/README.md), or pass --gpucheck / set $GPUCHECK")
     lo, hi = (int(x) for x in a.seeds.split(":"))
     avoid = frozenset(KNOWN if a.avoid == "all" else [x for x in a.avoid.split(",") if x])

@@ -21,14 +21,17 @@ answer and count for count, and measure how fast it is.
 
 ## Build the driver
 
+`gpucheck` is an example of spock_gpu (`crates/spock_gpu/examples/gpucheck.rs`), so clippy
+builds it with the workspace. `mslcompile.rs` and `metalinit.rs` call Metal directly and stay
+here: copy them into `crates/spock_gpu/examples/` to build them, and delete the copies after.
+
 ```sh
-cp redteam/gpu/gpucheck.rs redteam/gpu/mslcompile.rs crates/spock_gpu/examples/
+cp redteam/gpu/mslcompile.rs crates/spock_gpu/examples/   # macOS only
 cargo gc build --release -p spock_gpu --example gpucheck --example mslcompile
 # target/release/examples/gpucheck; copy it to ~/.cache/spock/ before long runs
 ```
 
-The same command builds the CUDA backend on Linux. `mslcompile` is macOS only. `metalinit.rs`
-(copy it the same way) times what every `--gpu` run pays before its first kernel on Metal:
+The same command, without mslcompile, builds the CUDA backend on Linux. `metalinit.rs` times what every `--gpu` run pays before its first kernel on Metal:
 device creation (28-34 ms on an M4 Pro), the queue, a buffer and a cached library.
 
 `gpucheck FILE [--model M] [--backends cpu,packed,metal,cuda,api,lower] [--workers N] [--dump-msl PREFIX]

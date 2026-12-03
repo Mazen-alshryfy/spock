@@ -11,7 +11,7 @@ everyday development:
 **Requirements:**
 - Python 3 and its standard library;
 - `z3` on `PATH`, for the SMT tools.
-- for the GPU rows of the GPU tools: macOS with Metal, or Linux with an NVIDIA GPU, its driver and `clang++`; and the `gpucheck` driver built from `gpu/gpucheck.rs`.
+- for the GPU rows of the GPU tools: macOS with Metal, or Linux with an NVIDIA GPU, its driver and `clang++`; and the `gpucheck` driver, an example of spock_gpu (`cargo gc build --release -p spock_gpu --example gpucheck`).
 
 **Conventions shared by every tool:**
 - **`--spock BIN`** chooses the binary. The default is `$SPOCK`, else `target/release/spock`.

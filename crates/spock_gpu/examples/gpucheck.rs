@@ -4,7 +4,6 @@
 // every wrong GPU violation; packed shares the lowering, so it agrees with the GPU on lowering
 // bugs). The packed and GPU rows retry int widths and Seq capacities as check_with_options does.
 //
-//   cp redteam/gpu/gpucheck.rs crates/spock_gpu/examples/
 //   cargo gc build --release -p spock_gpu --example gpucheck    # target/release/examples/gpucheck
 //
 //   gpucheck FILE [--model M] [--backends cpu,packed,metal,cuda,api,lower] [--workers N]
@@ -64,8 +63,12 @@ fn raw_tag(o: &PackedOutcome) -> (String, Option<(u64, u64, u32)>) {
         PackedOutcome::Ok { distinct, generated, depth } => {
             ("ok".into(), Some((*distinct, *generated, *depth)))
         }
-        PackedOutcome::InvariantViolated { name, depth } => (format!("invariant:{name}@{depth}"), None),
-        PackedOutcome::StepPropertyViolated { name, depth } => (format!("property:{name}@{depth}"), None),
+        PackedOutcome::InvariantViolated { name, depth } => {
+            (format!("invariant:{name}@{depth}"), None)
+        }
+        PackedOutcome::StepPropertyViolated { name, depth } => {
+            (format!("property:{name}@{depth}"), None)
+        }
         PackedOutcome::Deadlock { depth } => (format!("deadlock@{depth}"), None),
         PackedOutcome::IntOverflow => ("int_overflow".into(), None),
         PackedOutcome::SeqOverflow => ("seq_overflow".into(), None),
@@ -94,18 +97,39 @@ fn main() {
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
-            "--model" => { model = Some(args[i + 1].clone()); i += 2; }
-            "--backends" => { backends = args[i + 1].clone(); i += 2; }
-            "--workers" => { workers = args[i + 1].parse().unwrap(); i += 2; }
-            "--dump-msl" => { dump_msl = Some(args[i + 1].clone()); i += 2; }
+            "--model" => {
+                model = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--backends" => {
+                backends = args[i + 1].clone();
+                i += 2;
+            }
+            "--workers" => {
+                workers = args[i + 1].parse().unwrap();
+                i += 2;
+            }
+            "--dump-msl" => {
+                dump_msl = Some(args[i + 1].clone());
+                i += 2;
+            }
             // Drop the model's temporal properties for every backend, so the CPU engine and the
             // GPU check the same safety-only model (spock_gpu's skip_liveness drops them on the
             // GPU side only).
-            "--safety-only" => { safety_only = true; i += 1; }
+            "--safety-only" => {
+                safety_only = true;
+                i += 1;
+            }
             // Also drop step properties (and with them the refinement checks), as
             // tests/parity.rs bench_ewd998_n4 does to match warpspec.
-            "--drop-step-properties" => { drop_step_props = true; i += 1; }
-            "--max-distinct" => { max_distinct = Some(args[i + 1].parse().unwrap()); i += 2; }
+            "--drop-step-properties" => {
+                drop_step_props = true;
+                i += 1;
+            }
+            "--max-distinct" => {
+                max_distinct = Some(args[i + 1].parse().unwrap());
+                i += 2;
+            }
             other => panic!("unknown arg {other}"),
         }
     }
@@ -128,14 +152,19 @@ fn main() {
     let opts = Options { workers, progress: false, max_distinct };
     let mname = program.model.name.clone();
     let head = format!(
-        "\"file\":{},\"model\":{}{}",
+        "\"file\":{},\"model\":{}{}{}",
         esc(file),
         esc(&mname),
-        format!(
-            "{}{}",
-            if safety_only && had_properties > 0 { format!(",\"dropped_properties\":{had_properties}") } else { String::new() },
-            if drop_step_props && had_step_props > 0 { format!(",\"dropped_step_properties\":{had_step_props}") } else { String::new() }
-        )
+        if safety_only && had_properties > 0 {
+            format!(",\"dropped_properties\":{had_properties}")
+        } else {
+            String::new()
+        },
+        if drop_step_props && had_step_props > 0 {
+            format!(",\"dropped_step_properties\":{had_step_props}")
+        } else {
+            String::new()
+        }
     );
 
     for b in backends.split(',') {
@@ -145,7 +174,11 @@ fn main() {
                 let r = spock_engine::check(&program, &opts);
                 println!(
                     "{{{head},\"backend\":\"cpu\",\"outcome\":{},\"distinct\":{},\"generated\":{},\"depth\":{},\"ms\":{:.1}}}",
-                    esc(&tag(&r.outcome)), r.distinct, r.generated, r.depth, t.elapsed().as_secs_f64() * 1e3
+                    esc(&tag(&r.outcome)),
+                    r.distinct,
+                    r.generated,
+                    r.depth,
+                    t.elapsed().as_secs_f64() * 1e3
                 );
             }
             "api" => {
@@ -153,14 +186,26 @@ fn main() {
                 let res = spock_gpu::check(&program, &opts, spock_gpu::Backend::Auto);
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 match res {
-                    Ok(spock_gpu::GpuCheckResult::Checked { report, int_bits, replayed_on_cpu, .. }) => println!(
+                    Ok(spock_gpu::GpuCheckResult::Checked {
+                        report,
+                        int_bits,
+                        replayed_on_cpu,
+                        ..
+                    }) => println!(
                         "{{{head},\"backend\":\"api\",\"outcome\":{},\"distinct\":{},\"generated\":{},\"depth\":{},\"int_bits\":{int_bits},\"replayed\":{replayed_on_cpu},\"ms\":{ms:.1}}}",
-                        esc(&tag(&report.outcome)), report.distinct, report.generated, report.depth
+                        esc(&tag(&report.outcome)),
+                        report.distinct,
+                        report.generated,
+                        report.depth
                     ),
                     Ok(spock_gpu::GpuCheckResult::Ineligible(e)) => println!(
-                        "{{{head},\"backend\":\"api\",\"ineligible\":{},\"ms\":{ms:.1}}}", esc(&e.reason)
+                        "{{{head},\"backend\":\"api\",\"ineligible\":{},\"ms\":{ms:.1}}}",
+                        esc(&e.reason)
                     ),
-                    Err(e) => println!("{{{head},\"backend\":\"api\",\"api_error\":{},\"ms\":{ms:.1}}}", esc(&e)),
+                    Err(e) => println!(
+                        "{{{head},\"backend\":\"api\",\"api_error\":{},\"ms\":{ms:.1}}}",
+                        esc(&e)
+                    ),
                 }
             }
             "lower" => {
@@ -171,14 +216,32 @@ fn main() {
                 };
                 match lower(&program, &consts, &init_states, 8, 3, true) {
                     Ok(p) => {
-                        let kernel = if p.layout.total_bits <= 52 { "quot32" } else if p.layout.total_bits <= 62 { "inline62" } else { "slab" };
-                        let fields: Vec<String> = p.layout.fields.iter().map(|f| format!("{}:{}", f.name, f.ty.bits())).collect();
+                        let kernel = if p.layout.total_bits <= 52 {
+                            "quot32"
+                        } else if p.layout.total_bits <= 62 {
+                            "inline62"
+                        } else {
+                            "slab"
+                        };
+                        let fields: Vec<String> = p
+                            .layout
+                            .fields
+                            .iter()
+                            .map(|f| format!("{}:{}", f.name, f.ty.bits()))
+                            .collect();
                         println!(
                             "{{{head},\"backend\":\"lower\",\"total_bits\":{},\"words\":{},\"actions\":{},\"kernel\":\"{kernel}\",\"init_states\":{},\"fields\":{}}}",
-                            p.layout.total_bits, p.layout.words, p.actions.len(), init_states.len(), esc(&fields.join(" "))
+                            p.layout.total_bits,
+                            p.layout.words,
+                            p.actions.len(),
+                            init_states.len(),
+                            esc(&fields.join(" "))
                         );
                     }
-                    Err(e) => println!("{{{head},\"backend\":\"lower\",\"ineligible\":{}}}", esc(&e.reason)),
+                    Err(e) => println!(
+                        "{{{head},\"backend\":\"lower\",\"ineligible\":{}}}",
+                        esc(&e.reason)
+                    ),
                 }
             }
             "packed" | "metal" | "cuda" => {
@@ -188,50 +251,85 @@ fn main() {
                     Seed::Done(r) => {
                         println!(
                             "{{{head},\"backend\":\"{b}\",\"seed_done\":{},\"distinct\":{},\"generated\":{},\"depth\":{}}}",
-                            esc(&tag(&r.outcome)), r.distinct, r.generated, r.depth
+                            esc(&tag(&r.outcome)),
+                            r.distinct,
+                            r.generated,
+                            r.depth
                         );
                         continue;
                     }
-                    Seed::Ready { consts, init_states, init_generated } => (consts, init_states, init_generated),
+                    Seed::Ready { consts, init_states, init_generated } => {
+                        (consts, init_states, init_generated)
+                    }
                 };
                 let seed_ms = t0.elapsed().as_secs_f64() * 1e3;
                 let mut tries = Vec::new();
                 let mut printed = false;
                 // Mirrors spock_gpu::check_with_options: int widths (unsigned-3 first when the
                 // program prefers it) and Seq capacities widen independently.
-                let int_widths: &[u32] = if spock_gpu::lower::program_prefers_unsigned3(&program, &init_states) {
-                    &[3, 6, 8, 16, 32]
-                } else {
-                    &[6, 8, 16, 32]
-                };
+                let int_widths: &[u32] =
+                    if spock_gpu::lower::program_prefers_unsigned3(&program, &init_states) {
+                        &[3, 6, 8, 16, 32]
+                    } else {
+                        &[6, 8, 16, 32]
+                    };
                 const SEQ_CAPS: [u32; 4] = [3, 7, 15, 31];
                 let (mut int_idx, mut seq_idx) = (0usize, 0usize);
                 loop {
                     let int_bits = int_widths[int_idx];
                     let seq_cap = SEQ_CAPS[seq_idx];
                     let tl = Instant::now();
-                    let prog = match lower(&program, &consts, &init_states, int_bits, seq_cap, false) {
+                    let prog = match lower(
+                        &program,
+                        &consts,
+                        &init_states,
+                        int_bits,
+                        seq_cap,
+                        false,
+                    ) {
                         Ok(p) => p,
                         Err(e) => {
-                            println!("{{{head},\"backend\":\"{b}\",\"ineligible\":{},\"int_bits\":{int_bits}}}", esc(&e.reason));
+                            println!(
+                                "{{{head},\"backend\":\"{b}\",\"ineligible\":{},\"int_bits\":{int_bits}}}",
+                                esc(&e.reason)
+                            );
                             printed = true;
                             break;
                         }
                     };
                     let lower_ms = tl.elapsed().as_secs_f64() * 1e3;
                     if let Some(p) = &dump_msl {
-                        std::fs::write(format!("{p}.{int_bits}.metal"), spock_gpu::msl::emit_msl(&prog).unwrap_or_else(|e| format!("// {e}\n"))).unwrap();
+                        std::fs::write(
+                            format!("{p}.{int_bits}.metal"),
+                            spock_gpu::msl::emit_msl(&prog).unwrap_or_else(|e| format!("// {e}\n")),
+                        )
+                        .unwrap();
                         // 3753385: the partitioned scatter kernels are a second library, compiled
                         // only when the table passes 64 MiB.
                         let bits = prog.layout.total_bits;
                         if bits <= 52 {
-                            std::fs::write(format!("{p}.{int_bits}.scatter.metal"), spock_gpu::msl::emit_msl_quot32_scatter(&prog).unwrap_or_else(|e| format!("// {e}\n"))).unwrap();
+                            std::fs::write(
+                                format!("{p}.{int_bits}.scatter.metal"),
+                                spock_gpu::msl::emit_msl_quot32_scatter(&prog)
+                                    .unwrap_or_else(|e| format!("// {e}\n")),
+                            )
+                            .unwrap();
                         } else if bits <= 62 {
-                            std::fs::write(format!("{p}.{int_bits}.scatter.metal"), spock_gpu::msl::emit_msl_inline62_scatter(&prog).unwrap_or_else(|e| format!("// {e}\n"))).unwrap();
+                            std::fs::write(
+                                format!("{p}.{int_bits}.scatter.metal"),
+                                spock_gpu::msl::emit_msl_inline62_scatter(&prog)
+                                    .unwrap_or_else(|e| format!("// {e}\n")),
+                            )
+                            .unwrap();
                         }
                         // 08618aa: the 2,048-partition SLAB is a third library, the one every
                         // cascade ends in, and the flat SLAB's handoff above 4M states.
-                        std::fs::write(format!("{p}.{int_bits}.slabpart.metal"), spock_gpu::msl::emit_msl_slab_partitioned(&prog).unwrap_or_else(|e| format!("// {e}\n"))).unwrap();
+                        std::fs::write(
+                            format!("{p}.{int_bits}.slabpart.metal"),
+                            spock_gpu::msl::emit_msl_slab_partitioned(&prog)
+                                .unwrap_or_else(|e| format!("// {e}\n")),
+                        )
+                        .unwrap();
                     }
                     let mut init_packed = Vec::new();
                     let mut overflow = false;
@@ -240,37 +338,76 @@ fn main() {
                     for st in &init_states {
                         match prog.layout.pack_state(st) {
                             Ok(w) => init_packed.push(w),
-                            Err(PackError::IntOverflow { .. }) => { overflow = true; break; }
-                            Err(PackError::SeqOverflow { .. }) => { seq_over = true; break; }
-                            Err(e) => { bad = Some(format!("{e:?}")); break; }
+                            Err(PackError::IntOverflow { .. }) => {
+                                overflow = true;
+                                break;
+                            }
+                            Err(PackError::SeqOverflow { .. }) => {
+                                seq_over = true;
+                                break;
+                            }
+                            Err(e) => {
+                                bad = Some(format!("{e:?}"));
+                                break;
+                            }
                         }
                     }
                     if let Some(e) = bad {
-                        println!("{{{head},\"backend\":\"{b}\",\"pack_error\":{},\"int_bits\":{int_bits},\"seq_cap\":{seq_cap}}}", esc(&e));
+                        println!(
+                            "{{{head},\"backend\":\"{b}\",\"pack_error\":{},\"int_bits\":{int_bits},\"seq_cap\":{seq_cap}}}",
+                            esc(&e)
+                        );
                         printed = true;
                         break;
                     }
                     if overflow {
                         tries.push(format!("{int_bits}/{seq_cap}:init_overflow"));
-                        if int_idx + 1 < int_widths.len() { int_idx += 1; continue; }
+                        if int_idx + 1 < int_widths.len() {
+                            int_idx += 1;
+                            continue;
+                        }
                         break;
                     }
                     if seq_over {
                         tries.push(format!("{int_bits}/{seq_cap}:init_seq_overflow"));
-                        if seq_idx + 1 < SEQ_CAPS.len() { seq_idx += 1; continue; }
+                        if seq_idx + 1 < SEQ_CAPS.len() {
+                            seq_idx += 1;
+                            continue;
+                        }
                         break;
                     }
                     let tb = Instant::now();
                     let (out, extra) = if b == "packed" {
-                        (run_packed_cpu(&prog, &init_packed, init_generated, max_distinct), String::new())
+                        (
+                            run_packed_cpu(&prog, &init_packed, init_generated, max_distinct),
+                            String::new(),
+                        )
                     } else {
-                        match spock_gpu::run_native_gpu(&prog, &init_packed, init_generated, max_distinct) {
-                            Ok((o, st)) => (o, format!(
-                                ",\"compile_ms\":{:.1},\"bfs_ms\":{:.1},\"expand_ms\":{:.1},\"claim_ms\":{:.1},\"rehash_ms\":{:.1},\"levels\":{},\"rehashes\":{},\"table_cap\":{}",
-                                st.compile_ms, st.bfs_ms, st.expand_ms, st.claim_ms, st.rehash_ms, st.levels, st.rehashes, st.table_cap
-                            )),
+                        match spock_gpu::run_native_gpu(
+                            &prog,
+                            &init_packed,
+                            init_generated,
+                            max_distinct,
+                        ) {
+                            Ok((o, st)) => (
+                                o,
+                                format!(
+                                    ",\"compile_ms\":{:.1},\"bfs_ms\":{:.1},\"expand_ms\":{:.1},\"claim_ms\":{:.1},\"rehash_ms\":{:.1},\"levels\":{},\"rehashes\":{},\"table_cap\":{}",
+                                    st.compile_ms,
+                                    st.bfs_ms,
+                                    st.expand_ms,
+                                    st.claim_ms,
+                                    st.rehash_ms,
+                                    st.levels,
+                                    st.rehashes,
+                                    st.table_cap
+                                ),
+                            ),
                             Err(e) => {
-                                println!("{{{head},\"backend\":\"{b}\",\"run_error\":{},\"int_bits\":{int_bits}}}", esc(&e));
+                                println!(
+                                    "{{{head},\"backend\":\"{b}\",\"run_error\":{},\"int_bits\":{int_bits}}}",
+                                    esc(&e)
+                                );
                                 printed = true;
                                 break;
                             }
@@ -280,25 +417,40 @@ fn main() {
                     let (t, counts) = raw_tag(&out);
                     if t == "int_overflow" {
                         tries.push(format!("{int_bits}/{seq_cap}:overflow@{run_ms:.0}ms"));
-                        if int_idx + 1 < int_widths.len() { int_idx += 1; continue; }
+                        if int_idx + 1 < int_widths.len() {
+                            int_idx += 1;
+                            continue;
+                        }
                         break;
                     }
                     if t == "seq_overflow" {
                         tries.push(format!("{int_bits}/{seq_cap}:seq_overflow@{run_ms:.0}ms"));
-                        if seq_idx + 1 < SEQ_CAPS.len() { seq_idx += 1; continue; }
+                        if seq_idx + 1 < SEQ_CAPS.len() {
+                            seq_idx += 1;
+                            continue;
+                        }
                         break;
                     }
-                    let c = counts.map_or(String::new(), |(d, g, dp)| format!(",\"distinct\":{d},\"generated\":{g},\"depth\":{dp}"));
+                    let c = counts.map_or(String::new(), |(d, g, dp)| {
+                        format!(",\"distinct\":{d},\"generated\":{g},\"depth\":{dp}")
+                    });
                     println!(
                         "{{{head},\"backend\":\"{b}\",\"outcome\":{}{c},\"int_bits\":{int_bits},\"seq_cap\":{seq_cap},\"words\":{},\"total_bits\":{},\"actions\":{},\"tries\":{},\"seed_ms\":{seed_ms:.1},\"lower_ms\":{lower_ms:.1},\"ms\":{run_ms:.1}{extra}}}",
-                        esc(&t), prog.layout.words, prog.layout.total_bits, prog.actions.len(), esc(&tries.join(" "))
+                        esc(&t),
+                        prog.layout.words,
+                        prog.layout.total_bits,
+                        prog.actions.len(),
+                        esc(&tries.join(" "))
                     );
                     printed = true;
                     break;
                 }
                 if !printed {
                     // Every width and capacity tried: check() would report Ineligible here.
-                    println!("{{{head},\"backend\":\"{b}\",\"outcome\":\"overflow_32\",\"tries\":{}}}", esc(&tries.join(" ")));
+                    println!(
+                        "{{{head},\"backend\":\"{b}\",\"outcome\":\"overflow_32\",\"tries\":{}}}",
+                        esc(&tries.join(" "))
+                    );
                 }
             }
             other => panic!("unknown backend {other}"),
