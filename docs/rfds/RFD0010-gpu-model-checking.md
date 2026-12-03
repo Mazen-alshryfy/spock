@@ -151,19 +151,19 @@ Compiler & codegen highlights:
 
 ### Verified Exact-State Benchmarks (Apple M4 Pro Metal & NVIDIA RTX 2080 Ti CUDA)
 
-Head-to-head on the same 12-core Apple M4 Pro (16 GPU cores, 48 GiB Unified Memory) against
-`warpspec` v0.1.0 Metal (BFS, 64-bit lossy fingerprints) and TLC 1.8.0 (12 workers, total wall),
+On the same 12-core Apple M4 Pro (16 GPU cores, 48 GiB Unified Memory) against
+`warpspec` v0.1.0 Metal (BFS, 64-bit lossy fingerprints; separate sessions, not alternating runs) and TLC 1.8.0 (12 workers, total wall),
 plus Linux NVIDIA GeForce RTX 2080 Ti (68 SMs, 11 GiB GDDR6, `sm_75`, 616 GB/s):
 
 | Model | Tier | Distinct | TLC (12w total) | `warpspec` Metal (fp64 BFS) | `spock_gpu` M4 Pro Metal (exact) | `spock_gpu` RTX 2080 Ti CUDA (exact, 616 GB/s) |
 |---|---|---:|---:|---:|---:|---:|
 | `paxos_commit::two_rms` | `SLAB` (6w) | 1,321,761 | 22.88 s | 30.2 ms | 45.0 ms BFS (0.10 s warm CLI) | 22.4 ms BFS (0.40 s warm / 0.99 s cold CLI) |
 | `tcommit` (`RM = 14`) | `QUOT32` (28b) | 4,799,352 | — | — | 76.0 ms BFS (0.65 s cold) | 27.5–32.1 ms BFS (2.05–2.37 s cold) |
-| `ewd998` (`N = 4`, safety)* | `QUOT32` (49b) | 248,006,200 | 401.5 s* | 1.873 s (def) / 2.082 s (`--slots`) | **1.326 s BFS** (2.2 s cold idle) | 0.702 s BFS (1.24 s warm / 2.01–2.45 s cold, 353M/s) |
+| `ewd998` (`N = 4`, safety)* | `QUOT32` (49b) | 248,006,200 | 401.5 s* | 1.873 s (def) / 2.082 s (`--slots`) | 1.326 s BFS (2.2 s cold idle) | 0.702 s BFS (1.24 s warm / 2.01–2.45 s cold, 353M/s) |
 | `key_value_store` (`k2v2t4`, no sym) | `QUOT32` (40b) | 343,576,953 | — | — | 3.310 s BFS (4.0 s cold idle) | 1.916 s BFS (3.21 s cold, 179.3M/s) |
-| `lamport_mutex` (`N = 4, C = 5`) | `SLAB` (12w) | 561,679,480 | 1,824 s | 19.175 s (def) / 13.506 s (`2^31`) | **13.172 s BFS** (42.6M/s) | OOM (>11 GiB VRAM) |
+| `lamport_mutex` (`N = 4, C = 5`) | `SLAB` (12w) | 561,679,480 | 1,824 s | 19.175 s (def) / 13.506 s (`2^31`) | 13.172 s BFS (42.6M/s) | OOM (>11 GiB VRAM) |
 
-Bold highlights same-hardware M4 Pro wins over `warpspec` (273 GB/s Unified Memory); the RTX 2080 Ti CUDA column is a separate discrete 616 GB/s GDDR6 host. *TLC's `EWD998.cfg` checks temporal properties `Liveness` and `TDSpec`; GPU runs check safety only (`skip_liveness = true`). CUDA cold wall-clock clears `~/.cache/spock/cuda-ptx` while `~/.nv/ComputeCache` retains driver SASS.
+The `spock_gpu` M4 Pro times are best of several runs on an idle machine; the `warpspec` times come from separate sessions on the same M4 Pro, not alternating runs. An independent re-measurement of EWD998 under desktop load 4–6.5 gave `spock_gpu` 1.85–2.84 s BFS, which spans `warpspec`'s 1.873 s, so this table claims no speed-up over `warpspec` until both are re-measured back to back. The RTX 2080 Ti CUDA column is a separate discrete 616 GB/s GDDR6 host. *TLC's `EWD998.cfg` checks temporal properties `Liveness` and `TDSpec`; GPU runs check safety only (`skip_liveness = true`). CUDA cold wall-clock clears `~/.cache/spock/cuda-ptx` while `~/.nv/ComputeCache` retains driver SASS.
 
 Corpus coverage: **100 / 184 (54.3%)** safety-eligible on Metal (0 parity failures; **41 / 41** `corpus_census` + 18-group strict adversarial regression verified with 0 mismatches on CUDA);
 **52 / 184** models run directly on GPU under default `spock check --gpu` on Metal (59 counting 7 init-decided models; temporal models fall back

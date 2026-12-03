@@ -15,9 +15,9 @@ const GPU_HEAD = ['Model', 'Exact states', 'TLC, 12 workers', 'warpspec, Metal',
 const GPU_ROWS: Row[] = [
   { cells: ['paxos_commit two_rms', '1,321,761', '22.88 s', '0.030 s', '0.049 s (0.13 s)', '0.022 s (0.39 s)'] },
   { cells: ['tcommit, 14 RMs', '4,799,352', '—', '—', '0.076 s (0.65 s)', '0.028 s (2.05 s)'] },
-  { cells: ['ewd998, N = 4, safety*', '248,006,200', '401.5 s*', '1.873 s', '1.326 s (2.2 s)', '0.702 s (1.24 s)'], em: 4 },
+  { cells: ['ewd998, N = 4, safety*', '248,006,200', '401.5 s*', '1.873 s', '1.326 s (2.2 s)', '0.702 s (1.24 s)'] },
   { cells: ['key_value_store k2v2t4', '343,576,953', '—', '—', '3.310 s (4.0 s)', '1.916 s (3.21 s)'] },
-  { cells: ['lamport_mutex, N = 4', '561,679,480', '1,824 s', '19.175 s', '13.172 s', 'out of memory, 11 GiB'], em: 4 },
+  { cells: ['lamport_mutex, N = 4', '561,679,480', '1,824 s', '19.175 s', '13.172 s', 'out of memory, 11 GiB'] },
 ];
 
 const CPU_HEAD = ['Model', 'Distinct states', 'TLC', 'everystate', 'spock'];

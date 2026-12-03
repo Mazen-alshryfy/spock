@@ -182,7 +182,7 @@ export function landing(): string {
     </div>
     <pre class="run">${paintTerminal(GPU_RUN)}</pre>
     ${gpuTable()}
-    <p class="note">warpspec stores 64-bit fingerprints; spock stores exact states. Both ran on the same M4 Pro; the RTX 2080 Ti is a separate Linux machine. *TLC’s configuration also checks two temporal properties; the GPU runs check safety only.</p>
+    <p class="note">warpspec stores 64-bit fingerprints; spock stores exact states. spock’s M4 Pro times are the best of several runs on an idle machine, and warpspec’s come from separate runs on the same M4 Pro, so the two columns are not a head-to-head result. The RTX 2080 Ti is a separate Linux machine. *TLC’s configuration also checks two temporal properties; the GPU runs check safety only.</p>
     <div class="pair">
       ${cpuTable()}
       ${proveTable()}
