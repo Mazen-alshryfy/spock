@@ -58,11 +58,16 @@ impl Kind {
 }
 
 /// Words per chunk. A value longer than a chunk gets a chunk of its own.
-const CHUNK: usize = 1 << 20;
+const CHUNK: usize = 1 << OFFSET_BITS;
 /// An id is its writer, its chunk and its offset in the chunk, from the high bits down.
-/// Machine code reads entries by them ([`Store::chunk_tables`]).
-pub(crate) const OFFSET_BITS: u32 = 20;
-pub(crate) const CHUNK_BITS: u32 = 16;
+/// Machine code reads entries by them ([`Store::chunk_tables`]). Chunks are smaller in wasm,
+/// where a chunk's memory is taken whole when it is made, not page by page as it is used
+/// (RFD0011): there 2^13 chunks of 2^16 words make 4 GiB, all that wasm32 has.
+pub(crate) const OFFSET_BITS: u32 = if cfg!(target_family = "wasm") { 16 } else { 20 };
+pub(crate) const CHUNK_BITS: u32 = if cfg!(target_family = "wasm") { 13 } else { 16 };
+/// The log2 of the slots a check's store and seen set start with. They grow as they fill,
+/// and in wasm they start small, since a table's memory is taken whole there too.
+pub(crate) const FIRST_LOG2: u32 = if cfg!(target_family = "wasm") { 14 } else { 20 };
 const CHUNKS: usize = 1 << CHUNK_BITS;
 pub(crate) const WRITER_SHIFT: u32 = OFFSET_BITS + CHUNK_BITS;
 const ID_BITS: u32 = 48;

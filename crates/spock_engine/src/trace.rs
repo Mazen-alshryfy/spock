@@ -29,7 +29,7 @@ use crate::{
     report::{State, Value, decode, decode_fields},
     rt::{Error, Heap},
     search::{failing, panic_message},
-    store::Store,
+    store::{FIRST_LOG2, Store},
     vm::Vm,
     word::Word,
 };
@@ -429,7 +429,7 @@ impl Session {
             at: None,
             behavior: Vec::new(),
         };
-        let store = Store::new(20, 1);
+        let store = Store::new(FIRST_LOG2, 1);
         let lowered = properties::lower(program);
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));

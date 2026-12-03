@@ -41,7 +41,7 @@ use crate::{
     rt::{Error, Heap},
     seen::{Inserted, SeenSet, StateId},
     split::Splitter,
-    store::Store,
+    store::{FIRST_LOG2, Store},
     symmetry::{Renamer, Symmetry},
     threads,
     vm::Vm,
@@ -439,7 +439,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
     let (program, initial) = (&*lowered.program, &lowered.initial[..]);
     let unchecked = &lowered.unchecked;
     let workers = threads::workers(options.workers);
-    let store = Store::new(20, workers + 1);
+    let store = Store::new(FIRST_LOG2, workers + 1);
     let mut heap = Heap::new(store.writer(0));
     let report = |distinct: usize, generated: u64, depth: u32, outcome: Outcome| Report {
         distinct: distinct as u64,
@@ -468,7 +468,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         .collect();
 
     let vars = compiled.vars;
-    let seen = SeenSet::new(2 * vars.max(1), 20, workers + 1);
+    let seen = SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1);
     let shared = Shared {
         workers,
         program,
@@ -554,7 +554,7 @@ fn run(
 ) -> (Report, bool) {
     let started = Instant::now();
     let workers = threads::workers(options.workers);
-    let store = Store::new(20, workers + 1);
+    let store = Store::new(FIRST_LOG2, workers + 1);
     let mut heap = Heap::new(store.writer(0));
     let report = |distinct: usize, generated: u64, depth: u32, outcome: Outcome| Report {
         distinct: distinct as u64,
@@ -602,7 +602,7 @@ fn run(
     // Under a symmetry, an entry is the state and then its key, of the same width.
     let (seen, key_at) = match &compiled.symmetry {
         Some(_) => (SeenSet::keyed(4 * vars, 2 * vars, 20, workers + 1), 2 * vars),
-        None => (SeenSet::new(2 * vars.max(1), 20, workers + 1), 0),
+        None => (SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1), 0),
     };
     let shared = Shared {
         workers,

@@ -35,9 +35,10 @@ use crate::{
     store::{REHASH_RUN, in_parallel, put_rehashed, zeroed_slots},
 };
 
-/// States per arena chunk.
-const CHUNK: usize = 1 << 16;
-/// Chunks per arena: 2^16 chunks of 2^16 states is 2^32 states per worker.
+/// States per arena chunk: fewer in wasm, where a chunk's memory is taken whole when it is
+/// made (RFD0011).
+const CHUNK: usize = if cfg!(target_family = "wasm") { 1 << 12 } else { 1 << 16 };
+/// Chunks per arena: 2^16 chunks of 2^16 states is 2^32 states per worker, and in wasm 2^28.
 const CHUNKS: usize = 1 << 16;
 const INDEX_BITS: u32 = 40;
 const WORKER_BITS: u32 = 8;
