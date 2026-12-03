@@ -5,7 +5,7 @@
  */
 import { esc } from './html.ts';
 import { onboardPrompt } from './onboarding.ts';
-import { benchCard, cpuTable, gpuTable, proveTable } from './results.ts';
+import { compareCard, gpuTable, gpuVsCpuTable, proveTable } from './results.ts';
 import { GPU_RUN, paintCode, paintTerminal, STEPS } from './sessions.ts';
 
 const VERSION = '0.11.0';
@@ -146,7 +146,6 @@ export function landing(): string {
   <img class="mark" src="/spock.svg" width="84" height="84" alt="">
   <h1 id="title">spock</h1>
   <p class="tagline">modern formal specification for humans &amp; agents</p>
-  <p class="subline"><span>a typed temporal logic that improves on TLA+ ·</span> <span>exact states on CPU &amp; GPU ·</span> <span>proofs for any N</span></p>
   <div class="actions">
     ${onboardButton()}
     <span class="actions-or">or <a class="try-link" href="/try">try it in browser</a></span>
@@ -162,7 +161,8 @@ export function landing(): string {
   <section class="results" aria-labelledby="speed">
     <h2 id="speed">Every state, exactly, fast</h2>
     <p>Models compile to native code with Cranelift, and states are stored whole rather than as hashes, so two states never collide. <code>--gpu</code> runs the same search on Apple Silicon through Metal or on NVIDIA GPUs through CUDA, and falls back to the CPU for anything it cannot take.</p>
-    ${benchCard()}
+    ${compareCard()}
+    <p>Verdicts and distinct-state counts match TLC on 176/176 models, and every release reruns 179/179 models against the previous baseline.</p>
   </section>
 
   <section class="results" aria-labelledby="traces">
@@ -171,15 +171,19 @@ export function landing(): string {
     ${hooks()}
   </section>
 
-  <section class="results" aria-labelledby="tables">
-    <h2 id="tables">Every engine, side by side</h2>
-    <p>Wall clock on an Apple M4 Pro with 12 workers each; every engine finds the same distinct states. Verdicts and distinct-state counts match TLC on 176/176 models, and every release reruns 179/179 models against the previous baseline.</p>
-    ${cpuTable()}
-    <p>On the GPU: breadth-first search time, with the same run’s end-to-end time in parentheses. The RTX 2080 Ti is a separate Linux machine.</p>
+  <section class="results" aria-labelledby="gpu">
+    <h2 id="gpu">On the GPU</h2>
+    <p>Starting the GPU costs 30–70 ms, so <code>--gpu</code> pays off once a check takes more than about 70 ms on the CPU. End to end, warm, on one M4 Pro, in alternating runs:</p>
+    ${gpuVsCpuTable()}
+    <p>Breadth-first search time, with the same run’s end-to-end time in parentheses. The RTX 2080 Ti is a separate Linux machine.</p>
     <pre class="run">${paintTerminal(GPU_RUN)}</pre>
     ${gpuTable()}
     <p class="note">warpspec stores 64-bit fingerprints, and spock stores exact states. spock’s M4 Pro times are the best of several runs on an idle machine, and warpspec’s come from separate runs on the same M4 Pro, so the two columns are not a head-to-head result. *TLC’s configuration also checks two temporal properties; the GPU runs check safety only.</p>
-    <p>Proofs: a built-in EPR prover first, then Z3 or cvc5, with every obligation cached by content.</p>
+  </section>
+
+  <section class="results" aria-labelledby="proofs">
+    <h2 id="proofs">Proofs</h2>
+    <p>A built-in EPR prover first, then Z3 or cvc5, with every obligation cached by content.</p>
     ${proveTable()}
   </section>
 </main>

@@ -1,122 +1,81 @@
 /**
- * Measured `spock 0.11` numbers for the landing page, as a bar card with three views and the
- * tables behind it. Sources: paper/spock.tex and RFD0010 (CPU, proofs, GPU BFS), and the
+ * Measured `spock 0.11` numbers for the landing page: one table comparing every checker per
+ * spec, and the GPU and proof tables. Sources: paper/spock.tex and RFD0010 (CPU, proofs, GPU BFS), and the
  * adversarial audit's cli_speed run (GPU vs CPU end to end: M4 Pro, warm, three alternated
  * rounds per model).
  */
 import { esc } from './html.ts';
 
-interface Bar {
+/** The checkers in the comparison, in column order. */
+const CHECKERS = ['TLC', 'everystate', 'spock', 'spock --gpu'] as const;
+
+/** One spec, with each checker's wall-clock seconds, or `null` where it was not measured. */
+interface Compared {
   name: string;
-  size: string;
-  other: { label: string; secs: number };
-  spock: { label: string; secs: number };
+  model: string;
+  states: string;
+  secs: (number | null)[];
 }
 
-/** A view of the bar card: one comparison per model, spock's bar scaled to the other's. */
-interface BarView {
-  id: string;
-  button: string;
-  title: string;
-  sub: string;
-  bars: Bar[];
-  note: string;
-}
+const COMPARED: Compared[] = [
+  { name: 'bakery', model: 'two_procs', states: '655,200', secs: [5.18, 2.29, 0.34, null] },
+  { name: 'lamport_mutex', model: 'three_procs', states: '724,274', secs: [3.52, 1.24, 0.3, 0.11] },
+  { name: 'paxos_commit', model: 'two_rms', states: '1,321,761', secs: [22.88, 6.0, 1.16, 0.13] },
+  { name: 'cf1s_folklore', model: 'four_procs', states: '2,057,174', secs: [30.9, 6.52, 3.08, null] },
+  { name: 'boulanger', model: 'three_procs', states: '7,866,982', secs: [34.87, 29.11, 4.41, null] },
+  { name: 'slush', model: 'medium', states: '9,886,336', secs: [45.02, 18.03, 4.97, null] },
+];
 
 const s = (secs: number): string => (secs < 1 ? `${Math.round(secs * 1000)} ms` : `${secs.toFixed(2)} s`);
 
-const VIEWS: BarView[] = [
-  {
-    id: 'cpu',
-    button: 'vs everystate',
-    title: 'Time to check every state',
-    sub: 'Fastest other = 100%',
-    bars: [
-      { name: 'bakery', size: 'two_procs, 655K states', other: { label: 'everystate', secs: 2.29 }, spock: { label: 'spock', secs: 0.34 } },
-      { name: 'boulanger', size: 'three_procs, 7.9M states', other: { label: 'everystate', secs: 29.11 }, spock: { label: 'spock', secs: 4.41 } },
-      { name: 'paxos_commit', size: 'two_rms, 1.3M states', other: { label: 'everystate', secs: 6.0 }, spock: { label: 'spock', secs: 1.16 } },
-      { name: 'lamport_mutex', size: 'three_procs, 724K states', other: { label: 'everystate', secs: 1.24 }, spock: { label: 'spock', secs: 0.3 } },
-      { name: 'slush', size: 'medium, 9.9M states', other: { label: 'everystate', secs: 18.03 }, spock: { label: 'spock', secs: 4.97 } },
-      { name: 'cf1s_folklore', size: 'four_procs, 2.1M states', other: { label: 'everystate', secs: 6.52 }, spock: { label: 'spock', secs: 3.08 } },
-    ],
-    note: 'Wall clock on an Apple M4 Pro, 12 workers each. everystate is the fastest other checker on every model here; TLC is slower still.',
-  },
-  {
-    id: 'tlc',
-    button: 'vs TLC',
-    title: 'Time to check every state',
-    sub: 'TLC = 100%',
-    bars: [
-      { name: 'paxos_commit', size: 'two_rms, 1.3M states', other: { label: 'TLC', secs: 22.88 }, spock: { label: 'spock', secs: 1.16 } },
-      { name: 'bakery', size: 'two_procs, 655K states', other: { label: 'TLC', secs: 5.18 }, spock: { label: 'spock', secs: 0.34 } },
-      { name: 'lamport_mutex', size: 'three_procs, 724K states', other: { label: 'TLC', secs: 3.52 }, spock: { label: 'spock', secs: 0.3 } },
-      { name: 'cf1s_folklore', size: 'four_procs, 2.1M states', other: { label: 'TLC', secs: 30.9 }, spock: { label: 'spock', secs: 3.08 } },
-      { name: 'slush', size: 'medium, 9.9M states', other: { label: 'TLC', secs: 45.02 }, spock: { label: 'spock', secs: 4.97 } },
-      { name: 'boulanger', size: 'three_procs, 7.9M states', other: { label: 'TLC', secs: 34.87 }, spock: { label: 'spock', secs: 4.41 } },
-    ],
-    note: 'Wall clock on an Apple M4 Pro, 12 workers each, same models and same distinct-state counts.',
-  },
-  {
-    id: 'gpu',
-    button: '--gpu vs CPU',
-    title: 'Time to check, with --gpu',
-    sub: 'spock on the CPU = 100%',
-    bars: [
-      { name: 'elevator', size: 'safety_medium', other: { label: 'CPU', secs: 20.0 }, spock: { label: '--gpu', secs: 0.32 } },
-      { name: 'elevator', size: 'safety_large', other: { label: 'CPU', secs: 56.1 }, spock: { label: '--gpu', secs: 1.6 } },
-      { name: 'key_value_store', size: 'small', other: { label: 'CPU', secs: 3.3 }, spock: { label: '--gpu', secs: 0.11 } },
-      { name: 'dijkstra_mutex', size: 'four', other: { label: 'CPU', secs: 8.6 }, spock: { label: '--gpu', secs: 0.32 } },
-      { name: 'paxos_commit', size: 'two_rms', other: { label: 'CPU', secs: 1.17 }, spock: { label: '--gpu', secs: 0.13 } },
-      { name: 'pcon_proof', size: 'mc', other: { label: 'CPU', secs: 1.93 }, spock: { label: '--gpu', secs: 0.26 } },
-      { name: 'ewd998', size: 'small', other: { label: 'CPU', secs: 0.71 }, spock: { label: '--gpu', secs: 0.1 } },
-      { name: 'lamport_mutex', size: 'three_procs', other: { label: 'CPU', secs: 0.38 }, spock: { label: '--gpu', secs: 0.11 } },
-    ],
-    note: 'End to end, warm, on one Apple M4 Pro: 12 CPU workers against Metal, in alternating runs. Starting the GPU costs 30–70 ms, so --gpu pays off only past about 70 ms of CPU time. It is faster on 9 of the 52 GPU-eligible corpus models; these are 8 of them, and the ninth ties.',
-  },
-];
-
-function barRow(label: string, secs: number, width: number, us: boolean): string {
-  return `<div class="bar-row">
-          <span class="bar-engine${us ? ' us-label' : ''}">${esc(label)}</span>
-          <svg class="bar-track" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="bar-fill ${us ? 'us' : 'other'}" width="${width.toFixed(2)}" height="10"/></svg>
-          <span class="bar-val${us ? ' us-val' : ''}">${esc(s(secs))}</span>
+/** One checker's bar, scaled to the slowest checker on the same spec. */
+function barRow(checker: string, secs: number, slowest: number, best: boolean): string {
+  const ours = checker.startsWith('spock');
+  const width = Math.max(1.5, (100 * secs) / slowest);
+  const cls = `bar-row${ours ? ' ours' : ''}${best ? ' best' : ''}`;
+  return `<div class="${cls}">
+          <span class="bar-checker">${esc(checker)}</span>
+          <svg class="bar-track" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="bar-fill" width="${width.toFixed(2)}" height="10"/></svg>
+          <span class="bar-time">${esc(s(secs))}</span>
         </div>`;
 }
 
-function barGroup(b: Bar): string {
-  const ratio = b.other.secs / b.spock.secs;
-  return `<div class="bar-group">
-        <div class="bar-head">
-          <span class="bar-title"><b>${esc(b.name)}</b> <small>${esc(b.size)}</small></span>
-          <span class="bar-badge">${ratio.toFixed(1)}× faster</span>
-        </div>
-        ${barRow(b.other.label, b.other.secs, 100, false)}
-        ${barRow(b.spock.label, b.spock.secs, (100 * b.spock.secs) / b.other.secs, true)}
+/** Every checker we have numbers for, stacked on each spec. */
+export function compareCard(): string {
+  const groups = COMPARED.map((r) => {
+    const known = r.secs.flatMap((x, i) => (x === null ? [] : [{ checker: CHECKERS[i] ?? '', secs: x }]));
+    const slowest = Math.max(...known.map((k) => k.secs));
+    const best = Math.min(...known.map((k) => k.secs));
+    const rows = known.map((k) => barRow(k.checker, k.secs, slowest, k.secs === best)).join('\n        ');
+    return `<div class="bar-group" role="group" aria-label="${esc(r.name)}">
+        <div class="bar-head"><b>${esc(r.name)}</b> <small>${esc(r.model)} · ${esc(r.states)} states</small></div>
+        ${rows}
       </div>`;
-}
-
-/** The bar card with its view switch; the first view is shown. */
-export function benchCard(): string {
-  const buttons = VIEWS.map(
-    (v, i) => `<button type="button" class="mode-btn" data-mode="${v.id}" aria-pressed="${i === 0}">${esc(v.button)}</button>`,
-  ).join('');
-  const heads = VIEWS.map(
-    (v, i) =>
-      `<span class="bench-card-title" data-mode-title="${v.id}"${i ? ' hidden' : ''}>${esc(v.title)}</span><span class="bench-card-sub" data-mode-sub="${v.id}"${i ? ' hidden' : ''}>${esc(v.sub)}</span>`,
-  ).join('');
-  const panels = VIEWS.map(
-    (v, i) =>
-      `<div class="bar-panel" data-mode-panel="${v.id}"${i ? ' hidden' : ''}>
-      ${v.bars.map(barGroup).join('\n      ')}
-      <p class="bar-note">${esc(v.note)}</p>
-    </div>`,
-  ).join('\n    ');
-  return `<div class="mode-switch-wrap"><div class="mode-switch" role="group" aria-label="Comparison">${buttons}</div></div>
-  <figure class="bench-card">
-    <figcaption class="bench-card-head">${heads}</figcaption>
-    ${panels}
+  }).join('\n      ');
+  return `<figure class="compare">
+    <figcaption><span class="compare-title">Time to check every state</span><span class="compare-sub">Wall clock, shorter is better</span></figcaption>
+    <div class="bar-groups">
+      ${groups}
+    </div>
+    <p class="compare-note">Apple M4 Pro, 12 workers each; every checker finds the same distinct states. <code>--gpu</code> is end to end on Metal, from separate runs that alternated with spock on the CPU, and is shown where it was measured.</p>
   </figure>`;
 }
+
+/** `--gpu` against spock on the CPU, end to end, where the GPU pays off. */
+export const gpuVsCpuTable = (): string =>
+  table(
+    ['Model', 'spock', 'spock --gpu'],
+    [2],
+    [
+      { name: 'elevator', detail: 'safety_medium', cells: ['20.0 s', '0.32 s'] },
+      { name: 'elevator', detail: 'safety_large', cells: ['56.1 s', '1.60 s'] },
+      { name: 'key_value_store', detail: 'small', cells: ['3.30 s', '0.11 s'] },
+      { name: 'dijkstra_mutex', detail: 'four', cells: ['8.60 s', '0.32 s'] },
+      { name: 'pcon_proof', detail: 'mc', cells: ['1.93 s', '0.26 s'] },
+      { name: 'ewd998', detail: 'small', cells: ['0.71 s', '0.10 s'] },
+    ],
+    'spock on the CPU against --gpu, end to end',
+  );
 
 interface Row {
   name: string;
@@ -139,22 +98,6 @@ function table(head: string[], us: number[], rows: Row[], label: string): string
     .join('\n');
   return `<div class="scroll"><table aria-label="${esc(label)}"><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
-
-/** CPU: every engine at 12 workers on the M4 Pro. */
-export const cpuTable = (): string =>
-  table(
-    ['Model', 'Distinct states', 'TLC', 'everystate', 'spock'],
-    [4],
-    [
-      { name: 'bakery', detail: 'two_procs', cells: ['655,200', '5.18 s', '2.29 s', '0.34 s'] },
-      { name: 'lamport_mutex', detail: 'three_procs', cells: ['724,274', '3.52 s', '1.24 s', '0.30 s'] },
-      { name: 'paxos_commit', detail: 'two_rms', cells: ['1,321,761', '22.88 s', '6.00 s', '1.16 s'] },
-      { name: 'cf1s_folklore', detail: 'four_procs', cells: ['2,057,174', '30.90 s', '6.52 s', '3.08 s'] },
-      { name: 'boulanger', detail: 'three_procs', cells: ['7,866,982', '34.87 s', '29.11 s', '4.41 s'] },
-      { name: 'slush', detail: 'medium', cells: ['9,886,336', '45.02 s', '18.03 s', '4.97 s'] },
-    ],
-    'CPU wall clock, 12 workers',
-  );
 
 /** GPU: breadth-first search time, with the same run's end-to-end time in parentheses. */
 export const gpuTable = (): string =>

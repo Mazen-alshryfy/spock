@@ -48,15 +48,3 @@ for (const list of document.querySelectorAll('.steps[role="tablist"]')) {
     });
   }
 }
-
-// The bar card's comparisons.
-const modeButtons = [...document.querySelectorAll('.mode-btn')];
-for (const btn of modeButtons) {
-  btn.addEventListener('click', () => {
-    const mode = btn.dataset.mode;
-    for (const b of modeButtons) b.setAttribute('aria-pressed', String(b === btn));
-    for (const el of document.querySelectorAll('[data-mode-panel]')) el.hidden = el.dataset.modePanel !== mode;
-    for (const el of document.querySelectorAll('[data-mode-title]')) el.hidden = el.dataset.modeTitle !== mode;
-    for (const el of document.querySelectorAll('[data-mode-sub]')) el.hidden = el.dataset.modeSub !== mode;
-  });
-}
