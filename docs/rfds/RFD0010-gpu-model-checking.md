@@ -158,7 +158,7 @@ plus Linux NVIDIA GeForce RTX 2080 Ti (68 SMs, 11 GiB GDDR6, `sm_75`, 616 GB/s):
 
 | Model | Tier | Distinct | TLC (12w total) | `warpspec` Metal (fp64 BFS) | `spock_gpu` M4 Pro Metal (exact) | `spock_gpu` RTX 2080 Ti CUDA (exact) |
 |---|---|---:|---:|---:|---:|---:|
-| `paxos_commit::two_rms` | `SLAB` (6w) | 1,321,761 | 22.88 s | **30.2 ms** | 85.4 ms BFS (~0.23 s warm CLI) | — |
+| `paxos_commit::two_rms` | `SLAB` (6w) | 1,321,761 | 22.88 s | **30.2 ms** | 85.4 ms BFS (~0.23 s warm CLI) | **34.1 ms BFS** (1.14 s cold CLI) |
 | `tcommit` (`RM = 14`) | `QUOT32` (28b) | 4,799,352 | — | — | 76.0 ms BFS (0.65 s cold) | **32.1 ms BFS** (2.37 s cold) |
 | `ewd998` (`N = 4`, safety)* | `QUOT32` (49b) | 248,006,200 | 401.5 s* | 1.873 s (def) / 2.082 s (`--slots`) | 1.326 s BFS (2.2 s cold) | **0.755 s BFS** (2.01 s cold, 328.5M/s) |
 | `key_value_store` (`k2v2t4`, no sym) | `QUOT32` (40b) | 343,576,953 | — | — | 3.310 s BFS (4.5 s cold) | **1.916 s BFS** (3.21 s cold, 179.3M/s) |

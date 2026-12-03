@@ -510,7 +510,7 @@ Table~\ref{tab:gpu} evaluates \code{spock\_gpu} across \textbf{two distinct GPU 
 \toprule
 \textbf{Benchmark} & \textbf{Tier} & \textbf{Distinct} & \textbf{\tlc{} (12w)} & \textbf{\code{warpspec} Metal} & \textbf{M4 Pro Metal} & \textbf{RTX 2080 Ti CUDA} \\
 \midrule
-\code{PaxosCommit} (\code{two\_rms}) & \code{SLAB} (6w)  &   1,321,761 &   22.88\,s &  \textbf{0.030\,s} & 0.085\,s (0.23\,s w) & --- \\
+\code{PaxosCommit} (\code{two\_rms}) & \code{SLAB} (6w)  &   1,321,761 &   22.88\,s &  \textbf{0.030\,s} & 0.085\,s (0.23\,s w) & 0.034\,s (1.14\,s c) \\
 \code{tcommit} ($\mathit{RM}=14$)   & \code{QUOT32} (28b)&   4,799,352 &       --- &       --- & 0.076\,s (0.65\,s c) & \textbf{0.032\,s} (2.37\,s c) \\
 \code{EWD998} ($N=4$, safety)$^\dagger$ & \code{QUOT32} (49b)& 248,006,200 &  401.50\,s$^\dagger$ &  1.873\,s & 1.326\,s (2.2\,s c) & \textbf{0.755\,s} (2.01\,s c) \\
 \code{kvs} (\code{k2v2t4}, no sym)  & \code{QUOT32} (40b)& 343,576,953 &       --- &       --- & 3.310\,s (4.5\,s c) & \textbf{1.916\,s} (3.21\,s c) \\
