@@ -19,7 +19,10 @@ use metal::{
 use crate::{
     eval::PackedOutcome,
     lower::PackedProgram,
-    msl::{emit_msl, emit_msl_inline62, emit_msl_inline62_scatter, emit_msl_quot32_scatter},
+    msl::{
+        emit_msl, emit_msl_inline62, emit_msl_inline62_scatter, emit_msl_quot32_scatter,
+        emit_msl_slab,
+    },
 };
 
 /// Timing breakdown from a GPU Metal run (useful for benchmarking and diagnostics).
@@ -414,7 +417,7 @@ pub fn run_metal(
         )? {
             return Ok(res);
         }
-        // Rare fallback if QUOT32 hit probe-distance or frontier-buffer overflow: run inline62.
+        // Rare fallback if QUOT32 hit probe-distance or frontier-buffer overflow: try inline62, then SLAB.
         let msl2 = emit_msl_inline62(prog);
         let (lib2, pipes2) = compile_library_with_deadline(
             msl2,
@@ -422,7 +425,7 @@ pub fn run_metal(
         )?;
         let [p_expand, p_claim, p_commit] = pipes2.as_slice() else { unreachable!() };
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
-        return run_inline62(
+        if let Some(res) = run_inline62(
             &device,
             &queue,
             &lib2,
@@ -434,6 +437,28 @@ pub fn run_metal(
             p_expand,
             p_claim,
             p_commit,
+        )? {
+            return Ok(res);
+        }
+        let msl3 = emit_msl_slab(prog);
+        let pipes3 = compile_pipelines_with_deadline(
+            msl3,
+            &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
+        )?;
+        let [p_expand, p_claim, p_commit, p_rehash] = pipes3.as_slice() else { unreachable!() };
+        let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+        return run_slab(
+            &device,
+            &queue,
+            prog,
+            init_packed,
+            init_generated,
+            max_distinct,
+            compile_ms,
+            p_expand,
+            p_claim,
+            p_commit,
+            p_rehash,
         );
     }
 
@@ -444,7 +469,7 @@ pub fn run_metal(
         )?;
         let [p_expand, p_claim, p_commit] = pipes.as_slice() else { unreachable!() };
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
-        run_inline62(
+        if let Some(res) = run_inline62(
             &device,
             &queue,
             &lib,
@@ -456,6 +481,28 @@ pub fn run_metal(
             p_expand,
             p_claim,
             p_commit,
+        )? {
+            return Ok(res);
+        }
+        let msl3 = emit_msl_slab(prog);
+        let pipes3 = compile_pipelines_with_deadline(
+            msl3,
+            &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
+        )?;
+        let [p_expand, p_claim, p_commit, p_rehash] = pipes3.as_slice() else { unreachable!() };
+        let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+        run_slab(
+            &device,
+            &queue,
+            prog,
+            init_packed,
+            init_generated,
+            max_distinct,
+            compile_ms,
+            p_expand,
+            p_claim,
+            p_commit,
+            p_rehash,
         )
     } else {
         let pipes = compile_pipelines_with_deadline(
@@ -1013,7 +1060,7 @@ fn run_inline62(
     p_expand: &ComputePipelineState,
     p_claim: &ComputePipelineState,
     p_commit: &ComputePipelineState,
-) -> Result<(PackedOutcome, GpuStats), String> {
+) -> Result<Option<(PackedOutcome, GpuStats)>, String> {
     const INLINE62_PART_K: u32 = 18; // 256K uint2 slots = 2 MiB/partition -> P=2048 at 4 GiB!
     const SCATTER_TOTAL_SLOTS: usize = 1 << 28; // 256M uint2 slots = 2 GiB (4x fewer 4 GiB SLC sweeps!)
     const TGS_PER_PART: usize = 64; // 64 TGs/partition keeps 2-4 MiB hot in 24 MiB SLC!
@@ -1092,10 +1139,10 @@ fn run_inline62(
         && seen_count as u64 > max
     {
         stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
-        return Ok((
+        return Ok(Some((
             PackedOutcome::MaxDistinctExceeded { distinct: seen_count as u64, generated, depth },
             stats,
-        ));
+        )));
     }
 
     let mut scatter_pipes: Option<(ComputePipelineState, ComputePipelineState)> = None;
@@ -1158,7 +1205,7 @@ fn run_inline62(
                 }
                 if let Some(out) = decode_fault(prog, st, depth) {
                     stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
-                    return Ok((out, stats));
+                    return Ok(Some((out, stats)));
                 }
                 break (
                     st.cand_count as usize,
@@ -1170,7 +1217,7 @@ fn run_inline62(
                 (lg, 0usize)
             } else {
                 if cand_count >= (1usize << 30) {
-                    return Err("inline62 cand_count exceeds 2^30 claim-tag limit".to_owned());
+                    return Ok(None);
                 }
                 let needed_seen = seen_count + cand_count;
                 if needed_seen * 100 > table_cap * 65 {
@@ -1182,12 +1229,13 @@ fn run_inline62(
                     }
                     let old_cap_u32 = checked_u32(table_cap, "inline62 rehash old_cap")?;
                     if new_cap >= (1usize << 32) {
-                        return Err("inline62 seen_table exceeds 2^31 slot limit".to_owned());
+                        return Ok(None);
                     }
                     let new_k = new_cap.trailing_zeros();
                     let new_part_k = new_k.min(INLINE62_PART_K);
                     let new_part_mask = (1u32 << new_part_k) - 1;
                     let new_table = try_alloc_zeroed_gpu(device, queue, new_cap * 8)?;
+                    write_pod(&status_buf, StatusWords::default());
                     write_pod(
                         &params_buf,
                         ParamsWords {
@@ -1208,9 +1256,14 @@ fn run_inline62(
                     dispatch_1d(cmd, p_rehash, table_cap, |enc| {
                         enc.set_buffer(0, Some(&seen_table), 0);
                         enc.set_buffer(1, Some(&new_table), 0);
-                        enc.set_buffer(2, Some(&params_buf), 0);
+                        enc.set_buffer(2, Some(&status_buf), 0);
+                        enc.set_buffer(3, Some(&params_buf), 0);
                     });
                     wait_cmd(cmd)?;
+                    let rst: StatusWords = read_pod(&status_buf);
+                    if rst.fault_kind != 0 {
+                        return Ok(None);
+                    }
                     seen_table = new_table;
                     table_cap = new_cap;
                     table_k = new_k;
@@ -1272,9 +1325,12 @@ fn run_inline62(
                 stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
                 let st: StatusWords = read_pod(&status_buf);
+                if st.fault_kind == 6 || st.fault_kind == 7 {
+                    return Ok(None);
+                }
                 if let Some(out) = decode_fault(prog, st, depth) {
                     stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
-                    return Ok((out, stats));
+                    return Ok(Some((out, stats)));
                 }
                 (lg, st.next_count as usize)
             }
@@ -1326,12 +1382,13 @@ fn run_inline62(
                     }
                     let old_cap_u32 = checked_u32(table_cap, "inline62 rehash old_cap")?;
                     if new_cap >= (1usize << 32) {
-                        return Err("inline62 seen_table exceeds 2^31 slot limit".to_owned());
+                        return Ok(None);
                     }
                     let new_k = new_cap.trailing_zeros();
                     let new_part_k = new_k.min(INLINE62_PART_K);
                     let new_part_mask = (1u32 << new_part_k) - 1;
                     let new_table = try_alloc_zeroed_gpu(device, queue, new_cap * 8)?;
+                    write_pod(&status_buf, StatusWords::default());
                     write_pod(
                         &params_buf,
                         ParamsWords {
@@ -1352,9 +1409,14 @@ fn run_inline62(
                     dispatch_1d(cmd, p_rehash, table_cap, |enc| {
                         enc.set_buffer(0, Some(&seen_table), 0);
                         enc.set_buffer(1, Some(&new_table), 0);
-                        enc.set_buffer(2, Some(&params_buf), 0);
+                        enc.set_buffer(2, Some(&status_buf), 0);
+                        enc.set_buffer(3, Some(&params_buf), 0);
                     });
                     wait_cmd(cmd)?;
+                    let rst: StatusWords = read_pod(&status_buf);
+                    if rst.fault_kind != 0 {
+                        return Ok(None);
+                    }
                     seen_table = new_table;
                     table_cap = new_cap;
                     table_k = new_k;
@@ -1398,7 +1460,7 @@ fn run_inline62(
                     let st: StatusWords = read_pod(&status_buf);
                     if st.fault_kind == 6 {
                         if cur_chunk <= 1024 {
-                            return Err("inline62 scatter slice overflow at min chunk".to_owned());
+                            return Ok(None);
                         }
                         cur_chunk = (cur_chunk / 2).max(1024);
                         chunk_limit = cur_chunk;
@@ -1406,10 +1468,85 @@ fn run_inline62(
                     }
                     if let Some(out) = decode_fault(prog, st, depth) {
                         stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
-                        return Ok((out, stats));
+                        return Ok(Some((out, stats)));
                     }
                     break (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
                 };
+
+                // Post-scatter capacity check: if an unexpected fanout burst (e.g. 64x jump)
+                // exceeded our pre-scatter table estimate or skewed any partition past 50% load,
+                // grow & rehash seen_table NOW and re-scatter this chunk cleanly before claiming!
+                let mut max_bucket: usize = 0;
+                // SAFETY: `bcbuf` has `cur_num_parts * 16` u32s and `expand_scatter` completed.
+                unsafe {
+                    let bc_ptr = bcbuf.contents().cast::<u32>();
+                    for b in 0..cur_num_parts {
+                        let bc = *bc_ptr.add(b << 4) as usize;
+                        if bc > max_bucket {
+                            max_bucket = bc;
+                        }
+                    }
+                }
+                let part_slots = 1usize << part_k;
+                let actual_needed = seen_count.saturating_add(chunk_gen as usize);
+                if actual_needed.saturating_mul(100) > table_cap.saturating_mul(90)
+                    || max_bucket.saturating_mul(100) > part_slots.saturating_mul(75)
+                {
+                    let tr = Instant::now();
+                    let mut new_cap = table_cap.saturating_mul(2);
+                    while actual_needed.saturating_mul(100) > new_cap.saturating_mul(58) {
+                        new_cap = new_cap.saturating_mul(2);
+                    }
+                    if new_cap >= (1usize << 32) {
+                        return Ok(None);
+                    }
+                    let old_cap_u32 = checked_u32(table_cap, "inline62 burst rehash old_cap")?;
+                    let new_k = new_cap.trailing_zeros();
+                    let new_part_k = new_k.min(INLINE62_PART_K);
+                    let new_part_mask = (1u32 << new_part_k) - 1;
+                    let new_table = try_alloc_zeroed_gpu(device, queue, new_cap * 8)?;
+                    write_pod(&status_buf, StatusWords::default());
+                    write_pod(
+                        &params_buf,
+                        ParamsWords {
+                            seen_count: old_cap_u32,
+                            new_mask: (new_cap - 1) as u32,
+                            new_part_mask,
+                            ..ParamsWords::default()
+                        },
+                    );
+                    let p_rehash = lazy_pipeline(
+                        &mut p_rehash_slot,
+                        device,
+                        lib,
+                        "rehash_table",
+                        &mut lazy_compile_ms,
+                    )?;
+                    let cmd = queue.new_command_buffer();
+                    dispatch_1d(cmd, p_rehash, table_cap, |enc| {
+                        enc.set_buffer(0, Some(&seen_table), 0);
+                        enc.set_buffer(1, Some(&new_table), 0);
+                        enc.set_buffer(2, Some(&status_buf), 0);
+                        enc.set_buffer(3, Some(&params_buf), 0);
+                    });
+                    wait_cmd(cmd)?;
+                    let rst: StatusWords = read_pod(&status_buf);
+                    if rst.fault_kind != 0 {
+                        return Ok(None);
+                    }
+                    seen_table = new_table;
+                    table_cap = new_cap;
+                    table_k = new_k;
+                    part_k = new_part_k;
+                    part_mask = new_part_mask;
+                    stats.rehashes += 1;
+                    stats.rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
+                    let obs_chunk_fan = ((chunk_gen as f64) / (cur_chunk as f64)).clamp(1.0, 256.0);
+                    avg_fanout = avg_fanout.max(obs_chunk_fan);
+                    chunk_limit =
+                        ((safe_gen_per_chunk as f64) / avg_fanout).floor().max(1024.0) as usize;
+                    continue;
+                }
 
                 let max_chunk_wins = (chunk_gen as usize).min(SCATTER_TOTAL_SLOTS);
                 if max_chunk_wins > 0 {
@@ -1472,9 +1609,12 @@ fn run_inline62(
                     stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
                     let st: StatusWords = read_pod(&status_buf);
+                    if st.fault_kind == 6 || st.fault_kind == 7 {
+                        return Ok(None);
+                    }
                     if let Some(out) = decode_fault(prog, st, depth) {
                         stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
-                        return Ok((out, stats));
+                        return Ok(Some((out, stats)));
                     }
                     let chunk_wins = st.next_count as usize;
                     seen_count += chunk_wins;
@@ -1503,14 +1643,14 @@ fn run_inline62(
         {
             stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
             stats.table_cap = table_cap;
-            return Ok((
+            return Ok(Some((
                 PackedOutcome::MaxDistinctExceeded {
                     distinct: seen_count as u64,
                     generated,
                     depth,
                 },
                 stats,
-            ));
+            )));
         }
         mem::swap(&mut frontier_a, &mut frontier_b);
         mem::swap(&mut front_a_cap, &mut front_b_cap);
@@ -1520,7 +1660,7 @@ fn run_inline62(
     stats.compile_ms += lazy_compile_ms;
     stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
     stats.table_cap = table_cap;
-    Ok((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats))
+    Ok(Some((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1863,6 +2003,7 @@ fn run_slab(
                 } else {
                     1
                 };
+                write_pod(&status_buf, StatusWords::default());
                 write_pod(
                     &params_buf,
                     ParamsWords {
@@ -1880,9 +2021,14 @@ fn run_slab(
                     enc.set_buffer(0, Some(&part_slab_ptrs_buf), 0);
                     enc.set_buffer(1, Some(&part_counts_buf), 0);
                     enc.set_buffer(2, Some(&new_table), 0);
-                    enc.set_buffer(3, Some(&params_buf), 0);
+                    enc.set_buffer(3, Some(&status_buf), 0);
+                    enc.set_buffer(4, Some(&params_buf), 0);
                 });
                 wait_cmd(cmd)?;
+                let rst: StatusWords = read_pod(&status_buf);
+                if rst.fault_kind != 0 {
+                    return Err(format!("slab rehash overflow (fault {})", rst.fault_kind));
+                }
                 seen_table = new_table;
                 part_k = new_part_k;
                 table_cap = new_table_cap;
@@ -1955,6 +2101,9 @@ fn run_slab(
             stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
             let st: StatusWords = read_pod(&status_buf);
+            if st.fault_kind == 6 || st.fault_kind == 7 {
+                return Err(format!("slab claim overflow (fault {})", st.fault_kind));
+            }
             if let Some(out) = decode_fault(prog, st, depth) {
                 stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
                 stats.table_cap = table_cap;

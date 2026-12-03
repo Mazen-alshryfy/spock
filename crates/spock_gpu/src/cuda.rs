@@ -358,7 +358,8 @@ extern "C" __global__ void expand_and_insert(
     sink.pmask          = params.part_mask;
     sink.tk             = params.table_k;
     sink.dbits          = params.disp_bits;
-    sink.max_disp       = (1u << params.disp_bits) - 1u;
+    uint md_raw         = (1u << params.disp_bits) - 1u;
+    sink.max_disp       = md_raw < 512u ? md_raw : 512u;
     sink.front_out_base = params.front_out_base;
     sink.cand_cap       = params.cand_cap;
     sink.pn             = 0u;
@@ -468,12 +469,14 @@ extern "C" __global__ void insert_partitions(
     uint pmask = params.part_mask;
     uint tk = params.table_k;
     uint dbits = params.disp_bits;
-    uint max_disp = (1u << dbits) - 1u;
+    uint md_raw = (1u << dbits) - 1u;
+    uint max_disp = md_raw < 512u ? md_raw : 512u;
     uint flags = 0u;
     uint2 batch[4];
     uint bn = 0u;
 
     for (; i < cnt; i += stride) {
+        if (atomic_load32(&status->fault_kind) != 0u) break;
         uint2 nv = scatter_buf[slice_base + size_t(i)];
         uint64_t h = biject_b(nv);
         uint home = uint(h) & tmask;
@@ -553,7 +556,8 @@ const CUDA_QUOT32_AUX: &str = r#"extern "C" __global__ void rehash_table(
     uint new_pbase = new_home & ~new_pmask;
     uint new_lhome = new_home & new_pmask;
     uint new_db = params.new_disp_bits;
-    uint new_max_disp = (1u << new_db) - 1u;
+    uint new_md_raw = (1u << new_db) - 1u;
+    uint new_max_disp = new_md_raw < 1024u ? new_md_raw : 1024u;
     uint new_qshift = uint(h >> params.new_k) << new_db;
     for (uint nd = 0u; nd < new_max_disp; ++nd) {
         uint slot = new_pbase | ((new_lhome + nd) & new_pmask);
@@ -613,7 +617,8 @@ __device__ inline bool inline63_finish_probe(
     }
     uint part_base = home & ~pmask;
     uint local_home = home & pmask;
-    for (uint d = 1u; d <= pmask; ++d) {
+    uint max_d = pmask < 511u ? pmask : 511u;
+    for (uint d = 1u; d <= max_d; ++d) {
         uint slot = part_base | ((local_home + d) & pmask);
         uint64_t cur_e = atomic_load64(&seen_table[slot]);
         if (cur_e == key) return false;
@@ -833,6 +838,7 @@ extern "C" __global__ void insert_partitions_i63(
     uint bn = 0u;
 
     for (; i < cnt; i += stride) {
+        if (atomic_load32(&status->fault_kind) != 0u) break;
         uint2 nv = scatter_buf[slice_base + size_t(i)];
         uint home = hash_u2(nv) & tmask;
         uint64_t key = pack_i63(nv);
@@ -903,7 +909,8 @@ const CUDA_INLINE63_AUX: &str = r#"extern "C" __global__ void rehash_table_i63(
     uint pmask = params.new_part_mask;
     uint pbase = home & ~pmask;
     uint lhome = home & pmask;
-    for (uint d = 0u; d <= pmask; ++d) {
+    uint max_d = pmask < 1023u ? pmask : 1023u;
+    for (uint d = 0u; d <= max_d; ++d) {
         uint slot = pbase | ((lhome + d) & pmask);
         if (cas64(&new_table[slot], 0ULL, key) == 0ULL) return;
     }
@@ -991,7 +998,8 @@ extern "C" __global__ void claim_candidates(
     bool found_dup = false;
     uint win_slot = 0u;
 
-    for (uint probe = 0u; probe <= mask; ++probe) {
+    uint max_probe = mask < 511u ? mask : 511u;
+    for (uint probe = 0u; probe <= max_probe; ++probe) {
         uint entry = atomic_load32(&seen_table[slot]);
         if (entry == 0u) {
             uint obs = 0u;
@@ -1083,7 +1091,8 @@ extern "C" __global__ void rehash_table(
     for (uint w = 0u; w < STATE_WORDS; ++w) s[w] = seen_slab[off + w];
     uint mask = params.new_mask;
     uint slot = hash_state(s) & mask;
-    for (uint probe = 0u; probe <= mask; ++probe) {
+    uint max_probe = mask < 1023u ? mask : 1023u;
+    for (uint probe = 0u; probe <= max_probe; ++probe) {
         uint obs = 0u;
         if (cas_empty(&new_table[slot], entry, obs)) return;
         slot = (slot + 1u) & mask;

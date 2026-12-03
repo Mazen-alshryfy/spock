@@ -2093,3 +2093,59 @@ model m { init = State::init; next = State::step; invariants = [State::inv]; dea
         "d_oob_key GPU expected InvariantViolated, got {gpu:?}"
     );
 }
+
+#[test]
+fn parity_big2_partitioned_burst() {
+    use spock_gpu::{eval::PackedOutcome, lower::lower, run_native_gpu};
+    // Regression test for the Metal GPU watchdog hang on massive 64x fanout bursts:
+    // 19 doubling levels -> 2^19 frontier -> 64x burst = 33.55M new states (34,603,007 total)
+    // overflows QUOT32 into INLINE62 partitioned mode where table_cap=4M << 34.6M.
+    let src = r#"
+struct State { lvl: 0..=20, path: 0..=524287, d: 0..=63 }
+impl State {
+    action init() -> State { State { lvl: 0, path: 0, d: 0 } }
+    action grow(self) -> State {
+        require self.lvl < 19;
+        any v in 0..=1 { Self { ..self, lvl: self.lvl + 1, path: self.path * 2 + v } }
+    }
+    action burst(self) -> State {
+        require self.lvl == 19;
+        any d in 0..=63 { Self { ..self, lvl: 20, d } }
+    }
+    action next(self) -> State { any { self.grow(), self.burst() } }
+    fn inv(self) -> Bool { true }
+    fn one_bad(self) -> Bool { !(self.lvl == 20 && self.path == 524287 && self.d == 63) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one_bad]; deadlock = false; }
+"#;
+    let opts = Options::default();
+    let prog = load_src(src, "m");
+    let spock_engine::Seed::Ready { consts, init_states, init_generated } =
+        spock_engine::seed(&prog, &opts)
+    else {
+        panic!("big2: unexpected Seed::Done");
+    };
+    let pp = lower(&prog, &consts, &init_states, 6, 3, false).expect("big2 lower");
+    let init_packed: Vec<Vec<u32>> =
+        init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
+    let (raw_out, _) = run_native_gpu(&pp, &init_packed, init_generated, None).expect("big2 gpu");
+    assert_eq!(
+        raw_out,
+        PackedOutcome::Ok { distinct: 34_603_007, generated: 34_603_007, depth: 21 },
+        "big2 burst must produce exact 34,603,007 states"
+    );
+
+    let prog_v = load_src(src, "one_viol");
+    match gpu_check(&prog_v, &opts, Backend::Auto).expect("big2 one_viol") {
+        GpuCheckResult::Checked { report, replayed_on_cpu, .. } => {
+            assert!(
+                matches!(report.outcome, Outcome::InvariantViolated { .. }),
+                "big2 one_viol missed violation: {:?}",
+                report.outcome
+            );
+            assert!(replayed_on_cpu);
+        }
+        GpuCheckResult::Ineligible(e) => panic!("big2 one_viol ineligible: {e}"),
+    }
+}

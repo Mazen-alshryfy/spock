@@ -687,6 +687,13 @@ pub fn emit_msl_inline62(prog: &PackedProgram) -> String {
     emit_msl(&tmp)
 }
 
+/// Emits the SLAB MSL explicitly (used as the rare fallback if INLINE62 overflows table/partition).
+pub fn emit_msl_slab(prog: &PackedProgram) -> String {
+    let mut tmp = prog.clone();
+    tmp.layout.total_bits = 63;
+    emit_msl(&tmp)
+}
+
 const QUOT32_COMMON: &str = r#"inline uint64_t biject_b(uint2 s) {
     uint64_t x = (uint64_t(s.x) | (uint64_t(s.y) << 32u)) & STATE_MASK;
     x = (x ^ (x >> BIJ_S1)) & STATE_MASK;
@@ -852,7 +859,7 @@ kernel void expand_and_insert(
     sink.pmask          = params.part_mask;
     sink.tk             = params.table_k;
     sink.dbits          = params.disp_bits;
-    sink.max_disp       = (1u << params.disp_bits) - 1u;
+    sink.max_disp       = min((1u << params.disp_bits) - 1u, 512u);
     sink.front_out_base = params.front_out_base;
     sink.cand_cap       = params.cand_cap;
     sink.pn             = 0u;
@@ -979,7 +986,7 @@ kernel void insert_partitions(
     uint pmask = params.part_mask;
     uint tk = params.table_k;
     uint dbits = params.disp_bits;
-    uint max_disp = (1u << dbits) - 1u;
+    uint max_disp = min((1u << dbits) - 1u, 512u);
     size_t slice_base = size_t(b) * size_t(params.slice_cap);
 
     uint2 batch[4];
@@ -988,6 +995,7 @@ kernel void insert_partitions(
     bool aborted = false;
 
     for (uint i = i0; i < cnt && !aborted; i += stride) {
+        if (atomic_load_explicit(&status->fault_kind, memory_order_relaxed) != 0u) break;
         uint2 nv = scatter_buf[slice_base + size_t(i)];
         uint64_t h = biject_b(nv);
         uint home = uint(h) & tmask;
@@ -1074,7 +1082,7 @@ kernel void rehash_table(
     uint new_pbase = new_home & ~new_pmask;
     uint new_lhome = new_home & new_pmask;
     uint new_db = params.new_disp_bits;
-    uint new_max_disp = (1u << new_db) - 1u;
+    uint new_max_disp = min((1u << new_db) - 1u, 1024u);
     uint new_qshift = uint(h >> params.new_k) << new_db;
     for (uint nd = 0u; nd < new_max_disp; ++nd) {
         uint slot = new_pbase | ((new_lhome + nd) & new_pmask);
@@ -1188,7 +1196,8 @@ const INLINE62_DIRECT_KERNELS: &str = r#"struct Inline62DirectSink {
         uint pbase = ghome & ~part_mask;
         uint lslot = ghome & part_mask;
         bool found = false;
-        for (uint probe = 0u; probe <= part_mask; ++probe) {
+        uint max_probe = min(part_mask, 511u);
+        for (uint probe = 0u; probe <= max_probe; ++probe) {
             uint2 e = seen_table[pbase | lslot];
             if (e.y == 0u) break;
             if (e.x == nv.x && e.y == nv_tag) { found = true; break; }
@@ -1290,7 +1299,9 @@ kernel void claim_candidates(
         uint pmask = params.part_mask;
         uint pbase = ghome & ~pmask;
         uint lslot = ghome & pmask;
-        for (uint probe = 0u; probe <= pmask; ++probe) {
+        uint max_probe = min(pmask, 511u);
+        bool found_dup = false;
+        for (uint probe = 0u; probe <= max_probe; ++probe) {
             uint slot = pbase | lslot;
             size_t idx = size_t(slot) << 1u;
             uint hi = atomic_load_explicit(&seen_table[idx + 1u], memory_order_relaxed);
@@ -1309,13 +1320,16 @@ kernel void claim_candidates(
             if ((hi & 0x80000000u) != 0u) {
                 if (hi == c_tag) {
                     uint lo = atomic_load_explicit(&seen_table[idx], memory_order_relaxed);
-                    if (lo == c.x) break;
+                    if (lo == c.x) { found_dup = true; break; }
                 }
             } else {
                 uint2 other = candidates[hi & 0x3FFFFFFFu];
-                if (other.x == c.x && other.y == c.y) break;
+                if (other.x == c.x && other.y == c.y) { found_dup = true; break; }
             }
             lslot = (lslot + 1u) & pmask;
+        }
+        if (won == 0u && !found_dup) {
+            record_fault(status, 7u, 0u);
         }
     }
 
@@ -1430,14 +1444,17 @@ kernel void claim_partitions(
     uint  flags = 0u;
     bool  aborted = false;
 
+    uint max_probe = min(pmask, 511u);
     for (uint i = i0; i < cnt && !aborted; i += stride) {
+        if (atomic_load_explicit(&status->fault_kind, memory_order_relaxed) != 0u) break;
         uint2 c = scatter_buf[slice_base + size_t(i)];
         uint c_tag = c.y | 0x80000000u;
         uint claim_tag = 0x40000000u | i;
         uint lslot = hash_u2(c) & pmask;
         bool won = false;
+        bool found_dup = false;
         uint win_slot = 0u;
-        for (uint probe = 0u; probe <= pmask; ++probe) {
+        for (uint probe = 0u; probe <= max_probe; ++probe) {
             uint slot = pbase | lslot;
             size_t idx = size_t(slot) << 1u;
             uint hi = atomic_load_explicit(&seen_table[idx + 1u], memory_order_relaxed);
@@ -1454,13 +1471,18 @@ kernel void claim_partitions(
             if ((hi & 0x80000000u) != 0u) {
                 if (hi == c_tag) {
                     uint lo = atomic_load_explicit(&seen_table[idx], memory_order_relaxed);
-                    if (lo == c.x) break;
+                    if (lo == c.x) { found_dup = true; break; }
                 }
             } else {
                 uint2 other = scatter_buf[slice_base + size_t(hi & 0x3FFFFFFFu)];
-                if (other.x == c.x && other.y == c.y) break;
+                if (other.x == c.x && other.y == c.y) { found_dup = true; break; }
             }
             lslot = (lslot + 1u) & pmask;
+        }
+        if (!won && !found_dup) {
+            record_fault(status, 7u, 0u);
+            aborted = true;
+            break;
         }
         if (won) {
             int inv = check_invariants_u2(c, flags);
@@ -1528,7 +1550,8 @@ kernel void commit_winners(
 kernel void rehash_table(
     device const uint2*      old_table    [[buffer(0)]],
     device atomic_uint*      new_table    [[buffer(1)]],
-    constant Params&         params       [[buffer(2)]],
+    device Status*           status       [[buffer(2)]],
+    constant Params&         params       [[buffer(3)]],
     uint                     gid          [[thread_position_in_grid]])
 {
     if (gid >= params.seen_count) return;
@@ -1539,7 +1562,8 @@ kernel void rehash_table(
     uint new_pmask = params.new_part_mask;
     uint new_pbase = new_ghome & ~new_pmask;
     uint new_lslot = new_ghome & new_pmask;
-    for (uint probe = 0u; probe <= new_pmask; ++probe) {
+    uint max_probe = min(new_pmask, 1023u);
+    for (uint probe = 0u; probe <= max_probe; ++probe) {
         uint slot = new_pbase | new_lslot;
         size_t idx = size_t(slot) << 1u;
         uint obs = 0u;
@@ -1549,6 +1573,7 @@ kernel void rehash_table(
         }
         new_lslot = (new_lslot + 1u) & new_pmask;
     }
+    record_fault(status, 7u, 0u);
 }
 "#;
 
@@ -1668,7 +1693,9 @@ kernel void claim_candidates(
     size_t slice_base = size_t(b) * size_t(params.slice_cap);
     uint c[STATE_WORDS];
 
+    uint max_probe = min(pmask, 511u);
     for (uint i = i0; i < cnt; i += stride) {
+        if (atomic_load_explicit(&status->fault_kind, memory_order_relaxed) != 0u) break;
         size_t coff = (slice_base + size_t(i)) * size_t(STATE_WORDS);
         for (uint w = 0u; w < STATE_WORDS; ++w) c[w] = scatter_buf[coff + w];
 
@@ -1677,9 +1704,10 @@ kernel void claim_candidates(
         uint h2_shifted = (uint(h >> 43u) & 0x7FFu) << 20u;
         uint claim_tag = 0x80000000u | i;
         bool won = false;
+        bool found_dup = false;
         uint win_slot = 0u;
 
-        for (uint probe = 0u; probe <= pmask; ++probe) {
+        for (uint probe = 0u; probe <= max_probe; ++probe) {
             uint slot = pbase | lslot;
             uint entry = atomic_load_explicit(&seen_table[slot], memory_order_relaxed);
             if (entry == 0u) {
@@ -1697,7 +1725,7 @@ kernel void claim_candidates(
                 for (uint w = 0u; w < STATE_WORDS; ++w) {
                     if (scatter_buf[ooff + w] != c[w]) { eq = false; break; }
                 }
-                if (eq) break;
+                if (eq) { found_dup = true; break; }
             } else {
                 if ((entry & 0x7FF00000u) == h2_shifted) {
                     device const uint* op = pslab_ptr_c(part_slab_ptrs, b, (entry & SLAB_LID_MASK) - 1u);
@@ -1705,10 +1733,14 @@ kernel void claim_candidates(
                     for (uint w = 0u; w < STATE_WORDS; ++w) {
                         if (op[w] != c[w]) { eq = false; break; }
                     }
-                    if (eq) break;
+                    if (eq) { found_dup = true; break; }
                 }
             }
             lslot = (lslot + 1u) & pmask;
+        }
+        if (!won && !found_dup) {
+            record_fault(status, 7u, 0u);
+            break;
         }
 
         if (won) {
@@ -1760,7 +1792,8 @@ kernel void rehash_table(
     device const uint64_t*   part_slab_ptrs [[buffer(0)]],
     device const uint*       part_counts    [[buffer(1)]],
     device atomic_uint*      new_table      [[buffer(2)]],
-    constant Params&         params         [[buffer(3)]],
+    device Status*           status         [[buffer(3)]],
+    constant Params&         params         [[buffer(4)]],
     uint                     tg_id          [[threadgroup_position_in_grid]],
     uint                     tid            [[thread_position_in_threadgroup]],
     uint                     tgs            [[threads_per_threadgroup]])
@@ -1775,18 +1808,25 @@ kernel void rehash_table(
 
     uint new_pmask = params.new_part_mask;
     uint new_pbase = b << params.new_k;
+    uint max_probe = min(new_pmask, 1023u);
     uint s[STATE_WORDS];
     for (uint lid = i0; lid < cnt; lid += stride) {
+        if (atomic_load_explicit(&status->fault_kind, memory_order_relaxed) != 0u) break;
         device const uint* sp = pslab_ptr_c(part_slab_ptrs, b, lid);
         for (uint w = 0u; w < STATE_WORDS; ++w) s[w] = sp[w];
         uint64_t h = hash_state64(s);
         uint lslot = uint(h) & new_pmask;
         uint val = ((uint(h >> 43u) & 0x7FFu) << 20u) | (lid + 1u);
-        for (uint probe = 0u; probe <= new_pmask; ++probe) {
+        bool placed = false;
+        for (uint probe = 0u; probe <= max_probe; ++probe) {
             uint slot = new_pbase | lslot;
             uint obs = 0u;
-            if (cas_empty(&new_table[slot], val, obs)) break;
+            if (cas_empty(&new_table[slot], val, obs)) { placed = true; break; }
             lslot = (lslot + 1u) & new_pmask;
+        }
+        if (!placed) {
+            record_fault(status, 7u, 0u);
+            break;
         }
     }
 }
