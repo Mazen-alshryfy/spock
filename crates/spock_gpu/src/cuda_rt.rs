@@ -545,7 +545,7 @@ fn sha256_hex(chunks: &[&[u8]]) -> String {
         buf.push(0);
     }
     buf.extend_from_slice(&((total_len as u64) * 8).to_be_bytes());
-    for block in buf.chunks_exact(64) {
+    for block in buf.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
