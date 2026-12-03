@@ -78,6 +78,9 @@ struct Arena {
     /// Entries this arena's writer published.
     count: AtomicUsize,
     claimed: AtomicBool,
+    /// Where the arena's last writer left off, for the next one: a [`StoreWriter`]'s chunk,
+    /// offset and next chunk.
+    left: Mutex<(Option<usize>, usize, usize)>,
     /// `true` while this writer is probing `Store::slots` inside `StoreWriter::intern`.
     in_intern: AtomicBool,
 }
@@ -127,6 +130,7 @@ impl Store {
                 sizes: (0..CHUNKS).map(|_| AtomicUsize::new(0)).collect(),
                 count: AtomicUsize::new(0),
                 claimed: AtomicBool::new(false),
+                left: Mutex::new((None, 0, 0)),
                 in_intern: AtomicBool::new(false),
             })
             .collect::<Box<[Arena]>>();
@@ -157,11 +161,15 @@ impl Store {
         unsafe { &*self.slots.get() }
     }
 
-    /// The writer for arena `writer`. Panics if it was taken already.
+    /// The writer for arena `writer`, from where its last one left off, so the entries it
+    /// appends are where a writer that lived on would put them. Panics if the arena has a
+    /// writer now.
     pub fn writer(&self, writer: usize) -> StoreWriter<'_> {
-        let claimed = self.arenas[writer].claimed.swap(true, Ordering::AcqRel);
+        let arena = &self.arenas[writer];
+        let claimed = arena.claimed.swap(true, Ordering::AcqRel);
         assert!(!claimed, "store arena {writer} has a writer already");
-        StoreWriter { store: self, writer, chunk: None, offset: 0, next_chunk: 0 }
+        let (chunk, offset, next_chunk) = *arena.left.lock().expect("the arena's position");
+        StoreWriter { store: self, writer, chunk, offset, next_chunk }
     }
 
     /// How many entries the store holds.
@@ -317,7 +325,8 @@ pub(crate) fn put_rehashed(slots: &[AtomicU64], mask: usize, hash: u64, raw: u64
     }
 }
 
-/// The right to append to one arena. There is one per arena, and it borrows its store.
+/// The right to append to one arena. An arena has at most one at a time, and it borrows its
+/// store.
 pub struct StoreWriter<'s> {
     store: &'s Store,
     writer: usize,
@@ -325,6 +334,16 @@ pub struct StoreWriter<'s> {
     chunk: Option<usize>,
     offset: usize,
     next_chunk: usize,
+}
+
+impl Drop for StoreWriter<'_> {
+    /// Gives the arena back, with where this writer left off.
+    fn drop(&mut self) {
+        let arena = &self.store.arenas[self.writer];
+        *arena.left.lock().expect("the arena's position") =
+            (self.chunk, self.offset, self.next_chunk);
+        arena.claimed.store(false, Ordering::Release);
+    }
 }
 
 /// The hash of an entry.
@@ -490,6 +509,41 @@ mod tests {
         assert_ne!(a, c, "the kind is part of the value");
         assert_eq!(store.get(a), (Kind::Seq, &[Word::int(1), Word::int(2)][..]));
         assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn a_writer_taken_again_appends_where_the_last_one_left_off() {
+        let values: Vec<Vec<Word>> = (0..40).map(|i| vec![Word::int(i), Word::TRUE]).collect();
+        let big: Vec<Word> = (0..(CHUNK as i32 + 5)).map(Word::int).collect();
+        let all = |store: &Store, split: usize| {
+            let mut words = Vec::new();
+            let mut w = store.writer(0);
+            for (i, v) in values.iter().enumerate() {
+                if i == split {
+                    // A writer given back and taken again, as a trace session takes one for
+                    // each event.
+                    drop(w);
+                    w = store.writer(0);
+                }
+                words.push(w.intern(Kind::Seq, v));
+                if i == 20 {
+                    words.push(w.intern(Kind::Seq, &big));
+                }
+            }
+            words
+        };
+        let (one, two) = (Store::new(8, 1), Store::new(8, 1));
+        assert_eq!(all(&one, usize::MAX), all(&two, 10), "the same words, one writer or two");
+        let three = Store::new(8, 1);
+        assert_eq!(all(&one, usize::MAX), all(&three, 21), "after a chunk of its own too");
+    }
+
+    #[test]
+    #[should_panic(expected = "has a writer already")]
+    fn an_arena_has_one_writer_at_a_time() {
+        let store = Store::new(8, 1);
+        let _w = store.writer(0);
+        let _again = store.writer(0);
     }
 
     #[test]

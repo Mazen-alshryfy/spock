@@ -284,84 +284,333 @@ fn run(
     started: Instant,
     backend: Backend,
 ) -> Report {
-    let error = |message: String, span: Option<Span>, at: Option<usize>| {
-        failure(started, Outcome::Error { message, span, at, behavior: Vec::new() })
+    let error = |message: String, at: Option<usize>| {
+        failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
     };
     if trace.events.is_empty() {
-        return error("the trace has no events".into(), None, None);
+        return error("the trace has no events".into(), None);
     }
-    let store = Store::new(20, 1);
-    let mut heap = Heap::new(store.writer(0));
-    let lowered = properties::lower(program);
-    let program = &lowered.program;
-    let compiled = match compile(program, &lowered.initial, &[], &mut heap, backend) {
-        Ok(compiled) => compiled,
-        Err(err) => return error(err.message, err.span, None),
+    // `validate` runs this on a big stack already.
+    let Session { model, progress } = &mut match Session::open_here(program, options, backend) {
+        Ok(session) => session,
+        Err(outcome) => return failure(started, outcome),
     };
-    // The actions that name a step: the innermost ones `next` reaches through calls on
-    // `self` in tail position. An event, or `hidden`, naming another would match no step.
-    let mut steps = vec![false; program.actions.len()];
-    for site in &compiled.code.sites {
-        steps[site.action as usize] = true;
-    }
-    let mut hidden = vec![false; program.actions.len()];
-    for action in &program.model.hidden {
-        if !steps[action.index()] {
-            let name = &program.actions[action.index()].name;
-            let message = format!("hidden lists {name}, which {NAMES_NO_STEP}");
-            return error(message, Some(program.model.span), None);
-        }
-        hidden[action.index()] = true;
-    }
-    let mut vm = Vm::new(&compiled.code, compiled.vars);
-    for assumption in &compiled.assumptions {
-        // An assumption reads no state, so it runs in none.
-        match vm.holds(&mut heap, &assumption.entry, &[], None) {
-            Ok(true) => {}
-            Ok(false) => {
-                let message = format!("the assumption {} doesn't hold", assumption.name);
-                return error(message, None, None);
-            }
-            Err(err) => {
-                let message = format!("evaluating {}: {}", assumption.name, err.message);
-                return error(message, err.span, None);
-            }
-        }
-    }
-    let mut lines = Vec::with_capacity(trace.events.len());
+    // One heap and one pair of machines for the whole trace, where a session's `push` makes
+    // them for each event.
+    let mut machines = Machines::new(model);
+    // Every event is read before any is matched: an event the check can't read is reported
+    // whatever comes before it.
     for (i, event) in trace.events.iter().enumerate() {
-        // The values the events saw are interned, and may be many.
-        grow(&store);
-        let mut reader = Reader { program, compiled: &compiled, heap: &mut heap, steps: &steps };
-        match reader.line(event, i == 0) {
-            Ok(line) => lines.push(line),
-            Err(message) => {
-                let message = format!("line {}: {message}", event.line);
-                return error(message, None, Some(i));
+        if let Err(message) = progress.read(model, &mut machines.heap, event) {
+            return error(message, Some(i));
+        }
+    }
+    for _ in 0..trace.events.len() {
+        if let Err(outcome) = progress.advance(model, &mut machines) {
+            return progress.report(started, outcome);
+        }
+    }
+    let outcome = Outcome::Matches { behavior: progress.behavior(model) };
+    progress.report(started, outcome)
+}
+
+/// A trace checked as it grows (RFD0011). A system pushes each event as it happens, its first
+/// the initial state, and the session says whether a behavior of the model still matches the
+/// events so far. An event it refuses leaves it as it was, so the system can refuse the step
+/// too. [`validate`] checks a whole trace on one.
+///
+/// Its calls run on a thread with a big stack, as [`validate`] does, since matching an event
+/// recurses once per level of the spec; without threads (wasm), where they are called. A
+/// panic, a bug in the engine, is resumed on the caller, where [`validate`] reports it as an
+/// error, and leaves the session of no use.
+pub struct Session {
+    model: Model,
+    progress: Progress,
+}
+
+/// What a session checks events against: the model, compiled.
+struct Model {
+    /// The program, its properties lowered.
+    program: Program,
+    store: Store,
+    compiled: Compiled,
+    /// Whether each action names a step, by index.
+    steps: Vec<bool>,
+    /// Whether the system logs each action, by index: a hidden one it doesn't.
+    hidden: Vec<bool>,
+    any_hidden: bool,
+    max_states: usize,
+}
+
+/// How far a session has got.
+struct Progress {
+    /// The line of the trace each event read starts at, and the line it reads as. The first
+    /// `matched` are matched.
+    events: Vec<u32>,
+    lines: Vec<Line>,
+    matched: usize,
+    nodes: Nodes,
+    /// The states the run could be in after the events matched.
+    states: Vec<u32>,
+    generated: u64,
+    most: usize,
+}
+
+/// What events are matched with: a heap on the model's store, and machines for the steps and
+/// for the checks on the states they reach.
+struct Machines<'m> {
+    heap: Heap<'m>,
+    vm: Vm<'m, 'm>,
+    checks: Vm<'m, 'm>,
+}
+
+impl<'m> Machines<'m> {
+    fn new(model: &'m Model) -> Machines<'m> {
+        let (code, vars) = (&model.compiled.code, model.compiled.vars);
+        Machines {
+            heap: Heap::new(model.store.writer(0)),
+            vm: Vm::new(code, vars),
+            checks: Vm::new(code, vars),
+        }
+    }
+}
+
+impl Model {
+    /// The check of `lines`, read from the events starting at `events`, from the states in
+    /// `nodes`.
+    fn check<'a, 's: 'a>(
+        &'s self,
+        events: &'a [u32],
+        lines: &'a [Line],
+        nodes: &'a mut Nodes,
+        generated: u64,
+        most: usize,
+    ) -> Check<'a, 's> {
+        let m = Matcher {
+            program: &self.program,
+            compiled: &self.compiled,
+            store: &self.store,
+            events,
+            lines,
+            hidden: &self.hidden,
+            any_hidden: self.any_hidden,
+            max_states: self.max_states,
+        };
+        Check { m, nodes, generated, most }
+    }
+}
+
+impl Session {
+    /// A session for `program`'s model, with no events yet, or why there can't be one: the
+    /// model doesn't compile, its `hidden` lists an action that names no step, or an
+    /// assumption doesn't hold.
+    pub fn open(program: &Program, options: &Options) -> Result<Session, Outcome> {
+        Session::open_on(program, options, Backend::default())
+    }
+
+    /// [`Session::open`], with the code run by `backend`.
+    pub fn open_on(
+        program: &Program,
+        options: &Options,
+        backend: Backend,
+    ) -> Result<Session, Outcome> {
+        on_big_stack(|| Session::open_here(program, options, backend))
+    }
+
+    /// [`Session::open_on`], on the caller's stack.
+    fn open_here(
+        program: &Program,
+        options: &Options,
+        backend: Backend,
+    ) -> Result<Session, Outcome> {
+        let error = |message: String, span: Option<Span>| Outcome::Error {
+            message,
+            span,
+            at: None,
+            behavior: Vec::new(),
+        };
+        let store = Store::new(20, 1);
+        let lowered = properties::lower(program);
+        let (program, initial) = (lowered.program.into_owned(), lowered.initial);
+        let mut heap = Heap::new(store.writer(0));
+        let compiled = match compile(&program, &initial, &[], &mut heap, backend) {
+            Ok(compiled) => compiled,
+            Err(err) => return Err(error(err.message, err.span)),
+        };
+        // The actions that name a step: the innermost ones `next` reaches through calls on
+        // `self` in tail position. An event, or `hidden`, naming another would match no step.
+        let mut steps = vec![false; program.actions.len()];
+        for site in &compiled.code.sites {
+            steps[site.action as usize] = true;
+        }
+        let mut hidden = vec![false; program.actions.len()];
+        for action in &program.model.hidden {
+            if !steps[action.index()] {
+                let name = &program.actions[action.index()].name;
+                let message = format!("hidden lists {name}, which {NAMES_NO_STEP}");
+                return Err(error(message, Some(program.model.span)));
+            }
+            hidden[action.index()] = true;
+        }
+        let mut vm = Vm::new(&compiled.code, compiled.vars);
+        for assumption in &compiled.assumptions {
+            // An assumption reads no state, so it runs in none.
+            match vm.holds(&mut heap, &assumption.entry, &[], None) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let message = format!("the assumption {} doesn't hold", assumption.name);
+                    return Err(error(message, None));
+                }
+                Err(err) => {
+                    let message = format!("evaluating {}: {}", assumption.name, err.message);
+                    return Err(error(message, err.span));
+                }
+            }
+        }
+        drop((vm, heap));
+        let nodes =
+            Nodes { vars: compiled.vars, slots: Vec::new(), args: Vec::new(), nodes: Vec::new() };
+        let any_hidden = hidden.contains(&true);
+        let max_states = options.max_states;
+        let progress = Progress {
+            events: Vec::new(),
+            lines: Vec::new(),
+            matched: 0,
+            nodes,
+            states: Vec::new(),
+            generated: 0,
+            most: 0,
+        };
+        let model = Model { program, store, compiled, steps, hidden, any_hidden, max_states };
+        Ok(Session { model, progress })
+    }
+
+    /// Takes `event`, the trace's next, if some behavior of the model matches the events so
+    /// far and it: then the number of states the run could be in after it. Otherwise the
+    /// report of why not, its `at` the event's index, and the session is as it was before.
+    pub fn push(&mut self, event: &Event) -> Result<usize, Report> {
+        let Session { model, progress } = self;
+        on_big_stack(|| progress.push(model, &mut Machines::new(model), event))
+    }
+
+    /// How many events a behavior matches: every one pushed.
+    pub fn matched(&self) -> usize {
+        self.progress.matched
+    }
+
+    /// A behavior that matches the events so far, from its initial state to the state after
+    /// the last, hidden steps included. Empty before the first event.
+    pub fn behavior(&mut self) -> Vec<Matched> {
+        let Session { model, progress } = self;
+        on_big_stack(|| progress.behavior(model))
+    }
+}
+
+/// Runs `f` on a big stack, as [`validate`] does (P1-AA, P1-AB), and resumes a panic on the
+/// caller.
+fn on_big_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    crate::threads::on_big_stack(f).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+impl Progress {
+    /// [`Session::push`].
+    fn push<'m>(
+        &mut self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+        event: &Event,
+    ) -> Result<usize, Report> {
+        let before = (self.events.len(), self.nodes.len(), self.generated, self.most);
+        let at = before.0;
+        if let Err(message) = self.read(model, &mut machines.heap, event) {
+            let outcome =
+                Outcome::Error { message, span: None, at: Some(at), behavior: Vec::new() };
+            return Err(self.report(Instant::now(), outcome));
+        }
+        match self.advance(model, machines) {
+            Ok(()) => Ok(self.states.len()),
+            Err(outcome) => {
+                let report = self.report(Instant::now(), outcome);
+                let (events, nodes, generated, most) = before;
+                self.events.truncate(events);
+                self.lines.truncate(events);
+                self.nodes.truncate(nodes);
+                (self.generated, self.most) = (generated, most);
+                Err(report)
             }
         }
     }
-    let matcher = Matcher {
-        program,
-        compiled: &compiled,
-        store: &store,
-        trace,
-        lines,
-        any_hidden: hidden.contains(&true),
-        hidden,
-        max_states: options.max_states,
-    };
-    let nodes =
-        Nodes { vars: compiled.vars, slots: Vec::new(), args: Vec::new(), nodes: Vec::new() };
-    let mut checks = Vm::new(&compiled.code, compiled.vars);
-    let mut check = Check { m: matcher, nodes, generated: 0, most: 0, matched: 0 };
-    let outcome = check.run(&mut heap, &mut vm, &mut checks);
-    Report {
-        matched: check.matched,
-        most: check.most,
-        generated: check.generated,
-        elapsed: started.elapsed(),
-        outcome,
+
+    /// Reads `event`, the next of the trace, interning the values it saw, or says why it
+    /// can't.
+    fn read(&mut self, model: &Model, heap: &mut Heap<'_>, event: &Event) -> Result<(), String> {
+        // The values the events saw are interned, and may be many.
+        grow(&model.store);
+        let first = self.events.is_empty();
+        let (program, compiled, steps) = (&model.program, &model.compiled, &model.steps[..]);
+        let mut reader = Reader { program, compiled, heap, steps };
+        let line = reader
+            .line(event, first)
+            .map_err(|message| format!("line {}: {message}", event.line))?;
+        self.lines.push(line);
+        self.events.push(event.line);
+        Ok(())
+    }
+
+    /// Matches the first event read and not matched yet: the states the run could be in
+    /// after it, or why no behavior matches it.
+    fn advance<'m>(
+        &mut self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+    ) -> Result<(), Outcome> {
+        let i = self.matched;
+        let Machines { heap, vm, checks } = machines;
+        let states = std::mem::take(&mut self.states);
+        let (events, lines) = (&self.events[..], &self.lines[..]);
+        let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
+        let stepped = if i == 0 {
+            match check.initial(heap, vm, checks) {
+                Ok(states) if states.is_empty() => Err(check.diverges_initially(heap, vm)),
+                Ok(states) => Ok(states),
+                Err(stop) => Err(check.stopped(0, stop)),
+            }
+        } else {
+            match check.step(heap, vm, checks, i, &states) {
+                Ok(Stepped::Matched(after)) => Ok(after),
+                Ok(Stepped::Missed(before)) => Err(check.diverges(heap, vm, i, &before)),
+                Err(stop) => Err(check.stopped(i, stop)),
+            }
+        };
+        (self.generated, self.most) = (check.generated, check.most);
+        match stepped {
+            Ok(after) => {
+                self.states = after;
+                self.matched = i + 1;
+                Ok(())
+            }
+            Err(outcome) => {
+                self.states = states;
+                Err(outcome)
+            }
+        }
+    }
+
+    /// [`Session::behavior`].
+    fn behavior(&mut self, model: &Model) -> Vec<Matched> {
+        let Some(&last) = self.states.first() else { return Vec::new() };
+        let (events, lines) = (&self.events[..], &self.lines[..]);
+        model.check(events, lines, &mut self.nodes, self.generated, self.most).behavior(last)
+    }
+
+    fn report(&self, started: Instant, outcome: Outcome) -> Report {
+        Report {
+            matched: self.matched,
+            most: self.most,
+            generated: self.generated,
+            elapsed: started.elapsed(),
+            outcome,
+        }
     }
 }
 
@@ -647,10 +896,11 @@ struct Matcher<'a, 's> {
     program: &'a Program,
     compiled: &'a Compiled,
     store: &'s Store,
-    trace: &'a Trace,
-    lines: Vec<Line>,
+    /// The line of the trace each event starts at.
+    events: &'a [u32],
+    lines: &'a [Line],
     /// Whether the system logs each action, by index: a hidden one it doesn't.
-    hidden: Vec<bool>,
+    hidden: &'a [bool],
     any_hidden: bool,
     max_states: usize,
 }
@@ -858,6 +1108,19 @@ impl Nodes {
     fn slots(&self, id: u32) -> &[Word] {
         &self.slots[id as usize * self.vars..][..self.vars]
     }
+
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Forgets the nodes from `n` on.
+    fn truncate(&mut self, n: usize) {
+        if let Some(node) = self.nodes.get(n) {
+            self.args.truncate(node.args as usize);
+            self.slots.truncate(n * self.vars);
+            self.nodes.truncate(n);
+        }
+    }
 }
 
 /// Why the check stopped before it had an answer.
@@ -891,36 +1154,12 @@ struct Succ {
 
 struct Check<'a, 's> {
     m: Matcher<'a, 's>,
-    nodes: Nodes,
+    nodes: &'a mut Nodes,
     generated: u64,
     most: usize,
-    matched: usize,
 }
 
 impl<'s> Check<'_, 's> {
-    fn run(
-        &mut self,
-        heap: &mut Heap<'s>,
-        vm: &mut Vm<'_, 's>,
-        checks: &mut Vm<'_, 's>,
-    ) -> Outcome {
-        let mut states = match self.initial(heap, vm, checks) {
-            Ok(states) if states.is_empty() => return self.diverges_initially(heap, vm),
-            Ok(states) => states,
-            Err(stop) => return self.stopped(0, stop),
-        };
-        self.matched = 1;
-        for i in 1..self.m.lines.len() {
-            match self.step(heap, vm, checks, i, &states) {
-                Ok(Stepped::Matched(after)) => states = after,
-                Ok(Stepped::Missed(before)) => return self.diverges(heap, vm, i, &before),
-                Err(stop) => return self.stopped(i, stop),
-            }
-            self.matched = i + 1;
-        }
-        Outcome::Matches { behavior: self.behavior(states[0]) }
-    }
-
     /// The initial states that match the first event.
     fn initial(
         &mut self,
@@ -1243,7 +1482,7 @@ impl<'s> Check<'_, 's> {
     }
 
     fn stopped(&self, i: usize, stop: Stop) -> Outcome {
-        let line = self.m.trace.events[i].line;
+        let line = self.m.events[i];
         let (message, span, from) = match stop {
             Stop::Invariant { name, at } => {
                 return Outcome::InvariantViolated { name, at: i, behavior: self.behavior(at) };

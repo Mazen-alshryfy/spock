@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use spock_engine::{
     State, Value,
-    trace::{Difference, Matched, Miss, Options, Outcome, Report, Select, Why},
+    trace::{Difference, Matched, Miss, Options, Outcome, Report, Select, Session, Why},
     validate,
 };
 use spock_ir::{ActionId, Event, Program, Seen, Trace};
@@ -995,6 +995,116 @@ fn the_answer_is_the_brute_force_one_on_random_traces() {
         matches > 100 && diverges > 100 && violated > 20,
         "{matches} matches, {diverges} diverges, {violated} violated"
     );
+}
+
+/// What a report says, but for the time it took.
+fn answer(report: Report) -> (usize, usize, u64, Outcome) {
+    (report.matched, report.most, report.generated, report.outcome)
+}
+
+/// An event that sees nothing: any initial state, or any step or a stutter.
+fn open(line: u32) -> Event {
+    Event { action: None, state: Seen::Unknown, line }
+}
+
+#[test]
+fn a_session_answers_an_event_at_a_time_as_validate_does_the_trace() {
+    let program = lost_update();
+    let mut reads_hidden = lost_update();
+    reads_hidden.model.hidden = vec![ActionId(1)];
+    let mut rng = Rng(0xfeed_5e55);
+    let (mut matched, mut refused) = (0, 0);
+    for case in 0..300 {
+        let events = random_trace(&mut rng);
+        let program = if case % 3 == 2 { &reads_hidden } else { &program };
+        let whole = validate(program, &Trace { events: events.clone() }, &Options::default());
+        let mut session = Session::open(program, &Options::default()).expect("it compiles");
+        let stopped = events.iter().enumerate().find_map(|(i, event)| match session.push(event) {
+            Ok(states) => {
+                assert!(states > 0, "case {case}: event {i} leaves no states");
+                None
+            }
+            Err(report) => Some((i, report)),
+        });
+        let Some((i, report)) = stopped else {
+            let Outcome::Matches { behavior } = &whole.outcome else { panic!("case {case}") };
+            assert_eq!(session.matched(), events.len(), "case {case}");
+            assert_eq!(&session.behavior(), behavior, "case {case}");
+            matched += 1;
+            continue;
+        };
+        // The event refused is the one the whole trace stops at, for the same reason.
+        assert_eq!(answer(report), answer(whole), "case {case}");
+        assert_eq!(session.matched(), i, "case {case}");
+        // And the session is as it was before it: it takes the next event as a session that
+        // never saw the refused one does.
+        let mut fresh = Session::open(program, &Options::default()).expect("it compiles");
+        for event in &events[..i] {
+            fresh.push(event).expect("it took them before");
+        }
+        let next = open(events[i].line);
+        assert_eq!(session.push(&next).map_err(answer), fresh.push(&next).map_err(answer));
+        assert_eq!(session.behavior(), fresh.behavior(), "case {case}");
+        refused += 1;
+    }
+    assert!(matched > 30 && refused > 30, "{matched} matched, {refused} refused");
+}
+
+#[test]
+fn an_event_a_session_refuses_leaves_it_as_it_was() {
+    let program = load(COUNTER, "two");
+    let events = read(
+        &program,
+        r#"{"state": {"x": 0, "done": []}}
+{"action": "incr", "args": ["a"], "state": {"x": 1}}
+{"action": "incr", "args": ["b"], "state": {"x": 1}}
+{"action": "incr", "args": ["b"], "state": {"x": 2}}
+"#,
+    )
+    .events;
+    let mut session = Session::open(&program, &Options::default()).expect("it compiles");
+    assert_eq!(session.behavior(), []);
+    assert_eq!(session.push(&events[0]), Ok(1));
+    assert_eq!(session.push(&events[1]), Ok(1));
+    // The lost update: b's increment can't leave x at 1.
+    let refused = session.push(&events[2]).expect_err("x can't stay at 1");
+    let Outcome::Diverges { at: 2, .. } = refused.outcome else { panic!("{refused:?}") };
+    assert_eq!(session.matched(), 2);
+    // The step the system takes instead is one the spec allows.
+    assert_eq!(session.push(&events[3]), Ok(1));
+    let whole = check(
+        &program,
+        r#"{"state": {"x": 0, "done": []}}
+{"action": "incr", "args": ["a"], "state": {"x": 1}}
+{"action": "incr", "args": ["b"], "state": {"x": 2}}
+"#,
+    );
+    let Outcome::Matches { behavior } = whole.outcome else { panic!("{whole:?}") };
+    assert_eq!(session.behavior(), behavior);
+    assert_eq!(session.matched(), 3);
+}
+
+#[test]
+fn a_session_on_a_spec_nested_deep_runs_on_a_big_stack() {
+    // An invariant nested 5,000 deep: compiling it, and checking a state against it, recurse
+    // deeper than a test's thread has stack for.
+    let inv: Vec<String> = (0..5_000).map(|i| format!("self.x == {}", i % 2)).collect();
+    let source = format!(
+        "struct State {{ x: 0..=1, k: 0..=1 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0, k: 0 }} }}
+    action b(self) -> State {{ require self.k < 1; Self {{ ..self, k: 1 }} }}
+    fn inv(self) -> Bool {{ {} }}
+}}
+model m {{ init = State::init; next = State::b; invariants = [State::inv]; deadlock = false; }}",
+        inv.join(" || ")
+    );
+    let program = load(&source, "m");
+    let mut session = Session::open(&program, &Options::default()).expect("it compiles");
+    assert_eq!(session.push(&open(1)), Ok(1));
+    // A stutter, or the step to k = 1.
+    assert_eq!(session.push(&open(2)), Ok(2));
+    assert_eq!(session.behavior().len(), 2);
 }
 
 fn decode_s(fields: &[Value]) -> brute::S {
