@@ -144,8 +144,11 @@ impl CudaApi {
                 if p.is_null() {
                     return Err(format!("missing CUDA driver symbol {}", $name));
                 }
+                #[allow(clippy::missing_transmute_annotations)]
                 // SAFETY: symbol matches the exact documented CUDA Driver API signature.
-                unsafe { mem::transmute(p) }
+                unsafe {
+                    mem::transmute(p)
+                }
             }};
         }
         Ok(Self {
@@ -440,23 +443,21 @@ impl Drop for CudaMod<'_> {
 }
 
 fn find_clang() -> Option<&'static str> {
-    for cand in [
+    [
         "clang++",
         "/home/linuxbrew/.linuxbrew/bin/clang++",
         "/usr/bin/clang++",
         "/usr/local/bin/clang++",
-    ] {
-        if Command::new(cand)
+    ]
+    .into_iter()
+    .find(|&cand| {
+        Command::new(cand)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
-        {
-            return Some(cand);
-        }
-    }
-    None
+    })
 }
 
 fn compile_cuda_to_ptx(src: String, sm_major: i32, sm_minor: i32) -> Result<String, String> {
