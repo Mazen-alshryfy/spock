@@ -24,11 +24,20 @@ pub(crate) mod types;
 pub(crate) mod vm;
 
 pub use report::{Ending, Options, Outcome, Report, State, Value};
+pub use search::Seed;
 
 /// Checks `program` on `options.workers` cores. Everything the engine can't do, from a
 /// construct it doesn't compile yet to an error while checking, is an [`Outcome::Error`].
 pub fn check(program: &spock_ir::Program, options: &Options) -> Report {
     search::check(program, options)
+}
+
+/// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,
+/// invariants, and state constraints on every initial state with full TLC parity), returning
+/// either a finished [`Report`] or the decoded constants and initial frontier states for an
+/// alternate backend (such as `spock_gpu`).
+pub fn seed(program: &spock_ir::Program, options: &Options) -> Seed {
+    search::seed(program, options)
 }
 
 /// Checks a trace of a system's run against `program`'s model (RFD0008): whether some

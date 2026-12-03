@@ -389,6 +389,116 @@ pub(crate) fn check(program: &Program, options: &Options) -> Report {
     report
 }
 
+/// Result of [`crate::seed`]: evaluated constants and initial states, or a finished report
+/// when assumptions, compilation, or initial states already decided the check.
+pub enum Seed {
+    Done(Report),
+    Ready {
+        consts: Vec<spock_ir::Value>,
+        init_states: Vec<Vec<spock_ir::Value>>,
+        init_generated: u64,
+    },
+}
+
+pub(crate) fn seed(program: &Program, options: &Options) -> Seed {
+    let started = Instant::now();
+    let workers = options.workers.clamp(1, 255);
+    let store = Store::new(20, workers + 1);
+    let mut heap = Heap::new(store.writer(0));
+    let report = |distinct: usize, generated: u64, depth: u32, outcome: Outcome| Report {
+        distinct: distinct as u64,
+        generated,
+        depth,
+        outcome,
+        elapsed: started.elapsed(),
+        unchecked: Vec::new(),
+    };
+    let compiled = match compile(program, &[], &[], &mut heap) {
+        Ok(compiled) => compiled,
+        Err(err) => {
+            let outcome =
+                Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
+            return Seed::Done(report(0, 0, 0, outcome));
+        }
+    };
+    if let Some(outcome) = assumptions(&compiled, &mut heap) {
+        return Seed::Done(report(0, 0, 0, outcome));
+    }
+    let consts: Vec<spock_ir::Value> = compiled
+        .consts
+        .iter()
+        .zip(&program.consts)
+        .map(|(w, c)| decode(program, &store, *w, c.ty))
+        .collect();
+
+    let vars = compiled.vars;
+    let seen = SeenSet::new(2 * vars.max(1), 20, workers + 1);
+    let shared = Shared {
+        workers,
+        program,
+        compiled: &compiled,
+        seen: &seen,
+        store: &store,
+        start: Barrier::new(workers + 1),
+        end: Barrier::new(workers + 1),
+        task: Mutex::new(Task::Init),
+        init: InitUnits { next: AtomicU64::new(0), cut: AtomicU64::new(u64::MAX) },
+        found: Mutex::new(Vec::new()),
+        grow: Grow {
+            requested: AtomicBool::new(false),
+            state: Mutex::new((0, 0, 0)),
+            cv: Condvar::new(),
+        },
+        done: AtomicBool::new(false),
+        record: false,
+        key_at: 0,
+    };
+    std::thread::scope(|s| {
+        for w in 0..workers {
+            let shared = &shared;
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(s, move || worker(shared, w))
+                .expect("a worker thread");
+        }
+        let mut search = Search {
+            shared: &shared,
+            heap,
+            walk: Vm::new(&compiled.code, vars),
+            frontiers: Vec::new(),
+            steps: Vec::new(),
+            distinct: 0,
+            generated: 0,
+            started,
+            last_progress: started,
+            options,
+        };
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some((outcome, depth)) = search.initial() {
+                return Seed::Done(report(search.distinct, search.generated, depth, outcome));
+            }
+            let init_ids = search.frontiers.first().map(|f| f.as_ref()).unwrap_or(&[]);
+            if init_ids.is_empty() {
+                return Seed::Done(report(0, search.generated, 0, Outcome::Ok));
+            }
+            let mut init_states = Vec::with_capacity(init_ids.len());
+            for &id in init_ids {
+                // SAFETY: `id` was inserted into `seen` during `search.initial()`.
+                let words = as_words(unsafe { seen.get(id) });
+                let slots = if vars == 0 { &[][..] } else { &words[..vars] };
+                init_states.push(decode_fields(program, &compiled.code.layout, &store, slots));
+            }
+            Seed::Ready { consts, init_states, init_generated: search.generated }
+        }));
+        shared.done.store(true, Ordering::Release);
+        shared.start.wait();
+        match res {
+            Ok(seed) => seed,
+            Err(panic) => Seed::Done(report(search.distinct, search.generated, 0, failed(&*panic))),
+        }
+    })
+}
+
 /// The report of a bug in the engine: a panic, caught so a check ends instead of hanging.
 fn failed(panic: &(dyn std::any::Any + Send)) -> Outcome {
     Outcome::Error { message: panic_message(panic), span: None, trace: Vec::new() }

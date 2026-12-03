@@ -1,0 +1,1725 @@
+//! 1:1 parity tests and benchmarks comparing Cranelift CPU (`spock_engine`),
+//! bit-packed CPU (`spock_gpu::Backend::PackedCpu`), and native Apple Silicon Metal GPU
+//! (`spock_gpu::Backend::Metal`).
+
+use std::path::PathBuf;
+
+use spock_engine::{Options, Outcome, Report, check as cpu_check};
+use spock_gpu::{Backend, GpuCheckResult, GpuOptions, check as gpu_check, check_with_options};
+use spock_ir::Program;
+
+fn load_spec(rel: &str, model: Option<&str>) -> Program {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs").join(rel);
+    let path_str = path.to_string_lossy().into_owned();
+    let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+    spock_types::load(&path_str, &src, model)
+        .unwrap_or_else(|d| panic!("{}", d.render(&path_str, &src)))
+}
+
+fn load_src(src: &str, model: &str) -> Program {
+    spock_types::load("inline.spock", src, Some(model))
+        .unwrap_or_else(|d| panic!("{}", d.render("inline.spock", src)))
+}
+
+fn outcome_tag(o: &Outcome) -> String {
+    match o {
+        Outcome::Ok => "Ok".to_owned(),
+        Outcome::AssumptionViolated { name } => format!("Assumption({name})"),
+        Outcome::InvariantViolated { name, .. } => format!("Invariant({name})"),
+        Outcome::PropertyViolated { name, .. } => format!("Property({name})"),
+        Outcome::TemporalViolated { name, .. } => format!("Temporal({name})"),
+        Outcome::Deadlock { .. } => "Deadlock".to_owned(),
+        Outcome::Error { message, .. } => format!("Error({message})"),
+    }
+}
+
+fn assert_parity(label: &str, prog: &Program) {
+    let opts = Options::default();
+    let cpu = cpu_check(prog, &opts);
+
+    let packed = match gpu_check(prog, &opts, Backend::PackedCpu).expect("packed cpu") {
+        GpuCheckResult::Checked { report, .. } => report,
+        GpuCheckResult::Ineligible(e) => panic!("{label}: unexpectedly ineligible: {e}"),
+    };
+    assert_eq!(
+        outcome_tag(&cpu.outcome),
+        outcome_tag(&packed.outcome),
+        "{label}: outcome mismatch (CPU vs PackedCpu)"
+    );
+    if matches!(cpu.outcome, Outcome::Ok) {
+        assert_eq!(
+            (cpu.distinct, cpu.generated, cpu.depth),
+            (packed.distinct, packed.generated, packed.depth),
+            "{label}: counts mismatch (CPU vs PackedCpu)"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (metal, stats, int_bits) = match gpu_check(prog, &opts, Backend::Metal)
+            .expect("metal gpu")
+        {
+            GpuCheckResult::Checked { report, stats, int_bits, .. } => (report, stats, int_bits),
+            GpuCheckResult::Ineligible(e) => panic!("{label}: ineligible on Metal: {e}"),
+        };
+        assert_eq!(
+            outcome_tag(&cpu.outcome),
+            outcome_tag(&metal.outcome),
+            "{label}: outcome mismatch (CPU vs Metal)"
+        );
+        if matches!(cpu.outcome, Outcome::Ok) {
+            assert_eq!(
+                (cpu.distinct, cpu.generated, cpu.depth),
+                (metal.distinct, metal.generated, metal.depth),
+                "{label}: counts mismatch (CPU vs Metal)"
+            );
+        }
+        eprintln!(
+            "[PARITY OK] {label:<28} states={:<9} gen={:<10} depth={:<3} words={} acts={:<3} int={}b | cpu={:7.2}ms  gpu_jit={:5.1}ms  gpu_bfs={:7.2}ms",
+            cpu.distinct,
+            cpu.generated,
+            cpu.depth,
+            stats.state_words,
+            stats.flat_actions,
+            int_bits,
+            cpu.elapsed.as_secs_f64() * 1000.0,
+            stats.compile_ms,
+            stats.bfs_ms,
+        );
+    }
+}
+
+#[test]
+fn parity_real_specs() {
+    // Check eligible real-world specs from specs/ against Cranelift CPU 1:1.
+    let cases: &[(&str, Option<&str>)] = &[
+        ("tcommit.spock", None),
+        ("ewd998.spock", Some("small")),
+        ("simple.spock", None),
+        ("simple_regular.spock", None),
+    ];
+    for &(file, model) in cases {
+        let prog = load_spec(file, model);
+        assert_parity(file, &prog);
+    }
+}
+
+#[test]
+fn parity_inline_violations_and_features() {
+    // 1. Invariant violation + replay trace parity (lost update).
+    let lost_update = load_src(
+        r#"
+type Proc;
+type Pc = | Read | Write | Done
+
+struct State { x: Int, pc: Map<Proc, Pc>, reg: Map<Proc, Int> }
+
+impl State {
+    action init() -> State {
+        State { x: 0, pc: { p -> Read for p: Proc }, reg: { p -> 0 for p: Proc } }
+    }
+    action read(self, p: Proc) -> State {
+        require self.pc[p] == Read;
+        Self { ..self, pc: self.pc.update(p, Write), reg: self.reg.update(p, self.x) }
+    }
+    action write(self, p: Proc) -> State {
+        require self.pc[p] == Write;
+        Self { ..self, x: self.reg[p] + 1, pc: self.pc.update(p, Done) }
+    }
+    action next(self) -> State {
+        any p: Proc { any { self.read(p), self.write(p) } }
+    }
+    fn no_lost_update(self) -> Bool {
+        all p: Proc { self.pc[p] == Done } ==> self.x == 2
+    }
+}
+
+model m {
+    type Proc = {a, b};
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_lost_update];
+}
+"#,
+        "m",
+    );
+    assert_parity("inline/lost_update_viol", &lost_update);
+
+    // 2. Auto-widening signed Int (> 127, triggers 8 -> 16 bit retry on GPU!).
+    let widen = load_src(
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State {
+        if self.x < 300 {
+            Self { x: self.x + 1 }
+        } else {
+            self
+        }
+    }
+    fn bounded(self) -> Bool { self.x >= 0 && self.x <= 300 }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::bounded];
+}
+"#,
+        "m",
+    );
+    assert_parity("inline/int_auto_widen_300", &widen);
+
+    // 3. Deadlock detection parity.
+    let deadlock = load_src(
+        r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State {
+        require self.x < 3;
+        Self { x: self.x + 1 }
+    }
+}
+model m {
+    init = State::init;
+    next = State::next;
+}
+"#,
+        "m",
+    );
+    assert_parity("inline/deadlock", &deadlock);
+
+    // 4. Step property violation + state constraints + BitSet64.
+    let bitset_ok = load_src(
+        r#"
+type Node;
+struct State { voted: Set<Node>, round: 0..=4 }
+impl State {
+    action init() -> State { State { voted: {}, round: 0 } }
+    action vote(self, n: Node) -> State {
+        require !(n in self.voted);
+        Self { ..self, voted: self.voted | {n} }
+    }
+    action advance(self) -> State {
+        require self.voted.len() >= 2 && self.round < 4;
+        Self { voted: {}, round: self.round + 1 }
+    }
+    action next(self) -> State {
+        any {
+            any n: Node { self.vote(n) },
+            self.advance(),
+        }
+    }
+    fn monotonic_round(self, next: State) -> Bool {
+        next.round >= self.round
+    }
+}
+model m {
+    type Node = {n1, n2, n3, n4};
+    init = State::init;
+    next = State::next;
+    step_properties = [State::monotonic_round];
+    deadlock = false;
+}
+"#,
+        "m",
+    );
+    assert_parity("inline/bitset64_step_prop", &bitset_ok);
+
+    // 5. SLAB tier (> 62 bits): verifies chunked h2-tagged uint2 seen_table + slab exact equality.
+    let slab_84 = load_src(
+        r#"
+type Slot;
+struct State {
+    a: Map<Slot, 0..=15>,
+    b: Map<Slot, 0..=15>,
+    c: Map<Slot, 0..=15>,
+}
+impl State {
+    action init() -> State {
+        State {
+            a: { s -> 0 for s: Slot },
+            b: { s -> 0 for s: Slot },
+            c: { s -> 0 for s: Slot },
+        }
+    }
+    action next(self) -> State {
+        any s: Slot {
+            require self.a[s] < 1;
+            Self {
+                a: self.a.update(s, self.a[s] + 1),
+                b: self.b.update(s, self.b[s] + 2),
+                c: self.c.update(s, self.c[s] + 3),
+            }
+        }
+    }
+    fn inv(self) -> Bool {
+        all s: Slot { self.c[s] == self.a[s] + self.b[s] }
+    }
+}
+model m {
+    type Slot = {s1, s2, s3, s4, s5, s6, s7};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#,
+        "m",
+    );
+    assert_parity("inline/slab_84bit", &slab_84);
+}
+
+/// Raw-backend regression test for EVERY P0 & P2 found by red-team Audit R21:
+/// checks RAW `run_packed_cpu` and RAW `run_metal` outcomes directly (NEVER masked by CPU replay!).
+#[test]
+fn parity_audit_r21_raw() {
+    use spock_gpu::{
+        eval::{PackedOutcome, run_packed_cpu},
+        layout::PackError,
+        lower::lower,
+        metal_rt::run_metal,
+    };
+
+    fn run_raw(src: &str, model: &str) -> (Outcome, PackedOutcome, PackedOutcome) {
+        let prog = load_src(src, model);
+        let opts = Options::default();
+        let cpu = cpu_check(&prog, &opts);
+        let seed = spock_engine::seed(&prog, &opts);
+        let (consts, init_states, init_gen) = match seed {
+            spock_engine::Seed::Ready { consts, init_states, init_generated } => {
+                (consts, init_states, init_generated)
+            }
+            spock_engine::Seed::Done(_) => panic!("{model}: unexpected Seed::Done"),
+        };
+        let mut packed_out = PackedOutcome::IntOverflow;
+        let mut metal_out = PackedOutcome::IntOverflow;
+        for int_bits in [6u32, 8, 16, 32] {
+            let p = lower(&prog, &consts, &init_states, int_bits, 3, false)
+                .unwrap_or_else(|e| panic!("{model} unexpectedly ineligible: {e}"));
+            let mut init_packed = Vec::new();
+            let mut ovf = false;
+            for s in &init_states {
+                match p.layout.pack_state(s) {
+                    Ok(w) => init_packed.push(w),
+                    Err(PackError::IntOverflow { .. }) => {
+                        ovf = true;
+                        break;
+                    }
+                    Err(e) => panic!("{model}: pack err {e:?}"),
+                }
+            }
+            if ovf {
+                continue;
+            }
+            let po = run_packed_cpu(&p, &init_packed, init_gen, None);
+            let (mo, _) = run_metal(&p, &init_packed, init_gen, None)
+                .unwrap_or_else(|e| panic!("{model}: metal err: {e}"));
+            if matches!(po, PackedOutcome::IntOverflow) || matches!(mo, PackedOutcome::IntOverflow)
+            {
+                continue;
+            }
+            packed_out = po;
+            metal_out = mo;
+            break;
+        }
+        (cpu.outcome, packed_out, metal_out)
+    }
+
+    // P0-P (literal + comprehension shrinking map): MUST violate invariant `full` on raw packed + metal!
+    for (label, src, model) in [
+        (
+            "P0-P/a_totalmap",
+            r#"
+struct State { m: Map<0..=1, 0..=3>, done: Bool }
+impl State {
+    action init() -> State { State { m: {0 -> 0, 1 -> 0}, done: false } }
+    action shrink(self) -> State {
+        require !self.done;
+        Self { ..self, m: {0 -> 1}, done: true }
+    }
+    action next(self) -> State { self.shrink() }
+    fn full(self) -> Bool { self.m.len() == 2 }
+}
+model literal { init = State::init; next = State::next; invariants = [State::full]; deadlock = false; }
+"#,
+            "literal",
+        ),
+        (
+            "P0-P/a2_totalmap",
+            r#"
+struct State { m: Map<0..=1, 0..=3>, done: Bool }
+impl State {
+    action init() -> State { State { m: { k -> 0 for k in 0..=1 }, done: false } }
+    action shrink(self) -> State {
+        require !self.done;
+        Self { ..self, m: { k -> 1 for k in 0..1 }, done: true }
+    }
+    action next(self) -> State { self.shrink() }
+    fn full(self) -> Bool { self.m.len() == 2 }
+}
+model comprehension { init = State::init; next = State::next; invariants = [State::full]; deadlock = false; }
+"#,
+            "comprehension",
+        ),
+        // P0-Q (runtime payload variant key/member): MUST violate invariant on raw packed + metal!
+        (
+            "P0-Q/b2_variant_key",
+            r#"
+type Opt = | No | Yes(0..=2)
+struct State { s: Set<Opt>, x: Opt, done: Bool }
+impl State {
+    action init() -> State { State { s: {}, x: Yes(1), done: false } }
+    action add(self) -> State {
+        require !self.done;
+        Self { ..self, s: self.s | {self.x}, done: true }
+    }
+    action next(self) -> State { self.add() }
+    fn no_yes1(self) -> Bool { !(Yes(1) in self.s) }
+}
+model union { init = State::init; next = State::next; invariants = [State::no_yes1]; deadlock = false; }
+"#,
+            "union",
+        ),
+        (
+            "P0-Q/b3_variant_member",
+            r#"
+type Opt = | No | Yes(0..=2)
+struct State { s: Set<Opt>, x: Opt, done: Bool }
+impl State {
+    action init() -> State { State { s: {Yes(1)}, x: Yes(1), done: false } }
+    action go(self) -> State { require !self.done; Self { ..self, done: true } }
+    action next(self) -> State { self.go() }
+    fn not_member(self) -> Bool { !self.done || !(self.x in self.s) }
+}
+model member { init = State::init; next = State::next; invariants = [State::not_member]; deadlock = false; }
+"#,
+            "member",
+        ),
+        // P0-R (i32 wrap + big range): MUST violate invariant on raw packed + metal!
+        (
+            "P0-R/c2_i32_wrap",
+            r#"
+struct State { x: 0..=1000000000, y: Int, bad: Bool }
+impl State {
+    action init() -> State { State { x: 1000000000, y: 0, bad: false } }
+    action flag(self) -> State {
+        require !self.bad && self.x + self.x + self.x > self.y;
+        Self { ..self, bad: true }
+    }
+    action next(self) -> State { any { self.flag(), self } }
+    fn not_bad(self) -> Bool { !self.bad }
+}
+model wrap { init = State::init; next = State::next; invariants = [State::not_bad]; deadlock = false; }
+"#,
+            "wrap",
+        ),
+        (
+            "P0-R/d2_i32_bigrange",
+            r#"
+struct State { x: 3000000000..=3000000001, y: Int, flag: Bool }
+impl State {
+    action init() -> State { State { x: 3000000000, y: 0, flag: false } }
+    action go(self) -> State { require !self.flag; Self { ..self, flag: true } }
+    action next(self) -> State { any { self.go(), self } }
+    fn inv(self) -> Bool { !self.flag || self.x < self.y }
+}
+model big { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+"#,
+            "big",
+        ),
+        // P0-S (set literal out-of-type): MUST violate invariant on raw packed + metal!
+        (
+            "P0-S/h_set_out_of_type",
+            r#"
+struct State { s: Set<0..=3>, x: 0..=3 }
+impl State {
+    action init() -> State { State { s: {}, x: 3 } }
+    action put(self) -> State {
+        require self.s.len() == 0;
+        Self { ..self, s: {self.x + 1} }
+    }
+    action next(self) -> State { self.put() }
+    fn ok(self) -> Bool { true }
+}
+model oot { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#,
+            "oot",
+        ),
+    ] {
+        let (cpu, packed, metal) = run_raw(src, model);
+        assert!(
+            matches!(cpu, Outcome::InvariantViolated { .. }),
+            "{label}: expected CPU InvariantViolated, got {cpu:?}"
+        );
+        if label.starts_with("P0-S/") {
+            assert_eq!(packed, PackedOutcome::SetDomainExceeded, "{label}: RAW packed={packed:?}");
+            assert_eq!(metal, PackedOutcome::SetDomainExceeded, "{label}: RAW metal={metal:?}");
+        } else {
+            assert!(
+                matches!(packed, PackedOutcome::InvariantViolated { .. }),
+                "{label}: expected RAW PackedCpu InvariantViolated, got {packed:?}"
+            );
+            assert!(
+                matches!(metal, PackedOutcome::InvariantViolated { .. }),
+                "{label}: expected RAW Metal InvariantViolated, got {metal:?}"
+            );
+        }
+        eprintln!("[RAW R21 OK] {label:<26} packed={packed:?} metal={metal:?}");
+    }
+
+    // P2-AD (i64 overflow) & P2-AE (eager let): MUST report EvalError on raw packed + metal!
+    for (label, src, model) in [
+        (
+            "P2-AD/e_i64_overflow",
+            r#"
+struct State { x: Int, flag: Bool }
+impl State {
+    action init() -> State { State { x: 3, flag: false } }
+    action go(self) -> State { require !self.flag; Self { ..self, flag: true } }
+    action next(self) -> State { any { self.go(), self } }
+    fn inv(self) -> Bool { !self.flag || self.x * 3074457345618258603 != 5 }
+}
+model ovf { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+"#,
+            "ovf",
+        ),
+        (
+            "P2-AE/f_lazy_let",
+            r#"
+struct State { m: Map<0..=1, 0..=3>, flag: Bool, n: 0..=1 }
+impl State {
+    action init() -> State { State { m: {0 -> 0}, flag: false, n: 0 } }
+    action a(self) -> State {
+        let v = self.m[1];
+        require self.flag;
+        Self { ..self, m: self.m.update(0, v) }
+    }
+    action tick(self) -> State { require self.n == 0; Self { ..self, n: 1 } }
+    action next(self) -> State { any { self.a(), self.tick() } }
+    fn ok(self) -> Bool { true }
+}
+model lazy { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#,
+            "lazy",
+        ),
+    ] {
+        let (cpu, packed, metal) = run_raw(src, model);
+        assert!(matches!(cpu, Outcome::Error { .. }), "{label}: CPU={cpu:?}");
+        assert!(matches!(packed, PackedOutcome::EvalError), "{label}: RAW packed={packed:?}");
+        assert!(matches!(metal, PackedOutcome::EvalError), "{label}: RAW metal={metal:?}");
+        eprintln!("[RAW R21 OK] {label:<26} packed={packed:?} metal={metal:?}");
+    }
+
+    // P2-AF (PackBits in guard) & P2-AG (stuttering step prop): MUST return Ok on raw packed + metal!
+    for (label, src, model, want_states) in [
+        (
+            "P2-AF/g_packbits_guard",
+            r#"
+struct State { o: Option<0..=2>, x: 0..=2 }
+impl State {
+    action init() -> State { State { o: Some(1), x: 0 } }
+    action bump(self) -> State {
+        require self.x < 2 && self.o != Some(self.x);
+        Self { ..self, x: self.x + 1 }
+    }
+    action next(self) -> State { self.bump() }
+    fn ok(self) -> Bool { self.x <= 2 }
+}
+model pb { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#,
+            "pb",
+            2u64,
+        ),
+        (
+            "P2-AG/i_stutter_step_prop",
+            r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State {
+        any { Self { x: (self.x + 1) % 4 }, self }
+    }
+    fn moves(self, next: State) -> Bool { next.x != self.x }
+}
+model stutter { init = State::init; next = State::next; step_properties = [State::moves]; deadlock = false; }
+"#,
+            "stutter",
+            4u64,
+        ),
+    ] {
+        let (cpu, packed, metal) = run_raw(src, model);
+        assert!(matches!(cpu, Outcome::Ok), "{label}: CPU={cpu:?}");
+        assert!(
+            matches!(packed, PackedOutcome::Ok { distinct, .. } if distinct == want_states),
+            "{label}: RAW packed={packed:?}"
+        );
+        assert!(
+            matches!(metal, PackedOutcome::Ok { distinct, .. } if distinct == want_states),
+            "{label}: RAW metal={metal:?}"
+        );
+        eprintln!("[RAW R21 OK] {label:<26} packed={packed:?} metal={metal:?}");
+    }
+
+    // Raw nested-struct Set<R> quantifier (dom.len() == 18 > 16): MUST return Ok(384) on raw packed + metal!
+    {
+        let src = r#"
+struct P { a: 0..=2, b: Bool }
+struct R { p: P, d: 0..=2 }
+struct State { i: 0..=2, j: Bool, s: Set<R> }
+impl State {
+    action init() -> State { State { i: 0, j: false, s: {} } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 3 },
+            Self { ..self, j: !self.j },
+            Self { ..self, s: self.s | {R { p: P { a: self.i, b: self.j }, d: self.i }} },
+        }
+    }
+    fn one_found(self) -> Bool {
+        (R { p: P { a: 1, b: false }, d: 1 } in self.s) == (any x in self.s { x == R { p: P { a: 1, b: false }, d: 1 } })
+    }
+    fn runtime_member(self) -> Bool {
+        !(R { p: P { a: self.i, b: self.j }, d: self.i } in self.s) || (any x in self.s { x == R { p: P { a: self.i, b: self.j }, d: self.i } })
+    }
+}
+model m { init = State::init; next = State::next; invariants = [State::one_found, State::runtime_member]; deadlock = false; }
+"#;
+        let (cpu, packed, metal) = run_raw(src, "m");
+        assert!(matches!(cpu, Outcome::Ok), "set_nested: CPU={cpu:?}");
+        assert!(
+            matches!(packed, PackedOutcome::Ok { distinct: 384, .. }),
+            "set_nested: RAW packed={packed:?}"
+        );
+        assert!(
+            matches!(metal, PackedOutcome::Ok { distinct: 384, .. }),
+            "set_nested: RAW metal={metal:?}"
+        );
+        eprintln!("[RAW R21 OK] rawkey/set_nested         packed={packed:?} metal={metal:?}");
+    }
+
+    // max_distinct enforcement on both PackedCpu and Metal.
+    {
+        let src = r#"
+struct State { x: 0..=100 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { require self.x < 100; Self { x: self.x + 1 } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+        let prog = load_src(src, "m");
+        let opts = Options { max_distinct: Some(10), ..Options::default() };
+        for backend in [Backend::PackedCpu, Backend::Metal] {
+            match gpu_check(&prog, &opts, backend).unwrap() {
+                GpuCheckResult::Checked { report, .. } => {
+                    assert!(
+                        matches!(report.outcome, Outcome::Error { ref message, .. } if message.contains("limit 10")),
+                        "max_distinct ({backend:?}): got {:?}",
+                        report.outcome
+                    );
+                }
+                GpuCheckResult::Ineligible(e) => panic!("max_distinct ineligible: {e}"),
+            }
+        }
+        eprintln!("[RAW R21 OK] options/max_distinct      enforced on PackedCpu + Metal");
+    }
+
+    // P0-S residual: constant out-of-domain set literal write -> InvViol, comparison -> Ok!
+    {
+        let src_viol = r#"
+struct State { s: Set<0..=3>, done: Bool }
+impl State {
+    action init() -> State { State { s: {}, done: false } }
+    action go(self) -> State { require !self.done; Self { s: self.s | {7}, done: true } }
+    action next(self) -> State { self.go() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+        let (cpu, packed, metal) = run_raw(src_viol, "m");
+        assert!(matches!(cpu, Outcome::InvariantViolated { .. }), "cs_union_lit CPU={cpu:?}");
+        assert_eq!(packed, PackedOutcome::SetDomainExceeded, "cs_union_lit packed={packed:?}");
+        assert_eq!(metal, PackedOutcome::SetDomainExceeded, "cs_union_lit metal={metal:?}");
+
+        let src_cmp = r#"
+struct State { s: Set<0..=3>, done: Bool }
+impl State {
+    action init() -> State { State { s: {1}, done: false } }
+    action go(self) -> State { require !self.done && self.s != {7}; Self { ..self, done: true } }
+    action next(self) -> State { self.go() }
+    fn ok(self) -> Bool { self.s != {7} }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#;
+        let (cpu2, packed2, metal2) = run_raw(src_cmp, "m");
+        assert!(matches!(cpu2, Outcome::Ok), "cs_cmp CPU={cpu2:?}");
+        assert!(
+            matches!(packed2, PackedOutcome::Ok { distinct: 2, .. }),
+            "cs_cmp packed={packed2:?}"
+        );
+        assert!(matches!(metal2, PackedOutcome::Ok { distinct: 2, .. }), "cs_cmp metal={metal2:?}");
+        eprintln!("[RAW R21 OK] P0-S/constset_residual    write=InvViol cmp=Ok");
+    }
+
+    // Direct verification of red-team /tmp/spock-audit/r21/gpu/constset/* and seed_9088.spock if present.
+    let mut extra_files: Vec<std::path::PathBuf> = Vec::new();
+    let constset_dir = std::path::Path::new("/tmp/spock-audit/r21/gpu/constset");
+    if constset_dir.is_dir() {
+        for ent in std::fs::read_dir(constset_dir).unwrap() {
+            let p = ent.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) == Some("spock") {
+                extra_files.push(p);
+            }
+        }
+        extra_files.sort();
+    }
+    let seed_9088 = std::path::Path::new("/tmp/spock-audit/r21/gfz6/seed_9088.spock");
+    if seed_9088.is_file() {
+        extra_files.push(seed_9088.to_path_buf());
+    }
+    for path in extra_files {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let prog = load_src(&src, "m");
+        let cpu = spock_engine::check(&prog, &spock_engine::Options::default());
+        let seed = spock_engine::seed(&prog, &spock_engine::Options::default());
+        let spock_engine::Seed::Ready { consts, init_states, init_generated } = seed else {
+            eprintln!("[RAW R21 OK] {name:<26} Seed::Done (matches CPU)");
+            continue;
+        };
+        let packed_res = lower(&prog, &consts, &init_states, 6, 3, false);
+        let Ok(packed) = packed_res else {
+            eprintln!("[RAW R21 OK] {name:<26} Ineligible ({})", packed_res.unwrap_err());
+            continue;
+        };
+        let init_packed: Vec<Vec<u32>> =
+            init_states.iter().map(|s| packed.layout.pack_state(s).unwrap()).collect();
+        let cpu_ok = matches!(cpu.outcome, Outcome::Ok);
+        let p_out = run_packed_cpu(&packed, &init_packed, init_generated, None);
+        let (m_out, _) = run_metal(&packed, &init_packed, init_generated, None).unwrap();
+        let p_ok = matches!(p_out, PackedOutcome::Ok { .. });
+        let m_ok = matches!(m_out, PackedOutcome::Ok { .. });
+        assert_eq!(cpu_ok, p_ok, "{name}: CPU={:?} vs PackedCpu={p_out:?}", cpu.outcome);
+        assert_eq!(cpu_ok, m_ok, "{name}: CPU={:?} vs Metal={m_out:?}", cpu.outcome);
+        eprintln!("[RAW R21 OK] {name:<26} cpu_ok={cpu_ok} packed={p_out:?} metal={m_out:?}");
+    }
+}
+
+#[test]
+fn parity_bounded_seq() {
+    // Auto-widening Seq (cap 3 -> 7) exercising push, head, tail, slice, concat, elements, index, update, eq.
+    let seq_spec = r#"
+struct State { q: Seq<0..=5>, seen: Set<0..=5>, sum: 0..=30 }
+impl State {
+    action init() -> State { State { q: [], seen: {}, sum: 0 } }
+    action push_v(self) -> State {
+        require self.q.len() < 5;
+        let next_v = self.q.len();
+        Self { q: self.q.push(next_v), seen: self.seen | {next_v}, sum: self.sum + next_v }
+    }
+    action pop_v(self) -> State {
+        require !self.q.is_empty();
+        let h = self.q.head();
+        Self { q: self.q.tail(), seen: self.seen, sum: self.sum - h }
+    }
+    action drop_mid(self) -> State {
+        any i in 0..self.q.len() {
+            let v = self.q[i];
+            let q2 = self.q.slice(0, i) ++ self.q.slice(i + 1, self.q.len());
+            Self { q: q2, seen: self.seen, sum: self.sum - v }
+        }
+    }
+    action next(self) -> State {
+        any { self.push_v(), self.pop_v(), self.drop_mid() }
+    }
+    fn elems_subset(self) -> Bool { self.q.elements() <= self.seen }
+}
+model seq_test { init = State::init; next = State::next; invariants = [State::elems_subset]; deadlock = false; }
+"#;
+    assert_parity("inline/bounded_seq_widen", &load_src(seq_spec, "seq_test"));
+
+    // Real spec: specs/lamport_mutex.spock::three_procs!
+    assert_parity(
+        "lamport_mutex::three_procs",
+        &load_spec("lamport_mutex.spock", Some("three_procs")),
+    );
+}
+
+#[test]
+fn parity_wide_bitset() {
+    // Real spec with > 64-bit Set<Struct> (Phase1b = 108 bits): specs/paxos_commit.spock::two_rms!
+    assert_parity("paxos_commit::two_rms", &load_spec("paxos_commit.spock", Some("two_rms")));
+}
+
+/// Large-scale head-to-head benchmark: Cranelift 12-core CPU vs Apple M4 Pro Metal GPU.
+/// Run with: `cargo gc test --release -p spock_gpu --test parity bench_gpu_vs_cpu -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_gpu_vs_cpu() {
+    let bench_cases: Vec<(&str, Program)> = vec![
+        (
+            "tcommit (RM=10)",
+            load_src(
+                r#"
+type RM;
+type RmState = | Working | Prepared | Committed | Aborted
+
+struct State { rm_state: Map<RM, RmState> }
+
+impl State {
+    action init() -> State {
+        State { rm_state: { r -> Working for r: RM } }
+    }
+    fn can_commit(self) -> Bool {
+        all r: RM { self.rm_state[r] == Prepared || self.rm_state[r] == Committed }
+    }
+    fn not_committed(self) -> Bool {
+        all r: RM { self.rm_state[r] != Committed }
+    }
+    action prepare(self, r: RM) -> State {
+        require self.rm_state[r] == Working;
+        Self { rm_state: self.rm_state.update(r, Prepared) }
+    }
+    action decide(self, r: RM) -> State {
+        any {
+            {
+                require self.rm_state[r] == Prepared && self.can_commit();
+                Self { rm_state: self.rm_state.update(r, Committed) }
+            },
+            {
+                require (self.rm_state[r] == Working || self.rm_state[r] == Prepared)
+                    && self.not_committed();
+                Self { rm_state: self.rm_state.update(r, Aborted) }
+            },
+        }
+    }
+    action next(self) -> State {
+        any r: RM { any { self.prepare(r), self.decide(r) } }
+    }
+    fn consistent(self) -> Bool {
+        all r1: RM, r2: RM {
+            !(self.rm_state[r1] == Aborted && self.rm_state[r2] == Committed)
+        }
+    }
+}
+
+model m {
+    type RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10};
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    deadlock = false;
+}
+"#,
+                "m",
+            ),
+        ),
+        (
+            "tcommit (RM=12)",
+            load_src(
+                r#"
+type RM;
+type RmState = | Working | Prepared | Committed | Aborted
+
+struct State { rm_state: Map<RM, RmState> }
+
+impl State {
+    action init() -> State {
+        State { rm_state: { r -> Working for r: RM } }
+    }
+    fn can_commit(self) -> Bool {
+        all r: RM { self.rm_state[r] == Prepared || self.rm_state[r] == Committed }
+    }
+    fn not_committed(self) -> Bool {
+        all r: RM { self.rm_state[r] != Committed }
+    }
+    action prepare(self, r: RM) -> State {
+        require self.rm_state[r] == Working;
+        Self { rm_state: self.rm_state.update(r, Prepared) }
+    }
+    action decide(self, r: RM) -> State {
+        any {
+            {
+                require self.rm_state[r] == Prepared && self.can_commit();
+                Self { rm_state: self.rm_state.update(r, Committed) }
+            },
+            {
+                require (self.rm_state[r] == Working || self.rm_state[r] == Prepared)
+                    && self.not_committed();
+                Self { rm_state: self.rm_state.update(r, Aborted) }
+            },
+        }
+    }
+    action next(self) -> State {
+        any r: RM { any { self.prepare(r), self.decide(r) } }
+    }
+    fn consistent(self) -> Bool {
+        all r1: RM, r2: RM {
+            !(self.rm_state[r1] == Aborted && self.rm_state[r2] == Committed)
+        }
+    }
+}
+
+model m {
+    type RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12};
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    deadlock = false;
+}
+"#,
+                "m",
+            ),
+        ),
+        (
+            "tcommit (RM=14)",
+            load_src(
+                r#"
+type RM;
+type RmState = | Working | Prepared | Committed | Aborted
+
+struct State { rm_state: Map<RM, RmState> }
+
+impl State {
+    action init() -> State {
+        State { rm_state: { r -> Working for r: RM } }
+    }
+    fn can_commit(self) -> Bool {
+        all r: RM { self.rm_state[r] == Prepared || self.rm_state[r] == Committed }
+    }
+    fn not_committed(self) -> Bool {
+        all r: RM { self.rm_state[r] != Committed }
+    }
+    action prepare(self, r: RM) -> State {
+        require self.rm_state[r] == Working;
+        Self { rm_state: self.rm_state.update(r, Prepared) }
+    }
+    action decide(self, r: RM) -> State {
+        any {
+            {
+                require self.rm_state[r] == Prepared && self.can_commit();
+                Self { rm_state: self.rm_state.update(r, Committed) }
+            },
+            {
+                require (self.rm_state[r] == Working || self.rm_state[r] == Prepared)
+                    && self.not_committed();
+                Self { rm_state: self.rm_state.update(r, Aborted) }
+            },
+        }
+    }
+    action next(self) -> State {
+        any r: RM { any { self.prepare(r), self.decide(r) } }
+    }
+    fn consistent(self) -> Bool {
+        all r1: RM, r2: RM {
+            !(self.rm_state[r1] == Aborted && self.rm_state[r2] == Committed)
+        }
+    }
+}
+
+model m {
+    type RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14};
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    deadlock = false;
+}
+"#,
+                "m",
+            ),
+        ),
+    ];
+
+    eprintln!("\n=== Apple M4 Pro: Cranelift 12-core CPU vs Metal 3.2 Exact-State GPU ===");
+    for (label, prog) in &bench_cases {
+        let opts = Options::default();
+        let cpu: Report = cpu_check(prog, &opts);
+        let (metal, stats) = match gpu_check(prog, &opts, Backend::Metal).expect("metal") {
+            GpuCheckResult::Checked { report, stats, .. } => (report, stats),
+            GpuCheckResult::Ineligible(e) => panic!("{label}: {e}"),
+        };
+        assert_eq!(cpu.distinct, metal.distinct);
+        assert_eq!(cpu.generated, metal.generated);
+        assert_eq!(cpu.depth, metal.depth);
+
+        let cpu_ms = cpu.elapsed.as_secs_f64() * 1000.0;
+        let gpu_total_ms = metal.elapsed.as_secs_f64() * 1000.0;
+        let gpu_bfs_ms = stats.bfs_ms;
+        let cpu_rate = (cpu.distinct as f64) / cpu.elapsed.as_secs_f64() / 1e6;
+        let gpu_bfs_rate = (metal.distinct as f64) / (gpu_bfs_ms / 1000.0) / 1e6;
+        let speedup_total = cpu_ms / gpu_total_ms;
+        let speedup_bfs = cpu_ms / gpu_bfs_ms;
+        eprintln!(
+            "{label:<18} | distinct={:<10} gen={:<11} | CPU {:8.1}ms ({:5.2}M/s) | GPU total {:7.1}ms (jit {:4.1}ms + bfs {:7.1}ms, {:6.2}M/s) | {:.2}x total / {:.2}x bfs | rehash={}",
+            cpu.distinct,
+            cpu.generated,
+            cpu_ms,
+            cpu_rate,
+            gpu_total_ms,
+            stats.compile_ms,
+            gpu_bfs_ms,
+            gpu_bfs_rate,
+            speedup_total,
+            speedup_bfs,
+            stats.rehashes,
+        );
+    }
+}
+
+/// Runs `specs/ewd998.spock` model `four` (`N = 4`, 219M–248M exact states — the #1 warpspec
+/// benchmark!) on Apple M4 Pro Metal GPU and prints detailed phase timings.
+#[test]
+#[ignore]
+fn bench_ewd998_n4() {
+    let mut prog = load_spec("ewd998.spock", Some("four"));
+    // Match warpspec: safety invariants + state_constraint only (skip refinement/liveness).
+    prog.model.properties.clear();
+    prog.model.step_properties.clear();
+    let opts = Options::default();
+    let gpu_opts = GpuOptions { skip_liveness: true };
+    let (report, stats, int_bits) =
+        match check_with_options(&prog, &opts, gpu_opts, Backend::Metal).expect("metal") {
+            GpuCheckResult::Checked { report, stats, int_bits, .. } => (report, stats, int_bits),
+            GpuCheckResult::Ineligible(e) => panic!("ewd998 N=4 ineligible: {e}"),
+        };
+    let bfs_s = stats.bfs_ms / 1000.0;
+    let total_s = report.elapsed.as_secs_f64();
+    eprintln!("\n=== EWD998 N=4 (EXACT STATES, Apple M4 Pro Metal GPU) ===");
+    eprintln!(
+        "outcome={:?} distinct={} generated={} depth={} words={} int_bits={}",
+        report.outcome,
+        report.distinct,
+        report.generated,
+        report.depth,
+        stats.state_words,
+        int_bits
+    );
+    eprintln!(
+        "total={:.3}s | jit={:.1}ms | bfs={:.3}s ({:.2}M distinct/s, {:.2}M gen/s)",
+        total_s,
+        stats.compile_ms,
+        bfs_s,
+        (report.distinct as f64) / bfs_s / 1e6,
+        (report.generated as f64) / bfs_s / 1e6,
+    );
+    eprintln!(
+        "breakdown: expand={:.1}ms claim={:.1}ms commit={:.1}ms rehash={:.1}ms ({}x) grow={:.1}ms | levels={} table_cap={} slab_cap={} max_tg={} acts={}",
+        stats.expand_ms,
+        stats.claim_ms,
+        stats.commit_ms,
+        stats.rehash_ms,
+        stats.rehashes,
+        stats.grow_ms,
+        stats.levels,
+        stats.table_cap,
+        stats.slab_cap,
+        stats.max_tg_expand,
+        stats.flat_actions,
+    );
+    assert_eq!(report.outcome, Outcome::Ok);
+}
+
+/// Scans EVERY `.spock` file in `specs/` to measure GPU eligibility, verify 1:1 parity against
+/// Cranelift CPU on fast eligible models, and tally the top `Ineligible` reasons.
+#[test]
+#[ignore]
+fn corpus_census() {
+    use std::collections::BTreeMap;
+    let specs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&specs_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "spock"))
+        .collect();
+    files.sort();
+
+    let mut total_models = 0usize;
+    let mut eligible = 0usize;
+    let mut parity_checked = 0usize;
+    let mut parity_failures = Vec::new();
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut examples: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for path in &files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let src = std::fs::read_to_string(path).unwrap();
+        // Discover model names by scanning `model <name> {` lines.
+        let mut model_names: Vec<String> = Vec::new();
+        for line in src.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("model ")
+                && let Some(mn) = rest.split(|c: char| !c.is_alphanumeric() && c != '_').next()
+                && !mn.is_empty()
+            {
+                model_names.push(mn.to_owned());
+            }
+        }
+        if model_names.is_empty() {
+            continue;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        for mn in model_names {
+            let Ok(prog) = spock_types::load(&path_str, &src, Some(&mn)) else {
+                continue;
+            };
+            total_models += 1;
+            let label = format!("{name}::{mn}");
+
+            // Skip known multi-million-state models during fast census.
+            if matches!(
+                label.as_str(),
+                "ewd998.spock::four"
+                    | "ewd998_chan.spock::four"
+                    | "ewd998_pcal.spock::four"
+                    | "lamport_mutex.spock::four"
+                    | "paxos_commit.spock::three"
+                    | "flash_with_mutex.spock::small"
+            ) {
+                continue;
+            }
+            // Seed initial states only (fast!) and attempt lowering with skip_liveness=true
+            // to test pure safety GPU eligibility.
+            let opts = Options { workers: 4, progress: false, max_distinct: Some(50_000) };
+            let seed = spock_engine::seed(&prog, &opts);
+            let (consts, init_states, _init_gen) = match seed {
+                spock_engine::Seed::Done(_) => continue,
+                spock_engine::Seed::Ready { consts, init_states, init_generated } => {
+                    (consts, init_states, init_generated)
+                }
+            };
+            match spock_gpu::lower::lower(&prog, &consts, &init_states, 8, 3, true) {
+                Ok(packed) => {
+                    eligible += 1;
+                    // Run 1:1 parity on safety-only models with <= 50k states (and <= 200 actions).
+                    if prog.model.properties.is_empty() && packed.actions.len() <= 200 {
+                        let cpu = cpu_check(&prog, &opts);
+                        if !matches!(cpu.outcome, Outcome::Error { .. }) && cpu.distinct <= 50_000 {
+                            match gpu_check(&prog, &opts, Backend::Metal) {
+                                Ok(GpuCheckResult::Checked { report: gpu, stats, .. }) => {
+                                    parity_checked += 1;
+                                    let ok = outcome_tag(&cpu.outcome) == outcome_tag(&gpu.outcome)
+                                        && (!matches!(cpu.outcome, Outcome::Ok)
+                                            || (cpu.distinct, cpu.generated, cpu.depth)
+                                                == (gpu.distinct, gpu.generated, gpu.depth));
+                                    if !ok {
+                                        parity_failures.push(format!(
+                                            "{label}: CPU=({},{},{},{}) GPU=({},{},{},{})",
+                                            cpu.distinct,
+                                            cpu.generated,
+                                            cpu.depth,
+                                            outcome_tag(&cpu.outcome),
+                                            gpu.distinct,
+                                            gpu.generated,
+                                            gpu.depth,
+                                            outcome_tag(&gpu.outcome),
+                                        ));
+                                    } else {
+                                        eprintln!(
+                                            "[OK] {label:<42} states={:<8} bits={:<3} acts={:<3} cpu={:6.1}ms gpu_bfs={:6.1}ms",
+                                            cpu.distinct,
+                                            packed.layout.total_bits,
+                                            packed.actions.len(),
+                                            cpu.elapsed.as_secs_f64() * 1000.0,
+                                            stats.bfs_ms,
+                                        );
+                                    }
+                                }
+                                Ok(GpuCheckResult::Ineligible(e)) => {
+                                    let key = normalize_reason(&e.reason);
+                                    *reasons.entry(key.clone()).or_default() += 1;
+                                    examples.entry(key).or_default().push(label);
+                                }
+                                Err(e) => {
+                                    parity_failures.push(format!("{label}: Metal error: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let key = normalize_reason(&e.reason);
+                    *reasons.entry(key.clone()).or_default() += 1;
+                    let ex = examples.entry(key).or_default();
+                    if ex.len() < 4 {
+                        ex.push(label);
+                    }
+                }
+            }
+        }
+    }
+
+    eprintln!("\n=== GPU CORPUS CENSUS ===");
+    eprintln!(
+        "total_models={total_models}  eligible={eligible} ({:.1}%)  parity_checked={parity_checked}  parity_failures={}",
+        (eligible as f64) * 100.0 / (total_models.max(1) as f64),
+        parity_failures.len()
+    );
+    let mut sorted: Vec<_> = reasons.into_iter().collect();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+    eprintln!("\nTop ineligibility reasons:");
+    for (r, cnt) in sorted.iter().take(25) {
+        let ex = examples.get(r).map(|v| v.join(", ")).unwrap_or_default();
+        eprintln!("  {cnt:>3}x  {r:<62}  [{ex}]");
+    }
+    if !parity_failures.is_empty() {
+        eprintln!("\nPARITY FAILURES:");
+        for f in &parity_failures {
+            eprintln!("  FAIL: {f}");
+        }
+        panic!("{} parity failures!", parity_failures.len());
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_key_value_store_small() {
+    let prog = load_spec("key_value_store.spock", Some("small"));
+    let opts = Options::default();
+    let cpu = cpu_check(&prog, &opts);
+    let gpu = match gpu_check(&prog, &opts, Backend::Metal).expect("metal") {
+        GpuCheckResult::Checked { report, stats, .. } => (report, stats),
+        GpuCheckResult::Ineligible(e) => panic!("key_value_store::small ineligible: {e}"),
+    };
+    eprintln!(
+        "key_value_store::small | CPU: distinct={} gen={} depth={} ({:.1} ms) | GPU: distinct={} gen={} depth={} ({:.1} ms total, bfs={:.1} ms, jit={:.1} ms, expand={:.1} ms, rehash={:.1} ms, max_tg={})",
+        cpu.distinct,
+        cpu.generated,
+        cpu.depth,
+        cpu.elapsed.as_secs_f64() * 1000.0,
+        gpu.0.distinct,
+        gpu.0.generated,
+        gpu.0.depth,
+        gpu.0.elapsed.as_secs_f64() * 1000.0,
+        gpu.1.bfs_ms,
+        gpu.1.compile_ms,
+        gpu.1.expand_ms,
+        gpu.1.rehash_ms,
+        gpu.1.max_tg_expand,
+    );
+    assert_eq!(cpu.distinct, gpu.0.distinct);
+    assert_eq!(cpu.generated, gpu.0.generated);
+    assert_eq!(cpu.depth, gpu.0.depth);
+}
+
+#[test]
+#[ignore]
+fn bench_key_value_store_large() {
+    // Matches TLA+ MCKVSSafetyLarge (Key={k1,k2}, Val={v1,v2}, TxId={t1,t2,t3,t4} -> 594,616,815 distinct states).
+    let base = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/key_value_store.spock"),
+    )
+    .unwrap();
+    let src = format!(
+        "{base}\nmodel large {{\n    type Key = {{k1, k2}};\n    type Val = {{v1, v2}};\n    type TxId = {{t1, t2, t3, t4}};\n    init = State::init;\n    next = State::next;\n    invariants = [State::tx_lifecycle];\n    deadlock = false;\n}}\n"
+    );
+    let prog = load_src(&src, "large");
+    let opts = Options::default();
+    let (gpu, stats) = match gpu_check(&prog, &opts, Backend::Metal).expect("metal") {
+        GpuCheckResult::Checked { report, stats, .. } => (report, stats),
+        GpuCheckResult::Ineligible(e) => panic!("key_value_store::large ineligible: {e}"),
+    };
+    eprintln!(
+        "key_value_store::large (MCKVSSafetyLarge): distinct={} gen={} depth={} outcome={:?} | total={:.3}s bfs={:.3}s jit={:.1}ms expand={:.1}ms claim={:.1}ms rehash={:.1}ms ({}x) grow={:.1}ms max_tg={} | {:.2}M distinct/s",
+        gpu.distinct,
+        gpu.generated,
+        gpu.depth,
+        gpu.outcome,
+        gpu.elapsed.as_secs_f64(),
+        stats.bfs_ms / 1000.0,
+        stats.compile_ms,
+        stats.expand_ms,
+        stats.claim_ms,
+        stats.rehash_ms,
+        stats.rehashes,
+        stats.grow_ms,
+        stats.max_tg_expand,
+        gpu.distinct as f64 / (stats.bfs_ms * 1000.0),
+    );
+    assert!(matches!(gpu.outcome, Outcome::Ok));
+}
+
+fn normalize_reason(r: &str) -> String {
+    if r.starts_with("expression ") {
+        let head = r.split('(').next().unwrap_or(r);
+        let head = head.split('{').next().unwrap_or(head);
+        return head.trim().to_owned();
+    }
+    if r.starts_with("builtin ") {
+        return r.to_owned();
+    }
+    if r.starts_with("cannot write ") {
+        return "cannot write complex expr into struct field".to_owned();
+    }
+    if r.starts_with("unsupported map write ") {
+        return "unsupported map write (MapOf / Slice / non-update)".to_owned();
+    }
+    if r.starts_with("cannot convert ") {
+        return "cannot convert composite Sym to scalar PExpr".to_owned();
+    }
+    if r.starts_with("non-scalar packed type ") {
+        let head = r.split('{').next().unwrap_or(r);
+        return head.trim().to_owned();
+    }
+    if r.starts_with("type ") && r.contains("finite GPU domain") {
+        return "type without finite GPU domain".to_owned();
+    }
+    if r.starts_with("non-tail action bind") {
+        return "non-tail action bind".to_owned();
+    }
+    if r.starts_with("recursive function ") {
+        return "recursive function exceeded unroll depth".to_owned();
+    }
+    if r.starts_with("packed field type ") {
+        let head = r.split('{').next().unwrap_or(r);
+        return head.trim().to_owned();
+    }
+    if r.starts_with("unsupported index into ") {
+        return "unsupported index into non-slice map".to_owned();
+    }
+    r.chars().take(60).collect()
+}
+
+/// Benchmarks `specs/lamport_mutex.spock` with `N = 4, MAX_CLOCK = 5` (561,679,480 exact states —
+/// warpspec's #3 flagship benchmark: TLC 1,824s, CPU 16.55s, RTX 5090 0.473s).
+#[test]
+#[ignore]
+fn bench_lamport_mutex_n4() {
+    let base = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/lamport_mutex.spock"),
+    )
+    .expect("read lamport_mutex.spock");
+    let src = format!(
+        "{base}\nmodel four_procs {{\n    const N = 4;\n    const MAX_CLOCK = 5;\n    init = State::init;\n    next = State::next;\n    assumptions = [n_type, max_clock_type];\n    invariants = [State::bounded_network, State::mutex];\n    constraints = [State::bounded_clocks];\n}}\n"
+    );
+    let prog = load_src(&src, "four_procs");
+    let opts = Options::default();
+    let res = gpu_check(&prog, &opts, Backend::Metal).expect("metal lamport_mutex n4");
+    let GpuCheckResult::Checked { report, stats, int_bits, replayed_on_cpu } = res else {
+        panic!("lamport_mutex::four_procs unexpectedly ineligible");
+    };
+    let bfs_s = stats.bfs_ms / 1000.0;
+    let m_dist_s = (report.distinct as f64) / (bfs_s * 1e6);
+    let m_gen_s = (report.generated as f64) / (bfs_s * 1e6);
+    eprintln!(
+        "\n=== LamportMutex N=4, MAX_CLOCK=5 (EXACT STATES, Apple M4 Pro Metal GPU) ===\n\
+         outcome={:?} distinct={} generated={} depth={} words={} int_bits={} replayed={}\n\
+         total={:.3}s | jit={:.1}ms | bfs={:.3}s ({:.2}M distinct/s, {:.2}M gen/s)\n\
+         breakdown: expand={:.1}ms claim={:.1}ms rehash={:.1}ms ({}x) grow={:.1}ms | levels={} table_cap={} slab_cap={} max_tg={} acts={}",
+        report.outcome,
+        report.distinct,
+        report.generated,
+        report.depth,
+        stats.state_words,
+        int_bits,
+        replayed_on_cpu,
+        report.elapsed.as_secs_f64(),
+        stats.compile_ms,
+        bfs_s,
+        m_dist_s,
+        m_gen_s,
+        stats.expand_ms,
+        stats.claim_ms,
+        stats.rehash_ms,
+        stats.rehashes,
+        stats.grow_ms,
+        stats.levels,
+        stats.table_cap,
+        stats.slab_cap,
+        stats.max_tg_expand,
+        stats.flat_actions,
+    );
+    assert!(matches!(report.outcome, Outcome::Ok));
+    assert_eq!(report.distinct, 561_679_480);
+}
+
+#[test]
+fn parity_p2ai_p2aj_and_paxos() {
+    // 1. specs/paxos.spock::three_acceptors (safety-only; was 192 MB MSL OOM before WideSet/possible + PreStep CSE!)
+    let mut paxos = load_spec("paxos.spock", Some("three_acceptors"));
+    paxos.model.properties.clear();
+    assert_parity("paxos::three_acceptors", &paxos);
+    // 2. specs/tcp.spock::two_peers (P2-AJ: was >270s compile hang before per-action outlining!)
+    let mut tcp = load_spec("tcp.spock", Some("two_peers"));
+    tcp.model.properties.clear();
+    assert_parity("tcp::two_peers", &tcp);
+    // 3. P2-AI #1 repro (was Apple AGX DominatorTree SIGSEGV before noinline check_step_props!)
+    let p2ai = PathBuf::from("/tmp/spock-audit/redteam/repros/gpu/p2ai_metal_compiler_crash.spock");
+    if p2ai.exists() {
+        let src = std::fs::read_to_string(&p2ai).expect("read p2ai repro");
+        let prog = load_src(&src, "m");
+        let opts = Options::default();
+        let cpu = spock_engine::check(&prog, &opts);
+        let gpu = gpu_check(&prog, &opts, Backend::Metal).expect("metal p2ai");
+        match gpu {
+            GpuCheckResult::Checked { report, stats, .. } => {
+                assert_eq!(
+                    outcome_tag(&cpu.outcome),
+                    outcome_tag(&report.outcome),
+                    "p2ai outcome mismatch: cpu={:?} gpu={:?}",
+                    cpu.outcome,
+                    report.outcome
+                );
+                eprintln!(
+                    "[PARITY OK] p2ai_metal_compiler_crash    outcome={:?} gpu_jit={:.1}ms gpu_bfs={:.2}ms",
+                    report.outcome, stats.compile_ms, stats.bfs_ms
+                );
+            }
+            GpuCheckResult::Ineligible(e) => {
+                panic!("p2ai unexpectedly fell back to CPU: {e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn parity_p2ah_p2ak_raw() {
+    use spock_gpu::{
+        eval::{PackedOutcome, run_packed_cpu},
+        layout::PackError,
+        lower::lower,
+        metal_rt::run_metal,
+    };
+    let tag_cpu = |o: &Outcome| -> &'static str {
+        match o {
+            Outcome::Ok => "ok",
+            Outcome::InvariantViolated { .. } => "inv",
+            Outcome::PropertyViolated { .. } => "prop",
+            Outcome::Deadlock { .. } => "deadlock",
+            Outcome::Error { .. } | Outcome::AssumptionViolated { .. } => "err",
+            Outcome::TemporalViolated { .. } => "temp",
+        }
+    };
+    let tag_packed = |o: &PackedOutcome| -> &'static str {
+        match o {
+            PackedOutcome::Ok { .. } => "ok",
+            PackedOutcome::InvariantViolated { .. } => "inv",
+            PackedOutcome::StepPropertyViolated { .. } => "prop",
+            PackedOutcome::Deadlock { .. } => "deadlock",
+            PackedOutcome::EvalError => "err",
+            other => panic!("unexpected packed outcome: {other:?}"),
+        }
+    };
+    let run_src_raw = |label: &str, src: &str| {
+        let parsed = spock_syntax::parse(src).expect("parse repro");
+        let models: Vec<String> = parsed
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                spock_syntax::ast::Item::Model(m) => Some(m.name.text.clone()),
+                _ => None,
+            })
+            .collect();
+        for mname in models {
+            let prog = load_src(src, &mname);
+            let opts = Options::default();
+            let cpu = spock_engine::check(&prog, &opts);
+            let spock_engine::Seed::Ready { consts, init_states, init_generated } =
+                spock_engine::seed(&prog, &opts)
+            else {
+                continue;
+            };
+            let mut packed_out = None;
+            let mut metal_out = None;
+            'widen: for seq_cap in [3u32, 7, 15] {
+                for int_bits in [6u32, 8, 16, 32] {
+                    let Ok(pp) = lower(&prog, &consts, &init_states, int_bits, seq_cap, false)
+                    else {
+                        break 'widen;
+                    };
+                    let mut init_packed = Vec::new();
+                    let mut ovf = false;
+                    for st in &init_states {
+                        match pp.layout.pack_state(st) {
+                            Ok(w) => init_packed.push(w),
+                            Err(PackError::IntOverflow { .. } | PackError::SeqOverflow { .. }) => {
+                                ovf = true;
+                                break;
+                            }
+                            Err(e) => panic!("{label}::{mname} pack err {e:?}"),
+                        }
+                    }
+                    if ovf {
+                        continue;
+                    }
+                    let po = run_packed_cpu(&pp, &init_packed, init_generated, None);
+                    let (mo, _) =
+                        run_metal(&pp, &init_packed, init_generated, None).expect("run metal");
+                    if matches!(po, PackedOutcome::IntOverflow | PackedOutcome::SeqOverflow)
+                        || matches!(mo, PackedOutcome::IntOverflow | PackedOutcome::SeqOverflow)
+                    {
+                        continue;
+                    }
+                    packed_out = Some(po);
+                    metal_out = Some(mo);
+                    break 'widen;
+                }
+            }
+            let (Some(packed), Some(metal)) = (packed_out, metal_out) else {
+                eprintln!("[RAW AH/AK] {label}::{mname} -> Ineligible");
+                continue;
+            };
+            assert_eq!(
+                tag_cpu(&cpu.outcome),
+                tag_packed(&packed),
+                "{label}::{mname} cpu={:?} packed={packed:?}",
+                cpu.outcome
+            );
+            assert_eq!(
+                tag_packed(&packed),
+                tag_packed(&metal),
+                "{label}::{mname} packed={packed:?} metal={metal:?}",
+            );
+            eprintln!(
+                "[RAW AH/AK OK] {label}::{mname:<14} cpu={} packed={} metal={}",
+                tag_cpu(&cpu.outcome),
+                tag_packed(&packed),
+                tag_packed(&metal),
+            );
+        }
+    };
+
+    // Always-run inline P2-AH (runtime composite/variant compare) & P2-AK (statically false guard).
+    run_src_raw(
+        "inline_p2ah",
+        r#"
+struct Pair { a: 0..=2, b: 0..=2 }
+type Val = Empty | One(0..=2);
+struct State { x: 0..=2, p: Pair, v: Val }
+impl State {
+    action init() -> State { State { x: 0, p: Pair { a: 0, b: 0 }, v: One(0) } }
+    action step(self) -> State {
+        require (self.x + 1, self.x) != (self.x, self.x);
+        require Pair { a: self.x + 1, b: 0 } != self.p;
+        require One(self.x + 1) != self.v;
+        if self.x < 2 { Self { x: self.x + 1, p: Pair { a: self.x + 1, b: 0 }, v: One(self.x + 1) } }
+        else { self }
+    }
+    fn inv(self) -> Bool {
+        (self.x + 1, 0) != (self.x, 0)
+            && Pair { a: self.x + 1, b: 0 } != self.p
+            && One(self.x + 1) != self.v
+    }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; }
+"#,
+    );
+    run_src_raw(
+        "inline_p2ak",
+        r#"
+struct State { s: Seq<0..=3>, n: 0..=3, z: 0..=0, m: Map<0..=2, 0..=3> }
+impl State {
+    action init() -> State { State { s: [], n: 0, z: 0, m: { 0 -> 1 } } }
+    action tick(self) -> State { require self.n < 3; Self { ..self, n: self.n + 1 } }
+    action bad_idx(self) -> State { require self.s[1] > 0; require self.n > 5; Self { ..self, n: 0 } }
+    action bad_div(self) -> State { require 6 / self.z > 0; require self.n > 5; Self { ..self, n: 0 } }
+    action bad_key(self) -> State { require self.m[2] > 0; require self.n > 5; Self { ..self, n: 0 } }
+    action bad_and(self) -> State { require self.s[1] > 0 && self.n > 5; Self { ..self, n: 0 } }
+    action n_idx(self) -> State { any { self.tick(), self.bad_idx() } }
+    action n_div(self) -> State { any { self.tick(), self.bad_div() } }
+    action n_key(self) -> State { any { self.tick(), self.bad_key() } }
+    action n_and(self) -> State { any { self.tick(), self.bad_and() } }
+}
+model idx { init = State::init; next = State::n_idx; deadlock = false; }
+model div { init = State::init; next = State::n_div; deadlock = false; }
+model key { init = State::init; next = State::n_key; deadlock = false; }
+model and { init = State::init; next = State::n_and; deadlock = false; }
+"#,
+    );
+
+    let run_file_raw = |path: &std::path::Path| {
+        let src = std::fs::read_to_string(path).expect("read repro");
+        let label = path.file_name().unwrap().to_string_lossy().into_owned();
+        run_src_raw(&label, &src);
+    };
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for single in [
+        "/tmp/spock-audit/redteam/repros/gpu/p2ah_runtime_composite_compare.spock",
+        "/tmp/spock-audit/redteam/repros/gpu/p2ak_static_false_guard_drops_error.spock",
+        "/tmp/spock-audit/r21/gfz8s/seed_20025.spock",
+        "/tmp/spock-audit/r21/gfz10/seed_22309.spock",
+    ] {
+        let p = PathBuf::from(single);
+        if p.exists() {
+            paths.push(p);
+        }
+    }
+    for dir in ["/tmp/spock-audit/r21/gpu/cmp", "/tmp/spock-audit/r21/gpu/guardfold"] {
+        let d = PathBuf::from(dir);
+        if d.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "spock"))
+                .collect();
+            entries.sort();
+            paths.extend(entries);
+        }
+    }
+    for p in paths {
+        run_file_raw(&p);
+    }
+}
+
+#[test]
+fn parity_p0u_p2am_p2an_raw() {
+    use spock_gpu::{
+        eval::{PackedOutcome, run_packed_cpu},
+        lower::lower,
+        metal_rt::run_metal,
+    };
+    let run_raw_one =
+        |src: &str, mname: &str| -> (Outcome, PackedOutcome, PackedOutcome, GpuCheckResult) {
+            let prog = load_src(src, mname);
+            let opts = Options::default();
+            let cpu = spock_engine::check(&prog, &opts);
+            let spock_engine::Seed::Ready { consts, init_states, init_generated } =
+                spock_engine::seed(&prog, &opts)
+            else {
+                panic!("{mname}: unexpected Seed::Done");
+            };
+            let pp = lower(&prog, &consts, &init_states, 6, 3, false)
+                .unwrap_or_else(|e| panic!("{mname}: unexpectedly ineligible: {e}"));
+            let init_packed: Vec<Vec<u32>> =
+                init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
+            let packed = run_packed_cpu(&pp, &init_packed, init_generated, None);
+            let (metal, _) = run_metal(&pp, &init_packed, init_generated, None).expect("run metal");
+            let api = gpu_check(&prog, &opts, Backend::Metal).expect("gpu_check");
+            (cpu.outcome, packed, metal, api)
+        };
+
+    // P0-U: WideSet temporary with out-of-domain element MUST bail out with SetDomainExceeded
+    // (and `gpu_check` MUST return Ineligible for CPU fallback), NEVER silent Ok!
+    let p0u_src = r#"
+struct State { s: Set<0..=99>, k: 0..=1, r: 0..=9 }
+impl State {
+    action init() -> State { State { s: {0, 49, 96}, k: 0, r: 0 } }
+    action runtime_elem(self) -> State {
+        require self.k == 0;
+        any x in self.s {
+            require (x * 2) in (self.s | {x * 2});
+            Self { ..self, k: 1, r: x % 10 }
+        }
+    }
+    action const_elem(self) -> State {
+        require self.k == 0;
+        any x in self.s {
+            require 150 in (self.s | {x + 54});
+            Self { ..self, k: 1, r: x % 10 }
+        }
+    }
+    fn r_not_6(self) -> Bool { self.r != 6 }
+}
+model runtime_elem { init = State::init; next = State::runtime_elem; invariants = [State::r_not_6]; deadlock = false; }
+model const_elem { init = State::init; next = State::const_elem; invariants = [State::r_not_6]; deadlock = false; }
+"#;
+    for m in ["runtime_elem", "const_elem"] {
+        let (cpu, packed, metal, api) = run_raw_one(p0u_src, m);
+        assert!(matches!(cpu, Outcome::InvariantViolated { .. }), "P0-U {m}: cpu={cpu:?}");
+        assert_eq!(packed, PackedOutcome::SetDomainExceeded, "P0-U {m}: packed={packed:?}");
+        assert_eq!(metal, PackedOutcome::SetDomainExceeded, "P0-U {m}: metal={metal:?}");
+        assert!(matches!(api, GpuCheckResult::Ineligible(_)), "P0-U {m}: api={api:?}");
+        eprintln!(
+            "[RAW P0-U OK] {m:<16} cpu=InvViol packed=SetDomainExceeded metal=SetDomainExceeded api=Ineligible"
+        );
+    }
+
+    // P2-AN: Out-of-type elements in temporary sets MUST return SetDomainExceeded on BOTH raw
+    // packed and metal (ZERO false violations, ZERO packed/metal mismatch, api=Ineligible)!
+    let p2an_path = std::path::Path::new(
+        "/tmp/spock-audit/redteam/repros/gpu/p2an_out_of_type_temp_set_flagged.spock",
+    );
+    let p2an_src = if p2an_path.is_file() {
+        std::fs::read_to_string(p2an_path).unwrap()
+    } else {
+        r#"
+struct State { s: Set<0..=20>, k: 0..=1, r: 0..=9 }
+impl State {
+    action init() -> State { State { s: {0, 7, 15}, k: 0, r: 0 } }
+    action inter(self) -> State { require self.k == 0; any x in self.s { Self { ..self, s: {x} & (self.s | {x * 2}), k: 1 } } }
+    action minus(self) -> State { require self.k == 0; any x in self.s { Self { ..self, s: (self.s | {x * 2}) - {x * 2}, k: 1 } } }
+    action len_val(self) -> State { require self.k == 0; any x in self.s { Self { ..self, k: 1, r: (self.s | {x * 2}).len() } } }
+    action len_guard(self) -> State { require self.k == 0; any x in self.s { require (self.s | {x * 2}).len() == 4; Self { ..self, k: 1, r: x % 10 } } }
+    action member(self) -> State { require self.k == 0; any x in self.s { require (x * 2) in (self.s | {x * 2}); Self { ..self, k: 1, r: x % 10 } } }
+    action all_tmp(self) -> State { require self.k == 0; any x in self.s { require all y in (self.s | {x * 2}) { y < 150 }; Self { ..self, k: 1, r: x % 10 } } }
+    action eq_tmp(self) -> State { require self.k == 0; any x in self.s { require (self.s | {x * 2}) == (self.s | {x * 2}); Self { ..self, k: 1, r: x % 10 } } }
+}
+model inter { init = State::init; next = State::inter; deadlock = false; }
+model minus { init = State::init; next = State::minus; deadlock = false; }
+model len_val { init = State::init; next = State::len_val; deadlock = false; }
+model len_guard { init = State::init; next = State::len_guard; deadlock = false; }
+model member { init = State::init; next = State::member; deadlock = false; }
+model all_tmp { init = State::init; next = State::all_tmp; deadlock = false; }
+model eq_tmp { init = State::init; next = State::eq_tmp; deadlock = false; }
+"#
+        .to_owned()
+    };
+    for m in ["inter", "minus", "len_val", "len_guard", "member", "all_tmp", "eq_tmp"] {
+        let (cpu, packed, metal, api) = run_raw_one(&p2an_src, m);
+        assert!(matches!(cpu, Outcome::Ok), "P2-AN {m}: cpu={cpu:?}");
+        assert_eq!(packed, PackedOutcome::SetDomainExceeded, "P2-AN {m}: packed={packed:?}");
+        assert_eq!(metal, PackedOutcome::SetDomainExceeded, "P2-AN {m}: metal={metal:?}");
+        assert!(matches!(api, GpuCheckResult::Ineligible(_)), "P2-AN {m}: api={api:?}");
+        eprintln!(
+            "[RAW P2-AN OK] {m:<15} cpu=Ok packed=SetDomainExceeded metal=SetDomainExceeded api=Ineligible"
+        );
+    }
+
+    // P2-AM: lower_quant static-mask collapse MUST preserve ascending evaluation order so
+    // division-by-zero at x = 5 wins over later statically false/true elements!
+    let p2am_path = std::path::Path::new(
+        "/tmp/spock-audit/redteam/repros/gpu/p2am_quant_static_mask_order.spock",
+    );
+    let p2am_src = if p2am_path.is_file() {
+        std::fs::read_to_string(p2am_path).unwrap()
+    } else {
+        r#"
+struct P { a: 0..=9, b: Bool }
+struct State { w: Set<0..=99>, n: Set<0..=15>, p: Set<P>, k: 0..=1 }
+impl State {
+    action init() -> State {
+        State { w: {5, 70}, n: {5, 13}, p: {P { a: 5, b: false }, P { a: 8, b: true }}, k: 0 }
+    }
+    action step(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    action guarded(self) -> State {
+        require self.k == 1 && (all x in self.w { 10 / (x - 5) > 0 });
+        Self { ..self }
+    }
+    action next_guard(self) -> State { any { self.step(), self.guarded() } }
+    fn wide_all(self) -> Bool { self.k == 0 || (all x in self.w { 10 / (x - 5) > 0 }) }
+    fn wide_any(self) -> Bool { self.k == 0 || (any x in self.w { 10 / (x - 5) == 0 }) }
+    fn small_all(self) -> Bool { self.k == 0 || (all x in self.n { 10 / (x - 5) > 3 }) }
+    fn small_any(self) -> Bool { self.k == 0 || (any x in self.n { 10 / (x - 5) == 1 }) }
+    fn struct_all(self) -> Bool { self.k == 0 || (all x in self.p { 10 / (x.a - 5) > 3 }) }
+    fn struct_any(self) -> Bool { self.k == 0 || (any x in self.p { 10 / (x.a - 5) == 3 }) }
+    fn const_chunk(self) -> Bool { self.k == 0 || (any x in ({ y for y in self.w if y < 64 } | {70}) { 10 / (x - 5) == 0 }) }
+}
+model wide_all { init = State::init; next = State::step; invariants = [State::wide_all]; deadlock = false; }
+model wide_any { init = State::init; next = State::step; invariants = [State::wide_any]; deadlock = false; }
+model wide_guard { init = State::init; next = State::next_guard; deadlock = false; }
+model small_all { init = State::init; next = State::step; invariants = [State::small_all]; deadlock = false; }
+model small_any { init = State::init; next = State::step; invariants = [State::small_any]; deadlock = false; }
+model struct_all { init = State::init; next = State::step; invariants = [State::struct_all]; deadlock = false; }
+model struct_any { init = State::init; next = State::step; invariants = [State::struct_any]; deadlock = false; }
+model const_chunk { init = State::init; next = State::step; invariants = [State::const_chunk]; deadlock = false; }
+"#
+        .to_owned()
+    };
+    for m in [
+        "wide_all",
+        "wide_any",
+        "wide_guard",
+        "small_all",
+        "small_any",
+        "struct_all",
+        "struct_any",
+        "const_chunk",
+    ] {
+        let (cpu, packed, metal, _api) = run_raw_one(&p2am_src, m);
+        assert!(matches!(cpu, Outcome::Error { .. }), "P2-AM {m}: cpu={cpu:?}");
+        assert_eq!(packed, PackedOutcome::EvalError, "P2-AM {m}: packed={packed:?}");
+        assert_eq!(metal, PackedOutcome::EvalError, "P2-AM {m}: metal={metal:?}");
+        eprintln!("[RAW P2-AM OK] {m:<15} cpu=Error packed=EvalError metal=EvalError");
+    }
+}
