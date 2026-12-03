@@ -102,20 +102,21 @@ export const ch2: Chapter = {
   number: 2,
   slug: '2-forks-in-the-road',
   title: 'Forks in the Road',
-  subtitle: 'impl, action, self, ..self, let, match, require, any, and behaviors',
+  subtitle: 'impl, action, self, ..self, match, let, require, any, behaviors, and atomicity',
   summary:
-    'Introduce every building block of motion one keyword at a time: init, actions, immutable updates, match, require guards, nondeterministic any, behaviors, and atomic concurrency.',
+    'Learn how states move: initial states, immutable actions, struct updates, pattern matching, require guards, nondeterministic forks, behaviors, and atomic concurrency — one tiny example at a time.',
   blocks: [
+    // --- Part 1: impl, init, self, Immutability ---
     {
       kind: 'qa',
       id: 'f1',
       q: [
-        'In Chapter 1 our `DeskLamp` sat still in a single snapshot.',
+        'In Chapter 1 our `DeskLamp` sat still on the desk.',
         'Where do we write the rules for how `DeskLamp` starts and moves?',
       ],
       a: [
         'Inside an `impl DeskLamp { ... }` block.',
-        'Everything defined inside `impl DeskLamp` belongs to `DeskLamp` — so `init` inside it is called `DeskLamp::init`.',
+        'Everything defined inside `impl DeskLamp` belongs to `DeskLamp` — so an action named `init` inside it is called `DeskLamp::init`.',
       ],
     },
     {
@@ -124,7 +125,7 @@ export const ch2: Chapter = {
       q: ['How do we say what state our desk lamp starts in?'],
       a: [
         'With an `action` named `init` that takes no `self`:',
-        'Because before the beginning, there is no previous state.',
+        'There is no `self` because before the beginning there is no previous state.',
       ],
       aCode: {
         look: 'editor',
@@ -137,8 +138,8 @@ export const ch2: Chapter = {
       kind: 'qa',
       id: 'f3',
       q: [
-        'Now suppose we want an action that turns the lamp `On` and adds `1` to `presses`:',
-        'What is `self`?',
+        'Now look at this action `turn_on`:',
+        'Starting from `DeskLamp { light: Off, presses: 0 }`, what state does `turn_on` produce?',
       ],
       qCode: {
         look: 'editor',
@@ -150,195 +151,390 @@ export const ch2: Chapter = {
 }`,
       },
       a: [
-        '`self` is the **current state** before the step.',
-        'Starting from `DeskLamp { light: Off, presses: 0 }`, `turn_on` produces `DeskLamp { light: On, presses: 1 }`.',
+        '`DeskLamp { light: On, presses: 1 }`.',
+        '`self` is the **current state** before the step, so `self.presses` is `0`, and `self.presses + 1` is `1`.',
       ],
     },
     {
       kind: 'qa',
       id: 'f4',
-      q: ['Did `turn_on` mutate `self`?'],
-      a: [
-        'No,',
-        'there is no mutation in Typed TLA — no `let mut` anywhere. `self` is still `DeskLamp { light: Off, presses: 0 }`; `turn_on` returned a new next state.',
-      ],
+      q: ['Starting from `DeskLamp { light: Off, presses: 2 }`, what does `turn_on` produce?'],
+      a: ['`DeskLamp { light: On, presses: 3 }`.'],
     },
     {
       kind: 'qa',
       id: 'f5',
-      q: [
-        'What if a struct has ten fields and an action only changes `light`?',
-        'Do we have to copy the other nine fields by hand?',
-      ],
+      q: ['Did `turn_on` change `self` in place?'],
       a: [
-        'No — write `Self { ..self, light: On }`.',
-        '`Self` means `DeskLamp` (the type of the `impl`), and `..self` copies every field you did not name. Whatever you leave unmentioned stays untouched.',
+        'No,',
+        'there is no mutation here — no `let mut` anywhere. The old state is still `DeskLamp { light: Off, presses: 2 }`; `turn_on` returned a brand-new next state.',
       ],
     },
     {
       kind: 'qa',
       id: 'f6',
       q: [
-        'What does this `match` expression evaluate to when `self.light` is `Off`?',
+        'Remember `TeaTray { biscuit: Biscuit, tea: Level }` from Chapter 1?',
+        'Suppose we want an action `swap_biscuit` that changes `biscuit` to `Shortbread` and leaves `tea` alone.',
+        'Do we have to write `tea: self.tea` by hand?',
       ],
-      qCode: {
-        look: 'editor',
-        text: `match self.light { Off => On, On => Off }`,
-      },
       a: [
-        '`On`.',
-        '`match` inspects an enum and picks the arm whose pattern matches, using `=>`. Every possible variant must be covered — you can never forget a case.',
+        'No — write `..self` first inside `Self { ... }`:',
+        '`Self` means `TeaTray` (the struct of the `impl`), and `..self` copies every field you did not name.',
       ],
+      aCode: {
+        look: 'editor',
+        text: `action swap_biscuit(self) -> TeaTray {
+    Self { ..self, biscuit: Shortbread }
+}`,
+      },
     },
     {
       kind: 'qa',
       id: 'f7',
       q: [
-        'We can bind that result to a local name with `let`:',
-        'Why can we write `Self { ..self, light, presses: ... }` without writing `light: light`?',
+        'Starting from `TeaTray { biscuit: Digestive, tea: 2 }`, what does `swap_biscuit` produce?',
       ],
-      qCode: {
-        look: 'editor',
-        text: `let light = match self.light { Off => On, On => Off };
-Self { ..self, light, presses: self.presses + 1 }`,
-      },
       a: [
-        'Shorthand.',
-        'When a local variable has the exact same name as a struct field, `light` is short for `light: light`.',
+        '`TeaTray { biscuit: Shortbread, tea: 2 }`.',
+        'Notice `tea` stayed `2` automatically.',
       ],
     },
     {
       kind: 'qa',
       id: 'f8',
       q: [
-        'Now watch what happens if we add one line at the top of `press`:',
-        '`require self.presses < 3;`',
-        'When `self.presses` is `2`, what does `press` return?',
+        'And starting from `DeskLamp { light: Off, presses: 1 }`, what does `Self { ..self, light: On }` produce?',
       ],
-      qCode: {
-        look: 'editor',
-        text: `action press(self) -> DeskLamp {
-    require self.presses < 3;
-    let light = match self.light { Off => On, On => Off };
-    Self { ..self, light, presses: self.presses + 1 }
-}`,
-      },
-      a: [
-        '`DeskLamp { light: On, presses: 3 }` (assuming `self.light` was `Off`).',
-        'Because `2 < 3` is `true`, so `require` lets the step proceed.',
+      a: ['`DeskLamp { light: On, presses: 1 }`.', '`presses` stayed `1` because we did not name it.'],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Immutability',
+      body: [
+        'An action never changes `self`; it returns a new next state.',
+        'Write `Self { ..self, ... }` so every field you do not mention stays identical.',
       ],
     },
+
+    // --- Part 2: match, let, and require ---
     {
       kind: 'qa',
       id: 'f9',
-      q: ['And when `self.presses` is `3`, what does `press` return?'],
-      a: [
-        'Nothing — **zero** next states.',
-        'When a `require` condition is `false`, that action is **disabled**. It is not an error; it simply says *"this step cannot happen from here."*',
+      q: [
+        'Now we want one action `press` that flips `Off` to `On`, and `On` back to `Off`.',
+        'What does this `match` evaluate to when `self.light` is `Off`?',
       ],
+      qCode: {
+        look: 'editor',
+        text: `match self.light {
+    Off => On,
+    On => Off,
+}`,
+      },
+      a: ['`On`.', 'The arm `Off => On` matched `self.light`.'],
     },
     {
       kind: 'qa',
       id: 'f10',
-      q: [
-        'Start at `init` and apply `press` until it stops:',
-        '`(Off, 0) → (On, 1) → (Off, 2) → (On, 3)`',
-        'What is one arrow `(s, s\')` called, and what is the whole sequence called?',
-      ],
-      a: [
-        'One arrow is a **step**.',
-        'The whole sequence from `init` is a **behavior**.',
-        'A specification in Typed TLA is simply a machine that defines *which behaviors are allowed*.',
-      ],
+      q: ['And what does that same `match` evaluate to when `self.light` is `On`?'],
+      a: ['`Off`.', 'Every case of the enum must have an arm — you can never leave a variant unhandled.'],
     },
     {
       kind: 'qa',
       id: 'f11',
       q: [
-        'Now suppose from one state, *either* action `a` *or* action `b` could happen next:',
-        '`any { self.a(), self.b() }`',
-        'Does `any` pick one at random?',
+        'Can `match` also unpack a payload from an enum like `Lamp = | Off | On(Level)`?',
+        'What does this evaluate to when `lamp` is `On(3)`?',
       ],
-      a: [
-        'No,',
-        '`any` means **nondeterminism**: the road forks into *both* futures. Every enabled branch inside `any` produces its own next state.',
-      ],
+      qCode: {
+        look: 'editor',
+        text: `match lamp {
+    Off => 0,
+    On(level) => level,
+}`,
+      },
+      a: ['`3`.', 'The pattern `On(level)` matches `On(3)` and binds `level` to `3`. When `lamp` is `Off`, it evaluates to `0`.'],
     },
     {
       kind: 'qa',
       id: 'f12',
       q: [
-        'What about `any p: Proc { self.step(p) }` when `Proc` has `{p1, p2}`?',
+        'We can give a temporary value a local name with `let`:',
+        'Why does `Self { ..self, light, presses: ... }` work without writing `light: light`?',
       ],
-      a: [
-        'It forks across **every** process `p` in `Proc`: `self.step(p1)` *and* `self.step(p2)`.',
-        'That is how Typed TLA models concurrency — no threads, no `sleep`, no OS scheduler, just `any` letting every process take a step in every possible interleaving.',
-      ],
+      qCode: {
+        look: 'editor',
+        text: `let light = match self.light {
+    Off => On,
+    On => Off,
+};
+Self { ..self, light, presses: self.presses + 1 }`,
+      },
+      a: ['Shorthand:', 'when a local name matches a field name, `light` means `light: light`.'],
     },
     {
       kind: 'qa',
       id: 'f13',
       q: [
-        'Let’s trace a fork by hand. Suppose `p1` and `p2` share a lock (`locked: Bool`), and each process has a program counter (`Idle`, `Saw`, or `Critical`).',
-        'Suppose taking the lock takes **two** separate actions: first `look(p)` checks `!self.locked` and sets `p` to `Saw`; later `grab(p)` moves `p` from `Saw` to `Critical` and sets `locked = true`.',
-        'Starting from `p1: Idle, p2: Idle, locked: false`, what happens after `look(p1)`?',
+        'Wait — what happens if `press` runs when `self.presses` is already `3`?',
       ],
       a: [
-        '`p1: Saw, p2: Idle, locked: false`.',
-        'Notice `locked` is *still* `false`.',
+        'It tries to make `presses: 4`, which breaks `presses: 0..=3`.',
+        'We need a gate at the top of `press` so it only runs while `self.presses < 3`.',
       ],
     },
     {
       kind: 'qa',
       id: 'f14',
-      q: ['From `p1: Saw, p2: Idle, locked: false`, is `look(p2)` enabled?'],
-      a: [
-        'Yes,',
-        'because `p2` is `Idle` and `!self.locked` is still `true`. Taking `look(p2)` reaches `p1: Saw, p2: Saw, locked: false`.',
+      q: [
+        'Look at the first line we add to `press`:',
+        '`require self.presses < 3;`',
+        'When `self` is `DeskLamp { light: Off, presses: 0 }`, is `self.presses < 3` true?',
       ],
+      qCode: {
+        look: 'editor',
+        text: `action press(self) -> DeskLamp {
+    require self.presses < 3;
+    let light = match self.light {
+        Off => On,
+        On => Off,
+    };
+    Self { ..self, light, presses: self.presses + 1 }
+}`,
+      },
+      a: ['Yes (`0 < 3`),', 'so `press` is **enabled** and produces `DeskLamp { light: On, presses: 1 }`.'],
     },
     {
       kind: 'qa',
       id: 'f15',
-      q: ['Now what happens if `grab(p1)` runs, and then `grab(p2)` runs?'],
-      a: [
-        '`grab(p1)` moves `p1` to `Critical` and sets `locked = true`.',
-        'Then `grab(p2)` only checks `self.pc[p2] == Saw` — so `p2` moves to `Critical` **too**. Both processes are inside `Critical` at the exact same time.',
-      ],
+      q: ['When `self` is `DeskLamp { light: On, presses: 1 }`, what does `press` produce?'],
+      a: ['`DeskLamp { light: Off, presses: 2 }`,', 'because `1 < 3` is true.'],
     },
     {
       kind: 'qa',
       id: 'f16',
-      q: ['Why did `p2` manage to sneak in between `look(p1)` and `grab(p1)`?'],
-      a: [
-        'Because they were **two separate actions**.',
-        'In Typed TLA, every action is one **atomic step**: nothing can interleave *inside* an action, and anything enabled can interleave *between* two actions.',
-      ],
+      q: ['When `self` is `DeskLamp { light: Off, presses: 2 }`, what does `press` produce?'],
+      a: ['`DeskLamp { light: On, presses: 3 }`,', 'because `2 < 3` is true.'],
     },
     {
       kind: 'qa',
       id: 'f17',
+      q: ['And when `self` is `DeskLamp { light: On, presses: 3 }`, what does `press` produce?'],
+      a: [
+        'Nothing — **zero** next states.',
+        'Because `3 < 3` is `false`, `press` is **disabled** here. A false `require` is not a crash; it simply closes the gate on that step.',
+      ],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Guards',
+      body: [
+        'A `require` is a gate, not an error.',
+        'When its condition is `true`, the action may step; when `false`, the action is disabled and produces zero next states.',
+      ],
+    },
+
+    // --- Part 3: Steps, Behaviors, and Nondeterminism (any) ---
+    {
+      kind: 'qa',
+      id: 'f18',
       q: [
-        'If we fuse checking `!self.locked` and setting `locked: true` into **one** action `enter`, can `p2` still sneak in?',
+        'Put all four snapshots of `DeskLamp` in a row:',
+        '`(Off, 0) → (On, 1) → (Off, 2) → (On, 3)`',
+        'What is one arrow called, and what is the whole sequence called?',
+      ],
+      a: [
+        'One arrow `(s, s\')` is a **step**.',
+        'The whole sequence starting from `init` is a **behavior**.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f19',
+      q: [
+        'So far, from each state there was at most *one* next state.',
+        'Now bring back `Desk { lamp: Lamp, flips: 0..=4 }` from Chapter 1, with two actions: `switch_on(level)` and `switch_off()`.',
+        'How do we say *"either switch the lamp on at some `Level`, or switch it off"*?',
+      ],
+      a: ['With `any`:'],
+      aCode: {
+        look: 'editor',
+        text: `action next(self) -> Desk {
+    any {
+        any level: Level {
+            self.switch_on(level)
+        },
+        self.switch_off(),
+    }
+}`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f20',
+      q: [
+        'Starting from `Desk { lamp: Off, flips: 0 }`, which branches of `next` are enabled?',
+      ],
+      a: [
+        '`switch_off()` is disabled (because `lamp` is already `Off`).',
+        '`switch_on(level)` is enabled for **all three** levels `1`, `2`, and `3`!',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f21',
+      q: ['So from `Desk { lamp: Off, flips: 0 }`, how many next states does `next` produce?'],
+      a: [
+        '`3` next states:',
+        '`Desk { lamp: On(1), flips: 1 }`',
+        '`Desk { lamp: On(2), flips: 1 }`',
+        '`Desk { lamp: On(3), flips: 1 }`',
+        '`any` never flips a coin — when the road forks, it produces *every* enabled future.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f22',
+      q: ['Now suppose we are at `Desk { lamp: On(2), flips: 1 }`. How many next states does `next` produce?'],
+      a: [
+        '`1`: `Desk { lamp: Off, flips: 1 }`.',
+        'Here `switch_on` is disabled (the lamp is already on), and only `switch_off` is enabled.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f23',
+      q: ['And what about `Desk { lamp: Off, flips: 4 }` (assuming `switch_on` requires `self.flips < 4`)?'],
+      a: [
+        '`0` next states.',
+        '`switch_on` is disabled because `flips` is already `4`, and `switch_off` is disabled because the lamp is `Off`.',
+      ],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Nondeterminism',
+      body: [
+        '`any` never chooses at random.',
+        'When the road forks across actions or values, every enabled branch is a valid next state.',
+      ],
+    },
+
+    // --- Part 4: Concurrency as Interleaving & Atomicity ---
+    {
+      kind: 'qa',
+      id: 'f24',
+      q: [
+        'Now suppose two workers `p1` and `p2` (`type Proc;`) share a single lock (`locked: Bool`).',
+        'How do we let either `p1` or `p2` take the next step?',
+      ],
+      a: [
+        'With `any p: Proc { ... }`:',
+        'There are no threads and no timers. Concurrency is just `any` letting `p1` and `p2` interleave in every possible order.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `action next(self) -> State {
+    any p: Proc {
+        any {
+            self.look(p),
+            self.grab(p),
+            self.leave(p),
+        }
+    }
+}`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f25',
+      q: [
+        'Let’s walk one interleaving by hand! Each process starts `Idle`, and `locked` starts `false`.',
+        'Suppose taking the lock takes **two** actions:',
+        '1. `look(p)` requires `Idle` and `!locked`, then moves `p` to `Saw`.',
+        '2. `grab(p)` requires `Saw`, then moves `p` to `Critical` and sets `locked: true`.',
+        'At the start (`p1: Idle, p2: Idle, locked: false`), which steps are enabled?',
+      ],
+      a: [
+        'Two steps: `look(p1)` and `look(p2)`.',
+        '`grab` and `leave` are disabled for both processes because nobody is `Saw` or `Critical` yet.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f26',
+      q: ['Follow the `look(p1)` fork. What is the new state?'],
+      a: [
+        '`p1: Saw, p2: Idle, locked: false`.',
+        'Notice that `locked` is *still* `false`.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f27',
+      q: ['From `p1: Saw, p2: Idle, locked: false`, how many steps are enabled now?'],
+      a: [
+        'Two: `grab(p1)` **and** `look(p2)`.',
+        'If `grab(p1)` goes next, everything looks fine. What if `look(p2)` goes next instead?',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f28',
+      q: ['Follow the `look(p2)` fork. What is the new state?'],
+      a: [
+        '`p1: Saw, p2: Saw, locked: false`.',
+        'Both processes looked at the unlocked door and remembered *"it’s free!"*',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f29',
+      q: ['Now follow `grab(p1)`, and then `grab(p2)`. Where do we land?'],
+      a: [
+        'After `grab(p1)`: `p1: Critical, p2: Saw, locked: true`.',
+        'Is `grab(p2)` still enabled? Yes — `grab(p2)` only checks `p2 == Saw`!',
+        'After `grab(p2)`: `p1: Critical, p2: Critical, locked: true`. Both processes are inside `Critical` at the exact same time.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f30',
+      q: ['Why could `look(p2)` slip in between `look(p1)` and `grab(p1)`?'],
+      a: [
+        'Because `look` and `grab` were written as **two separate actions**.',
+        'Nothing can happen *inside* one action, and any enabled step can happen *between* two actions.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f31',
+      q: [
+        'Now fuse checking `!self.locked` and setting `locked: true` into **one** action `enter`:',
+        'From `p1: Waiting, p2: Waiting, locked: false`, follow `enter(p1)`. Is `enter(p2)` still enabled?',
       ],
       qCode: {
         look: 'editor',
         text: `action enter(self, p: Proc) -> State {
     require self.pc[p] == Waiting && !self.locked;
-    Self { ..self, pc: self.pc.update(p, Critical), locked: true }
+    Self {
+        ..self,
+        pc: self.pc.update(p, Critical),
+        locked: true,
+    }
 }`,
       },
       a: [
         'No,',
-        'checking `!self.locked` and setting `locked: true` happen in one indivisible step. Whichever process enters first locks the door before anyone else can look.',
+        'after `enter(p1)` we are in `p1: Critical, p2: Waiting, locked: true`. Now `!self.locked` is `false`, so `enter(p2)` is immediately disabled until `p1` runs `leave(p1)`.',
       ],
     },
     {
       kind: 'law',
-      title: 'The Law of Actions',
+      title: 'The Law of Atomicity',
       body: [
-        'An action never mutates `self`; it returns the next states the world may step to in one atomic grain of time.',
-        'Whenever two things can happen in either order, write `any` — concurrency is just nondeterminism over atomic steps.',
+        'Every action is one indivisible step: nothing can interleave inside an action, and anything enabled can interleave between two actions.',
+        'When reviewing a specification, always check the grain of each action — splitting one step into two opens a window where another process can step in.',
       ],
     },
   ],
