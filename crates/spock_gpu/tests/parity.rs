@@ -1723,3 +1723,53 @@ model const_chunk { init = State::init; next = State::step; invariants = [State:
         eprintln!("[RAW P2-AM OK] {m:<15} cpu=Error packed=EvalError metal=EvalError");
     }
 }
+
+#[test]
+fn parity_coverage_set_elems_and_dyn_nested_map() {
+    // 1. Constant Set<Int> literal `{0}`, runtime diff `(0..4) - {self.i}`, and `{self.a, self.b}.flatten()`.
+    let set_elems_spec = r#"
+struct State { i: 0..=3, a: Set<0..=3>, b: Set<0..=3>, merged: Set<0..=3> }
+impl State {
+    action init() -> State { State { i: 0, a: {0}, b: {1}, merged: {} } }
+    action pick_other(self) -> State {
+        any j in (0..4) - {self.i} {
+            Self {
+                i: j,
+                a: {j},
+                b: self.b,
+                merged: {self.a, self.b}.flatten(),
+            }
+        }
+    }
+    action pick_nonzero(self) -> State {
+        any j in (0..4) - {0} {
+            Self { ..self, b: {j}, merged: {self.a, self.b}.flatten() }
+        }
+    }
+    action next(self) -> State { any { self.pick_other(), self.pick_nonzero() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+    assert_parity("inline/set_elems_diff_flatten", &load_src(set_elems_spec, "m"));
+
+    // 2. Dynamic-key chained nested map update (`[m with [k].a = ..., [k].b = ...]`) + real `elevator::safety_small`.
+    let dyn_nested_spec = r#"
+struct Entry { a: 0..=3, b: Bool }
+struct State { idx: 0..=2, m: Map<0..=2, Entry> }
+impl State {
+    action init() -> State {
+        State { idx: 0, m: { k -> Entry { a: 0, b: false } for k in 0..=2 } }
+    }
+    action step(self) -> State {
+        let k = self.idx;
+        let cur = self.m[k];
+        let m1 = self.m.update(k, Entry { ..cur, a: (cur.a + 1) % 4 });
+        let m2 = m1.update(k, Entry { ..m1[k], b: !cur.b });
+        Self { idx: (k + 1) % 3, m: m2 }
+    }
+}
+model m { init = State::init; next = State::step; deadlock = false; }
+"#;
+    assert_parity("inline/dyn_nested_map", &load_src(dyn_nested_spec, "m"));
+    assert_parity("elevator::safety_small", &load_spec("elevator.spock", Some("safety_small")));
+}

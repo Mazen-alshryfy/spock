@@ -569,11 +569,24 @@ enum Sym {
         possible: Vec<u64>,
         ir_ty: Ty,
     },
+    /// A small runtime set literal `{e0, e1, ...}` whose element type has no finite GPU domain
+    /// (e.g. `{i}` of type `Set<Int>` in `(0..N) - {i}`, or `{self.a, self.b}` in `.flatten()`).
+    SetElems {
+        elem_ty: Ty,
+        elems: Vec<Sym>,
+        ir_ty: Ty,
+    },
 }
 
 #[derive(Clone, Debug)]
 enum MapOp {
     Set(PExpr, Sym),
+    /// Dynamic-key nested update (`m[dyn_k].field = v`) on a `TotalMap`: `per_key[ki]` holds
+    /// the updated entry value when `index == ki`.
+    SetDynNested {
+        index: PExpr,
+        per_key: Vec<Sym>,
+    },
     Remove(PExpr),
 }
 
@@ -873,6 +886,28 @@ impl<'a> LowerCtx<'a> {
                             }
                             Ok(())
                         }
+                        Sym::SetElems { elem_ty, elems, .. } => {
+                            if elems.is_empty() {
+                                emit_dead_end_if_fallible(guards, action_name, out);
+                            }
+                            for (ei, elem) in elems.iter().enumerate() {
+                                // Deduplicate runtime elements so `generated` count matches
+                                // `spock_engine` exactly when two expressions evaluate equal.
+                                let mut pushed = 0usize;
+                                for prev in &elems[..ei] {
+                                    let eq = self.lower_eq(elem, prev, elem_ty)?;
+                                    guards.push(PreStep::Guard(PExpr::Not(Box::new(eq))));
+                                    pushed += 1;
+                                }
+                                let mut env2 = env.to_vec();
+                                env2[local.index()] = Some(elem.clone());
+                                self.lower_step(then, &env2, action_name, guards, out)?;
+                                for _ in 0..pushed {
+                                    guards.pop();
+                                }
+                            }
+                            Ok(())
+                        }
                         other => {
                             // Dynamic finite bitset `any x in s`: unroll over `elem_ty` domain
                             // and guard each branch with bit membership (supports <= 512-bit WideSet!).
@@ -1036,8 +1071,13 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
         match &pf.ty {
-            PackedTy::BitSet { bits, .. } if *bits > 64 => {
-                let (_, _, chunks, _) = self.sym_as_set_chunks(val, pf.ty_id, true)?;
+            PackedTy::BitSet { domain: field_dom, bits, .. } if *bits > 64 => {
+                let (_, val_dom, chunks, _) = self.sym_as_set_chunks(val, pf.ty_id, true)?;
+                if val_dom != *field_dom {
+                    return Err(Ineligible::new(format!(
+                        "set write domain mismatch on field {field_name}"
+                    )));
+                }
                 let mut rem = *bits;
                 for (ci, chunk) in chunks.into_iter().enumerate() {
                     let cb = rem.min(64);
@@ -1154,8 +1194,7 @@ impl<'a> LowerCtx<'a> {
                                             v_sym,
                                             writes,
                                         )?;
-                                    } else {
-                                        let elem_kind = ScalarKind::from_packed(vty)?;
+                                    } else if let Ok(elem_kind) = ScalarKind::from_packed(vty) {
                                         let val_expr = self.sym_to_expr_typed(v_sym, *val_ty)?;
                                         writes.push(FieldWrite::Indexed {
                                             base_offset,
@@ -1167,6 +1206,77 @@ impl<'a> LowerCtx<'a> {
                                             value: val_expr,
                                             field_name: field_name.to_owned(),
                                         });
+                                    } else if keys.len() <= 16 {
+                                        // Dynamic-key composite write on small TotalMap: bounds-check
+                                        // `index` then conditionally write the matching slot.
+                                        writes.push(FieldWrite::Scalar {
+                                            bit_offset: 0,
+                                            kind: ScalarKind::Range {
+                                                lo: 0,
+                                                hi: (keys.len() as i64) - 1,
+                                                bits: 0,
+                                            },
+                                            value: idx_expr.clone(),
+                                            field_name: field_name.to_owned(),
+                                        });
+                                        for ki in 0..keys.len() {
+                                            let mut sub_writes = Vec::new();
+                                            self.emit_field_writes(
+                                                &elem_pf,
+                                                base_offset + (ki as u32) * *stride_bits,
+                                                field_name,
+                                                v_sym,
+                                                &mut sub_writes,
+                                            )?;
+                                            if !sub_writes.is_empty() {
+                                                writes.push(FieldWrite::Cond {
+                                                    cond: PExpr::Bin {
+                                                        op: PBinOp::Eq,
+                                                        lhs: Box::new(idx_expr.clone()),
+                                                        rhs: Box::new(PExpr::Int(ki as i64)),
+                                                    },
+                                                    then: sub_writes,
+                                                    otherwise: Vec::new(),
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        return Err(Ineligible::new(format!(
+                                            "dynamic composite write on large total map {field_name}"
+                                        )));
+                                    }
+                                }
+                                MapOp::SetDynNested { index, per_key } => {
+                                    writes.push(FieldWrite::Scalar {
+                                        bit_offset: 0,
+                                        kind: ScalarKind::Range {
+                                            lo: 0,
+                                            hi: (keys.len() as i64) - 1,
+                                            bits: 0,
+                                        },
+                                        value: index.clone(),
+                                        field_name: field_name.to_owned(),
+                                    });
+                                    for (ki, v_sym) in per_key.iter().enumerate() {
+                                        let mut sub_writes = Vec::new();
+                                        self.emit_field_writes(
+                                            &elem_pf,
+                                            base_offset + (ki as u32) * *stride_bits,
+                                            field_name,
+                                            v_sym,
+                                            &mut sub_writes,
+                                        )?;
+                                        if !sub_writes.is_empty() {
+                                            writes.push(FieldWrite::Cond {
+                                                cond: PExpr::Bin {
+                                                    op: PBinOp::Eq,
+                                                    lhs: Box::new(index.clone()),
+                                                    rhs: Box::new(PExpr::Int(ki as i64)),
+                                                },
+                                                then: sub_writes,
+                                                otherwise: Vec::new(),
+                                            });
+                                        }
                                     }
                                 }
                                 MapOp::Remove(_) => {
@@ -1286,6 +1396,11 @@ impl<'a> LowerCtx<'a> {
                                         count: keys.len() as u32,
                                         index: idx_expr.clone(),
                                     });
+                                }
+                                MapOp::SetDynNested { .. } => {
+                                    return Err(Ineligible::new(format!(
+                                        "dynamic nested update on partial map field {field_name}"
+                                    )));
                                 }
                             }
                         }
@@ -1759,7 +1874,6 @@ impl<'a> LowerCtx<'a> {
                 let Type::Set(elem_ty) = self.program.ty(expr.ty) else {
                     return Err(Ineligible::new("Set expr without Set type"));
                 };
-                let dom = finite_domain(self.program, self.consts, *elem_ty, MAX_BITSET_ELEMS)?;
                 let mut all_const = true;
                 let mut syms = Vec::with_capacity(elems.len());
                 for e in elems {
@@ -1780,6 +1894,15 @@ impl<'a> LowerCtx<'a> {
                     }
                     return Ok(Sym::Const(Value::Set(vals)));
                 }
+                if matches!(self.program.ty(*elem_ty), Type::Set(_)) {
+                    return Ok(Sym::SetElems { elem_ty: *elem_ty, elems: syms, ir_ty: expr.ty });
+                }
+                let Ok(dom) = finite_domain(self.program, self.consts, *elem_ty, MAX_BITSET_ELEMS)
+                else {
+                    // Element type has no finite GPU domain (e.g. `{i}` of `Set<Int>` in
+                    // `(0..N) - {i}`, or `{self.a, self.b}` in `.flatten()`): keep as `SetElems`.
+                    return Ok(Sym::SetElems { elem_ty: *elem_ty, elems: syms, ir_ty: expr.ty });
+                };
                 let n_chunks = dom.len().div_ceil(64).max(1);
                 let mut chunks = vec![PExpr::Bits(0); n_chunks];
                 for s in syms {
@@ -2031,6 +2154,11 @@ impl<'a> LowerCtx<'a> {
                                         otherwise: Box::new(chain),
                                     };
                                 }
+                                MapOp::SetDynNested { .. } => {
+                                    return Err(Ineligible::new(
+                                        "runtime index into dynamic nested updated map",
+                                    ));
+                                }
                             }
                         }
                         Ok(Sym::Expr(
@@ -2194,6 +2322,87 @@ impl<'a> LowerCtx<'a> {
                     return self.lower_in(&l, &r, lhs_e.ty, rhs_e.ty);
                 }
                 if matches!(op, BinOp::Union | BinOp::Intersect | BinOp::Diff | BinOp::Subset) {
+                    // Handle `(finite const set) - {e0, e1, ...}` (e.g. `(0..N) - {i}` where
+                    // the element type is `Int` and has no finite type domain!) by building a
+                    // `WideSet` over the concrete `base` elements.
+                    if matches!(op, BinOp::Diff)
+                        && let Sym::Const(Value::Set(base_vals)) = &l
+                        && let Sym::SetElems { elem_ty, elems, .. } = &r
+                        && base_vals.len() <= MAX_BITSET_ELEMS
+                    {
+                        let n_chunks = base_vals.len().div_ceil(64).max(1);
+                        let mut chunks = vec![PExpr::Bits(0); n_chunks];
+                        let mut possible = vec![0u64; n_chunks];
+                        for (bi, bv) in base_vals.iter().enumerate() {
+                            let mut keep: Option<PExpr> = None;
+                            let bv_sym = Sym::Const(bv.clone());
+                            for re in elems {
+                                let neq =
+                                    PExpr::Not(Box::new(self.lower_eq(&bv_sym, re, *elem_ty)?));
+                                keep = Some(match keep {
+                                    None => neq,
+                                    Some(prev) => PExpr::Bin {
+                                        op: PBinOp::And,
+                                        lhs: Box::new(prev),
+                                        rhs: Box::new(neq),
+                                    },
+                                });
+                            }
+                            let ci = bi / 64;
+                            let bit = 1u64 << ((bi % 64) as u32);
+                            possible[ci] |= bit;
+                            let term = match keep {
+                                None => PExpr::Bits(bit),
+                                Some(cond) => PExpr::If {
+                                    cond: Box::new(cond),
+                                    then: Box::new(PExpr::Bits(bit)),
+                                    otherwise: Box::new(PExpr::Bits(0)),
+                                },
+                            };
+                            chunks[ci] = pexpr_bitor(chunks[ci].clone(), term);
+                        }
+                        return Ok(Sym::WideSet {
+                            elem_ty: *elem_ty,
+                            domain: base_vals.clone(),
+                            chunks,
+                            possible,
+                            ir_ty: expr.ty,
+                        });
+                    }
+                    if matches!(op, BinOp::Diff)
+                        && let Sym::WideSet { elem_ty, domain, chunks, possible, ir_ty } = &l
+                        && let Sym::SetElems { elems, .. } = &r
+                    {
+                        let mut new_chunks = chunks.clone();
+                        for (bi, bv) in domain.iter().enumerate() {
+                            let ci = bi / 64;
+                            let bit = 1u64 << ((bi % 64) as u32);
+                            if (possible[ci] & bit) == 0 {
+                                continue;
+                            }
+                            let bv_sym = Sym::Const(bv.clone());
+                            for re in elems {
+                                let eq = self.lower_eq(&bv_sym, re, *elem_ty)?;
+                                let clr = PExpr::If {
+                                    cond: Box::new(eq),
+                                    then: Box::new(PExpr::Bits(bit)),
+                                    otherwise: Box::new(PExpr::Bits(0)),
+                                };
+                                new_chunks[ci] = PExpr::Bin {
+                                    op: PBinOp::BitDiff,
+                                    lhs: Box::new(new_chunks[ci].clone()),
+                                    rhs: Box::new(clr),
+                                };
+                            }
+                        }
+                        return Ok(Sym::WideSet {
+                            elem_ty: *elem_ty,
+                            domain: domain.clone(),
+                            chunks: new_chunks,
+                            possible: possible.clone(),
+                            ir_ty: *ir_ty,
+                        });
+                    }
                     if let (Ok(le), Ok(re)) =
                         (self.sym_to_expr_typed(&l, lhs_e.ty), self.sym_to_expr_typed(&r, rhs_e.ty))
                     {
@@ -2211,7 +2420,10 @@ impl<'a> LowerCtx<'a> {
                     }
                     let (elem_ty, dom, lchunks, lposs) =
                         self.sym_as_set_chunks(&l, lhs_e.ty, true)?;
-                    let (_, _, rchunks, rposs) = self.sym_as_set_chunks(&r, rhs_e.ty, true)?;
+                    let (_, rdom, rchunks, rposs) = self.sym_as_set_chunks(&r, rhs_e.ty, true)?;
+                    if dom != rdom {
+                        return Err(Ineligible::new("set operation between incompatible domains"));
+                    }
                     if matches!(op, BinOp::Subset) {
                         // Soundness (P0-U): bind fallible chunks before short-circuiting `And`.
                         let mut bound_lets = Vec::new();
@@ -2351,7 +2563,8 @@ impl<'a> LowerCtx<'a> {
                     | Sym::Struct { .. }
                     | Sym::Ctor { .. }
                     | Sym::MapOf { .. }
-                    | Sym::MapUpd { .. } => {
+                    | Sym::MapUpd { .. }
+                    | Sym::SetElems { .. } => {
                         let mut env2 = env.to_vec();
                         env2[local.index()] = Some(v);
                         self.lower_expr(body, &env2, depth)
@@ -2651,6 +2864,22 @@ impl<'a> LowerCtx<'a> {
                 let re = self.sym_to_expr(&Sym::Const(v.clone()))?;
                 let eq =
                     PExpr::Bin { op: PBinOp::Eq, lhs: Box::new(le.clone()), rhs: Box::new(re) };
+                acc = Some(match acc {
+                    None => eq,
+                    Some(prev) => {
+                        PExpr::Bin { op: PBinOp::Or, lhs: Box::new(prev), rhs: Box::new(eq) }
+                    }
+                });
+            }
+            return Ok(Sym::Expr(acc.unwrap(), lhs_ty));
+        }
+        if let Sym::SetElems { elems, .. } = rhs {
+            if elems.is_empty() {
+                return Ok(Sym::Const(Value::Bool(false)));
+            }
+            let mut acc: Option<PExpr> = None;
+            for r_it in elems {
+                let eq = self.lower_eq(lhs, r_it, lhs_ty)?;
                 acc = Some(match acc {
                     None => eq,
                     Some(prev) => {
@@ -3154,6 +3383,36 @@ impl<'a> LowerCtx<'a> {
                     return Ok(Sym::Expr(acc, ret_ty));
                 }
                 let s = self.lower_expr(&args[0], env, depth)?;
+                if let Sym::SetElems { elems, .. } = &s {
+                    let dom =
+                        finite_domain(self.program, self.consts, *inner_elem_ty, MAX_BITSET_ELEMS)?;
+                    let n_chunks = dom.len().div_ceil(64).max(1);
+                    let mut chunks = vec![PExpr::Bits(0); n_chunks];
+                    let mut possible = vec![0u64; n_chunks];
+                    for e in elems {
+                        let (_, edom, echunks, eposs) = self.sym_as_set_chunks(e, ret_ty, true)?;
+                        if edom != dom {
+                            return Err(Ineligible::new(
+                                "UnionAll element set has incompatible domain",
+                            ));
+                        }
+                        for ci in 0..n_chunks {
+                            chunks[ci] = pexpr_bitor(chunks[ci].clone(), echunks[ci].clone());
+                            possible[ci] |= eposs[ci];
+                        }
+                    }
+                    return if n_chunks == 1 {
+                        Ok(Sym::Expr(chunks.pop().unwrap(), ret_ty))
+                    } else {
+                        Ok(Sym::WideSet {
+                            elem_ty: *inner_elem_ty,
+                            domain: dom,
+                            chunks,
+                            possible,
+                            ir_ty: ret_ty,
+                        })
+                    };
+                }
                 if let Sym::Const(Value::Set(sets)) = &s {
                     let mut out = Vec::new();
                     for inner in sets {
@@ -3220,6 +3479,47 @@ impl<'a> LowerCtx<'a> {
                         (*a..*c).map(Value::Int).collect()
                     };
                     return Ok(Sym::Const(Value::Set(vals)));
+                }
+                if let Type::Set(elem_ty) = self.program.ty(ret_ty)
+                    && let (Ok(le), Ok(he)) = (self.sym_to_expr(&lo), self.sym_to_expr(&hi))
+                {
+                    let he_incl = if matches!(b, Builtin::RangeSet) {
+                        he
+                    } else {
+                        PExpr::Bin {
+                            op: PBinOp::Sub,
+                            lhs: Box::new(he),
+                            rhs: Box::new(PExpr::Int(1)),
+                        }
+                    };
+                    if let (Some((lo_min, _)), Some((_, hi_max))) =
+                        (int_bounds(&le), int_bounds(&he_incl))
+                    {
+                        if hi_max < lo_min {
+                            return Ok(Sym::Const(Value::Set(Vec::new())));
+                        }
+                        if let Some(span) =
+                            hi_max.checked_sub(lo_min).and_then(|d| d.checked_add(1))
+                            && span <= 64
+                        {
+                            let domain: Vec<Value> = (lo_min..=hi_max).map(Value::Int).collect();
+                            let dlen = span as u32;
+                            let poss_mask = if dlen == 64 { u64::MAX } else { (1u64 << dlen) - 1 };
+                            let chunk = PExpr::BitRange {
+                                lo: Box::new(le),
+                                hi: Box::new(he_incl),
+                                domain_lo: lo_min,
+                                domain_len: dlen,
+                            };
+                            return Ok(Sym::WideSet {
+                                elem_ty: *elem_ty,
+                                domain,
+                                chunks: vec![chunk],
+                                possible: vec![poss_mask],
+                                ir_ty: ret_ty,
+                            });
+                        }
+                    }
                 }
                 Err(Ineligible::new(
                     "runtime RangeSet outside quantifier domain not supported on GPU yet",
@@ -3553,6 +3853,22 @@ impl<'a> LowerCtx<'a> {
                         })
                         .collect(),
                     Sym::Struct { fields, .. } => fields,
+                    Sym::Expr(_, ir_ty)
+                        if matches!(
+                            self.program.ty(ir_ty),
+                            Type::Def(id) if matches!(self.program.def(*id).kind, TypeDefKind::Struct(_))
+                        ) =>
+                    {
+                        let Type::Def(id) = self.program.ty(ir_ty) else { unreachable!() };
+                        let TypeDefKind::Struct(sfields) = &self.program.def(*id).kind else {
+                            unreachable!()
+                        };
+                        let mut extracted = Vec::with_capacity(sfields.len());
+                        for i in 0..sfields.len() {
+                            extracted.push(self.field_of_struct_sym(&base, i)?);
+                        }
+                        extracted
+                    }
                     other => {
                         return Err(Ineligible::new(format!(
                             "field update on unsupported {other:?}"
@@ -3672,28 +3988,46 @@ impl<'a> LowerCtx<'a> {
                     other => return Err(Ineligible::new(format!("map update on {other:?}"))),
                 };
                 let idx_expr = self.key_index_expr(&keys, key_ty, &k)?;
-                let new_val = if rest.is_empty() {
-                    val
-                } else {
-                    let PExpr::Int(ki) = idx_expr else {
-                        return Err(Ineligible::new(
-                            "nested path update inside map entry requires static key",
-                        ));
-                    };
+                let op = if rest.is_empty() {
+                    MapOp::Set(idx_expr, val)
+                } else if let PExpr::Int(ki) = idx_expr {
                     if ki < 0 || (ki as usize) >= keys.len() {
                         return Err(Ineligible::new("static nested map index out of range"));
                     }
-                    let old_elem = self.index_map_sym_static(&base, ki as usize)?;
-                    self.apply_update(old_elem, rest, val, env, depth)?
+                    let old_elem = self.elem_of_map_sym(&base, ki as usize, &keys[ki as usize])?;
+                    let new_val = self.apply_update(old_elem, rest, val, env, depth)?;
+                    MapOp::Set(PExpr::Int(ki), new_val)
+                } else {
+                    let is_total = matches!(
+                        &base,
+                        Sym::Slice { ty: PackedTy::TotalMap { .. }, .. }
+                    ) || matches!(
+                        &base,
+                        Sym::MapUpd { base: inner, .. }
+                            if matches!(inner.as_ref(), Sym::Slice { ty: PackedTy::TotalMap { .. }, .. })
+                    );
+                    if !is_total || keys.len() > 16 {
+                        return Err(Ineligible::new(
+                            "nested path update inside map entry requires static key",
+                        ));
+                    }
+                    let mut per_key = Vec::with_capacity(keys.len());
+                    for (ki, dk) in keys.iter().enumerate() {
+                        let old_elem = self.elem_of_map_sym(&base, ki, dk)?;
+                        let new_elem =
+                            self.apply_update(old_elem, rest, val.clone(), env, depth)?;
+                        per_key.push(new_elem);
+                    }
+                    MapOp::SetDynNested { index: idx_expr, per_key }
                 };
                 match base {
                     Sym::MapUpd { base: inner, mut updates, ir_ty } => {
-                        updates.push((MapOp::Set(idx_expr, new_val), String::new()));
+                        updates.push((op, String::new()));
                         Ok(Sym::MapUpd { base: inner, updates, ir_ty })
                     }
                     other => Ok(Sym::MapUpd {
                         base: Box::new(other),
-                        updates: vec![(MapOp::Set(idx_expr, new_val), String::new())],
+                        updates: vec![(op, String::new())],
                         ir_ty,
                     }),
                 }
@@ -4239,9 +4573,16 @@ impl<'a> LowerCtx<'a> {
         {
             return Ok(then.clone());
         }
-        // Fast path: scalar (or <= 32-bit packed struct/tuple/variant).
-        if let (Ok(tp), Ok(op)) =
-            (self.sym_to_expr_typed(then, ty), self.sym_to_expr_typed(otherwise, ty))
+        // Fast path: scalar (keep Struct / Tuple unpacked so subsequent field reads/updates
+        // and P2-AH component-wise equality never hit packed `Sym::Expr`!).
+        let is_unpacked_composite = match self.program.ty(ty) {
+            Type::Tuple(_) => true,
+            Type::Def(id) => matches!(self.program.def(*id).kind, TypeDefKind::Struct(_)),
+            _ => false,
+        };
+        if !is_unpacked_composite
+            && let (Ok(tp), Ok(op)) =
+                (self.sym_to_expr_typed(then, ty), self.sym_to_expr_typed(otherwise, ty))
         {
             return Ok(Sym::Expr(
                 PExpr::If {
@@ -4309,7 +4650,10 @@ impl<'a> LowerCtx<'a> {
             }
             Type::Set(_) => {
                 let (et, dom, t_chunks, t_poss) = self.sym_as_set_chunks(then, ty, true)?;
-                let (_, _, o_chunks, o_poss) = self.sym_as_set_chunks(otherwise, ty, true)?;
+                let (_, odom, o_chunks, o_poss) = self.sym_as_set_chunks(otherwise, ty, true)?;
+                if dom != odom {
+                    return Err(Ineligible::new("if branches have incompatible set domains"));
+                }
                 let chunks = t_chunks
                     .into_iter()
                     .zip(o_chunks)
@@ -4341,10 +4685,15 @@ impl<'a> LowerCtx<'a> {
             }),
             Sym::MapUpd { base, updates, .. } => {
                 for (op, _) in updates.iter().rev() {
-                    if let MapOp::Set(PExpr::Int(ui), vs) = op
-                        && *ui == idx as i64
-                    {
-                        return Ok(vs.clone());
+                    match op {
+                        MapOp::Set(PExpr::Int(ui), vs) => {
+                            if *ui == idx as i64 {
+                                return Ok(vs.clone());
+                            }
+                        }
+                        _ => {
+                            return Err(Ineligible::new("static index across dynamic map update"));
+                        }
                     }
                 }
                 self.index_map_sym_static(base, idx)
@@ -4426,8 +4775,11 @@ impl<'a> LowerCtx<'a> {
         }
         match self.program.ty(ty) {
             Type::Set(_) => {
-                let (_, _, lc, _) = self.sym_as_set_chunks(l, ty, false)?;
-                let (_, _, rc, _) = self.sym_as_set_chunks(r, ty, false)?;
+                let (_, ldom, lc, _) = self.sym_as_set_chunks(l, ty, false)?;
+                let (_, rdom, rc, _) = self.sym_as_set_chunks(r, ty, false)?;
+                if ldom != rdom {
+                    return Err(Ineligible::new("set equality between incompatible domains"));
+                }
                 // Soundness (P0-U): evaluate all fallible chunks before short-circuiting `And`.
                 let mut bound_lets = Vec::new();
                 let mut lbound = Vec::with_capacity(lc.len());
@@ -4915,6 +5267,14 @@ impl<'a> LowerCtx<'a> {
                         }
                         MapOp::Remove(_) => {
                             return Err(Ineligible::new("Remove inside MapUpd element access"));
+                        }
+                        MapOp::SetDynNested { index, per_key } => {
+                            let cond = PExpr::Bin {
+                                op: PBinOp::Eq,
+                                lhs: Box::new(index.clone()),
+                                rhs: Box::new(PExpr::Int(idx as i64)),
+                            };
+                            cur = self.lower_if_sym(&cond, &per_key[idx], &cur, *val_ty)?;
                         }
                     }
                 }
@@ -6011,6 +6371,17 @@ fn wrap_let_sym(var: u32, val: &PExpr, sym: Sym) -> Sym {
                             val: Box::new(val.clone()),
                             body: Box::new(idx),
                         }),
+                        MapOp::SetDynNested { index, per_key } => MapOp::SetDynNested {
+                            index: PExpr::Let {
+                                var,
+                                val: Box::new(val.clone()),
+                                body: Box::new(index),
+                            },
+                            per_key: per_key
+                                .into_iter()
+                                .map(|s| wrap_let_sym(var, val, s))
+                                .collect(),
+                        },
                     };
                     (op2, name)
                 })
@@ -6036,6 +6407,11 @@ fn wrap_let_sym(var: u32, val: &PExpr, sym: Sym) -> Sym {
                 })
                 .collect(),
             possible,
+            ir_ty,
+        },
+        Sym::SetElems { elem_ty, elems, ir_ty } => Sym::SetElems {
+            elem_ty,
+            elems: elems.into_iter().map(|e| wrap_let_sym(var, val, e)).collect(),
             ir_ty,
         },
         other => other,
@@ -6164,6 +6540,14 @@ fn collect_fallible_sym_exprs(sym: &Sym, out: &mut Vec<PExpr>) {
                             out.push(idx.clone());
                         }
                     }
+                    MapOp::SetDynNested { index, per_key } => {
+                        if !pexpr_is_total(index) {
+                            out.push(index.clone());
+                        }
+                        for v in per_key {
+                            collect_fallible_sym_exprs(v, out);
+                        }
+                    }
                 }
             }
         }
@@ -6180,6 +6564,11 @@ fn collect_fallible_sym_exprs(sym: &Sym, out: &mut Vec<PExpr>) {
                 if !pexpr_is_total(c) {
                     out.push(c.clone());
                 }
+            }
+        }
+        Sym::SetElems { elems, .. } => {
+            for e in elems {
+                collect_fallible_sym_exprs(e, out);
             }
         }
         Sym::State(_) | Sym::Const(_) | Sym::Slice { .. } => {}
