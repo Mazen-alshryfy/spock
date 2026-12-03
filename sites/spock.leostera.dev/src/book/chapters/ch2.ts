@@ -168,8 +168,8 @@ export const ch2: Chapter = {
       a: ['`DeskLamp { light: On, presses: 2 }`.', 'Nothing stopped `turn_on` from running even when `light` was already `On`.'],
     },
     {
-      kind: 'law',
-      title: 'The Law of Actions',
+      kind: 'rule',
+      title: 'The Rule of Actions',
       body: [
         'An action describes how a current state `self` can move to a next state.',
       ],
@@ -225,7 +225,7 @@ export const ch2: Chapter = {
       a: ['`DeskLamp { light: On, presses: 1 }`.', '`presses` stayed `1` because we did not name it.'],
     },
     {
-      kind: 'law',
+      kind: 'rule',
       title: 'The Rule of Updates',
       body: [
         'Write `Self { ..self, ... }` so every field you do not mention stays identical.',
@@ -309,7 +309,7 @@ Self { ..self, light, presses: self.presses + 1 }`,
       kind: 'qa',
       id: 'f19',
       q: ['What happens if `press` runs when `self.presses` is already `3`?'],
-      a: ['It tries to build `presses: 4`, which breaks the Law of Ranges for `0..=3`.'],
+      a: ['It tries to build `presses: 4`, which breaks the Rule of Ranges for `0..=3`.'],
     },
     {
       kind: 'qa',
@@ -356,8 +356,8 @@ Self { ..self, light, presses: self.presses + 1 }`,
       ],
     },
     {
-      kind: 'law',
-      title: 'The Law of Guards',
+      kind: 'rule',
+      title: 'The Rule of Guards',
       body: [
         'A `require` is a gate, not an error.',
         'When its condition is `false`, the action is disabled and produces zero next states.',
@@ -431,8 +431,8 @@ Self { ..self, light, presses: self.presses + 1 }`,
       a: ['`0` next states.', 'Both `switch_on` and `switch_off` are disabled.'],
     },
     {
-      kind: 'law',
-      title: 'The Law of Nondeterminism',
+      kind: 'rule',
+      title: 'The Rule of Nondeterminism',
       body: [
         '`any` never chooses at random.',
         'When the road forks across actions or values, every enabled branch is a valid next state.',

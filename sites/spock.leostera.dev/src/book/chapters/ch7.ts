@@ -251,8 +251,8 @@ three_rms: ok, 34 distinct states, depth 7 (94 generated in 0.01 s) 🖖`,
       },
     },
     {
-      kind: 'law',
-      title: 'The Law of Finite Checking',
+      kind: 'rule',
+      title: 'The Rule of Finite Checking',
       body: [
         'Bind abstract atom sorts to `2` or `3` names first and run `spock check` — small finite models catch most design flaws in milliseconds.',
       ],
@@ -298,8 +298,8 @@ unbounded: proved 5/5 obligations in 0.00 s 🖖`,
       ],
     },
     {
-      kind: 'law',
-      title: 'The Law of Unbounded Proofs',
+      kind: 'rule',
+      title: 'The Rule of Unbounded Proofs',
       body: [
         'Leave abstract atom sorts and constants unbound in a model and run `spock prove` to verify safety for every size `N` at once.',
       ],
@@ -411,8 +411,8 @@ triage: pre-state is reachable in 3 steps (real bug):
       },
     },
     {
-      kind: 'law',
-      title: 'The Rule of Triage',
+      kind: 'rule',
+      title: 'The Second Rule of Triage',
       body: [
         'Follow triage one step at a time: strengthening `inductive` either completes the proof, or corners the solver onto a genuine reachable bug.',
       ],

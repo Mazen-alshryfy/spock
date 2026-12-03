@@ -217,7 +217,7 @@ code {
   .code-box.terminal .ok { color: #67d6aa; }
 }
 
-/* Framed Law box */
+/* Framed Law box (heavy, foundational — at most 2 per chapter) */
 .law {
   margin: 34px 0;
   padding: 24px 28px;
@@ -231,6 +231,22 @@ code {
 
 .law p { margin: 0 0 10px; }
 .law p:last-child { margin-bottom: 0; }
+
+/* Rule box (lighter, nimble craft rule) */
+.rule {
+  margin: 26px 0;
+  padding: 18px 24px;
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--rule-strong);
+}
+
+.rule h3 {
+  margin: 0 0 8px;
+  font: 600 19px/1.25 var(--serif);
+}
+
+.rule p { margin: 0 0 8px; }
+.rule p:last-child { margin-bottom: 0; }
 
 /* Breather interlude */
 .interlude {

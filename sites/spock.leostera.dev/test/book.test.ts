@@ -27,7 +27,9 @@ describe('The Little Checker — structure and routing', () => {
       expect(slugs.has(ch.slug)).toBe(false);
       slugs.add(ch.slug);
       expect(qaCount(ch)).toBeGreaterThanOrEqual(5);
-      expect(ch.blocks.some((b) => b.kind === 'law')).toBe(true);
+      const laws = ch.blocks.filter((b) => b.kind === 'law');
+      expect(laws.length).toBeGreaterThanOrEqual(1);
+      expect(laws.length).toBeLessThanOrEqual(2);
 
       const frameIds = new Set<string>();
       for (const b of ch.blocks) {

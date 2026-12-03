@@ -176,8 +176,8 @@ export const ch5: Chapter = {
       },
     },
     {
-      kind: 'law',
-      title: 'The Law of Temporal Properties',
+      kind: 'rule',
+      title: 'The Rule of Temporal Properties',
       body: [
         'Invariants judge single states; `Temporal` formulas (`always`, `eventually`, `leads_to`) judge whole infinite behaviors.',
       ],
@@ -271,8 +271,8 @@ export const ch5: Chapter = {
       ],
     },
     {
-      kind: 'law',
-      title: 'The Law of Weak Fairness',
+      kind: 'rule',
+      title: 'The Rule of Weak Fairness',
       body: [
         'Weak fairness (`WF`) defeats laziness: an action that stays **continuously** enabled must eventually step — but an action that keeps getting disabled can still starve.',
       ],
@@ -312,8 +312,8 @@ export const ch5: Chapter = {
       ],
     },
     {
-      kind: 'law',
-      title: 'The Law of Strong Fairness',
+      kind: 'rule',
+      title: 'The Rule of Strong Fairness',
       body: [
         'Strong fairness (`SF`) defeats conspiracy: an action enabled **infinitely often** must eventually step — but treat every `SF` line as a serious assumption you are asking reality to keep.',
       ],

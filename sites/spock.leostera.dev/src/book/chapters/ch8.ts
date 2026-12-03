@@ -126,8 +126,8 @@ two: ok, a behavior matches all 3 states of good.jsonl (at most 1 candidate stat
       },
     },
     {
-      kind: 'law',
-      title: 'The Law of Partial Traces',
+      kind: 'rule',
+      title: 'The Rule of Partial Traces',
       body: [
         'Log only what the code can genuinely observe while holding its lock; frontier simulation fills in every consistent hidden state.',
       ],
@@ -178,8 +178,8 @@ two: ok, a behavior matches all 4 states of full.jsonl (at most 1 candidate stat
       },
     },
     {
-      kind: 'law',
-      title: 'The Law of Coverage',
+      kind: 'rule',
+      title: 'The Rule of Coverage',
       body: [
         'Silence must never pass: pair trace conformance with `--require-all-actions` and `--require-all-fields` so under-exercised tests fail loudly.',
       ],
@@ -204,8 +204,8 @@ two: ok, a behavior matches all 4 states of full.jsonl (at most 1 candidate stat
       ],
     },
     {
-      kind: 'law',
-      title: 'The Law of Fail-Fast Values',
+      kind: 'rule',
+      title: 'The Rule of Fail-Fast Values',
       body: [
         'A broken runtime value (`NaN`, `±Infinity`, `undefined`, or stray `null`) must fail immediately — never silently degrade into a wildcard.',
       ],

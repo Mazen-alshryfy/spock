@@ -182,8 +182,8 @@ export const ch3: Chapter = {
       a: ['No,', 'forking belongs strictly to `action`. A `fn` always produces one single value.'],
     },
     {
-      kind: 'law',
-      title: 'The Law of Functions',
+      kind: 'rule',
+      title: 'The Rule of Functions',
       body: [
         'A `fn` is pure and deterministic — given the same inputs, it always returns one value.',
       ],
@@ -242,8 +242,8 @@ export const ch3: Chapter = {
       a: ['`false`,', 'because `true ==> false` is `false`.'],
     },
     {
-      kind: 'law',
-      title: 'The Law of Implication',
+      kind: 'rule',
+      title: 'The Rule of Implication',
       body: [
         '`A ==> B` is `false` only when `A` is `true` and `B` is `false`.',
       ],
@@ -395,7 +395,7 @@ export const ch3: Chapter = {
       ],
     },
     {
-      kind: 'law',
+      kind: 'rule',
       title: 'The First Rule of Checking',
       body: [
         'Breadth-first search explores reachable worlds layer by layer, so the first broken invariant it meets is always a shortest counterexample.',
@@ -425,8 +425,8 @@ export const ch3: Chapter = {
       ],
     },
     {
-      kind: 'law',
-      title: 'The Law of Deadlocks',
+      kind: 'rule',
+      title: 'The Rule of Deadlocks',
       body: [
         'A reachable state with zero outgoing steps is a deadlock, unless it is explicitly declared as a valid terminal state.',
       ],

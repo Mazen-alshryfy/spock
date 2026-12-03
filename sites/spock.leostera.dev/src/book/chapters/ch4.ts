@@ -208,8 +208,8 @@ export const ch4: Chapter = {
       ],
     },
     {
-      kind: 'law',
-      title: 'The Law of Sets',
+      kind: 'rule',
+      title: 'The Rule of Sets',
       body: [
         'A set is an unordered collection of distinct values of one type: `in`, `|`, `&`, `-`, `<=`, and `.len()`.',
       ],
@@ -273,8 +273,8 @@ export const ch4: Chapter = {
       a: ['No,', 'because `{}` has no element at all.'],
     },
     {
-      kind: 'law',
-      title: 'The Law of Empty Quantifiers',
+      kind: 'rule',
+      title: 'The Rule of Empty Quantifiers',
       body: [
         '`all` over an empty set is always `true`; `any` over an empty set is always `false`.',
       ],
@@ -307,7 +307,7 @@ export const ch4: Chapter = {
       kind: 'qa',
       id: 'f22',
       q: ['If `self.doing[w]` is `None`, what does `require let Some(j) = self.doing[w];` do?'],
-      a: ['It disables the action — zero next states, by the Law of Guards.'],
+      a: ['It disables the action — zero next states, by the Rule of Guards.'],
     },
     {
       kind: 'qa',
@@ -373,7 +373,7 @@ export const ch4: Chapter = {
       a: ['`2 × 2 × 2 = 8` (`2³`).', 'Notice how fast maps grow when you add keys — that is why small models with `2` or `3` atoms are so fast!'],
     },
     {
-      kind: 'law',
+      kind: 'rule',
       title: 'The Third Rule of Type Sizes',
       body: [
         'A total map from `K` to `V` picks one `V` for every `K`, so its size is `|V|` multiplied by itself `|K|` times (`|V|^|K|`).',

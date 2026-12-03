@@ -218,7 +218,7 @@ export const ch6: Chapter = {
       ],
     },
     {
-      kind: 'law',
+      kind: 'rule',
       title: 'The Rule of Strengthening',
       body: [
         'When a CTI’s pre-state is unreachable, add a fact to `inductive` that rules that pre-state out and is itself preserved by every step.',
@@ -244,8 +244,8 @@ export const ch6: Chapter = {
       ],
     },
     {
-      kind: 'law',
-      title: 'The Law of Triage',
+      kind: 'rule',
+      title: 'The First Rule of Triage',
       body: [
         'For any CTI, ask one question first: can its pre-state be reached from `init`? If yes, repair the protocol; if no, strengthen `inductive`.',
       ],

@@ -98,6 +98,12 @@ function renderBlock(block: Block): string {
   ${paragraphs(block.body)}
 </section>`;
   }
+  if (block.kind === 'rule') {
+    return `<section class="rule" aria-label="${esc(block.title)}">
+  <h3>${esc(block.title)}</h3>
+  ${paragraphs(block.body)}
+</section>`;
+  }
   return `<section class="interlude">
   <h2>${esc(block.heading)}</h2>
   ${block.note ? `<p>${inline(block.note)}</p>` : ''}

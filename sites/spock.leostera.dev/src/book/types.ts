@@ -30,6 +30,12 @@ export interface LawBlock {
   readonly body: readonly string[];
 }
 
+export interface RuleBlock {
+  readonly kind: 'rule';
+  readonly title: string;
+  readonly body: readonly string[];
+}
+
 export interface InterludeBlock {
   readonly kind: 'interlude';
   readonly heading: string;
@@ -37,7 +43,7 @@ export interface InterludeBlock {
   readonly reserve?: string;
 }
 
-export type Block = QaFrame | LawBlock | InterludeBlock;
+export type Block = QaFrame | LawBlock | RuleBlock | InterludeBlock;
 
 export interface VerifiedCheck {
   readonly command: 'check' | 'prove' | 'trace';

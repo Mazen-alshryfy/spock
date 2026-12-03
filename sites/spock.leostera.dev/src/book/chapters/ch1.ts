@@ -262,8 +262,8 @@ export const ch1: Chapter = {
       ],
     },
     {
-      kind: 'law',
-      title: 'The Law of Atoms',
+      kind: 'rule',
+      title: 'The Rule of Atoms',
       body: [
         'An atom is a pure identity with no inner structure and no order.',
         'Two atoms of the same sort can only be tested for equality (`==`) or difference (`!=`).',
@@ -350,8 +350,8 @@ export const ch1: Chapter = {
       a: ['No,', 'because `Off` is a `Light`, not a `Biscuit`.'],
     },
     {
-      kind: 'law',
-      title: 'The Law of Or-Types',
+      kind: 'rule',
+      title: 'The Rule of Or-Types',
       body: [
         'An enum holds one case **or** another — never more than one at the same time.',
       ],
@@ -403,7 +403,7 @@ export const ch1: Chapter = {
       ],
     },
     {
-      kind: 'law',
+      kind: 'rule',
       title: 'The First Rule of Type Sizes',
       body: [
         'The size of an or-type (an enum) is the **sum** of the sizes of its cases.',
@@ -504,8 +504,8 @@ export const ch1: Chapter = {
       a: ['`1 + 3 = 4`: `Off`, `On(1)`, `On(2)`, and `On(3)`.'],
     },
     {
-      kind: 'law',
-      title: 'The Law of Ranges',
+      kind: 'rule',
+      title: 'The Rule of Ranges',
       body: [
         'A bounded range `a..=b` or `a..b` is a finite slice of integers — every value outside its bounds is forbidden.',
       ],
@@ -530,7 +530,7 @@ export const ch1: Chapter = {
       q: ['Can an enum hold both a `Light` and a `0..=3` at the same time?'],
       a: [
         'No,',
-        'by the Law of Or-Types, an enum holds one case **or** the other, never both together.',
+        'by the Rule of Or-Types, an enum holds one case **or** the other, never both together.',
       ],
     },
     {
@@ -596,8 +596,8 @@ export const ch1: Chapter = {
       a: ['Write `d.light`, which is `On`.', 'In the same way, `d.presses` is `2`. A dot reads one field out of a `struct`.'],
     },
     {
-      kind: 'law',
-      title: 'The Law of And-Types',
+      kind: 'rule',
+      title: 'The Rule of And-Types',
       body: [
         'A struct holds one field **and** another — every field must be filled.',
       ],
@@ -677,7 +677,7 @@ export const ch1: Chapter = {
       ],
     },
     {
-      kind: 'law',
+      kind: 'rule',
       title: 'The Second Rule of Type Sizes',
       body: [
         'The size of an and-type (a struct) is the **product** of the sizes of its fields.',
