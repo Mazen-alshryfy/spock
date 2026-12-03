@@ -14,6 +14,10 @@
 //!
 //! Helpers never unwind into machine code: a panic is caught, kept, and raised again once the
 //! code has returned, so the search reports it as it reports any panic.
+//!
+//! The same function is made either as the host's machine code, by Cranelift's JIT ([`jit`]),
+//! or as Pulley bytecode, which Pulley's interpreter runs where no code may be made at run time,
+//! as in wasm32 ([`pulley`], RFD0011). Pulley calls a helper by its number in [`HELPERS`].
 
 use std::{
     any::Any,
@@ -25,15 +29,14 @@ use cranelift_codegen::{
     Context,
     ir::{
         AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, JumpTableData,
-        MemFlagsData, SourceLoc, Value,
+        MemFlagsData, Signature, SourceLoc, Type, Value,
         condcodes::IntCC,
         types::{I8, I64},
     },
+    isa::{CallConv, TargetFrontendConfig},
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 
 use super::{Builder, Emitted, Iter, MAX_DEPTH, Sink, Vm, build, op1, op2};
 use crate::{
@@ -161,26 +164,49 @@ const _: () = {
     assert!(std::mem::offset_of!(Builder, cap) == BUILDER_CAP as usize);
 };
 
-/// A model's machine code.
+/// A model's code: machine code, or Pulley bytecode.
 pub(crate) struct Native {
-    module: Option<JITModule>,
-    func: extern "C" fn(*mut Ctx, i64) -> i64,
+    machine: Machine,
     /// The number each instruction a run may start at is dispatched by, or `u32::MAX`.
     ids: Vec<u32>,
 }
 
+enum Machine {
+    /// Boxed: the JIT's module is large, and the bytecode a pointer.
+    #[cfg(feature = "jit")]
+    Jit(Box<jit::Code>),
+    #[cfg(feature = "pulley")]
+    Pulley(pulley::Code),
+}
+
 // SAFETY: the code is finished and never written again; any number of threads may run it,
-// each with its own VM. The module is only dropped, with the `Native`.
+// each with its own VM. The JIT's module is only dropped, with the `Native`.
 unsafe impl Send for Native {}
 unsafe impl Sync for Native {}
 
-impl Drop for Native {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            // SAFETY: nothing runs the code once the `Native` goes.
-            unsafe { module.free_memory() };
-        }
-    }
+/// The `opt_level` the code is made at.
+fn flags() -> std::result::Result<settings::Flags, String> {
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    Ok(settings::Flags::new(flags))
+}
+
+/// The code's signature: `(ctx, dispatch number) -> what the run returns`.
+fn code_signature(call_conv: CallConv, ptr: Type) -> Signature {
+    let mut sig = Signature::new(call_conv);
+    sig.params.push(AbiParam::new(ptr));
+    sig.params.push(AbiParam::new(I64));
+    sig.returns.push(AbiParam::new(I64));
+    sig
+}
+
+/// A helper's signature: the context and `params` words, returning a word.
+fn helper_signature(call_conv: CallConv, ptr: Type, params: usize) -> Signature {
+    let mut sig = Signature::new(call_conv);
+    sig.params.push(AbiParam::new(ptr));
+    sig.params.extend((0..params).map(|_| AbiParam::new(I64)));
+    sig.returns.push(AbiParam::new(I64));
+    sig
 }
 
 impl Native {
@@ -191,49 +217,18 @@ impl Native {
         entries: &[usize],
         store: &Store,
     ) -> std::result::Result<Native, String> {
-        let mut flags = settings::builder();
-        flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
-        let isa = cranelift_native::builder()
-            .map_err(|e| e.to_string())?
-            .finish(settings::Flags::new(flags))
-            .map_err(|e| e.to_string())?;
-        let mut jit = JITBuilder::with_isa(isa, default_libcall_names());
-        for (name, ptr, _) in HELPERS {
-            jit.symbol(*name, *ptr);
+        #[cfg(feature = "pulley")]
+        if pulley::chosen() {
+            let (code, ids) = pulley::Code::compile(code, entries, store)?;
+            return Ok(Native { machine: Machine::Pulley(code), ids });
         }
-        let mut module = JITModule::new(jit);
-        let ptr = module.target_config().pointer_type();
-        let mut helpers = Vec::with_capacity(HELPERS.len());
-        for (name, _, params) in HELPERS {
-            let mut sig = module.make_signature();
-            sig.params.push(AbiParam::new(ptr));
-            sig.params.extend((0..*params).map(|_| AbiParam::new(I64)));
-            sig.returns.push(AbiParam::new(I64));
-            helpers.push(
-                module.declare_function(name, Linkage::Import, &sig).map_err(|e| e.to_string())?,
-            );
+        #[cfg(feature = "jit")]
+        {
+            let (code, ids) = jit::Code::compile(code, entries, store)?;
+            Ok(Native { machine: Machine::Jit(Box::new(code)), ids })
         }
-        let mut sig = module.make_signature();
-        sig.params.push(AbiParam::new(ptr));
-        sig.params.push(AbiParam::new(I64));
-        sig.returns.push(AbiParam::new(I64));
-        let id = module
-            .declare_function("spock_code", Linkage::Local, &sig)
-            .map_err(|e| e.to_string())?;
-        let mut ctx = module.make_context();
-        ctx.func.signature = sig;
-        let ids = translate(&mut module, &mut ctx, code, entries, &helpers, store);
-        module.define_function(id, &mut ctx).map_err(|e| format!("{e:?}"))?;
-        module.finalize_definitions().map_err(|e| e.to_string())?;
-        let code_ptr = module.get_finalized_function(id);
-        if std::env::var_os("SPOCK_PERF_MAP").is_some() {
-            perf_map(code, &ctx, code_ptr);
-        }
-        // SAFETY: the function was declared with this signature.
-        let func = unsafe {
-            std::mem::transmute::<*const u8, extern "C" fn(*mut Ctx, i64) -> i64>(code_ptr)
-        };
-        Ok(Native { module: Some(module), func, ids })
+        #[cfg(not(feature = "jit"))]
+        unreachable!("without the JIT, Pulley runs everything")
     }
 
     /// Runs the code from instruction `pc`, as `Vm::exec` does.
@@ -266,7 +261,12 @@ impl Native {
             error: None,
             panic: None,
         };
-        let r = (self.func)(&mut ctx, i64::from(id));
+        let r = match &self.machine {
+            #[cfg(feature = "jit")]
+            Machine::Jit(code) => code.run(&mut ctx, i64::from(id)),
+            #[cfg(feature = "pulley")]
+            Machine::Pulley(code) => code.run(&mut ctx, i64::from(id)),
+        };
         if let Some(panic) = ctx.panic.take() {
             std::panic::resume_unwind(panic);
         }
@@ -279,12 +279,263 @@ impl Native {
     }
 }
 
+/// Machine code for the host, by Cranelift's JIT.
+#[cfg(feature = "jit")]
+mod jit {
+    use cranelift_jit::{JITBuilder, JITModule};
+    use cranelift_module::{Linkage, Module, default_libcall_names};
+
+    use super::*;
+
+    pub(super) struct Code {
+        module: Option<JITModule>,
+        func: extern "C" fn(*mut Ctx, i64) -> i64,
+    }
+
+    impl Drop for Code {
+        fn drop(&mut self) {
+            if let Some(module) = self.module.take() {
+                // SAFETY: nothing runs the code once the `Native` goes.
+                unsafe { module.free_memory() };
+            }
+        }
+    }
+
+    impl Code {
+        pub(super) fn compile(
+            code: &super::Code,
+            entries: &[usize],
+            store: &Store,
+        ) -> std::result::Result<(Code, Vec<u32>), String> {
+            let isa = cranelift_native::builder()
+                .map_err(|e| e.to_string())?
+                .finish(flags()?)
+                .map_err(|e| e.to_string())?;
+            let mut jit = JITBuilder::with_isa(isa, default_libcall_names());
+            for (name, ptr, _) in HELPERS {
+                jit.symbol(*name, *ptr);
+            }
+            let mut module = JITModule::new(jit);
+            let ptr = module.target_config().pointer_type();
+            let call_conv = module.isa().default_call_conv();
+            let mut helper_ids = Vec::with_capacity(HELPERS.len());
+            for (name, _, params) in HELPERS {
+                let sig = helper_signature(call_conv, ptr, *params);
+                let id = module.declare_function(name, Linkage::Import, &sig);
+                helper_ids.push(id.map_err(|e| e.to_string())?);
+            }
+            let sig = code_signature(call_conv, ptr);
+            let id = module
+                .declare_function("spock_code", Linkage::Local, &sig)
+                .map_err(|e| e.to_string())?;
+            let mut ctx = module.make_context();
+            ctx.func.signature = sig;
+            let helpers =
+                helper_ids.iter().map(|h| module.declare_func_in_func(*h, &mut ctx.func)).collect();
+            let frontend = module.target_config();
+            let ids = translate(&mut ctx, code, entries, helpers, frontend, store);
+            module.define_function(id, &mut ctx).map_err(|e| format!("{e:?}"))?;
+            module.finalize_definitions().map_err(|e| e.to_string())?;
+            let code_ptr = module.get_finalized_function(id);
+            if std::env::var_os("SPOCK_PERF_MAP").is_some() {
+                perf_map(code, &ctx, code_ptr);
+            }
+            // SAFETY: the function was declared with this signature.
+            let func = unsafe {
+                std::mem::transmute::<*const u8, extern "C" fn(*mut Ctx, i64) -> i64>(code_ptr)
+            };
+            Ok((Code { module: Some(module), func }, ids))
+        }
+
+        pub(super) fn run(&self, ctx: &mut Ctx, id: i64) -> i64 {
+            (self.func)(ctx, id)
+        }
+    }
+}
+
+/// Pulley bytecode, by Cranelift's Pulley backend, run by Pulley's interpreter. Pulley code
+/// works on the host's memory, so its pointers are the host's: `pulley64` on a 64-bit host,
+/// `pulley32` on wasm32. A helper call stops the interpreter with the helper's number, which
+/// [`Code::run`] calls with the arguments in `x0..` and resumes after, its result in `x0`.
+#[cfg(feature = "pulley")]
+mod pulley {
+    use std::{cell::RefCell, ptr::NonNull};
+
+    use cranelift_codegen::{
+        binemit::Reloc,
+        control::ControlPlane,
+        ir::{ExtFuncData, ExternalName, UserExternalName, UserExternalNameRef, UserFuncName},
+        isa,
+    };
+    use pulley_interpreter::{
+        Reg as _, XReg,
+        interp::{DoneReason, RegType, Val, Vm as Interpreter, XRegVal},
+    };
+
+    use super::*;
+
+    /// Whether to make Pulley bytecode: always without the JIT, and with it when
+    /// `SPOCK_PULLEY` is set.
+    pub(super) fn chosen() -> bool {
+        !cfg!(feature = "jit") || std::env::var_os("SPOCK_PULLEY").is_some()
+    }
+
+    /// The bytes of Pulley's stack. The code is one function, and a spec's recursion runs on
+    /// the VM's frames, not on this stack: only runs nested in a helper's sink add to it.
+    const STACK: usize = 1 << 20;
+
+    thread_local! {
+        /// Interpreters not running, for the next run on this thread. A run nested in a helper
+        /// takes another.
+        static IDLE: RefCell<Vec<Interpreter>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) struct Code {
+        bytes: Box<[u8]>,
+    }
+
+    impl Code {
+        pub(super) fn compile(
+            code: &super::Code,
+            entries: &[usize],
+            store: &Store,
+        ) -> std::result::Result<(Code, Vec<u32>), String> {
+            let name = if cfg!(target_pointer_width = "64") { "pulley64" } else { "pulley32" };
+            let isa = isa::lookup_by_name(name)
+                .map_err(|e| e.to_string())?
+                .finish(flags()?)
+                .map_err(|e| e.to_string())?;
+            let (ptr, call_conv) = (isa.pointer_type(), isa.default_call_conv());
+            let mut ctx = Context::new();
+            ctx.func.signature = code_signature(call_conv, ptr);
+            ctx.func.name = UserFuncName::user(0, 0);
+            // Each helper is a host function, not colocated, so Cranelift calls it with
+            // `call_indirect_host`, whose number the relocation below fills in.
+            let mut names: Vec<UserExternalNameRef> = Vec::with_capacity(HELPERS.len());
+            let mut helpers = Vec::with_capacity(HELPERS.len());
+            for (i, (_, _, params)) in HELPERS.iter().enumerate() {
+                let sig = ctx.func.import_signature(helper_signature(call_conv, ptr, *params));
+                let name =
+                    ctx.func.declare_imported_user_function(UserExternalName::new(1, i as u32));
+                names.push(name);
+                helpers.push(ctx.func.import_function(ExtFuncData {
+                    name: ExternalName::user(name),
+                    signature: sig,
+                    colocated: false,
+                    patchable: false,
+                }));
+            }
+            let ids = translate(&mut ctx, code, entries, helpers, isa.frontend_config(), store);
+            let compiled =
+                ctx.compile(&*isa, &mut ControlPlane::default()).map_err(|e| format!("{e:?}"))?;
+            let mut bytes = compiled.code_buffer().to_vec();
+            let at = id_offset();
+            for reloc in compiled.buffer.relocs() {
+                let helper = match (reloc.kind, &reloc.target) {
+                    (
+                        Reloc::PulleyCallIndirectHost,
+                        cranelift_codegen::RelocTarget::ExternalName(ExternalName::User(name)),
+                    ) => names.iter().position(|n| n == name),
+                    _ => None,
+                };
+                let Some(helper) = helper else {
+                    return Err(format!("Pulley code with an unexpected relocation: {reloc:?}"));
+                };
+                bytes[reloc.offset as usize + at] = u8::try_from(helper).expect("256 helpers");
+            }
+            Ok((Code { bytes: bytes.into_boxed_slice() }, ids))
+        }
+
+        pub(super) fn run(&self, ctx: &mut Ctx, id: i64) -> i64 {
+            let mut interpreter = IDLE
+                .with_borrow_mut(Vec::pop)
+                .unwrap_or_else(|| Interpreter::with_stack(STACK).expect("memory for Pulley"));
+            // SAFETY: the bytes are a function of `code_signature`'s signature, and the
+            // context outlives the run.
+            let r = unsafe { self.run_on(&mut interpreter, ctx, id) };
+            IDLE.with_borrow_mut(|idle| idle.push(interpreter));
+            r
+        }
+
+        unsafe fn run_on(&self, interpreter: &mut Interpreter, ctx: &mut Ctx, id: i64) -> i64 {
+            let start = NonNull::new(self.bytes.as_ptr().cast_mut()).expect("code");
+            // SAFETY: as `run` says.
+            unsafe {
+                let args = [XRegVal::new_ptr(std::ptr::from_mut(ctx)).into(), Val::from(id)];
+                let lr = interpreter.call_start(&args);
+                let mut pc = start;
+                loop {
+                    match interpreter.call_run(pc) {
+                        DoneReason::ReturnToHost(()) => break,
+                        DoneReason::CallIndirectHost { id, resume } => {
+                            let state = interpreter.state_mut();
+                            let x = |i: u8| state[XReg::new(i).expect("a register")].get_i64();
+                            let ctx = state[XReg::x0].get_ptr::<Ctx>();
+                            let args = [x(1), x(2), x(3), x(4), x(5), x(6)];
+                            let r = call(HELPERS[usize::from(id)], ctx, args);
+                            interpreter.state_mut()[XReg::x0].set_i64(r);
+                            pc = resume;
+                        }
+                        DoneReason::Trap { .. } => panic!("Pulley code trapped"),
+                    }
+                }
+                let r = interpreter.call_end(lr, [RegType::XReg]).next();
+                match r {
+                    Some(Val::XReg(r)) => r.get_i64(),
+                    _ => unreachable!("the code returns a word"),
+                }
+            }
+        }
+    }
+
+    /// Calls a helper with the context and as many of `args` as it takes.
+    ///
+    /// # Safety
+    ///
+    /// `helper`'s address is an `extern "C"` function of the context and as many `i64`s as
+    /// it says, returning an `i64`, and `ctx` is the run's.
+    unsafe fn call(helper: Helper, ctx: *mut Ctx, a: [i64; 6]) -> i64 {
+        use std::mem::transmute;
+        type C = *mut Ctx;
+        let (_, f, params) = helper;
+        // SAFETY: as the function says.
+        unsafe {
+            match params {
+                0 => transmute::<*const u8, extern "C" fn(C) -> i64>(f)(ctx),
+                1 => transmute::<*const u8, extern "C" fn(C, i64) -> i64>(f)(ctx, a[0]),
+                2 => transmute::<*const u8, extern "C" fn(C, i64, i64) -> i64>(f)(ctx, a[0], a[1]),
+                3 => transmute::<*const u8, extern "C" fn(C, i64, i64, i64) -> i64>(f)(
+                    ctx, a[0], a[1], a[2],
+                ),
+                4 => transmute::<*const u8, extern "C" fn(C, i64, i64, i64, i64) -> i64>(f)(
+                    ctx, a[0], a[1], a[2], a[3],
+                ),
+                5 => transmute::<*const u8, extern "C" fn(C, i64, i64, i64, i64, i64) -> i64>(f)(
+                    ctx, a[0], a[1], a[2], a[3], a[4],
+                ),
+                6 => transmute::<*const u8, extern "C" fn(C, i64, i64, i64, i64, i64, i64) -> i64>(
+                    f,
+                )(ctx, a[0], a[1], a[2], a[3], a[4], a[5]),
+                n => unreachable!("a helper of {n} parameters"),
+            }
+        }
+    }
+
+    /// Where `call_indirect_host`'s number is in its encoding.
+    fn id_offset() -> usize {
+        let mut probe = Vec::new();
+        pulley_interpreter::encode::call_indirect_host(&mut probe, 0xab_u8);
+        probe.iter().position(|b| *b == 0xab).expect("the number's byte")
+    }
+}
+
 /// Writes where each instruction's machine code is to `/tmp/perf-<pid>.map`, the format
 /// profilers read for code made at run time, so a profile names the instructions that take
 /// the time. Each instruction's code is tagged with its index plus one, as its source
 /// location, while translating. Code without one, which Cranelift adds (moves, spills, and
 /// values it moved out of their instruction) goes with the instruction before it, but for
 /// the dispatch's at the start.
+#[cfg(feature = "jit")]
 fn perf_map(code: &Code, ctx: &Context, start: *const u8) {
     use std::io::Write;
     let Some(compiled) = ctx.compiled_code() else { return };
@@ -480,19 +731,19 @@ impl Mem {
     }
 }
 
+/// Translates `code` into `ctx`'s function, whose `helpers` are [`HELPERS`] in order.
 fn translate(
-    module: &mut JITModule,
     ctx: &mut Context,
     code: &Code,
     entries: &[usize],
-    helper_ids: &[FuncId],
+    helpers: Vec<FuncRef>,
+    frontend: TargetFrontendConfig,
     store: &Store,
 ) -> Vec<u32> {
     let ids = dispatched(code, entries);
     let lead = leaders(code, &ids);
     let mut fctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
-    let helpers = helper_ids.iter().map(|id| module.declare_func_in_func(*id, b.func)).collect();
     let start = b.create_block();
     b.append_block_params_for_function_params(start);
     let exit = b.create_block();
@@ -564,7 +815,7 @@ fn translate(
         g.b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
     }
     g.b.seal_all_blocks();
-    g.b.finalize(module.target_config());
+    g.b.finalize(frontend);
     ids
 }
 

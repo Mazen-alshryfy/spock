@@ -11,14 +11,29 @@ repository.workspace = true
 # Machine code for the compiled bytecode, at run time (RFD0004, slice 5).
 cranelift-codegen = { workspace = true }
 cranelift-frontend = { workspace = true }
-cranelift-jit = { workspace = true }
-cranelift-module = { workspace = true }
-cranelift-native = { workspace = true }
+cranelift-jit = { workspace = true, optional = true }
+cranelift-module = { workspace = true, optional = true }
+cranelift-native = { workspace = true, optional = true }
+pulley-interpreter = { workspace = true, optional = true }
 # A fast hash for the symmetry's cache of renamed values, whose keys are words.
 rustc-hash = { workspace = true }
 # Reports serialize, so a cache can keep them (RFD0002).
 serde = { workspace = true }
 spock_ir = { workspace = true }
+
+[features]
+default = ["jit"]
+# Machine code for the host, made at run time.
+# Cranelift builds the host's backend only when asked for none, so with `pulley` it must be asked for.
+jit = [
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+    "cranelift-codegen/host-arch",
+]
+# Pulley bytecode from the same lowering, run by Pulley's interpreter: where no code may be made
+# at run time, as in wasm32 (RFD0011). With `jit` too, `SPOCK_PULLEY` picks it.
+pulley = ["cranelift-codegen/pulley", "dep:pulley-interpreter"]
 
 [dev-dependencies]
 # The tests check the ports in specs/, lowered by the front end.
