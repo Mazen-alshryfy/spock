@@ -8,7 +8,17 @@
 
 use std::fmt::Write;
 
-use crate::lower::{FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef};
+use crate::{
+    cuda::CUDA_PREAMBLE,
+    lower::{FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef},
+};
+
+/// Target GPU shading/compute language for shared `PackedProgram` body codegen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodegenTarget {
+    Msl,
+    Cuda,
+}
 
 /// Emits complete Metal Shading Language source for `prog`.
 ///
@@ -16,7 +26,7 @@ use crate::lower::{FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind
 /// instantiation of `run_actions`). Partitioned `expand_scatter` + `insert_partitions` are
 /// emitted lazily via [`emit_msl_quot32_scatter`] only when a model grows past 64 MiB.
 pub fn emit_msl(prog: &PackedProgram) -> String {
-    let mut s = emit_msl_body(prog);
+    let mut s = emit_body(prog, CodegenTarget::Msl);
     if prog.layout.total_bits <= 52 {
         s.push_str(QUOT32_COMMON);
         s.push_str(QUOT32_DIRECT_KERNELS);
@@ -33,7 +43,7 @@ pub fn emit_msl(prog: &PackedProgram) -> String {
 
 /// Emits the partitioned QUOT32 scatter+insert kernels lazily when `table_cap >= 64 MiB`.
 pub fn emit_msl_quot32_scatter(prog: &PackedProgram) -> String {
-    let mut s = emit_msl_body(prog);
+    let mut s = emit_body(prog, CodegenTarget::Msl);
     s.push_str(QUOT32_COMMON);
     s.push_str(QUOT32_SCATTER_KERNELS);
     s
@@ -41,13 +51,13 @@ pub fn emit_msl_quot32_scatter(prog: &PackedProgram) -> String {
 
 /// Emits the partitioned INLINE62 scatter+claim kernels lazily when `table_cap >= 64 MiB`.
 pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> String {
-    let mut s = emit_msl_body(prog);
+    let mut s = emit_body(prog, CodegenTarget::Msl);
     s.push_str(INLINE62_COMMON);
     s.push_str(INLINE62_SCATTER_KERNELS);
     s
 }
 
-fn emit_msl_body(prog: &PackedProgram) -> String {
+pub(crate) fn emit_body(prog: &PackedProgram, target: CodegenTarget) -> String {
     let w = prog.layout.words;
     let num_actions = prog.actions.len();
     let mask_words = num_actions.div_ceil(32).max(1);
@@ -61,19 +71,39 @@ fn emit_msl_body(prog: &PackedProgram) -> String {
     let bij_s1 = b_bij / 2;
     let bij_s2 = b_bij.div_ceil(3);
 
+    let (q_const, q_fn, q_noinline, q_thread, q_dev) = match target {
+        CodegenTarget::Msl => {
+            ("constant", "inline", "__attribute__((noinline))", "thread ", "device ")
+        }
+        CodegenTarget::Cuda => (
+            "static constexpr",
+            "__device__ inline",
+            "__device__ __attribute__((noinline))",
+            "",
+            "",
+        ),
+    };
+
     let mut s = String::with_capacity(16 * 1024);
-    writeln!(s, "#include <metal_stdlib>").unwrap();
-    writeln!(s, "using namespace metal;").unwrap();
-    writeln!(s).unwrap();
+    match target {
+        CodegenTarget::Msl => {
+            writeln!(s, "#include <metal_stdlib>").unwrap();
+            writeln!(s, "using namespace metal;").unwrap();
+            writeln!(s).unwrap();
+        }
+        CodegenTarget::Cuda => {
+            s.push_str(CUDA_PREAMBLE);
+        }
+    }
     writeln!(s, "typedef {val_ty} Val;").unwrap();
     writeln!(s, "typedef {uval_ty} UVal;").unwrap();
-    writeln!(s, "constant uint STATE_WORDS = {w};").unwrap();
-    writeln!(s, "constant uint NUM_ACTIONS = {num_actions};").unwrap();
-    writeln!(s, "constant uint MASK_WORDS = {mask_words};").unwrap();
-    writeln!(s, "constant bool CHECK_DEADLOCK = {};", prog.deadlock).unwrap();
-    writeln!(s, "constant uint64_t STATE_MASK = {state_mask}ULL;").unwrap();
-    writeln!(s, "constant uint BIJ_S1 = {bij_s1}u;").unwrap();
-    writeln!(s, "constant uint BIJ_S2 = {bij_s2}u;").unwrap();
+    writeln!(s, "{q_const} uint STATE_WORDS = {w};").unwrap();
+    writeln!(s, "{q_const} uint NUM_ACTIONS = {num_actions};").unwrap();
+    writeln!(s, "{q_const} uint MASK_WORDS = {mask_words};").unwrap();
+    writeln!(s, "{q_const} bool CHECK_DEADLOCK = {};", prog.deadlock).unwrap();
+    writeln!(s, "{q_const} uint64_t STATE_MASK = {state_mask}ULL;").unwrap();
+    writeln!(s, "{q_const} uint BIJ_S1 = {bij_s1}u;").unwrap();
+    writeln!(s, "{q_const} uint BIJ_S2 = {bij_s2}u;").unwrap();
     writeln!(s).unwrap();
 
     // Fault flag bits inside kernel execution:
@@ -82,42 +112,27 @@ fn emit_msl_body(prog: &PackedProgram) -> String {
     //   4 = RangeViol   (TypeOK range violation on state write)
     //   8  = SeqOverflow (BoundedSeq exceeded seq_cap -> host widens seq_cap & retries)
     //   16 = SetOob      (runtime set element outside GPU bitset domain -> host CPU fallback)
+    writeln!(s, "{q_const} uint FLAG_OVERFLOW     = 1u;").unwrap();
+    writeln!(s, "{q_const} uint FLAG_EVAL_ERR     = 2u;").unwrap();
+    writeln!(s, "{q_const} uint FLAG_RANGE_VIOL   = 4u;").unwrap();
+    writeln!(s, "{q_const} uint FLAG_SEQ_OVERFLOW = 8u;").unwrap();
+    writeln!(s, "{q_const} uint FLAG_SET_OOB      = 16u;").unwrap();
+    writeln!(
+        s,
+        "\n{q_fn} uint fault_code_for(uint flags) {{\n    if (flags & FLAG_OVERFLOW) return 4u;\n    if (flags & FLAG_SEQ_OVERFLOW) return 8u;\n    if (flags & FLAG_SET_OOB) return 9u;\n    return 5u;\n}}\n"
+    )
+    .unwrap();
+    let atomic_u32 = match target {
+        CodegenTarget::Msl => "atomic_uint",
+        CodegenTarget::Cuda => "uint",
+    };
+    writeln!(
+        s,
+        "struct Status {{\n    {atomic_u32} cand_count;\n    {atomic_u32} next_count;\n    {atomic_u32} gen_lo;\n    {atomic_u32} gen_hi;\n    {atomic_u32} fault_kind;\n    {atomic_u32} fault_id;\n    uint        batch_flen;\n    uint        _pad;\n}};\n"
+    )
+    .unwrap();
     s.push_str(
-        r#"constant uint FLAG_OVERFLOW     = 1u;
-constant uint FLAG_EVAL_ERR     = 2u;
-constant uint FLAG_RANGE_VIOL   = 4u;
-constant uint FLAG_SEQ_OVERFLOW = 8u;
-constant uint FLAG_SET_OOB      = 16u;
-
-inline uint fault_code_for(uint flags) {
-    if (flags & FLAG_OVERFLOW) return 4u;
-    if (flags & FLAG_SEQ_OVERFLOW) return 8u;
-    if (flags & FLAG_SET_OOB) return 9u;
-    return 5u;
-}
-
-// Global status fault_kind codes:
-//   0 = ok
-//   1 = invariant violated (fault_id = invariant index, or 0x80000000 | write_field_idx for TypeOK)
-//   2 = step property violated (fault_id = step_prop index)
-//   3 = deadlock
-//   4 = unbounded int overflow (host widens int_bits and retries)
-//   5 = runtime eval error (host falls back to Cranelift)
-//   6 = candidate buffer full (host grows candidates buffer and retries level)
-//   7 = quot32 probe-chain overflow (host falls back to inline62)
-//   8 = bounded seq capacity overflow (host widens seq_cap and retries)
-struct Status {
-    atomic_uint cand_count;
-    atomic_uint next_count;
-    atomic_uint gen_lo;
-    atomic_uint gen_hi;
-    atomic_uint fault_kind;
-    atomic_uint fault_id;
-    uint        batch_flen;
-    uint        _pad;
-};
-
-struct Params {
+        r#"struct Params {
     uint frontier_len;
     uint seen_count;
     uint table_mask;
@@ -143,7 +158,7 @@ struct Params {
     // Generate constant-indexed `get_word` / `set_word` for `w <= 16` so LLVM's SROA keeps
     // `cur[STATE_WORDS]` and `next[STATE_WORDS]` 100% in GPU registers even when `ReadIndexed` /
     // `FieldWrite::Indexed` computes a dynamic bit offset (e.g. BoundedSeq push/index)!
-    writeln!(s, "\ninline uint get_word(thread const uint* buf, uint wi) {{").unwrap();
+    writeln!(s, "\n{q_fn} uint get_word({q_thread}const uint* buf, uint wi) {{").unwrap();
     if w <= 16 {
         writeln!(s, "    switch (wi) {{").unwrap();
         for i in 0..w {
@@ -155,7 +170,7 @@ struct Params {
     }
     writeln!(s, "}}\n").unwrap();
 
-    writeln!(s, "inline void set_word(thread uint* buf, uint wi, uint v) {{").unwrap();
+    writeln!(s, "{q_fn} void set_word({q_thread}uint* buf, uint wi, uint v) {{").unwrap();
     if w <= 16 {
         writeln!(s, "    switch (wi) {{").unwrap();
         for i in 0..w {
@@ -167,8 +182,7 @@ struct Params {
     }
     writeln!(s, "}}\n").unwrap();
 
-    s.push_str(
-        r#"inline uint read_bits(thread const uint* buf, uint bit_offset, uint width) {
+    let common_helpers = r#"QFN uint read_bits(QTHR const uint* buf, uint bit_offset, uint width) {
     if (width == 0u) return 0u;
     uint mask = (width == 32u) ? 0xFFFFFFFFu : ((1u << width) - 1u);
     if (STATE_WORDS == 1u) {
@@ -190,7 +204,7 @@ struct Params {
     }
 }
 
-inline void write_bits(thread uint* buf, uint bit_offset, uint width, uint val) {
+QFN void write_bits(QTHR uint* buf, uint bit_offset, uint width, uint val) {
     if (width == 0u) return;
     uint mask = (width == 32u) ? 0xFFFFFFFFu : ((1u << width) - 1u);
     uint v = val & mask;
@@ -220,14 +234,14 @@ inline void write_bits(thread uint* buf, uint bit_offset, uint width, uint val) 
     }
 }
 
-inline int64_t read_bitset64(thread const uint* buf, uint bit_offset, uint bits) {
+QFN int64_t read_bitset64(QTHR const uint* buf, uint bit_offset, uint bits) {
     uint lo_w = (bits < 32u) ? bits : 32u;
     uint64_t lo = uint64_t(read_bits(buf, bit_offset, lo_w));
     uint64_t hi = (bits > 32u) ? (uint64_t(read_bits(buf, bit_offset + 32u, bits - 32u)) << 32u) : 0ULL;
     return int64_t(lo | hi);
 }
 
-inline void write_bitset64(thread uint* buf, uint bit_offset, uint bits, int64_t val) {
+QFN void write_bitset64(QTHR uint* buf, uint bit_offset, uint bits, int64_t val) {
     uint64_t raw = uint64_t(val);
     uint lo_w = (bits < 32u) ? bits : 32u;
     write_bits(buf, bit_offset, lo_w, uint(raw));
@@ -236,21 +250,21 @@ inline void write_bitset64(thread uint* buf, uint bit_offset, uint bits, int64_t
     }
 }
 
-inline Val safe_add(Val a, Val b, thread uint& flags) {
+QFN Val safe_add(Val a, Val b, QTHR uint& flags) {
     if (sizeof(Val) == 4u) return a + b;
     int64_t r = int64_t(uint64_t(a) + uint64_t(b));
     if (((int64_t(a) ^ r) & (int64_t(b) ^ r)) < 0LL) flags |= FLAG_EVAL_ERR;
     return Val(r);
 }
 
-inline Val safe_sub(Val a, Val b, thread uint& flags) {
+QFN Val safe_sub(Val a, Val b, QTHR uint& flags) {
     if (sizeof(Val) == 4u) return a - b;
     int64_t r = int64_t(uint64_t(a) - uint64_t(b));
     if (((int64_t(a) ^ int64_t(b)) & (int64_t(a) ^ r)) < 0LL) flags |= FLAG_EVAL_ERR;
     return Val(r);
 }
 
-inline Val safe_neg(Val a, thread uint& flags) {
+QFN Val safe_neg(Val a, QTHR uint& flags) {
     if (sizeof(Val) == 4u) return -a;
     if (int64_t(a) == (-9223372036854775807LL - 1LL)) {
         flags |= FLAG_EVAL_ERR;
@@ -259,7 +273,7 @@ inline Val safe_neg(Val a, thread uint& flags) {
     return -a;
 }
 
-inline Val safe_mul(Val a, Val b, thread uint& flags) {
+QFN Val safe_mul(Val a, Val b, QTHR uint& flags) {
     if (sizeof(Val) == 4u) return a * b;
     int64_t x = int64_t(a), y = int64_t(b);
     if (x == 0LL || y == 0LL) return Val(0);
@@ -279,7 +293,7 @@ inline Val safe_mul(Val a, Val b, thread uint& flags) {
     return Val(neg ? int64_t(0ULL - p) : int64_t(p));
 }
 
-inline Val safe_div(Val a, Val b, thread uint& flags) {
+QFN Val safe_div(Val a, Val b, QTHR uint& flags) {
     if (b == Val(0) || (sizeof(Val) == 8u && int64_t(a) == (-9223372036854775807LL - 1LL) && int64_t(b) == -1LL)) {
         flags |= FLAG_EVAL_ERR;
         return Val(0);
@@ -287,7 +301,7 @@ inline Val safe_div(Val a, Val b, thread uint& flags) {
     return a / b;
 }
 
-inline Val safe_rem(Val a, Val b, thread uint& flags) {
+QFN Val safe_rem(Val a, Val b, QTHR uint& flags) {
     if (b == Val(0) || (sizeof(Val) == 8u && int64_t(a) == (-9223372036854775807LL - 1LL) && int64_t(b) == -1LL)) {
         flags |= FLAG_EVAL_ERR;
         return Val(0);
@@ -295,26 +309,14 @@ inline Val safe_rem(Val a, Val b, thread uint& flags) {
     return a % b;
 }
 
-inline bool cas_empty(device atomic_uint* addr, uint desired, thread uint& observed) {
-    uint expected = 0u;
-    while (expected == 0u) {
-        if (atomic_compare_exchange_weak_explicit(addr, &expected, desired,
-                memory_order_relaxed, memory_order_relaxed)) {
-            return true;
-        }
-    }
-    observed = expected;
-    return false;
-}
-
-inline Val popcount_val(UVal x) {
+QFN Val popcount_val(UVal x) {
     if (sizeof(UVal) == 4u) {
         return Val(popcount(uint(x)));
     }
     return Val(popcount(uint(x)) + popcount(uint(uint64_t(x) >> 32u)));
 }
 
-inline uint64_t hash_state64(thread const uint* s) {
+QFN uint64_t hash_state64(QTHR const uint* s) {
     uint64_t h = 0x9e3779b97f4a7c15ULL;
     for (uint i = 0u; i < STATE_WORDS; ++i) {
         h ^= uint64_t(s[i]) + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
@@ -327,8 +329,26 @@ inline uint64_t hash_state64(thread const uint* s) {
     return h;
 }
 
-inline uint hash_state(thread const uint* s) {
+QFN uint hash_state(QTHR const uint* s) {
     return uint(hash_state64(s));
+}
+"#;
+    s.push_str(&common_helpers.replace("QFN", q_fn).replace("QTHR ", q_thread));
+
+    match target {
+        CodegenTarget::Msl => {
+            s.push_str(
+                r#"
+inline bool cas_empty(device atomic_uint* addr, uint desired, thread uint& observed) {
+    uint expected = 0u;
+    while (expected == 0u) {
+        if (atomic_compare_exchange_weak_explicit(addr, &expected, desired,
+                memory_order_relaxed, memory_order_relaxed)) {
+            return true;
+        }
+    }
+    observed = expected;
+    return false;
 }
 
 inline void record_fault(device Status* status, uint kind, uint id) {
@@ -339,7 +359,29 @@ inline void record_fault(device Status* status, uint kind, uint id) {
 }
 
 "#,
-    );
+            );
+        }
+        CodegenTarget::Cuda => {
+            s.push_str(
+                r#"
+__device__ inline bool cas_empty(uint* addr, uint desired, uint& observed) {
+    uint prev = cas32(addr, 0u, desired);
+    if (prev == 0u) return true;
+    observed = prev;
+    return false;
+}
+
+__device__ inline void record_fault(Status* status, uint kind, uint id) {
+    uint obs = 0u;
+    if (cas_empty(&status->fault_kind, kind, obs)) {
+        atomic_store32(&status->fault_id, id);
+    }
+}
+
+"#,
+            );
+        }
+    }
 
     // Emit check_step_props(cur, next, flags) -> int (-1 = ok, else index).
     // RFD0001 / TLA+ `[][P]_vars`: a stuttering step (`next == cur`) satisfies every step property!
@@ -347,7 +389,7 @@ inline void record_fault(device Status* status, uint kind, uint id) {
     if !prog.step_properties.is_empty() {
         writeln!(
             s,
-            "__attribute__((noinline)) int check_step_props(thread const uint* cur, thread const uint* next, thread uint& flags) {{"
+            "{q_noinline} int check_step_props({q_thread}const uint* cur, {q_thread}const uint* next, {q_thread}uint& flags) {{"
         )
         .unwrap();
         writeln!(s, "    bool _stutter = true;").unwrap();
@@ -367,11 +409,8 @@ inline void record_fault(device Status* status, uint kind, uint id) {
     // Emit check_invariants: pass uint2 by value for <= 64-bit states so LLVM never spills
     // `next[STATE_WORDS]` to thread stack memory across the noinline call boundary!
     if w <= 2 {
-        writeln!(
-            s,
-            "__attribute__((noinline)) int check_invariants_u2(uint2 _s, thread uint& flags) {{"
-        )
-        .unwrap();
+        writeln!(s, "{q_noinline} int check_invariants_u2(uint2 _s, {q_thread}uint& flags) {{")
+            .unwrap();
         writeln!(s, "    uint cur[STATE_WORDS];").unwrap();
         writeln!(s, "    cur[0] = _s.x;").unwrap();
         if w == 2 {
@@ -388,13 +427,13 @@ inline void record_fault(device Status* status, uint kind, uint id) {
         writeln!(s, "    return -1;\n}}\n").unwrap();
         writeln!(
             s,
-            "inline int check_invariants(thread const uint* cur, thread uint& flags) {{ return check_invariants_u2(uint2(cur[0], (STATE_WORDS > 1u) ? cur[1] : 0u), flags); }}\n"
+            "{q_fn} int check_invariants({q_thread}const uint* cur, {q_thread}uint& flags) {{ return check_invariants_u2(uint2(cur[0], (STATE_WORDS > 1u) ? cur[1] : 0u), flags); }}\n"
         )
         .unwrap();
     } else {
         writeln!(
             s,
-            "__attribute__((noinline)) int check_invariants(thread const uint* cur, thread uint& flags) {{"
+            "{q_noinline} int check_invariants({q_thread}const uint* cur, {q_thread}uint& flags) {{"
         )
         .unwrap();
         for (ii, (name, inv)) in prog.invariants.iter().enumerate() {
@@ -410,8 +449,11 @@ inline void record_fault(device Status* status, uint kind, uint id) {
 
     // Emit check_constraints(cur, flags) -> bool.
     if !prog.constraints.is_empty() {
-        writeln!(s, "inline bool check_constraints(thread const uint* cur, thread uint& flags) {{")
-            .unwrap();
+        writeln!(
+            s,
+            "{q_fn} bool check_constraints({q_thread}const uint* cur, {q_thread}uint& flags) {{"
+        )
+        .unwrap();
         for c in &prog.constraints {
             let mut eg = ExprGen::new(use_i32);
             writeln!(s, "    {{").unwrap();
@@ -427,7 +469,7 @@ inline void record_fault(device Status* status, uint kind, uint id) {
     if !prog.step_constraints.is_empty() {
         writeln!(
             s,
-            "inline bool check_step_constraints(thread const uint* cur, thread const uint* next, thread uint& flags) {{"
+            "{q_fn} bool check_step_constraints({q_thread}const uint* cur, {q_thread}const uint* next, {q_thread}uint& flags) {{"
         )
         .unwrap();
         for sc in &prog.step_constraints {
@@ -442,7 +484,7 @@ inline void record_fault(device Status* status, uint kind, uint id) {
     }
 
     // Emit check_terminal(cur, flags) -> bool.
-    writeln!(s, "inline bool check_terminal(thread const uint* cur, thread uint& flags) {{")
+    writeln!(s, "{q_fn} bool check_terminal({q_thread}const uint* cur, {q_thread}uint& flags) {{")
         .unwrap();
     if let Some(term) = &prog.terminal {
         let mut eg = ExprGen::new(use_i32);
@@ -456,18 +498,16 @@ inline void record_fault(device Status* status, uint kind, uint id) {
 
     // Emit per-action fused guard + let + write functions `try_action_K`.
     // Eliminates `enabled_mask` + `mask[]` + `switch(k)` warp divergence AND enables `PreStep::Let`
-    // CSE across guards and writes! Outline (`noinline`) large action sets so Apple MTLCompilerService
-    // compiles in O(N) time instead of O(N^2) on huge specs like `tcp.spock` (P2-AJ).
+    // CSE across guards and writes! Outline (`noinline`) large action sets so compilers stay O(N).
     let total_action_nodes: usize = prog.actions.iter().map(count_action_nodes).sum();
     let outline_actions = total_action_nodes > 8000 || prog.actions.len() > 64;
     for (ai, act) in prog.actions.iter().enumerate() {
         let mut eg = ExprGen::new(use_i32);
         let is_dead_end = action_is_dead_end(act);
-        let fn_attr =
-            if outline_actions || is_dead_end { "__attribute__((noinline))" } else { "inline" };
+        let fn_attr = if outline_actions || is_dead_end { q_noinline } else { q_fn };
         writeln!(
             s,
-            "// action {ai}: {}\n{fn_attr} bool try_action_{ai}(thread const uint* cur, thread uint* next, thread uint& flags, thread uint& range_id) {{",
+            "// action {ai}: {}\n{fn_attr} bool try_action_{ai}({q_thread}const uint* cur, {q_thread}uint* next, {q_thread}uint& flags, {q_thread}uint& range_id) {{",
             act.name
         )
         .unwrap();
@@ -505,11 +545,9 @@ inline void record_fault(device Status* status, uint kind, uint id) {
     }
 
     // Emit post-action step-property & constraint check helper.
-    // When there are no constraints/step_constraints, `check_invariants` is not referenced here,
-    // avoiding stack spills of `next[STATE_WORDS]` on the hot expand path.
     writeln!(
         s,
-        "inline bool post_action_check(thread const uint* cur, thread const uint* next, device Status* status, thread uint& flags, thread bool& aborted) {{"
+        "{q_fn} bool post_action_check({q_thread}const uint* cur, {q_thread}const uint* next, {q_dev}Status* status, {q_thread}uint& flags, {q_thread}bool& aborted) {{"
     )
     .unwrap();
     if !prog.step_properties.is_empty() {
@@ -541,7 +579,7 @@ inline void record_fault(device Status* status, uint kind, uint id) {
     // Emit straight-line action runner parameterized over the backend Sink.
     writeln!(
         s,
-        "template <typename Sink>\ninline void run_actions(thread const uint* cur, device Status* status, thread uint& local_gen, thread Sink& sink) {{"
+        "template <typename Sink>\n{q_fn} void run_actions({q_thread}const uint* cur, {q_dev}Status* status, {q_thread}uint& local_gen, {q_thread}Sink& sink) {{"
     )
     .unwrap();
     writeln!(s, "    uint flags = 0u;").unwrap();

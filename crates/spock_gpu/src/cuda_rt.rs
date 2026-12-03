@@ -1,0 +1,1759 @@
+//! Native NVIDIA CUDA Driver API (`libcuda.so.1`) runtime for `PackedProgram` (RFD0010).
+//!
+//! Zero build-time CUDA SDK dependencies: dynamically loads `libcuda.so.1` via POSIX `dlopen`
+//! and compiles header-free CUDA C++ (`crate::cuda`) to PTX via `clang++`, `libnvrtc`, or `nvcc`.
+//!
+//! Implements three 100%-exact-state GPU tiers:
+//! - **QUOT32 (`total_bits <= 52`, 4 B/slot):** bijective 32-bit CAS quotient table with lazy
+//!   L2-resident radix-partitioned scatter/insert.
+//! - **INLINE63 (`53..=63` bits, 8 B/slot):** single-kernel native 64-bit `atom.global.cas.b64`
+//!   exact table with lazy L2-resident radix-partitioned scatter/insert.
+//! - **SLAB (`total_bits > 63`, arbitrary `W` words):** 3-kernel wait-free exact multi-word table.
+
+use std::{
+    ffi::{CStr, CString, c_char, c_int, c_void},
+    io::Write,
+    mem,
+    process::{Command, Stdio},
+    ptr,
+    time::Instant,
+};
+
+use crate::{
+    GpuStats,
+    cuda::{emit_cuda, emit_cuda_inline63, emit_cuda_inline63_scatter, emit_cuda_quot32_scatter},
+    eval::PackedOutcome,
+    lower::PackedProgram,
+};
+
+const MAX_CUDA_BYTES: usize = 8 * 1024 * 1024;
+const COMPILE_DEADLINE_SECS: u64 = 20;
+const BLOCK_THREADS: u32 = 256;
+
+const RTLD_NOW: c_int = 2;
+const RTLD_LOCAL: c_int = 0;
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+
+type CuResult = c_int;
+type CuDevice = c_int;
+type CuContext = *mut c_void;
+type CuModule = *mut c_void;
+type CuFunction = *mut c_void;
+type CuDevicePtr = u64;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StatusWords {
+    cand_count: u32,
+    next_count: u32,
+    gen_lo: u32,
+    gen_hi: u32,
+    fault_kind: u32,
+    fault_id: u32,
+    batch_flen: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ParamsWords {
+    frontier_len: u32,
+    seen_count: u32,
+    table_mask: u32,
+    cand_cap: u32,
+    cand_count: u32,
+    table_k: u32,
+    new_mask: u32,
+    new_k: u32,
+    disp_bits: u32,
+    new_disp_bits: u32,
+    frontier_base: u32,
+    front_out_base: u32,
+    part_k: u32,
+    part_mask: u32,
+    new_part_mask: u32,
+    num_parts_mask: u32,
+    slice_cap: u32,
+    tgs_per_part: u32,
+}
+
+#[allow(non_snake_case)]
+struct CudaApi {
+    cuInit: unsafe extern "C" fn(u32) -> CuResult,
+    cuDeviceGet: unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult,
+    cuDeviceGetAttribute: unsafe extern "C" fn(*mut c_int, c_int, CuDevice) -> CuResult,
+    cuDeviceTotalMem_v2: unsafe extern "C" fn(*mut usize, CuDevice) -> CuResult,
+    cuCtxCreate_v2: unsafe extern "C" fn(*mut CuContext, u32, CuDevice) -> CuResult,
+    cuCtxDestroy_v2: unsafe extern "C" fn(CuContext) -> CuResult,
+    cuMemAlloc_v2: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult,
+    cuMemFree_v2: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
+    cuMemsetD8_v2: unsafe extern "C" fn(CuDevicePtr, u8, usize) -> CuResult,
+    cuMemcpyHtoD_v2: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult,
+    cuMemcpyDtoH_v2: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult,
+    cuMemcpyDtoD_v2: unsafe extern "C" fn(CuDevicePtr, CuDevicePtr, usize) -> CuResult,
+    cuModuleLoadDataEx: unsafe extern "C" fn(
+        *mut CuModule,
+        *const c_void,
+        u32,
+        *mut c_int,
+        *mut *mut c_void,
+    ) -> CuResult,
+    cuModuleUnload: unsafe extern "C" fn(CuModule) -> CuResult,
+    cuModuleGetFunction: unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
+    cuLaunchKernel: unsafe extern "C" fn(
+        CuFunction,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> CuResult,
+    cuCtxSynchronize: unsafe extern "C" fn() -> CuResult,
+    cuGetErrorName: unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult,
+}
+
+impl CudaApi {
+    fn load() -> Result<Self, String> {
+        let mut handle = ptr::null_mut();
+        for name in [c"libcuda.so.1", c"libcuda.so"] {
+            // SAFETY: `name` is a valid NUL-terminated static C string passed to POSIX `dlopen`.
+            handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            if !handle.is_null() {
+                break;
+            }
+        }
+        if handle.is_null() {
+            return Err("libcuda.so.1 not found (no NVIDIA CUDA driver installed)".to_owned());
+        }
+        macro_rules! sym {
+            ($name:literal) => {{
+                let cname = CString::new($name).unwrap();
+                // SAFETY: `handle` is a valid `dlopen` handle and `cname` is NUL-terminated.
+                let p = unsafe { dlsym(handle, cname.as_ptr()) };
+                if p.is_null() {
+                    return Err(format!("missing CUDA driver symbol {}", $name));
+                }
+                // SAFETY: symbol matches the exact documented CUDA Driver API signature.
+                unsafe { mem::transmute(p) }
+            }};
+        }
+        Ok(Self {
+            cuInit: sym!("cuInit"),
+            cuDeviceGet: sym!("cuDeviceGet"),
+            cuDeviceGetAttribute: sym!("cuDeviceGetAttribute"),
+            cuDeviceTotalMem_v2: sym!("cuDeviceTotalMem_v2"),
+            cuCtxCreate_v2: sym!("cuCtxCreate_v2"),
+            cuCtxDestroy_v2: sym!("cuCtxDestroy_v2"),
+            cuMemAlloc_v2: sym!("cuMemAlloc_v2"),
+            cuMemFree_v2: sym!("cuMemFree_v2"),
+            cuMemsetD8_v2: sym!("cuMemsetD8_v2"),
+            cuMemcpyHtoD_v2: sym!("cuMemcpyHtoD_v2"),
+            cuMemcpyDtoH_v2: sym!("cuMemcpyDtoH_v2"),
+            cuMemcpyDtoD_v2: sym!("cuMemcpyDtoD_v2"),
+            cuModuleLoadDataEx: sym!("cuModuleLoadDataEx"),
+            cuModuleUnload: sym!("cuModuleUnload"),
+            cuModuleGetFunction: sym!("cuModuleGetFunction"),
+            cuLaunchKernel: sym!("cuLaunchKernel"),
+            cuCtxSynchronize: sym!("cuCtxSynchronize"),
+            cuGetErrorName: sym!("cuGetErrorName"),
+        })
+    }
+
+    fn check(&self, code: CuResult, ctx: &str) -> Result<(), String> {
+        if code == 0 {
+            return Ok(());
+        }
+        let mut p: *const c_char = ptr::null();
+        // SAFETY: `cuGetErrorName` writes a static NUL-terminated string pointer into `p`.
+        let name = unsafe {
+            if (self.cuGetErrorName)(code, &mut p) == 0 && !p.is_null() {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            } else {
+                format!("CUresult({code})")
+            }
+        };
+        Err(format!("CUDA {ctx} failed: {name} ({code})"))
+    }
+}
+
+struct CudaCtx {
+    api: CudaApi,
+    ctx: CuContext,
+    sm_major: i32,
+    sm_minor: i32,
+    total_mem: usize,
+}
+
+impl CudaCtx {
+    fn new() -> Result<Self, String> {
+        let api = CudaApi::load()?;
+        // SAFETY: `cuInit(0)` initializes the CUDA driver; safe to call multiple times.
+        api.check(unsafe { (api.cuInit)(0) }, "cuInit")?;
+        let mut dev: CuDevice = 0;
+        // SAFETY: `dev` is a valid out-pointer.
+        api.check(unsafe { (api.cuDeviceGet)(&mut dev, 0) }, "cuDeviceGet")?;
+        let mut sm_major = 0;
+        let mut sm_minor = 0;
+        // SAFETY: `sm_major` and `sm_minor` are valid out-pointers for device `dev`.
+        api.check(
+            unsafe {
+                (api.cuDeviceGetAttribute)(
+                    &mut sm_major,
+                    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                    dev,
+                )
+            },
+            "cuDeviceGetAttribute(major)",
+        )?;
+        // SAFETY: `sm_minor` is a valid out-pointer for device `dev`.
+        api.check(
+            unsafe {
+                (api.cuDeviceGetAttribute)(
+                    &mut sm_minor,
+                    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                    dev,
+                )
+            },
+            "cuDeviceGetAttribute(minor)",
+        )?;
+        let mut total_mem = 0usize;
+        // SAFETY: `total_mem` is a valid out-pointer for device `dev`.
+        api.check(unsafe { (api.cuDeviceTotalMem_v2)(&mut total_mem, dev) }, "cuDeviceTotalMem")?;
+        let mut ctx: CuContext = ptr::null_mut();
+        // SAFETY: `ctx` receives a newly created per-thread CUDA context on `dev`.
+        api.check(unsafe { (api.cuCtxCreate_v2)(&mut ctx, 0, dev) }, "cuCtxCreate")?;
+        Ok(Self { api, ctx, sm_major, sm_minor, total_mem })
+    }
+
+    fn alloc(&self, bytes: usize) -> Result<CudaBuf<'_>, String> {
+        let bytes = bytes.max(4);
+        let mut dptr: CuDevicePtr = 0;
+        // SAFETY: `dptr` receives a newly allocated device buffer of `bytes` bytes.
+        self.api.check(unsafe { (self.api.cuMemAlloc_v2)(&mut dptr, bytes) }, "cuMemAlloc")?;
+        Ok(CudaBuf { api: &self.api, ptr: dptr, len: bytes })
+    }
+
+    fn alloc_zeroed(&self, bytes: usize) -> Result<CudaBuf<'_>, String> {
+        let buf = self.alloc(bytes)?;
+        buf.zero_all()?;
+        Ok(buf)
+    }
+
+    fn load_ptx(&self, ptx: &str) -> Result<CudaMod<'_>, String> {
+        let mut c_ptx = Vec::with_capacity(ptx.len() + 1);
+        c_ptx.extend_from_slice(ptx.as_bytes());
+        c_ptx.push(0);
+        let mut module: CuModule = ptr::null_mut();
+        // SAFETY: `c_ptx` is a valid NUL-terminated PTX image; `cuModuleLoadDataEx` compiles it
+        // into the current CUDA context and writes the handle to `module`.
+        self.api.check(
+            unsafe {
+                (self.api.cuModuleLoadDataEx)(
+                    &mut module,
+                    c_ptx.as_ptr().cast::<c_void>(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            "cuModuleLoadDataEx",
+        )?;
+        Ok(CudaMod { api: &self.api, module })
+    }
+
+    fn launch(
+        &self,
+        func: CuFunction,
+        grid_x: u32,
+        block_x: u32,
+        args: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        if grid_x == 0 {
+            return Ok(());
+        }
+        // SAFETY: `func` belongs to a live `CudaMod` in the active context and `args` matches
+        // the kernel's exact parameter list.
+        self.api.check(
+            unsafe {
+                (self.api.cuLaunchKernel)(
+                    func,
+                    grid_x,
+                    1,
+                    1,
+                    block_x,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    args.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "cuLaunchKernel",
+        )
+    }
+
+    fn sync(&self) -> Result<(), String> {
+        // SAFETY: synchronizes the active CUDA context created by `CudaCtx::new`.
+        self.api.check(unsafe { (self.api.cuCtxSynchronize)() }, "cuCtxSynchronize")
+    }
+}
+
+impl Drop for CudaCtx {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            // SAFETY: `self.ctx` was created by `cuCtxCreate_v2` and is destroyed once here.
+            unsafe {
+                let _ = (self.api.cuCtxDestroy_v2)(self.ctx);
+            }
+            self.ctx = ptr::null_mut();
+        }
+    }
+}
+
+struct CudaBuf<'a> {
+    api: &'a CudaApi,
+    ptr: CuDevicePtr,
+    len: usize,
+}
+
+impl CudaBuf<'_> {
+    fn zero_all(&self) -> Result<(), String> {
+        self.zero_bytes(self.len)
+    }
+
+    fn zero_bytes(&self, n: usize) -> Result<(), String> {
+        let n = n.min(self.len);
+        // SAFETY: `self.ptr` owns `self.len >= n` bytes of valid device memory.
+        self.api.check(unsafe { (self.api.cuMemsetD8_v2)(self.ptr, 0, n) }, "cuMemsetD8")
+    }
+
+    fn upload_slice<T: Copy>(&self, data: &[T]) -> Result<(), String> {
+        let bytes = mem::size_of_val(data);
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > self.len {
+            return Err(format!("CUDA upload overflow: {bytes} > {}", self.len));
+        }
+        // SAFETY: `data` is readable for `bytes` bytes and `self.ptr` has `>= bytes` capacity.
+        self.api.check(
+            unsafe { (self.api.cuMemcpyHtoD_v2)(self.ptr, data.as_ptr().cast::<c_void>(), bytes) },
+            "cuMemcpyHtoD",
+        )
+    }
+
+    fn upload_pod<T: Copy>(&self, val: &T) -> Result<(), String> {
+        let bytes = mem::size_of::<T>();
+        if bytes > self.len {
+            return Err(format!("CUDA upload_pod overflow: {bytes} > {}", self.len));
+        }
+        // SAFETY: `val` is a valid `Copy` POD value and `self.ptr` has `>= bytes` capacity.
+        self.api.check(
+            unsafe {
+                (self.api.cuMemcpyHtoD_v2)(self.ptr, (val as *const T).cast::<c_void>(), bytes)
+            },
+            "cuMemcpyHtoD(pod)",
+        )
+    }
+
+    fn download_pod<T: Copy + Default>(&self) -> Result<T, String> {
+        let bytes = mem::size_of::<T>();
+        if bytes > self.len {
+            return Err(format!("CUDA download_pod overflow: {bytes} > {}", self.len));
+        }
+        let mut out = T::default();
+        // SAFETY: `out` is a writable POD value of `bytes` bytes and `self.ptr` has `>= bytes`.
+        self.api.check(
+            unsafe {
+                (self.api.cuMemcpyDtoH_v2)((&mut out as *mut T).cast::<c_void>(), self.ptr, bytes)
+            },
+            "cuMemcpyDtoH(pod)",
+        )?;
+        Ok(out)
+    }
+
+    fn copy_from_dev(&self, src: &CudaBuf<'_>, bytes: usize) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > self.len || bytes > src.len {
+            return Err("CUDA DtoD copy out of bounds".to_owned());
+        }
+        // SAFETY: both `self.ptr` and `src.ptr` are valid disjoint device allocations `>= bytes`.
+        self.api
+            .check(unsafe { (self.api.cuMemcpyDtoD_v2)(self.ptr, src.ptr, bytes) }, "cuMemcpyDtoD")
+    }
+}
+
+impl Drop for CudaBuf<'_> {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` and is freed once here.
+            unsafe {
+                let _ = (self.api.cuMemFree_v2)(self.ptr);
+            }
+            self.ptr = 0;
+        }
+    }
+}
+
+struct CudaMod<'a> {
+    api: &'a CudaApi,
+    module: CuModule,
+}
+
+impl CudaMod<'_> {
+    fn func(&self, name: &str) -> Result<CuFunction, String> {
+        let cname = CString::new(name).unwrap();
+        let mut f: CuFunction = ptr::null_mut();
+        // SAFETY: `self.module` is a live `CUmodule` and `cname` is NUL-terminated.
+        self.api.check(
+            unsafe { (self.api.cuModuleGetFunction)(&mut f, self.module, cname.as_ptr()) },
+            &format!("cuModuleGetFunction({name})"),
+        )?;
+        Ok(f)
+    }
+}
+
+impl Drop for CudaMod<'_> {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            // SAFETY: `self.module` was loaded by `cuModuleLoadDataEx` and is unloaded once here.
+            unsafe {
+                let _ = (self.api.cuModuleUnload)(self.module);
+            }
+            self.module = ptr::null_mut();
+        }
+    }
+}
+
+fn find_clang() -> Option<&'static str> {
+    for cand in [
+        "clang++",
+        "/home/linuxbrew/.linuxbrew/bin/clang++",
+        "/usr/bin/clang++",
+        "/usr/local/bin/clang++",
+    ] {
+        if Command::new(cand)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn compile_cuda_to_ptx(src: String, sm_major: i32, sm_minor: i32) -> Result<String, String> {
+    if src.len() > MAX_CUDA_BYTES {
+        return Err(format!(
+            "generated CUDA ({} bytes) exceeds GPU compile cap of {} bytes",
+            src.len(),
+            MAX_CUDA_BYTES
+        ));
+    }
+    let arch = format!("sm_{sm_major}{sm_minor}");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = (|| -> Result<String, String> {
+            let Some(clang) = find_clang() else {
+                return Err("clang++ not found for CUDA->PTX compilation".to_owned());
+            };
+            let mut child = Command::new(clang)
+                .args([
+                    "-x",
+                    "cuda",
+                    "--cuda-device-only",
+                    "-nocudainc",
+                    "-nocudalib",
+                    &format!("--cuda-gpu-arch={arch}"),
+                    "-O3",
+                    "-S",
+                    "-",
+                    "-o",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("failed to spawn {clang}: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(src.as_bytes())
+                    .map_err(|e| format!("failed writing CUDA source to {clang}: {e}"))?;
+            }
+            let out =
+                child.wait_with_output().map_err(|e| format!("failed waiting on {clang}: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "CUDA->PTX compile failed ({arch}): {}",
+                    err.chars().take(600).collect::<String>()
+                ));
+            }
+            String::from_utf8(out.stdout).map_err(|e| format!("non-UTF8 PTX: {e}"))
+        })();
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(COMPILE_DEADLINE_SECS)) {
+        Ok(res) => res,
+        Err(_) => Err(format!("CUDA->PTX compile exceeded {COMPILE_DEADLINE_SECS}s deadline")),
+    }
+}
+
+#[inline]
+fn checked_u32(val: usize, what: &str) -> Result<u32, String> {
+    u32::try_from(val).map_err(|_| format!("{what} ({val}) exceeds u32::MAX"))
+}
+
+#[inline]
+fn quot32_disp_bits(total_bits: u32, table_k: u32) -> u32 {
+    let b = total_bits.max(16);
+    let q = b.saturating_sub(table_k);
+    (32u32.saturating_sub(q)).clamp(6, 12)
+}
+
+#[inline]
+fn biject_b_cpu(lo: u32, hi: u32, total_bits: u32) -> u64 {
+    let b = total_bits.max(16);
+    let mask = if b >= 64 { u64::MAX } else { (1u64 << b) - 1 };
+    let s1 = b / 2;
+    let s2 = b.div_ceil(3);
+    let mut x = (u64::from(lo) | (u64::from(hi) << 32)) & mask;
+    x = (x ^ (x >> s1)) & mask;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9) & mask;
+    x = (x ^ (x >> s2)) & mask;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb) & mask;
+    x = (x ^ (x >> s1)) & mask;
+    x.wrapping_add(0x9e37_79b9_7f4a_7c15) & mask
+}
+
+#[inline]
+fn hash_u2_cpu(lo: u32, hi: u32) -> u32 {
+    let mut x = u64::from(lo) | (u64::from(hi) << 32);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x as u32
+}
+
+#[inline]
+fn hash_state_cpu(words: &[u32]) -> u32 {
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    for &word in words {
+        h ^= u64::from(word)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(h << 6)
+            .wrapping_add(h >> 2);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    h as u32
+}
+
+fn decode_fault(prog: &PackedProgram, st: StatusWords, depth: u32) -> Option<PackedOutcome> {
+    match st.fault_kind {
+        0 => None,
+        1 => {
+            if (st.fault_id & 0x8000_0000) != 0 {
+                let idx = (st.fault_id & 0x7FFF_FFFF) as usize;
+                let name = prog
+                    .layout
+                    .fields
+                    .get(idx)
+                    .map(|f| format!("TypeOK ({})", f.name))
+                    .unwrap_or_else(|| "TypeOK".to_owned());
+                Some(PackedOutcome::InvariantViolated { name, depth: depth + 1 })
+            } else {
+                let name = prog
+                    .invariants
+                    .get(st.fault_id as usize)
+                    .map(|(n, _)| n.clone())
+                    .unwrap_or_else(|| "invariant".to_owned());
+                Some(PackedOutcome::InvariantViolated { name, depth: depth + 1 })
+            }
+        }
+        2 => {
+            let name = prog
+                .step_properties
+                .get(st.fault_id as usize)
+                .map(|(n, _)| n.clone())
+                .unwrap_or_else(|| "step_property".to_owned());
+            Some(PackedOutcome::StepPropertyViolated { name, depth: depth + 1 })
+        }
+        3 => Some(PackedOutcome::Deadlock { depth }),
+        4 => Some(PackedOutcome::IntOverflow),
+        8 => Some(PackedOutcome::SeqOverflow),
+        9 => Some(PackedOutcome::SetDomainExceeded),
+        _ => Some(PackedOutcome::EvalError),
+    }
+}
+
+/// Runs `prog` on the default NVIDIA CUDA GPU via `libcuda.so.1`.
+pub fn run_cuda(
+    prog: &PackedProgram,
+    init_packed: &[Vec<u32>],
+    init_generated: u64,
+    max_distinct: Option<u64>,
+) -> Result<(PackedOutcome, GpuStats), String> {
+    let ctx = CudaCtx::new()?;
+    let t_compile = Instant::now();
+    let src = emit_cuda(prog);
+    let ptx = compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor)?;
+    let module = ctx.load_ptx(&ptx)?;
+    let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+
+    if prog.layout.total_bits <= 52 {
+        if let Some(res) =
+            run_quot32(&ctx, &module, prog, init_packed, init_generated, max_distinct, compile_ms)?
+        {
+            return Ok(res);
+        }
+        let t2 = Instant::now();
+        let src2 = emit_cuda_inline63(prog);
+        let ptx2 = compile_cuda_to_ptx(src2, ctx.sm_major, ctx.sm_minor)?;
+        let mod2 = ctx.load_ptx(&ptx2)?;
+        let c2 = compile_ms + t2.elapsed().as_secs_f64() * 1000.0;
+        return run_inline63(&ctx, &mod2, prog, init_packed, init_generated, max_distinct, c2);
+    }
+    if prog.layout.total_bits <= 63 {
+        return run_inline63(
+            &ctx,
+            &module,
+            prog,
+            init_packed,
+            init_generated,
+            max_distinct,
+            compile_ms,
+        );
+    }
+    run_slab(&ctx, &module, prog, init_packed, init_generated, max_distinct, compile_ms)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_quot32(
+    ctx: &CudaCtx,
+    module: &CudaMod<'_>,
+    prog: &PackedProgram,
+    init_packed: &[Vec<u32>],
+    init_generated: u64,
+    max_distinct: Option<u64>,
+    compile_ms: f64,
+) -> Result<Option<(PackedOutcome, GpuStats)>, String> {
+    const QUOT_PART_K: u32 = 19; // 512K slots = 2 MiB/partition -> hot in RTX 2080 Ti 5.5 MiB L2!
+    const TGS_PER_PART: usize = 32;
+
+    let f_step = module.func("expand_and_insert")?;
+    let f_rehash = module.func("rehash_table")?;
+    let mut scatter_mod: Option<(CudaMod<'_>, CuFunction, CuFunction)> = None;
+    let mut lazy_compile_ms = 0.0;
+
+    let t_bfs = Instant::now();
+    let w = prog.layout.words;
+    let total_bits = prog.layout.total_bits;
+    let k_min = total_bits.saturating_sub(26).max(16);
+    let init_k =
+        (init_packed.len().saturating_mul(4)).max(1 << k_min).next_power_of_two().trailing_zeros();
+    let mut table_k: u32 = init_k.max(k_min);
+    if table_k >= 32 {
+        return Ok(None);
+    }
+    let mut table_cap: usize = 1usize << table_k;
+    let mut part_k: u32 = table_k.min(QUOT_PART_K);
+    let mut part_mask: u32 = (1u32 << part_k) - 1;
+    let mut disp_bits = quot32_disp_bits(total_bits, table_k);
+
+    let mut host_table = vec![0u32; table_cap];
+    let mut host_front: Vec<u64> = Vec::with_capacity(init_packed.len());
+    let mut seen_count: usize = 0;
+    for st in init_packed {
+        let lo = st[0];
+        let hi = if w > 1 { st[1] } else { 0 };
+        let h = biject_b_cpu(lo, hi, total_bits);
+        let home = (h as usize) & (table_cap - 1);
+        let pbase = home & !(part_mask as usize);
+        let lhome = home & (part_mask as usize);
+        let max_disp = (1u32 << disp_bits) - 1;
+        let qshift = ((h >> table_k) as u32) << disp_bits;
+        let mut placed = false;
+        for d in 0..max_disp {
+            let slot = pbase | ((lhome + d as usize) & (part_mask as usize));
+            let entry = qshift | (d + 1);
+            let cur = host_table[slot];
+            if cur == entry {
+                placed = true;
+                break;
+            }
+            if cur == 0 {
+                host_table[slot] = entry;
+                host_front.push(u64::from(lo) | (u64::from(hi) << 32));
+                seen_count += 1;
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            return Ok(None);
+        }
+    }
+
+    let front_cap = seen_count.saturating_mul(4).max(1 << 18);
+    let mut seen_table = ctx.alloc(table_cap * 4)?;
+    seen_table.upload_slice(&host_table)?;
+    drop(host_table);
+    let mut frontier_a = ctx.alloc(front_cap * 8)?;
+    frontier_a.upload_slice(&host_front)?;
+    drop(host_front);
+    let mut frontier_b = ctx.alloc(front_cap * 8)?;
+    let status_buf = ctx.alloc_zeroed(mem::size_of::<StatusWords>())?;
+    let mut scatter_buf: Option<CudaBuf<'_>> = None;
+    let mut bucket_counts_buf: Option<CudaBuf<'_>> = None;
+    let scatter_slots: usize = (ctx.total_mem / 16 / 8).clamp(1 << 24, 1 << 27).next_power_of_two();
+
+    let mut frontier_len = seen_count;
+    let mut generated = init_generated;
+    let mut depth: u32 = u32::from(frontier_len > 0);
+    let mut growth_ratio: f64 = 3.0;
+    let mut avg_fanout: f64 = prog.actions.len().clamp(2, 12) as f64;
+    let mut stats = GpuStats {
+        compile_ms,
+        state_words: w,
+        flat_actions: prog.actions.len(),
+        table_cap,
+        max_tg_expand: BLOCK_THREADS as usize,
+        ..GpuStats::default()
+    };
+
+    if let Some(max) = max_distinct
+        && seen_count as u64 > max
+    {
+        stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+        return Ok(Some((
+            PackedOutcome::MaxDistinctExceeded { distinct: seen_count as u64, generated, depth },
+            stats,
+        )));
+    }
+
+    while frontier_len > 0 {
+        stats.levels += 1;
+
+        let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
+        let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
+        let desired_front = est_new
+            .saturating_mul(2)
+            .max(frontier_len.saturating_mul(4))
+            .min(max_possible)
+            .max(1 << 20);
+        let mut b_cap = frontier_b.len / 8;
+        if desired_front > b_cap {
+            let tg = Instant::now();
+            b_cap = desired_front.next_power_of_two();
+            checked_u32(b_cap, "cuda quot32 frontier_b cap")?;
+            frontier_b = ctx.alloc(b_cap * 8)?;
+            stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        let est_seen = seen_count.saturating_add(est_new.max(frontier_len * 2));
+        if est_seen * 100 > table_cap * 58 || seen_count * 100 > table_cap * 50 {
+            let tr = Instant::now();
+            let grow_mul = if est_new * 4 >= table_cap { 4 } else { 2 };
+            let mut new_cap = table_cap.saturating_mul(grow_mul);
+            while est_seen * 100 > new_cap * 52 {
+                new_cap = new_cap.saturating_mul(2);
+            }
+            if new_cap >= (1usize << 32) {
+                return Ok(None);
+            }
+            let new_k = new_cap.trailing_zeros();
+            let new_part_k = new_k.min(QUOT_PART_K);
+            let new_part_mask = (1u32 << new_part_k) - 1;
+            let new_disp_bits = quot32_disp_bits(total_bits, new_k);
+            let new_table = ctx.alloc_zeroed(new_cap * 4)?;
+            let old_cap_u32 = checked_u32(table_cap, "cuda quot32 rehash old_cap")?;
+            status_buf.upload_pod(&StatusWords::default())?;
+            let mut params = ParamsWords {
+                seen_count: old_cap_u32,
+                table_mask: (table_cap - 1) as u32,
+                table_k,
+                new_mask: (new_cap - 1) as u32,
+                new_k,
+                disp_bits,
+                new_disp_bits,
+                part_k,
+                part_mask,
+                new_part_mask,
+                ..ParamsWords::default()
+            };
+            let mut p0 = seen_table.ptr;
+            let mut p1 = new_table.ptr;
+            let mut p2 = status_buf.ptr;
+            let mut args: [*mut c_void; 4] = [
+                (&mut p0 as *mut u64).cast(),
+                (&mut p1 as *mut u64).cast(),
+                (&mut p2 as *mut u64).cast(),
+                (&mut params as *mut ParamsWords).cast(),
+            ];
+            let grid = old_cap_u32.div_ceil(BLOCK_THREADS);
+            ctx.launch(f_rehash, grid, BLOCK_THREADS, &mut args)?;
+            ctx.sync()?;
+            let rst: StatusWords = status_buf.download_pod()?;
+            if rst.fault_kind != 0 {
+                return Ok(None);
+            }
+            seen_table = new_table;
+            table_cap = new_cap;
+            table_k = new_k;
+            part_k = new_part_k;
+            part_mask = new_part_mask;
+            disp_bits = new_disp_bits;
+            stats.rehashes += 1;
+            stats.rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        let num_parts = 1usize << (table_k - part_k);
+        let est_gen = ((frontier_len as f64) * avg_fanout).ceil() as usize;
+        // Engage L2-resident radix-partitioned mode once table exceeds RTX 2080 Ti L2 (>= 16 MiB).
+        let use_partitioned = num_parts >= 8 && est_gen >= (table_cap / 64).max(1 << 19);
+
+        let (level_gen, next_count) = if !use_partitioned {
+            let t1 = Instant::now();
+            let fl_u32 = checked_u32(frontier_len, "cuda quot32 frontier_len")?;
+            let sc_u32 = checked_u32(seen_count, "cuda quot32 seen_count")?;
+            let bc_u32 = checked_u32(b_cap, "cuda quot32 cand_cap")?;
+            status_buf.upload_pod(&StatusWords::default())?;
+            let mut params = ParamsWords {
+                frontier_len: fl_u32,
+                seen_count: sc_u32,
+                table_mask: (table_cap - 1) as u32,
+                cand_cap: bc_u32,
+                table_k,
+                disp_bits,
+                part_k,
+                part_mask,
+                ..ParamsWords::default()
+            };
+            let mut p0 = frontier_a.ptr;
+            let mut p1 = seen_table.ptr;
+            let mut p2 = frontier_b.ptr;
+            let mut p3 = status_buf.ptr;
+            let mut args: [*mut c_void; 5] = [
+                (&mut p0 as *mut u64).cast(),
+                (&mut p1 as *mut u64).cast(),
+                (&mut p2 as *mut u64).cast(),
+                (&mut p3 as *mut u64).cast(),
+                (&mut params as *mut ParamsWords).cast(),
+            ];
+            let grid = fl_u32.div_ceil(BLOCK_THREADS);
+            ctx.launch(f_step, grid, BLOCK_THREADS, &mut args)?;
+            ctx.sync()?;
+            stats.commit_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+            let st: StatusWords = status_buf.download_pod()?;
+            if st.fault_kind == 6 || st.fault_kind == 7 {
+                return Ok(None);
+            }
+            if let Some(out) = decode_fault(prog, st, depth) {
+                stats.compile_ms += lazy_compile_ms;
+                stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                stats.table_cap = table_cap;
+                return Ok(Some((out, stats)));
+            }
+            let lg = (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+            (lg, st.next_count as usize)
+        } else {
+            if scatter_mod.is_none() {
+                let ts = Instant::now();
+                let src_sc = emit_cuda_quot32_scatter(prog);
+                let ptx_sc = compile_cuda_to_ptx(src_sc, ctx.sm_major, ctx.sm_minor)?;
+                let m = ctx.load_ptx(&ptx_sc)?;
+                let fs = m.func("expand_scatter")?;
+                let fi = m.func("insert_partitions")?;
+                lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                scatter_mod = Some((m, fs, fi));
+            }
+            let (_, f_scatter, f_insert) = scatter_mod.as_ref().unwrap();
+            if scatter_buf.is_none() {
+                let tg = Instant::now();
+                scatter_buf = Some(ctx.alloc(scatter_slots * 8)?);
+                bucket_counts_buf = Some(ctx.alloc_zeroed(16_384 * 64)?);
+                stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+            }
+            let sbuf = scatter_buf.as_ref().unwrap();
+            let bcbuf = bucket_counts_buf.as_ref().unwrap();
+            let slice_cap = scatter_slots / num_parts;
+            let safe_gen_per_chunk = ((scatter_slots as f64) * 0.72) as usize;
+            let mut chunk_limit =
+                ((safe_gen_per_chunk as f64) / avg_fanout.max(1.0)).floor().max(1024.0) as usize;
+            let mut chunk_start: usize = 0;
+            let mut level_gen_acc: u64 = 0;
+            let mut next_acc: usize = 0;
+
+            while chunk_start < frontier_len {
+                let mut cur_chunk = (frontier_len - chunk_start).min(chunk_limit);
+                let chunk_gen = loop {
+                    let t1 = Instant::now();
+                    bcbuf.zero_bytes(num_parts * 64)?;
+                    status_buf.upload_pod(&StatusWords::default())?;
+                    let cur_u32 = checked_u32(cur_chunk, "cuda quot32 scatter chunk")?;
+                    let mut params = ParamsWords {
+                        frontier_len: cur_u32,
+                        frontier_base: checked_u32(chunk_start, "cuda quot32 scatter base")?,
+                        part_k,
+                        num_parts_mask: (num_parts - 1) as u32,
+                        slice_cap: checked_u32(slice_cap, "cuda quot32 slice_cap")?,
+                        ..ParamsWords::default()
+                    };
+                    let mut p0 = frontier_a.ptr;
+                    let mut p1 = sbuf.ptr;
+                    let mut p2 = bcbuf.ptr;
+                    let mut p3 = status_buf.ptr;
+                    let mut args: [*mut c_void; 5] = [
+                        (&mut p0 as *mut u64).cast(),
+                        (&mut p1 as *mut u64).cast(),
+                        (&mut p2 as *mut u64).cast(),
+                        (&mut p3 as *mut u64).cast(),
+                        (&mut params as *mut ParamsWords).cast(),
+                    ];
+                    ctx.launch(
+                        *f_scatter,
+                        cur_u32.div_ceil(BLOCK_THREADS),
+                        BLOCK_THREADS,
+                        &mut args,
+                    )?;
+                    ctx.sync()?;
+                    stats.expand_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+                    let st: StatusWords = status_buf.download_pod()?;
+                    if st.fault_kind == 6 {
+                        if cur_chunk <= 256 {
+                            return Ok(None);
+                        }
+                        cur_chunk /= 2;
+                        chunk_limit = cur_chunk;
+                        continue;
+                    }
+                    if let Some(out) = decode_fault(prog, st, depth) {
+                        stats.compile_ms += lazy_compile_ms;
+                        stats.bfs_ms =
+                            (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                        stats.table_cap = table_cap;
+                        return Ok(Some((out, stats)));
+                    }
+                    break (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+                };
+
+                let needed_b = next_acc.saturating_add(chunk_gen as usize);
+                if needed_b > b_cap {
+                    let tg = Instant::now();
+                    let new_b_cap = needed_b.next_power_of_two();
+                    checked_u32(new_b_cap, "cuda quot32 frontier_b grow")?;
+                    let new_b = ctx.alloc(new_b_cap * 8)?;
+                    if next_acc > 0 {
+                        new_b.copy_from_dev(&frontier_b, next_acc * 8)?;
+                    }
+                    frontier_b = new_b;
+                    b_cap = new_b_cap;
+                    stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                }
+
+                let t2 = Instant::now();
+                status_buf.upload_pod(&StatusWords::default())?;
+                let mut params = ParamsWords {
+                    table_mask: (table_cap - 1) as u32,
+                    cand_cap: checked_u32(b_cap, "cuda quot32 insert cand_cap")?,
+                    table_k,
+                    disp_bits,
+                    front_out_base: checked_u32(next_acc, "cuda quot32 insert out_base")?,
+                    part_k,
+                    part_mask,
+                    num_parts_mask: (num_parts - 1) as u32,
+                    slice_cap: checked_u32(slice_cap, "cuda quot32 insert slice_cap")?,
+                    tgs_per_part: TGS_PER_PART as u32,
+                    ..ParamsWords::default()
+                };
+                let mut p0 = sbuf.ptr;
+                let mut p1 = bcbuf.ptr;
+                let mut p2 = seen_table.ptr;
+                let mut p3 = frontier_b.ptr;
+                let mut p4 = status_buf.ptr;
+                let mut args: [*mut c_void; 6] = [
+                    (&mut p0 as *mut u64).cast(),
+                    (&mut p1 as *mut u64).cast(),
+                    (&mut p2 as *mut u64).cast(),
+                    (&mut p3 as *mut u64).cast(),
+                    (&mut p4 as *mut u64).cast(),
+                    (&mut params as *mut ParamsWords).cast(),
+                ];
+                ctx.launch(
+                    *f_insert,
+                    checked_u32(num_parts * TGS_PER_PART, "cuda quot32 insert grid")?,
+                    BLOCK_THREADS,
+                    &mut args,
+                )?;
+                ctx.sync()?;
+                stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
+
+                let st: StatusWords = status_buf.download_pod()?;
+                if st.fault_kind == 6 || st.fault_kind == 7 {
+                    return Ok(None);
+                }
+                if let Some(out) = decode_fault(prog, st, depth) {
+                    stats.compile_ms += lazy_compile_ms;
+                    stats.bfs_ms =
+                        (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                    stats.table_cap = table_cap;
+                    return Ok(Some((out, stats)));
+                }
+                level_gen_acc += chunk_gen;
+                next_acc += st.next_count as usize;
+                chunk_start += cur_chunk;
+            }
+            (level_gen_acc, next_acc)
+        };
+
+        generated += level_gen;
+        if frontier_len >= 1024 {
+            let obs_fan = (level_gen as f64) / (frontier_len as f64);
+            avg_fanout = (avg_fanout * 0.4 + obs_fan * 0.6).clamp(1.0, 64.0);
+        }
+        if next_count == 0 {
+            break;
+        }
+        let obs = (next_count as f64) / (frontier_len.max(1) as f64);
+        growth_ratio = (growth_ratio * 0.4 + obs * 0.6).clamp(0.5, 16.0);
+        seen_count += next_count;
+        depth += 1;
+        if let Some(max) = max_distinct
+            && seen_count as u64 > max
+        {
+            stats.compile_ms += lazy_compile_ms;
+            stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+            stats.table_cap = table_cap;
+            return Ok(Some((
+                PackedOutcome::MaxDistinctExceeded {
+                    distinct: seen_count as u64,
+                    generated,
+                    depth,
+                },
+                stats,
+            )));
+        }
+        mem::swap(&mut frontier_a, &mut frontier_b);
+        frontier_len = next_count;
+    }
+
+    stats.compile_ms += lazy_compile_ms;
+    stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+    stats.table_cap = table_cap;
+    Ok(Some((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inline63(
+    ctx: &CudaCtx,
+    module: &CudaMod<'_>,
+    prog: &PackedProgram,
+    init_packed: &[Vec<u32>],
+    init_generated: u64,
+    max_distinct: Option<u64>,
+    compile_ms: f64,
+) -> Result<(PackedOutcome, GpuStats), String> {
+    const I63_PART_K: u32 = 18; // 256K * 8B = 2 MiB/partition -> hot in RTX 2080 Ti 5.5 MiB L2!
+    const TGS_PER_PART: usize = 32;
+
+    let f_step = module.func("expand_and_insert_i63")?;
+    let f_rehash = module.func("rehash_table_i63")?;
+    let mut scatter_mod: Option<(CudaMod<'_>, CuFunction, CuFunction)> = None;
+    let mut lazy_compile_ms = 0.0;
+
+    let t_bfs = Instant::now();
+    let w = prog.layout.words;
+    let init_k =
+        (init_packed.len().saturating_mul(4)).max(1 << 16).next_power_of_two().trailing_zeros();
+    let mut table_k: u32 = init_k.max(16);
+    let mut table_cap: usize = 1usize << table_k;
+    let mut part_k: u32 = table_k.min(I63_PART_K);
+    let mut part_mask: u32 = (1u32 << part_k) - 1;
+
+    let mut host_table = vec![0u64; table_cap];
+    let mut host_front: Vec<u64> = Vec::with_capacity(init_packed.len());
+    let mut seen_count: usize = 0;
+    for st in init_packed {
+        let lo = st[0];
+        let hi = if w > 1 { st[1] } else { 0 };
+        let raw = u64::from(lo) | (u64::from(hi) << 32);
+        let key = raw | 0x8000_0000_0000_0000u64;
+        let home = (hash_u2_cpu(lo, hi) as usize) & (table_cap - 1);
+        let pbase = home & !(part_mask as usize);
+        let lhome = home & (part_mask as usize);
+        for d in 0..=part_mask {
+            let slot = pbase | ((lhome + d as usize) & (part_mask as usize));
+            let cur = host_table[slot];
+            if cur == key {
+                break;
+            }
+            if cur == 0 {
+                host_table[slot] = key;
+                host_front.push(raw);
+                seen_count += 1;
+                break;
+            }
+        }
+    }
+
+    let front_cap = seen_count.saturating_mul(4).max(1 << 18);
+    let mut seen_table = ctx.alloc(table_cap * 8)?;
+    seen_table.upload_slice(&host_table)?;
+    drop(host_table);
+    let mut frontier_a = ctx.alloc(front_cap * 8)?;
+    frontier_a.upload_slice(&host_front)?;
+    drop(host_front);
+    let mut frontier_b = ctx.alloc(front_cap * 8)?;
+    let status_buf = ctx.alloc_zeroed(mem::size_of::<StatusWords>())?;
+    let mut scatter_buf: Option<CudaBuf<'_>> = None;
+    let mut bucket_counts_buf: Option<CudaBuf<'_>> = None;
+    let scatter_slots: usize = (ctx.total_mem / 16 / 8).clamp(1 << 24, 1 << 27).next_power_of_two();
+
+    let mut frontier_len = seen_count;
+    let mut generated = init_generated;
+    let mut depth: u32 = u32::from(frontier_len > 0);
+    let mut growth_ratio: f64 = 3.0;
+    let mut avg_fanout: f64 = prog.actions.len().clamp(2, 12) as f64;
+    let mut stats = GpuStats {
+        compile_ms,
+        state_words: w,
+        flat_actions: prog.actions.len(),
+        table_cap,
+        max_tg_expand: BLOCK_THREADS as usize,
+        ..GpuStats::default()
+    };
+
+    if let Some(max) = max_distinct
+        && seen_count as u64 > max
+    {
+        stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+        return Ok((
+            PackedOutcome::MaxDistinctExceeded { distinct: seen_count as u64, generated, depth },
+            stats,
+        ));
+    }
+
+    while frontier_len > 0 {
+        stats.levels += 1;
+
+        let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
+        let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
+        let desired_front = est_new
+            .saturating_mul(2)
+            .max(frontier_len.saturating_mul(4))
+            .min(max_possible)
+            .max(1 << 20);
+        let mut b_cap = frontier_b.len / 8;
+        if desired_front > b_cap {
+            let tg = Instant::now();
+            b_cap = desired_front.next_power_of_two();
+            checked_u32(b_cap, "cuda inline63 frontier_b cap")?;
+            frontier_b = ctx.alloc(b_cap * 8)?;
+            stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        let est_seen = seen_count.saturating_add(est_new.max(frontier_len * 2));
+        if est_seen * 100 > table_cap * 60 || seen_count * 100 > table_cap * 52 {
+            let tr = Instant::now();
+            let mut new_cap = table_cap.saturating_mul(2);
+            while est_seen * 100 > new_cap * 52 {
+                new_cap = new_cap.saturating_mul(2);
+            }
+            let new_k = new_cap.trailing_zeros();
+            let new_part_k = new_k.min(I63_PART_K);
+            let new_part_mask = (1u32 << new_part_k) - 1;
+            let new_table = ctx.alloc_zeroed(new_cap * 8)?;
+            let old_cap_u32 = checked_u32(table_cap, "cuda inline63 rehash old_cap")?;
+            let mut params = ParamsWords {
+                seen_count: old_cap_u32,
+                new_mask: (new_cap - 1) as u32,
+                new_part_mask,
+                ..ParamsWords::default()
+            };
+            let mut p0 = seen_table.ptr;
+            let mut p1 = new_table.ptr;
+            let mut args: [*mut c_void; 3] = [
+                (&mut p0 as *mut u64).cast(),
+                (&mut p1 as *mut u64).cast(),
+                (&mut params as *mut ParamsWords).cast(),
+            ];
+            ctx.launch(f_rehash, old_cap_u32.div_ceil(BLOCK_THREADS), BLOCK_THREADS, &mut args)?;
+            ctx.sync()?;
+            seen_table = new_table;
+            table_cap = new_cap;
+            table_k = new_k;
+            part_k = new_part_k;
+            part_mask = new_part_mask;
+            stats.rehashes += 1;
+            stats.rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        let num_parts = 1usize << (table_k - part_k);
+        let est_gen = ((frontier_len as f64) * avg_fanout).ceil() as usize;
+        let use_partitioned = num_parts >= 8 && est_gen >= (table_cap / 64).max(1 << 19);
+
+        let (level_gen, next_count) = if !use_partitioned {
+            let t1 = Instant::now();
+            let fl_u32 = checked_u32(frontier_len, "cuda inline63 frontier_len")?;
+            let sc_u32 = checked_u32(seen_count, "cuda inline63 seen_count")?;
+            let bc_u32 = checked_u32(b_cap, "cuda inline63 cand_cap")?;
+            status_buf.upload_pod(&StatusWords::default())?;
+            let mut params = ParamsWords {
+                frontier_len: fl_u32,
+                seen_count: sc_u32,
+                table_mask: (table_cap - 1) as u32,
+                cand_cap: bc_u32,
+                part_k,
+                part_mask,
+                ..ParamsWords::default()
+            };
+            let mut p0 = frontier_a.ptr;
+            let mut p1 = seen_table.ptr;
+            let mut p2 = frontier_b.ptr;
+            let mut p3 = status_buf.ptr;
+            let mut args: [*mut c_void; 5] = [
+                (&mut p0 as *mut u64).cast(),
+                (&mut p1 as *mut u64).cast(),
+                (&mut p2 as *mut u64).cast(),
+                (&mut p3 as *mut u64).cast(),
+                (&mut params as *mut ParamsWords).cast(),
+            ];
+            ctx.launch(f_step, fl_u32.div_ceil(BLOCK_THREADS), BLOCK_THREADS, &mut args)?;
+            ctx.sync()?;
+            stats.commit_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+            let st: StatusWords = status_buf.download_pod()?;
+            if st.fault_kind == 6 {
+                return Err("CUDA inline63 frontier_b overflow".to_owned());
+            }
+            if let Some(out) = decode_fault(prog, st, depth) {
+                stats.compile_ms += lazy_compile_ms;
+                stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                stats.table_cap = table_cap;
+                return Ok((out, stats));
+            }
+            let lg = (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+            (lg, st.next_count as usize)
+        } else {
+            if scatter_mod.is_none() {
+                let ts = Instant::now();
+                let src_sc = emit_cuda_inline63_scatter(prog);
+                let ptx_sc = compile_cuda_to_ptx(src_sc, ctx.sm_major, ctx.sm_minor)?;
+                let m = ctx.load_ptx(&ptx_sc)?;
+                let fs = m.func("expand_scatter_i63")?;
+                let fi = m.func("insert_partitions_i63")?;
+                lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                scatter_mod = Some((m, fs, fi));
+            }
+            let (_, f_scatter, f_insert) = scatter_mod.as_ref().unwrap();
+            if scatter_buf.is_none() {
+                let tg = Instant::now();
+                scatter_buf = Some(ctx.alloc(scatter_slots * 8)?);
+                bucket_counts_buf = Some(ctx.alloc_zeroed(16_384 * 64)?);
+                stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+            }
+            let sbuf = scatter_buf.as_ref().unwrap();
+            let bcbuf = bucket_counts_buf.as_ref().unwrap();
+            let slice_cap = scatter_slots / num_parts;
+            let safe_gen_per_chunk = ((scatter_slots as f64) * 0.72) as usize;
+            let mut chunk_limit =
+                ((safe_gen_per_chunk as f64) / avg_fanout.max(1.0)).floor().max(1024.0) as usize;
+            let mut chunk_start: usize = 0;
+            let mut level_gen_acc: u64 = 0;
+            let mut next_acc: usize = 0;
+
+            while chunk_start < frontier_len {
+                let mut cur_chunk = (frontier_len - chunk_start).min(chunk_limit);
+                let chunk_gen = loop {
+                    let t1 = Instant::now();
+                    bcbuf.zero_bytes(num_parts * 64)?;
+                    status_buf.upload_pod(&StatusWords::default())?;
+                    let cur_u32 = checked_u32(cur_chunk, "cuda inline63 scatter chunk")?;
+                    let mut params = ParamsWords {
+                        frontier_len: cur_u32,
+                        frontier_base: checked_u32(chunk_start, "cuda inline63 scatter base")?,
+                        part_k,
+                        num_parts_mask: (num_parts - 1) as u32,
+                        slice_cap: checked_u32(slice_cap, "cuda inline63 slice_cap")?,
+                        ..ParamsWords::default()
+                    };
+                    let mut p0 = frontier_a.ptr;
+                    let mut p1 = sbuf.ptr;
+                    let mut p2 = bcbuf.ptr;
+                    let mut p3 = status_buf.ptr;
+                    let mut args: [*mut c_void; 5] = [
+                        (&mut p0 as *mut u64).cast(),
+                        (&mut p1 as *mut u64).cast(),
+                        (&mut p2 as *mut u64).cast(),
+                        (&mut p3 as *mut u64).cast(),
+                        (&mut params as *mut ParamsWords).cast(),
+                    ];
+                    ctx.launch(
+                        *f_scatter,
+                        cur_u32.div_ceil(BLOCK_THREADS),
+                        BLOCK_THREADS,
+                        &mut args,
+                    )?;
+                    ctx.sync()?;
+                    stats.expand_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+                    let st: StatusWords = status_buf.download_pod()?;
+                    if st.fault_kind == 6 {
+                        if cur_chunk <= 256 {
+                            return Err("CUDA inline63 scatter slice overflow".to_owned());
+                        }
+                        cur_chunk /= 2;
+                        chunk_limit = cur_chunk;
+                        continue;
+                    }
+                    if let Some(out) = decode_fault(prog, st, depth) {
+                        stats.compile_ms += lazy_compile_ms;
+                        stats.bfs_ms =
+                            (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                        stats.table_cap = table_cap;
+                        return Ok((out, stats));
+                    }
+                    break (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+                };
+
+                let needed_b = next_acc.saturating_add(chunk_gen as usize);
+                if needed_b > b_cap {
+                    let tg = Instant::now();
+                    let new_b_cap = needed_b.next_power_of_two();
+                    checked_u32(new_b_cap, "cuda inline63 frontier_b grow")?;
+                    let new_b = ctx.alloc(new_b_cap * 8)?;
+                    if next_acc > 0 {
+                        new_b.copy_from_dev(&frontier_b, next_acc * 8)?;
+                    }
+                    frontier_b = new_b;
+                    b_cap = new_b_cap;
+                    stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                }
+
+                let t2 = Instant::now();
+                status_buf.upload_pod(&StatusWords::default())?;
+                let mut params = ParamsWords {
+                    table_mask: (table_cap - 1) as u32,
+                    cand_cap: checked_u32(b_cap, "cuda inline63 insert cand_cap")?,
+                    front_out_base: checked_u32(next_acc, "cuda inline63 insert out_base")?,
+                    part_k,
+                    part_mask,
+                    num_parts_mask: (num_parts - 1) as u32,
+                    slice_cap: checked_u32(slice_cap, "cuda inline63 insert slice_cap")?,
+                    tgs_per_part: TGS_PER_PART as u32,
+                    ..ParamsWords::default()
+                };
+                let mut p0 = sbuf.ptr;
+                let mut p1 = bcbuf.ptr;
+                let mut p2 = seen_table.ptr;
+                let mut p3 = frontier_b.ptr;
+                let mut p4 = status_buf.ptr;
+                let mut args: [*mut c_void; 6] = [
+                    (&mut p0 as *mut u64).cast(),
+                    (&mut p1 as *mut u64).cast(),
+                    (&mut p2 as *mut u64).cast(),
+                    (&mut p3 as *mut u64).cast(),
+                    (&mut p4 as *mut u64).cast(),
+                    (&mut params as *mut ParamsWords).cast(),
+                ];
+                ctx.launch(
+                    *f_insert,
+                    checked_u32(num_parts * TGS_PER_PART, "cuda inline63 insert grid")?,
+                    BLOCK_THREADS,
+                    &mut args,
+                )?;
+                ctx.sync()?;
+                stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
+
+                let st: StatusWords = status_buf.download_pod()?;
+                if st.fault_kind == 6 {
+                    return Err("CUDA inline63 partitioned frontier_b overflow".to_owned());
+                }
+                if let Some(out) = decode_fault(prog, st, depth) {
+                    stats.compile_ms += lazy_compile_ms;
+                    stats.bfs_ms =
+                        (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                    stats.table_cap = table_cap;
+                    return Ok((out, stats));
+                }
+                level_gen_acc += chunk_gen;
+                next_acc += st.next_count as usize;
+                chunk_start += cur_chunk;
+            }
+            (level_gen_acc, next_acc)
+        };
+
+        generated += level_gen;
+        if frontier_len >= 1024 {
+            let obs_fan = (level_gen as f64) / (frontier_len as f64);
+            avg_fanout = (avg_fanout * 0.4 + obs_fan * 0.6).clamp(1.0, 64.0);
+        }
+        if next_count == 0 {
+            break;
+        }
+        let obs = (next_count as f64) / (frontier_len.max(1) as f64);
+        growth_ratio = (growth_ratio * 0.4 + obs * 0.6).clamp(0.5, 16.0);
+        seen_count += next_count;
+        depth += 1;
+        if let Some(max) = max_distinct
+            && seen_count as u64 > max
+        {
+            stats.compile_ms += lazy_compile_ms;
+            stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+            stats.table_cap = table_cap;
+            return Ok((
+                PackedOutcome::MaxDistinctExceeded {
+                    distinct: seen_count as u64,
+                    generated,
+                    depth,
+                },
+                stats,
+            ));
+        }
+        mem::swap(&mut frontier_a, &mut frontier_b);
+        frontier_len = next_count;
+    }
+
+    stats.compile_ms += lazy_compile_ms;
+    stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+    stats.table_cap = table_cap;
+    Ok((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_slab(
+    ctx: &CudaCtx,
+    module: &CudaMod<'_>,
+    prog: &PackedProgram,
+    init_packed: &[Vec<u32>],
+    init_generated: u64,
+    max_distinct: Option<u64>,
+    compile_ms: f64,
+) -> Result<(PackedOutcome, GpuStats), String> {
+    let f_expand = module.func("expand_frontier")?;
+    let f_claim = module.func("claim_candidates")?;
+    let f_commit = module.func("commit_winners")?;
+    let f_rehash = module.func("rehash_table")?;
+
+    let t_bfs = Instant::now();
+    let w = prog.layout.words;
+    let mut table_cap: usize =
+        (init_packed.len().saturating_mul(4)).max(1 << 16).next_power_of_two();
+    let mut slab_cap: usize = init_packed.len().saturating_mul(4).max(1 << 16).next_power_of_two();
+
+    let mut host_table = vec![0u32; table_cap];
+    let mut host_slab = vec![0u32; slab_cap * w];
+    let mut host_front: Vec<u32> = Vec::with_capacity(init_packed.len());
+    let mut seen_count: usize = 0;
+    for st in init_packed {
+        let mut slot = (hash_state_cpu(st) as usize) & (table_cap - 1);
+        loop {
+            let entry = host_table[slot];
+            if entry == 0 {
+                let sid = seen_count;
+                host_table[slot] = (sid + 1) as u32;
+                host_slab[sid * w..(sid + 1) * w].copy_from_slice(&st[..w]);
+                host_front.push(sid as u32);
+                seen_count += 1;
+                break;
+            }
+            let osid = (entry - 1) as usize;
+            if host_slab[osid * w..(osid + 1) * w] == st[..w] {
+                break;
+            }
+            slot = (slot + 1) & (table_cap - 1);
+        }
+    }
+
+    let mut seen_table = ctx.alloc(table_cap * 4)?;
+    seen_table.upload_slice(&host_table)?;
+    drop(host_table);
+    let mut seen_slab = ctx.alloc(slab_cap * w * 4)?;
+    seen_slab.upload_slice(&host_slab[..seen_count * w])?;
+    drop(host_slab);
+
+    let mut front_cap = seen_count.saturating_mul(4).max(1 << 16);
+    let mut frontier_a = ctx.alloc(front_cap * 4)?;
+    frontier_a.upload_slice(&host_front)?;
+    drop(host_front);
+    let mut frontier_b = ctx.alloc(front_cap * 4)?;
+
+    let mut cand_cap: usize =
+        (ctx.total_mem / 16 / (w * 4)).clamp(1 << 16, 1 << 23).next_power_of_two();
+    let mut candidates = ctx.alloc(cand_cap * w * 4)?;
+    let mut win_cap = cand_cap;
+    let mut winner_slots = ctx.alloc(win_cap * 4)?;
+    let mut winner_sids = ctx.alloc(win_cap * 4)?;
+    let status_buf = ctx.alloc_zeroed(mem::size_of::<StatusWords>())?;
+
+    let mut frontier_len = seen_count;
+    let mut generated = init_generated;
+    let mut depth: u32 = u32::from(frontier_len > 0);
+    let mut avg_fanout: f64 = prog.actions.len().clamp(2, 12) as f64;
+    let mut stats = GpuStats {
+        compile_ms,
+        state_words: w,
+        flat_actions: prog.actions.len(),
+        table_cap,
+        slab_cap,
+        max_tg_expand: BLOCK_THREADS as usize,
+        ..GpuStats::default()
+    };
+
+    if let Some(max) = max_distinct
+        && seen_count as u64 > max
+    {
+        stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+        return Ok((
+            PackedOutcome::MaxDistinctExceeded { distinct: seen_count as u64, generated, depth },
+            stats,
+        ));
+    }
+
+    while frontier_len > 0 {
+        stats.levels += 1;
+        let safe_cand = ((cand_cap as f64) * 0.72) as usize;
+        let mut chunk_limit =
+            ((safe_cand as f64) / avg_fanout.max(1.0)).floor().max(256.0) as usize;
+        let mut chunk_start = 0usize;
+        let mut level_gen = 0u64;
+        let mut level_new = 0usize;
+
+        while chunk_start < frontier_len {
+            let mut cur_chunk = (frontier_len - chunk_start).min(chunk_limit);
+            let (chunk_gen, cand_count) = loop {
+                let t1 = Instant::now();
+                status_buf.upload_pod(&StatusWords::default())?;
+                let cur_u32 = checked_u32(cur_chunk, "cuda slab chunk")?;
+                let mut params = ParamsWords {
+                    frontier_len: cur_u32,
+                    frontier_base: checked_u32(chunk_start, "cuda slab base")?,
+                    cand_cap: checked_u32(cand_cap, "cuda slab cand_cap")?,
+                    ..ParamsWords::default()
+                };
+                let mut p0 = frontier_a.ptr;
+                let mut p1 = seen_slab.ptr;
+                let mut p2 = candidates.ptr;
+                let mut p3 = status_buf.ptr;
+                let mut args: [*mut c_void; 5] = [
+                    (&mut p0 as *mut u64).cast(),
+                    (&mut p1 as *mut u64).cast(),
+                    (&mut p2 as *mut u64).cast(),
+                    (&mut p3 as *mut u64).cast(),
+                    (&mut params as *mut ParamsWords).cast(),
+                ];
+                ctx.launch(f_expand, cur_u32.div_ceil(BLOCK_THREADS), BLOCK_THREADS, &mut args)?;
+                ctx.sync()?;
+                stats.expand_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+                let st: StatusWords = status_buf.download_pod()?;
+                if st.fault_kind == 6 {
+                    if cur_chunk <= 64 {
+                        let new_cc = cand_cap.saturating_mul(2);
+                        candidates = ctx.alloc(new_cc * w * 4)?;
+                        cand_cap = new_cc;
+                        if cand_cap > win_cap {
+                            win_cap = cand_cap;
+                            winner_slots = ctx.alloc(win_cap * 4)?;
+                            winner_sids = ctx.alloc(win_cap * 4)?;
+                        }
+                    } else {
+                        cur_chunk /= 2;
+                        chunk_limit = cur_chunk;
+                    }
+                    continue;
+                }
+                if let Some(out) = decode_fault(prog, st, depth) {
+                    stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+                    stats.table_cap = table_cap;
+                    stats.slab_cap = slab_cap;
+                    return Ok((out, stats));
+                }
+                let cg = (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+                break (cg, st.cand_count as usize);
+            };
+
+            if cand_count > 0 {
+                // Ensure slab, table, and frontier_b have room for up to `cand_count` new states.
+                let needed_slab = seen_count.saturating_add(cand_count);
+                if needed_slab > slab_cap {
+                    let tg = Instant::now();
+                    let new_sc = needed_slab.next_power_of_two();
+                    let new_slab = ctx.alloc(new_sc * w * 4)?;
+                    if seen_count > 0 {
+                        new_slab.copy_from_dev(&seen_slab, seen_count * w * 4)?;
+                    }
+                    seen_slab = new_slab;
+                    slab_cap = new_sc;
+                    stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                }
+                if needed_slab * 100 > table_cap * 58 {
+                    let tr = Instant::now();
+                    let mut new_cap = table_cap.saturating_mul(2);
+                    while needed_slab * 100 > new_cap * 50 {
+                        new_cap = new_cap.saturating_mul(2);
+                    }
+                    let new_table = ctx.alloc_zeroed(new_cap * 4)?;
+                    let old_u32 = checked_u32(table_cap, "cuda slab rehash old_cap")?;
+                    let mut params = ParamsWords {
+                        seen_count: old_u32,
+                        new_mask: (new_cap - 1) as u32,
+                        ..ParamsWords::default()
+                    };
+                    let mut p0 = seen_table.ptr;
+                    let mut p1 = seen_slab.ptr;
+                    let mut p2 = new_table.ptr;
+                    let mut args: [*mut c_void; 4] = [
+                        (&mut p0 as *mut u64).cast(),
+                        (&mut p1 as *mut u64).cast(),
+                        (&mut p2 as *mut u64).cast(),
+                        (&mut params as *mut ParamsWords).cast(),
+                    ];
+                    ctx.launch(
+                        f_rehash,
+                        old_u32.div_ceil(BLOCK_THREADS),
+                        BLOCK_THREADS,
+                        &mut args,
+                    )?;
+                    ctx.sync()?;
+                    seen_table = new_table;
+                    table_cap = new_cap;
+                    stats.rehashes += 1;
+                    stats.rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
+                }
+                let needed_fb = level_new.saturating_add(cand_count);
+                if needed_fb > front_cap {
+                    let tg = Instant::now();
+                    let new_fc = needed_fb.next_power_of_two();
+                    let new_fb = ctx.alloc(new_fc * 4)?;
+                    if level_new > 0 {
+                        new_fb.copy_from_dev(&frontier_b, level_new * 4)?;
+                    }
+                    frontier_b = new_fb;
+                    front_cap = new_fc;
+                    stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                }
+
+                let t2 = Instant::now();
+                status_buf.upload_pod(&StatusWords::default())?;
+                let cc_u32 = checked_u32(cand_count, "cuda slab cand_count")?;
+                let mut params = ParamsWords {
+                    seen_count: checked_u32(seen_count, "cuda slab seen_count")?,
+                    table_mask: (table_cap - 1) as u32,
+                    cand_count: cc_u32,
+                    front_out_base: checked_u32(level_new, "cuda slab out_base")?,
+                    ..ParamsWords::default()
+                };
+                let mut p0 = candidates.ptr;
+                let mut p1 = seen_table.ptr;
+                let mut p2 = seen_slab.ptr;
+                let mut p3 = winner_slots.ptr;
+                let mut p4 = winner_sids.ptr;
+                let mut p5 = frontier_b.ptr;
+                let mut p6 = status_buf.ptr;
+                let mut args: [*mut c_void; 8] = [
+                    (&mut p0 as *mut u64).cast(),
+                    (&mut p1 as *mut u64).cast(),
+                    (&mut p2 as *mut u64).cast(),
+                    (&mut p3 as *mut u64).cast(),
+                    (&mut p4 as *mut u64).cast(),
+                    (&mut p5 as *mut u64).cast(),
+                    (&mut p6 as *mut u64).cast(),
+                    (&mut params as *mut ParamsWords).cast(),
+                ];
+                ctx.launch(f_claim, cc_u32.div_ceil(BLOCK_THREADS), BLOCK_THREADS, &mut args)?;
+                ctx.sync()?;
+                stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
+
+                let st: StatusWords = status_buf.download_pod()?;
+                if let Some(out) = decode_fault(prog, st, depth) {
+                    stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+                    stats.table_cap = table_cap;
+                    stats.slab_cap = slab_cap;
+                    return Ok((out, stats));
+                }
+                let wins = st.next_count as usize;
+                if wins > 0 {
+                    let t3 = Instant::now();
+                    let mut p0 = seen_table.ptr;
+                    let mut p1 = winner_slots.ptr;
+                    let mut p2 = winner_sids.ptr;
+                    let mut p3 = status_buf.ptr;
+                    let mut args: [*mut c_void; 4] = [
+                        (&mut p0 as *mut u64).cast(),
+                        (&mut p1 as *mut u64).cast(),
+                        (&mut p2 as *mut u64).cast(),
+                        (&mut p3 as *mut u64).cast(),
+                    ];
+                    let w_u32 = checked_u32(wins, "cuda slab wins")?;
+                    ctx.launch(f_commit, w_u32.div_ceil(BLOCK_THREADS), BLOCK_THREADS, &mut args)?;
+                    ctx.sync()?;
+                    stats.commit_ms += t3.elapsed().as_secs_f64() * 1000.0;
+                    seen_count += wins;
+                    level_new += wins;
+                }
+            }
+
+            level_gen += chunk_gen;
+            chunk_start += cur_chunk;
+        }
+
+        generated += level_gen;
+        if frontier_len >= 512 {
+            let obs_fan = (level_gen as f64) / (frontier_len as f64);
+            avg_fanout = (avg_fanout * 0.4 + obs_fan * 0.6).clamp(1.0, 64.0);
+        }
+        if level_new == 0 {
+            break;
+        }
+        depth += 1;
+        if let Some(max) = max_distinct
+            && seen_count as u64 > max
+        {
+            stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+            stats.table_cap = table_cap;
+            stats.slab_cap = slab_cap;
+            return Ok((
+                PackedOutcome::MaxDistinctExceeded {
+                    distinct: seen_count as u64,
+                    generated,
+                    depth,
+                },
+                stats,
+            ));
+        }
+        mem::swap(&mut frontier_a, &mut frontier_b);
+        frontier_len = level_new;
+    }
+
+    stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+    stats.table_cap = table_cap;
+    stats.slab_cap = slab_cap;
+    Ok((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats))
+}

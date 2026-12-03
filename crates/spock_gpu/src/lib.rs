@@ -4,6 +4,7 @@
 //! with 100% exact states (zero lossy fingerprints), verifies semantics via a packed CPU oracle,
 //! and JIT-compiles directly to Apple Silicon Metal Shading Language (MSL 3.2) compute kernels.
 
+pub mod cuda;
 pub mod eval;
 pub mod layout;
 pub mod lower;
@@ -11,6 +12,9 @@ pub mod msl;
 
 #[cfg(target_os = "macos")]
 pub mod metal_rt;
+
+#[cfg(target_os = "linux")]
+pub mod cuda_rt;
 
 use std::time::Instant;
 
@@ -42,15 +46,43 @@ pub struct GpuStats {
     pub slab_cap: usize,
     pub state_words: usize,
     pub flat_actions: usize,
+    pub max_tg_expand: usize,
 }
 
 /// Which execution backend to use for `PackedProgram`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
-    /// Native Metal GPU (falls back to `Err` if unavailable).
+    /// Automatic native GPU backend: Apple Metal on macOS, NVIDIA CUDA on Linux.
+    Auto,
+    /// Native Metal GPU (macOS).
     Metal,
+    /// Native NVIDIA CUDA GPU via `libcuda.so.1` (Linux).
+    Cuda,
     /// Bit-packed CPU reference oracle (1:1 semantic verifier).
     PackedCpu,
+}
+
+/// Runs a lowered `PackedProgram` directly on the host platform's native GPU (Metal on macOS,
+/// CUDA on Linux), bypassing CPU replay. Useful for raw GPU parity verification and benchmarks.
+pub fn run_native_gpu(
+    prog: &lower::PackedProgram,
+    init_packed: &[Vec<u32>],
+    init_generated: u64,
+    max_distinct: Option<u64>,
+) -> Result<(PackedOutcome, GpuStats), String> {
+    #[cfg(target_os = "macos")]
+    {
+        metal_rt::run_metal(prog, init_packed, init_generated, max_distinct)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        cuda_rt::run_cuda(prog, init_packed, init_generated, max_distinct)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (prog, init_packed, init_generated, max_distinct);
+        Err("no native GPU backend on this platform".to_owned())
+    }
 }
 
 /// Result of attempting a GPU/packed check.
@@ -256,6 +288,16 @@ pub fn check_with_options(
                 };
                 (out, st)
             }
+            Backend::Auto => {
+                match run_native_gpu(&prog, &init_packed, init_generated, options.max_distinct) {
+                    Ok(res) => res,
+                    Err(reason) => {
+                        return Ok(GpuCheckResult::Ineligible(Ineligible::new(format!(
+                            "GPU backend fell back to CPU: {reason}"
+                        ))));
+                    }
+                }
+            }
             Backend::Metal => {
                 #[cfg(target_os = "macos")]
                 {
@@ -277,6 +319,30 @@ pub fn check_with_options(
                 {
                     return Ok(GpuCheckResult::Ineligible(Ineligible::new(
                         "Metal backend is only available on macOS",
+                    )));
+                }
+            }
+            Backend::Cuda => {
+                #[cfg(target_os = "linux")]
+                {
+                    match cuda_rt::run_cuda(
+                        &prog,
+                        &init_packed,
+                        init_generated,
+                        options.max_distinct,
+                    ) {
+                        Ok(res) => res,
+                        Err(reason) => {
+                            return Ok(GpuCheckResult::Ineligible(Ineligible::new(format!(
+                                "CUDA backend fell back to CPU: {reason}"
+                            ))));
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+                        "CUDA backend is only available on Linux",
                     )));
                 }
             }

@@ -54,13 +54,13 @@ fn assert_parity(label: &str, prog: &Program) {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let (metal, stats, int_bits) = match gpu_check(prog, &opts, Backend::Metal)
-            .expect("metal gpu")
+        let (metal, stats, int_bits) = match gpu_check(prog, &opts, Backend::Auto)
+            .expect("native gpu")
         {
             GpuCheckResult::Checked { report, stats, int_bits, .. } => (report, stats, int_bits),
-            GpuCheckResult::Ineligible(e) => panic!("{label}: ineligible on Metal: {e}"),
+            GpuCheckResult::Ineligible(e) => panic!("{label}: ineligible on GPU: {e}"),
         };
         assert_eq!(
             outcome_tag(&cpu.outcome),
@@ -279,7 +279,7 @@ fn parity_audit_r21_raw() {
         eval::{PackedOutcome, run_packed_cpu},
         layout::PackError,
         lower::lower,
-        metal_rt::run_metal,
+        run_native_gpu,
     };
 
     fn run_raw(src: &str, model: &str) -> (Outcome, PackedOutcome, PackedOutcome) {
@@ -314,8 +314,8 @@ fn parity_audit_r21_raw() {
                 continue;
             }
             let po = run_packed_cpu(&p, &init_packed, init_gen, None);
-            let (mo, _) = run_metal(&p, &init_packed, init_gen, None)
-                .unwrap_or_else(|e| panic!("{model}: metal err: {e}"));
+            let (mo, _) = run_native_gpu(&p, &init_packed, init_gen, None)
+                .unwrap_or_else(|e| panic!("{model}: gpu err: {e}"));
             if matches!(po, PackedOutcome::IntOverflow) || matches!(mo, PackedOutcome::IntOverflow)
             {
                 continue;
@@ -611,7 +611,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
 "#;
         let prog = load_src(src, "m");
         let opts = Options { max_distinct: Some(10), ..Options::default() };
-        for backend in [Backend::PackedCpu, Backend::Metal] {
+        for backend in [Backend::PackedCpu, Backend::Auto] {
             match gpu_check(&prog, &opts, backend).unwrap() {
                 GpuCheckResult::Checked { report, .. } => {
                     assert!(
@@ -697,7 +697,7 @@ model m { init = State::init; next = State::next; invariants = [State::ok]; dead
             init_states.iter().map(|s| packed.layout.pack_state(s).unwrap()).collect();
         let cpu_ok = matches!(cpu.outcome, Outcome::Ok);
         let p_out = run_packed_cpu(&packed, &init_packed, init_generated, None);
-        let (m_out, _) = run_metal(&packed, &init_packed, init_generated, None).unwrap();
+        let (m_out, _) = run_native_gpu(&packed, &init_packed, init_generated, None).unwrap();
         let p_ok = matches!(p_out, PackedOutcome::Ok { .. });
         let m_ok = matches!(m_out, PackedOutcome::Ok { .. });
         assert_eq!(cpu_ok, p_ok, "{name}: CPU={:?} vs PackedCpu={p_out:?}", cpu.outcome);
@@ -935,7 +935,7 @@ model m {
     for (label, prog) in &bench_cases {
         let opts = Options::default();
         let cpu: Report = cpu_check(prog, &opts);
-        let (metal, stats) = match gpu_check(prog, &opts, Backend::Metal).expect("metal") {
+        let (metal, stats) = match gpu_check(prog, &opts, Backend::Auto).expect("gpu") {
             GpuCheckResult::Checked { report, stats, .. } => (report, stats),
             GpuCheckResult::Ineligible(e) => panic!("{label}: {e}"),
         };
@@ -979,7 +979,7 @@ fn bench_ewd998_n4() {
     let opts = Options::default();
     let gpu_opts = GpuOptions { skip_liveness: true };
     let (report, stats, int_bits) =
-        match check_with_options(&prog, &opts, gpu_opts, Backend::Metal).expect("metal") {
+        match check_with_options(&prog, &opts, gpu_opts, Backend::Auto).expect("gpu") {
             GpuCheckResult::Checked { report, stats, int_bits, .. } => (report, stats, int_bits),
             GpuCheckResult::Ineligible(e) => panic!("ewd998 N=4 ineligible: {e}"),
         };
@@ -1095,7 +1095,7 @@ fn corpus_census() {
                     if prog.model.properties.is_empty() && packed.actions.len() <= 200 {
                         let cpu = cpu_check(&prog, &opts);
                         if !matches!(cpu.outcome, Outcome::Error { .. }) && cpu.distinct <= 50_000 {
-                            match gpu_check(&prog, &opts, Backend::Metal) {
+                            match gpu_check(&prog, &opts, Backend::Auto) {
                                 Ok(GpuCheckResult::Checked { report: gpu, stats, .. }) => {
                                     parity_checked += 1;
                                     let ok = outcome_tag(&cpu.outcome) == outcome_tag(&gpu.outcome)
@@ -1177,7 +1177,7 @@ fn bench_key_value_store_small() {
     let prog = load_spec("key_value_store.spock", Some("small"));
     let opts = Options::default();
     let cpu = cpu_check(&prog, &opts);
-    let gpu = match gpu_check(&prog, &opts, Backend::Metal).expect("metal") {
+    let gpu = match gpu_check(&prog, &opts, Backend::Auto).expect("gpu") {
         GpuCheckResult::Checked { report, stats, .. } => (report, stats),
         GpuCheckResult::Ineligible(e) => panic!("key_value_store::small ineligible: {e}"),
     };
@@ -1215,7 +1215,7 @@ fn bench_key_value_store_large() {
     );
     let prog = load_src(&src, "large");
     let opts = Options::default();
-    let (gpu, stats) = match gpu_check(&prog, &opts, Backend::Metal).expect("metal") {
+    let (gpu, stats) = match gpu_check(&prog, &opts, Backend::Auto).expect("gpu") {
         GpuCheckResult::Checked { report, stats, .. } => (report, stats),
         GpuCheckResult::Ineligible(e) => panic!("key_value_store::large ineligible: {e}"),
     };
@@ -1294,7 +1294,7 @@ fn bench_lamport_mutex_n4() {
     );
     let prog = load_src(&src, "four_procs");
     let opts = Options::default();
-    let res = gpu_check(&prog, &opts, Backend::Metal).expect("metal lamport_mutex n4");
+    let res = gpu_check(&prog, &opts, Backend::Auto).expect("gpu lamport_mutex n4");
     let GpuCheckResult::Checked { report, stats, int_bits, replayed_on_cpu } = res else {
         panic!("lamport_mutex::four_procs unexpectedly ineligible");
     };
@@ -1350,7 +1350,7 @@ fn parity_p2ai_p2aj_and_paxos() {
         let prog = load_src(&src, "m");
         let opts = Options::default();
         let cpu = spock_engine::check(&prog, &opts);
-        let gpu = gpu_check(&prog, &opts, Backend::Metal).expect("metal p2ai");
+        let gpu = gpu_check(&prog, &opts, Backend::Auto).expect("gpu p2ai");
         match gpu {
             GpuCheckResult::Checked { report, stats, .. } => {
                 assert_eq!(
@@ -1378,7 +1378,7 @@ fn parity_p2ah_p2ak_raw() {
         eval::{PackedOutcome, run_packed_cpu},
         layout::PackError,
         lower::lower,
-        metal_rt::run_metal,
+        run_native_gpu,
     };
     let tag_cpu = |o: &Outcome| -> &'static str {
         match o {
@@ -1444,7 +1444,7 @@ fn parity_p2ah_p2ak_raw() {
                     }
                     let po = run_packed_cpu(&pp, &init_packed, init_generated, None);
                     let (mo, _) =
-                        run_metal(&pp, &init_packed, init_generated, None).expect("run metal");
+                        run_native_gpu(&pp, &init_packed, init_generated, None).expect("run gpu");
                     if matches!(po, PackedOutcome::IntOverflow | PackedOutcome::SeqOverflow)
                         || matches!(mo, PackedOutcome::IntOverflow | PackedOutcome::SeqOverflow)
                     {
@@ -1567,27 +1567,28 @@ fn parity_p0u_p2am_p2an_raw() {
     use spock_gpu::{
         eval::{PackedOutcome, run_packed_cpu},
         lower::lower,
-        metal_rt::run_metal,
+        run_native_gpu,
     };
-    let run_raw_one =
-        |src: &str, mname: &str| -> (Outcome, PackedOutcome, PackedOutcome, GpuCheckResult) {
-            let prog = load_src(src, mname);
-            let opts = Options::default();
-            let cpu = spock_engine::check(&prog, &opts);
-            let spock_engine::Seed::Ready { consts, init_states, init_generated } =
-                spock_engine::seed(&prog, &opts)
-            else {
-                panic!("{mname}: unexpected Seed::Done");
-            };
-            let pp = lower(&prog, &consts, &init_states, 6, 3, false)
-                .unwrap_or_else(|e| panic!("{mname}: unexpectedly ineligible: {e}"));
-            let init_packed: Vec<Vec<u32>> =
-                init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
-            let packed = run_packed_cpu(&pp, &init_packed, init_generated, None);
-            let (metal, _) = run_metal(&pp, &init_packed, init_generated, None).expect("run metal");
-            let api = gpu_check(&prog, &opts, Backend::Metal).expect("gpu_check");
-            (cpu.outcome, packed, metal, api)
+    let run_raw_one = |src: &str,
+                       mname: &str|
+     -> (Outcome, PackedOutcome, PackedOutcome, GpuCheckResult) {
+        let prog = load_src(src, mname);
+        let opts = Options::default();
+        let cpu = spock_engine::check(&prog, &opts);
+        let spock_engine::Seed::Ready { consts, init_states, init_generated } =
+            spock_engine::seed(&prog, &opts)
+        else {
+            panic!("{mname}: unexpected Seed::Done");
         };
+        let pp = lower(&prog, &consts, &init_states, 6, 3, false)
+            .unwrap_or_else(|e| panic!("{mname}: unexpectedly ineligible: {e}"));
+        let init_packed: Vec<Vec<u32>> =
+            init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
+        let packed = run_packed_cpu(&pp, &init_packed, init_generated, None);
+        let (metal, _) = run_native_gpu(&pp, &init_packed, init_generated, None).expect("run gpu");
+        let api = gpu_check(&prog, &opts, Backend::Auto).expect("gpu_check");
+        (cpu.outcome, packed, metal, api)
+    };
 
     // P0-U: WideSet temporary with out-of-domain element MUST bail out with SetDomainExceeded
     // (and `gpu_check` MUST return Ineligible for CPU fallback), NEVER silent Ok!
@@ -1833,8 +1834,7 @@ model bind_2e31 { init = State::init; next = State::n_bind; deadlock = false; }
 fn parity_p0v_canonical_constant_sets() {
     use spock_gpu::eval::{PackedOutcome, run_packed_cpu};
     use spock_gpu::lower::lower;
-    #[cfg(target_os = "macos")]
-    use spock_gpu::metal_rt::run_metal;
+    use spock_gpu::run_native_gpu;
 
     let src = r#"
 type Phase = | A | B | C
@@ -1881,10 +1881,7 @@ model struct_set_eq { init = State::init; next = State::step; invariants = [Stat
         let init_packed: Vec<Vec<u32>> =
             init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
         let packed = run_packed_cpu(&pp, &init_packed, init_generated, None);
-        #[cfg(target_os = "macos")]
-        let metal = run_metal(&pp, &init_packed, init_generated, None).expect("run metal").0;
-        #[cfg(not(target_os = "macos"))]
-        let metal = packed.clone();
+        let metal = run_native_gpu(&pp, &init_packed, init_generated, None).expect("run gpu").0;
         (cpu.outcome, packed, metal)
     };
 
