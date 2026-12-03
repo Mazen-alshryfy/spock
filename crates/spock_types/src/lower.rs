@@ -141,6 +141,7 @@ fn lower_files(
         bound_consts: Vec::new(),
         closures: 0,
         steps_to: HashMap::new(),
+        depth: 0,
     };
     lowerer.run()?;
     let program = &mut lowerer.program;
@@ -441,7 +442,14 @@ struct Lowerer<'a> {
     /// The action made for each action that `steps_to` or a refinement asks about, which
     /// steps to a given state (`make.rs`).
     steps_to: HashMap<ActionId, ActionId>,
+    /// Current expression/step recursion depth, bounded by `MAX_EXPR_DEPTH`.
+    depth: usize,
 }
+
+#[cfg(target_arch = "wasm32")]
+const MAX_EXPR_DEPTH: usize = 512;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_EXPR_DEPTH: usize = 12_000;
 
 /// What a body is: what it may contain and what `self` is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1757,7 +1765,16 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr_inner(&mut self, b: &mut Body, e: &Expr, want: Option<Ty>) -> R<ir::Expr> {
-        crate::grow_stack(|| self.expr_inner_body(b, e, want))
+        if self.depth >= MAX_EXPR_DEPTH {
+            return err(
+                e.span,
+                format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
+            );
+        }
+        self.depth += 1;
+        let res = crate::grow_stack(|| self.expr_inner_body(b, e, want));
+        self.depth -= 1;
+        res
     }
 
     fn expr_inner_body(&mut self, b: &mut Body, e: &Expr, want: Option<Ty>) -> R<ir::Expr> {
@@ -3409,7 +3426,16 @@ impl<'a> Lowerer<'a> {
 
     /// The step `e` takes: a state, an action call, or a choice of steps.
     fn step(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {
-        crate::grow_stack(|| self.step_inner(b, e, state))
+        if self.depth >= MAX_EXPR_DEPTH {
+            return err(
+                e.span,
+                format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
+            );
+        }
+        self.depth += 1;
+        let res = crate::grow_stack(|| self.step_inner(b, e, state));
+        self.depth -= 1;
+        res
     }
 
     fn step_inner(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {

@@ -9,9 +9,16 @@ use crate::{
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
+/// Maximum expression nesting depth accepted before returning a diagnostic instead of
+/// risking a stack overflow (tighter on `wasm32`, where host JS engines cap the call stack).
+#[cfg(target_arch = "wasm32")]
+const MAX_EXPR_DEPTH: usize = 512;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_EXPR_DEPTH: usize = 12_000;
+
 /// Parses a whole file.
 pub fn parse(source: &str) -> Result<File> {
-    let mut parser = Parser { tokens: lex(source)?, pos: 0 };
+    let mut parser = Parser::new(lex(source)?);
     let mut items = Vec::new();
     while !parser.at_eof() {
         items.push(parser.item()?);
@@ -21,7 +28,7 @@ pub fn parse(source: &str) -> Result<File> {
 
 /// Parses one expression, for tests and tools.
 pub fn parse_expr(source: &str) -> Result<Expr> {
-    let mut parser = Parser { tokens: lex(source)?, pos: 0 };
+    let mut parser = Parser::new(lex(source)?);
     let expr = parser.expr()?;
     if !parser.at_eof() {
         return Err(parser.unexpected("the end of the expression"));
@@ -32,7 +39,7 @@ pub fn parse_expr(source: &str) -> Result<Expr> {
 /// Parses a trace's changes of a state, `x = 1, pc[a] = Write`, as `spock check` prints
 /// them, one or more with a `,` between them (RFD0008).
 pub fn parse_changes(source: &str) -> Result<Vec<Change>> {
-    let mut parser = Parser { tokens: lex(source)?, pos: 0 };
+    let mut parser = Parser::new(lex(source)?);
     let mut changes = vec![parser.change()?];
     while parser.eat(Punct::Comma) && !parser.at_eof() {
         changes.push(parser.change()?);
@@ -45,7 +52,7 @@ pub fn parse_changes(source: &str) -> Result<Vec<Change>> {
 
 /// Parses a path into a state, `x` or `pc[a].pc`, as a trace's JSON names a part of one.
 pub fn parse_path(source: &str) -> Result<Vec<PathStep>> {
-    let mut parser = Parser { tokens: lex(source)?, pos: 0 };
+    let mut parser = Parser::new(lex(source)?);
     let path = parser.path_steps()?;
     if !parser.at_eof() {
         return Err(parser.unexpected("the end of the path"));
@@ -56,6 +63,27 @@ pub fn parse_path(source: &str) -> Result<Vec<PathStep>> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Parser { tokens, pos: 0, depth: 0 }
+    }
+
+    fn too_deep(&self, span: Span) -> Diagnostic {
+        Diagnostic::new(span, format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"))
+    }
+
+    fn with_depth<T>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(self.too_deep(span));
+        }
+        self.depth += 1;
+        let res = grow_stack(|| f(self));
+        self.depth -= 1;
+        res
+    }
 }
 
 /// Binary operators: their level (RFD0001's table) and associativity.
@@ -650,15 +678,21 @@ impl Parser {
 
     /// An expression whose operators are all at `min_level` or tighter.
     fn binary(&mut self, min_level: u8, r: Restrict) -> Result<Expr> {
-        grow_stack(|| self.binary_inner(min_level, r))
+        let span = self.span();
+        self.with_depth(span, |p| p.binary_inner(min_level, r))
     }
 
     fn binary_inner(&mut self, min_level: u8, r: Restrict) -> Result<Expr> {
         let mut lhs = self.prefix(r)?;
         let mut last_level = None;
+        let mut chain = 0usize;
         while let Some((op, level, assoc)) = infix(self.peek()) {
             if level < min_level {
                 break;
+            }
+            chain += 1;
+            if self.depth + chain > MAX_EXPR_DEPTH {
+                return Err(self.too_deep(self.span()));
             }
             if assoc == Assoc::None && last_level == Some(level) {
                 let what = if level == 4 { "comparisons" } else { "ranges" };
@@ -686,10 +720,6 @@ impl Parser {
     }
 
     fn prefix(&mut self, r: Restrict) -> Result<Expr> {
-        grow_stack(|| self.prefix_inner(r))
-    }
-
-    fn prefix_inner(&mut self, r: Restrict) -> Result<Expr> {
         let op = match self.peek() {
             Tok::Punct(Punct::Bang) => UnaryOp::Not,
             Tok::Punct(Punct::Minus) => UnaryOp::Neg,
@@ -700,10 +730,12 @@ impl Parser {
             let end = self.bump().span;
             return Ok(Expr { kind: ExprKind::Int(i64::MIN), span: start.to(end) });
         }
-        let operand = self.binary(PREFIX_LEVEL, r)?;
-        Ok(Expr {
-            span: start.to(operand.span),
-            kind: ExprKind::Unary { op, operand: Box::new(operand) },
+        self.with_depth(start, |p| {
+            let operand = p.binary_inner(PREFIX_LEVEL, r)?;
+            Ok(Expr {
+                span: start.to(operand.span),
+                kind: ExprKind::Unary { op, operand: Box::new(operand) },
+            })
         })
     }
 
@@ -992,6 +1024,9 @@ impl Parser {
         let mut branches = Vec::new();
         let mut acc: Option<Expr> = None;
         loop {
+            if self.depth + branches.len() >= MAX_EXPR_DEPTH {
+                return Err(self.too_deep(self.span()));
+            }
             let start = self.expect_kw(Keyword::If)?;
             let cond = self.expr_restricted(NO_STRUCT)?;
             let then = self.block()?;

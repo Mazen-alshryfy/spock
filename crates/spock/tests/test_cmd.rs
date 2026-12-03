@@ -364,4 +364,20 @@ model m {{ init = State::init; next = State::b; invariants = [State::inv]; deadl
     let run = spock(dir.path(), &["test", "deep.spock"]);
     assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(run.stdout.contains("ok    deep.spock m ("), "{}", run.stdout);
+
+    // Beyond the nesting limit returns a clean diagnostic (exit 150), never a stack overflow.
+    let terms_huge = vec!["self.x == 0"; 13_000].join(" || ");
+    let spec_huge = format!(
+        "struct State {{ x: 0..=1, k: 0..=1 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0, k: 0 }} }}
+    action b(self) -> State {{ require self.k < 1; Self {{ ..self, k: 1 }} }}
+    fn inv(self) -> Bool {{ {terms_huge} }}
+}}
+model m {{ init = State::init; next = State::b; invariants = [State::inv]; deadlock = false; }}"
+    );
+    fs::write(dir.path().join("too_deep.spock"), spec_huge).unwrap();
+    let run = spock(dir.path(), &["check", "too_deep.spock", "--no-cache"]);
+    assert_eq!(run.code, 150, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("expression is nested deeper than"), "stderr:\n{}", run.stderr);
 }
