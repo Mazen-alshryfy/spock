@@ -284,7 +284,7 @@ fn run_check(
                 let words = if stats.state_words == 1 { "word" } else { "words" };
                 if replayed_on_cpu {
                     eprintln!(
-                        "spock: checked on {label} ({} {words}, {}b ints; replayed violation on CPU)",
+                        "spock: checked on {label} ({} {words}, {}b ints; replayed on CPU)",
                         stats.state_words, int_bits
                     );
                 } else {
