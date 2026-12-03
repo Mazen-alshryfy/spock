@@ -489,3 +489,223 @@ impl BinaryOp {
         }
     }
 }
+
+enum DropNode {
+    Expr(ExprKind),
+    Type(TypeExprKind),
+    Pattern(PatternKind),
+}
+
+fn push_type(work: &mut Vec<DropNode>, mut t: TypeExpr) {
+    work.push(DropNode::Type(std::mem::replace(&mut t.kind, TypeExprKind::Tuple(Vec::new()))));
+}
+
+fn push_pattern(work: &mut Vec<DropNode>, mut p: Pattern) {
+    work.push(DropNode::Pattern(std::mem::replace(&mut p.kind, PatternKind::Wild)));
+}
+
+fn push_block(work: &mut Vec<DropNode>, mut block: Block) {
+    for stmt in block.stmts.drain(..) {
+        match stmt {
+            Stmt::Let { pattern, ty, value, .. } => {
+                push_pattern(work, pattern);
+                if let Some(t) = ty {
+                    push_type(work, t);
+                }
+                push_expr(work, value);
+            }
+            Stmt::Require { cond, .. } => push_expr(work, cond),
+            Stmt::RequireLet { pattern, value, .. } => {
+                push_pattern(work, pattern);
+                push_expr(work, value);
+            }
+        }
+    }
+    push_expr(work, *block.tail);
+}
+
+fn push_binders(work: &mut Vec<DropNode>, binders: Vec<Binder>) {
+    for b in binders {
+        push_pattern(work, b.pattern);
+        match b.domain {
+            Domain::In(e) => push_expr(work, e),
+            Domain::Type(t) => push_type(work, t),
+        }
+    }
+}
+
+fn push_expr(work: &mut Vec<DropNode>, mut e: Expr) {
+    work.push(DropNode::Expr(std::mem::replace(&mut e.kind, ExprKind::SelfValue)));
+}
+
+fn push_exprs(work: &mut Vec<DropNode>, exprs: Vec<Expr>) {
+    for e in exprs {
+        push_expr(work, e);
+    }
+}
+
+fn push_args(work: &mut Vec<DropNode>, args: Vec<Arg>) {
+    for a in args {
+        push_expr(work, a.value);
+    }
+}
+
+fn push_opt_expr(work: &mut Vec<DropNode>, opt: Option<Box<Expr>>) {
+    if let Some(e) = opt {
+        push_expr(work, *e);
+    }
+}
+
+fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
+    match kind {
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Path(_)
+        | ExprKind::SelfValue
+        | ExprKind::Hole => {}
+        ExprKind::Tuple(v) | ExprKind::Set(v) | ExprKind::Seq(v) | ExprKind::AnyOf(v) => {
+            push_exprs(work, v);
+        }
+        ExprKind::SetOf { value, binders, filter } => {
+            push_expr(work, *value);
+            push_binders(work, binders);
+            push_opt_expr(work, filter);
+        }
+        ExprKind::Map(pairs) => {
+            for (k, v) in pairs {
+                push_expr(work, k);
+                push_expr(work, v);
+            }
+        }
+        ExprKind::MapOf { key, value, binders } => {
+            push_expr(work, *key);
+            push_expr(work, *value);
+            push_binders(work, binders);
+        }
+        ExprKind::Struct { fields, base, .. } => {
+            for (_, v) in fields {
+                if let Some(e) = v {
+                    push_expr(work, e);
+                }
+            }
+            push_opt_expr(work, base);
+        }
+        ExprKind::Call { callee: base, args } | ExprKind::Method { receiver: base, args, .. } => {
+            push_expr(work, *base);
+            push_args(work, args);
+        }
+        ExprKind::Field { base, .. }
+        | ExprKind::Component { base, .. }
+        | ExprKind::Unary { operand: base, .. } => push_expr(work, *base),
+        ExprKind::Index { base: a, index: b }
+        | ExprKind::Binary { lhs: a, rhs: b, .. }
+        | ExprKind::Range { lo: a, hi: b, .. } => {
+            push_expr(work, *a);
+            push_expr(work, *b);
+        }
+        ExprKind::If { cond, then, otherwise } => {
+            push_expr(work, *cond);
+            push_block(work, then);
+            push_opt_expr(work, otherwise);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            push_expr(work, *scrutinee);
+            for arm in arms {
+                push_pattern(work, arm.pattern);
+                push_expr(work, arm.body);
+            }
+        }
+        ExprKind::Block(block) => push_block(work, block),
+        ExprKind::Quant { binders, body, .. } => {
+            push_binders(work, binders);
+            push_block(work, body);
+        }
+        ExprKind::Closure { params, body } => {
+            for p in params {
+                push_type(work, p.ty);
+            }
+            push_expr(work, *body);
+        }
+    }
+}
+
+fn drop_iter(first: DropNode) {
+    let mut work = vec![first];
+    while let Some(node) = work.pop() {
+        match node {
+            DropNode::Expr(kind) => drain_expr(&mut work, kind),
+            DropNode::Type(kind) => match kind {
+                TypeExprKind::Path(_, args) | TypeExprKind::Tuple(args) => {
+                    for t in args {
+                        push_type(&mut work, t);
+                    }
+                }
+                TypeExprKind::Range { lo, hi, .. } => {
+                    push_expr(&mut work, *lo);
+                    push_expr(&mut work, *hi);
+                }
+            },
+            DropNode::Pattern(kind) => match kind {
+                PatternKind::Wild
+                | PatternKind::Path(_)
+                | PatternKind::Int(_)
+                | PatternKind::Bool(_) => {}
+                PatternKind::Positional(_, pats)
+                | PatternKind::Tuple(pats)
+                | PatternKind::Or(pats) => {
+                    for p in pats {
+                        push_pattern(&mut work, p);
+                    }
+                }
+                PatternKind::Named { fields, .. } => {
+                    for (_, p) in fields {
+                        if let Some(p) = p {
+                            push_pattern(&mut work, p);
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if !matches!(
+            self.kind,
+            ExprKind::Bool(_)
+                | ExprKind::Int(_)
+                | ExprKind::Path(_)
+                | ExprKind::SelfValue
+                | ExprKind::Hole
+        ) {
+            drop_iter(DropNode::Expr(std::mem::replace(&mut self.kind, ExprKind::SelfValue)));
+        }
+    }
+}
+
+impl Drop for TypeExpr {
+    fn drop(&mut self) {
+        match &self.kind {
+            TypeExprKind::Path(_, args) if args.is_empty() => {}
+            TypeExprKind::Tuple(items) if items.is_empty() => {}
+            _ => {
+                drop_iter(DropNode::Type(std::mem::replace(
+                    &mut self.kind,
+                    TypeExprKind::Tuple(Vec::new()),
+                )));
+            }
+        }
+    }
+}
+
+impl Drop for Pattern {
+    fn drop(&mut self) {
+        if !matches!(
+            self.kind,
+            PatternKind::Wild | PatternKind::Path(_) | PatternKind::Int(_) | PatternKind::Bool(_)
+        ) {
+            drop_iter(DropNode::Pattern(std::mem::replace(&mut self.kind, PatternKind::Wild)));
+        }
+    }
+}

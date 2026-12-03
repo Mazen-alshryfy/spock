@@ -64,11 +64,12 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    no_paren_range_before: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Parser { tokens, pos: 0, depth: 0 }
+        Parser { tokens, pos: 0, depth: 0, no_paren_range_before: 0 }
     }
 
     fn too_deep(&self, span: Span, what: &str) -> Diagnostic {
@@ -598,12 +599,63 @@ impl Parser {
         Ok(TypeExpr { span: start.to(self.prev_span()), kind: TypeExprKind::Path(path, args) })
     }
 
+    /// Whether a `(` at `self.pos` can start a parenthesized range bound like `(N - 1)..=N`.
+    fn looks_like_paren_range(&mut self) -> bool {
+        if self.pos < self.no_paren_range_before {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut saw_rparen = false;
+        for i in self.pos..self.tokens.len() {
+            match self.tokens[i].tok {
+                Tok::Punct(Punct::LParen) => depth += 1,
+                Tok::Punct(Punct::RParen) => {
+                    saw_rparen = true;
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return matches!(
+                            self.tokens.get(i + 1).map(|t| &t.tok),
+                            Some(Tok::Punct(
+                                Punct::DotDot
+                                    | Punct::DotDotEq
+                                    | Punct::Plus
+                                    | Punct::Minus
+                                    | Punct::Star
+                                    | Punct::Slash
+                                    | Punct::Percent
+                            ))
+                        );
+                    }
+                }
+                Tok::Punct(
+                    Punct::Comma
+                    | Punct::DotDot
+                    | Punct::DotDotEq
+                    | Punct::Semi
+                    | Punct::LBrace
+                    | Punct::RBrace,
+                )
+                | Tok::Eof => {
+                    if !saw_rparen {
+                        self.no_paren_range_before = i;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// `lo..hi` or `lo..=hi` in a type, if that's what comes next.
     fn try_range_type(&mut self) -> Option<TypeExpr> {
         if !matches!(
             self.peek(),
             Tok::Int(_) | Tok::Ident(_) | Tok::Punct(Punct::Minus | Punct::LParen)
         ) {
+            return None;
+        }
+        if matches!(self.peek(), Tok::Punct(Punct::LParen)) && !self.looks_like_paren_range() {
             return None;
         }
         let save = self.pos;
@@ -871,9 +923,10 @@ impl Parser {
                 if self.at(Punct::RParen) {
                     return Err(Diagnostic::new(start.to(self.span()), "spock has no `()` value"));
                 }
-                let first = self.expr()?;
+                let mut first = self.expr()?;
                 if self.eat(Punct::RParen) {
-                    return Ok(Expr { span: start.to(self.prev_span()), ..first });
+                    first.span = start.to(self.prev_span());
+                    return Ok(first);
                 }
                 self.expect(Punct::Comma).map_err(|_| self.unexpected("`,` or `)`"))?;
                 let mut items = vec![first];

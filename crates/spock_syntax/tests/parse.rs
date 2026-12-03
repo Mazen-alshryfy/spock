@@ -329,4 +329,18 @@ fn deep_types_and_patterns_return_a_diagnostic() {
     );
     let err = parse(&deep_pat).expect_err("deep pattern should error");
     assert!(err.message.contains("pattern is nested deeper than"), "{}", err.message);
+
+    // P1-X residual: 10,000-level nested tuple type parses and drops cleanly without
+    // overflowing the stack or quadratic backtracking in `try_range_type`.
+    let mut ty = String::from("0..=1");
+    for _ in 0..10_000 {
+        ty = format!("({ty}, 0..=1)");
+    }
+    let deep_tuple = format!("fn deep(v: {ty}) -> Bool {{ true }}");
+    let m = parse(&deep_tuple).expect("10,000-level tuple type should parse and drop cleanly");
+    drop(m);
+
+    // Parenthesized range bounds inside tuples still parse cleanly.
+    let paren_range = "struct S { x: ((N - 1)..=N, 0..=(N - 1)) }";
+    assert!(parse(paren_range).is_ok());
 }
