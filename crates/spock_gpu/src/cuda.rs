@@ -1045,12 +1045,17 @@ extern "C" __global__ void claim_candidates(
         wi_base = shfl_idx32(am, wi_base, first_lane);
         uint wi = wi_base + lane_off;
         uint sid = params.seen_count + wi;
+        uint out_i = params.front_out_base + wi;
 
-        size_t dst = size_t(sid) * size_t(STATE_WORDS);
-        for (uint w = 0u; w < STATE_WORDS; ++w) seen_slab[dst + w] = c[w];
-        winner_slots[wi] = win_slot;
-        winner_sids[wi]  = sid + 1u;
-        frontier_out[params.front_out_base + wi] = sid;
+        if (wi < params.slice_cap && out_i < params.cand_cap && sid < params.new_k) {
+            size_t dst = size_t(sid) * size_t(STATE_WORDS);
+            for (uint w = 0u; w < STATE_WORDS; ++w) seen_slab[dst + w] = c[w];
+            winner_slots[wi] = win_slot;
+            winner_sids[wi]  = sid + 1u;
+            frontier_out[out_i] = sid;
+        } else {
+            record_fault(status, 6u, 0u);
+        }
 
         uint flags = 0u;
         int inv = check_invariants(c, flags);

@@ -2149,3 +2149,58 @@ model one_viol { init = State::init; next = State::next; invariants = [State::on
         GpuCheckResult::Ineligible(e) => panic!("big2 one_viol ineligible: {e}"),
     }
 }
+
+#[test]
+fn parity_p1u_slab_frontier_growth() {
+    use spock_gpu::{eval::PackedOutcome, lower::lower, run_native_gpu};
+    // Regression test for P1-U: CUDA SLAB kept a single `front_cap` across frontier_a/frontier_b,
+    // writing 3.2 MB past the smaller buffer after a level grew frontier_b and swapped buffers.
+    let src = r#"
+struct State { lvl: 0..=4, a: 0..=63, b: 0..=63, c: 0..=146, e: 0..=1, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255 }
+impl State {
+    action init() -> State { State { lvl: 0, a: 0, b: 0, c: 0, e: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0 } }
+    action fan_a(self) -> State { require self.lvl == 0; any a in 0..=63 { Self { ..self, lvl: 1, a } } }
+    action fan_b(self) -> State { require self.lvl == 1; any b in 0..=63 { Self { ..self, lvl: 2, b } } }
+    action fan_c1(self) -> State { require self.lvl == 2; any c in 0..=63 { Self { ..self, lvl: 3, c } } }
+    action fan_c2(self) -> State { require self.lvl == 2; any c in 64..=127 { Self { ..self, lvl: 3, c } } }
+    action fan_c3(self) -> State { require self.lvl == 2; any c in 128..=146 { Self { ..self, lvl: 3, c } } }
+    action step_d(self) -> State { require self.lvl == 3; Self { ..self, lvl: 4 } }
+    action step_e(self) -> State { require self.lvl == 3 && self.c < 64; Self { ..self, lvl: 4, e: 1 } }
+    action next(self) -> State { any { self.fan_a(), self.fan_b(), self.fan_c1(), self.fan_c2(), self.fan_c3(), self.step_d(), self.step_e() } }
+    fn inv(self) -> Bool { true }
+    fn many(self) -> Bool { !(self.lvl == 4 && self.e == 1) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model many_viol { init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }
+"#;
+    let opts = Options::default();
+    let prog = load_src(src, "m");
+    let spock_engine::Seed::Ready { consts, init_states, init_generated } =
+        spock_engine::seed(&prog, &opts)
+    else {
+        panic!("P1-U: unexpected Seed::Done");
+    };
+    let pp = lower(&prog, &consts, &init_states, 6, 3, false).expect("P1-U lower");
+    assert!(pp.layout.total_bits > 63, "P1-U test must exercise SLAB tier");
+    let init_packed: Vec<Vec<u32>> =
+        init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
+    let (raw_out, _) = run_native_gpu(&pp, &init_packed, init_generated, None).expect("P1-U gpu");
+    assert_eq!(
+        raw_out,
+        PackedOutcome::Ok { distinct: 1_470_529, generated: 1_470_529, depth: 5 },
+        "P1-U SLAB frontier growth mismatch"
+    );
+
+    let prog_v = load_src(src, "many_viol");
+    match gpu_check(&prog_v, &opts, Backend::Auto).expect("P1-U many_viol") {
+        GpuCheckResult::Checked { report, replayed_on_cpu, .. } => {
+            assert!(
+                matches!(report.outcome, Outcome::InvariantViolated { .. }),
+                "P1-U many_viol missed violation: {:?}",
+                report.outcome
+            );
+            assert!(replayed_on_cpu);
+        }
+        GpuCheckResult::Ineligible(e) => panic!("P1-U many_viol ineligible: {e}"),
+    }
+}

@@ -1756,12 +1756,17 @@ kernel void claim_candidates(
             wi_base = simd_broadcast_first(wi_base);
             uint lid = lid_base + lane_off;
             uint wi = wi_base + lane_off;
+            uint out_i = params.front_out_base + wi;
 
-            device uint* dst = pslab_ptr_w(part_slab_ptrs, b, lid);
-            for (uint w = 0u; w < STATE_WORDS; ++w) dst[w] = c[w];
-            winner_slots[wi] = win_slot;
-            winner_vals[wi] = h2_shifted | (lid + 1u);
-            frontier_out[params.front_out_base + wi] = (b << 20u) | lid;
+            if (wi < params.new_k && out_i < params.cand_cap) {
+                device uint* dst = pslab_ptr_w(part_slab_ptrs, b, lid);
+                for (uint w = 0u; w < STATE_WORDS; ++w) dst[w] = c[w];
+                winner_slots[wi] = win_slot;
+                winner_vals[wi] = h2_shifted | (lid + 1u);
+                frontier_out[out_i] = (b << 20u) | lid;
+            } else {
+                record_fault(status, 6u, 0u);
+            }
 
             uint flags = 0u;
             int inv = check_invariants(c, flags);

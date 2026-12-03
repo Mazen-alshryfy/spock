@@ -2067,6 +2067,8 @@ fn run_slab(
             write_pod(
                 &params_buf,
                 ParamsWords {
+                    cand_cap: checked_u32(front_b_cap, "slab front_b_cap")?,
+                    new_k: checked_u32(win_cap, "slab win_cap")?,
                     front_out_base: checked_u32(next_total, "slab front_out_base")?,
                     part_k,
                     part_mask: (1u32 << part_k) - 1,

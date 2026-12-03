@@ -1701,11 +1701,12 @@ fn run_slab(
     seen_slab.upload_slice(&host_slab[..seen_count * w])?;
     drop(host_slab);
 
-    let mut front_cap = seen_count.saturating_mul(4).max(1 << 16);
-    let mut frontier_a = ctx.alloc(front_cap * 4)?;
+    let mut front_a_cap = seen_count.saturating_mul(4).max(1 << 16);
+    let mut front_b_cap = front_a_cap;
+    let mut frontier_a = ctx.alloc(front_a_cap * 4)?;
     frontier_a.upload_slice(&host_front)?;
     drop(host_front);
-    let mut frontier_b = ctx.alloc(front_cap * 4)?;
+    let mut frontier_b = ctx.alloc(front_b_cap * 4)?;
 
     let mut cand_cap: usize =
         (ctx.total_mem / 16 / (w * 4)).clamp(1 << 16, 1 << 23).next_power_of_two();
@@ -1858,7 +1859,7 @@ fn run_slab(
                     stats.rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
                 }
                 let needed_fb = level_new.saturating_add(cand_count);
-                if needed_fb > front_cap {
+                if needed_fb > front_b_cap {
                     let tg = Instant::now();
                     let new_fc = needed_fb.next_power_of_two();
                     let new_fb = ctx.alloc(new_fc * 4)?;
@@ -1866,7 +1867,14 @@ fn run_slab(
                         new_fb.copy_from_dev(&frontier_b, level_new * 4)?;
                     }
                     frontier_b = new_fb;
-                    front_cap = new_fc;
+                    front_b_cap = new_fc;
+                    stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                }
+                if cand_count > win_cap {
+                    let tg = Instant::now();
+                    win_cap = cand_count.next_power_of_two();
+                    winner_slots = ctx.alloc(win_cap * 4)?;
+                    winner_sids = ctx.alloc(win_cap * 4)?;
                     stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
                 }
 
@@ -1876,8 +1884,11 @@ fn run_slab(
                 let mut params = ParamsWords {
                     seen_count: checked_u32(seen_count, "cuda slab seen_count")?,
                     table_mask: (table_cap - 1) as u32,
+                    cand_cap: checked_u32(front_b_cap, "cuda slab front_b_cap")?,
                     cand_count: cc_u32,
+                    new_k: checked_u32(slab_cap, "cuda slab slab_cap")?,
                     front_out_base: checked_u32(level_new, "cuda slab out_base")?,
+                    slice_cap: checked_u32(win_cap, "cuda slab win_cap")?,
                     ..ParamsWords::default()
                 };
                 let mut p0 = candidates.ptr;
@@ -1902,8 +1913,8 @@ fn run_slab(
                 stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
                 let st: StatusWords = status_buf.download_pod()?;
-                if st.fault_kind == 7 {
-                    return Err("CUDA SLAB claim table overflow".to_owned());
+                if st.fault_kind == 6 || st.fault_kind == 7 {
+                    return Err(format!("CUDA SLAB claim overflow (fault {})", st.fault_kind));
                 }
                 if let Some(out) = decode_fault(prog, st, depth) {
                     stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
@@ -1962,6 +1973,7 @@ fn run_slab(
             ));
         }
         mem::swap(&mut frontier_a, &mut frontier_b);
+        mem::swap(&mut front_a_cap, &mut front_b_cap);
         frontier_len = level_new;
     }
 
