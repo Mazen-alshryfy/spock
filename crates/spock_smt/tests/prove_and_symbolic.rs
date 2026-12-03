@@ -2840,3 +2840,131 @@ model m {
         );
     }
 }
+
+#[test]
+fn audit_p2al_map_key_outside_range_type_preserved() {
+    let spec = r#"
+struct State { m: Map<0..=1, 0..=3>, t: 0..=1 }
+impl State {
+    action init() -> State { State { m: {0 -> 0, 1 -> 0}, t: 0 } }
+    action comp(self) -> State { require self.t == 0; Self { m: { k -> 1 for k in 0..=2 }, t: 1 } }
+    action upd(self) -> State { require self.t == 0; Self { m: self.m.update(2, 1), t: 1 } }
+    action lit(self) -> State { require self.t == 0; Self { m: {0 -> 1, 1 -> 2, 5 -> 3}, t: 1 } }
+    action computed(self) -> State { require self.t == 0; Self { m: self.m.update(self.t + 3, 2), t: 1 } }
+}
+model comp { init = State::init; next = State::comp; deadlock = false; }
+model upd { init = State::init; next = State::upd; deadlock = false; }
+model lit { init = State::init; next = State::lit; deadlock = false; }
+model computed { init = State::init; next = State::computed; deadlock = false; }
+"#;
+    for (mname, bad_key) in [("comp", 2i64), ("upd", 2), ("lit", 5), ("computed", 3)] {
+        let prog = load_inline(spec, Some(mname));
+        let sym =
+            check_symbolic(&prog, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        let SymbolicOutcome::InvariantViolated { trace, .. } = &sym.outcome else {
+            panic!("P2-AL {mname}: expected InvariantViolated, got {sym:#?}");
+        };
+        let last = trace.last().expect("non-empty trace");
+        let spock_ir::Value::Map(entries) = &last.fields[0] else {
+            panic!("P2-AL {mname}: expected Map in fields[0], got {:?}", last.fields[0]);
+        };
+        assert!(
+            entries.iter().any(|(k, _)| *k == spock_ir::Value::Int(bad_key)),
+            "P2-AL {mname}: decoded map dropped out-of-range key {bad_key}: {entries:?}"
+        );
+    }
+
+    // P2-AL residual: composite key types (Tuple, Option, Struct) and nested Map in both
+    // `check_symbolic` and `prove` CTIs must preserve the out-of-type entry!
+    let comp_spec = r#"
+struct P { a: 0..=1, b: Bool }
+struct State {
+    mt: Map<(0..=1, Bool), 0..=3>,
+    mo: Map<Option<0..=1>, 0..=3>,
+    mp: Map<P, 0..=3>,
+    mn: Map<0..=1, Map<0..=1, 0..=3>>,
+    st: Set<(0..=1, Bool)>,
+    t: 0..=1,
+}
+impl State {
+    action init() -> State {
+        State {
+            mt: { k -> 0 for k: (0..=1, Bool) },
+            mo: { k -> 0 for k: Option<0..=1> },
+            mp: { k -> 0 for k: P },
+            mn: { k -> { j -> 0 for j in 0..=1 } for k in 0..=1 },
+            st: {},
+            t: 0,
+        }
+    }
+    action tup(self) -> State { require self.t == 0; Self { ..self, mt: self.mt.update((2, true), 1), t: 1 } }
+    action opt(self) -> State { require self.t == 0; Self { ..self, mo: self.mo.update(Some(2), 1), t: 1 } }
+    action strct(self) -> State { require self.t == 0; Self { ..self, mp: self.mp.update(P { a: 2, b: false }, 1), t: 1 } }
+    action nested(self) -> State { require self.t == 0; Self { ..self, mn: self.mn.update(1, self.mn[1].update(2, 3)), t: 1 } }
+    action set_tup(self) -> State { require self.t == 0; Self { ..self, st: self.st | {(2, false)}, t: 1 } }
+}
+model tup { init = State::init; next = State::tup; deadlock = false; }
+model opt { init = State::init; next = State::opt; deadlock = false; }
+model strct { init = State::init; next = State::strct; deadlock = false; }
+model nested { init = State::init; next = State::nested; deadlock = false; }
+model set_tup { init = State::init; next = State::set_tup; deadlock = false; }
+"#;
+    let check_has_2 = |val: &spock_ir::Value| -> bool {
+        fn has_int2(v: &spock_ir::Value) -> bool {
+            match v {
+                spock_ir::Value::Int(2) => true,
+                spock_ir::Value::Tuple(vs)
+                | spock_ir::Value::Struct(_, vs)
+                | spock_ir::Value::Ctor(_, _, vs)
+                | spock_ir::Value::Set(vs)
+                | spock_ir::Value::Seq(vs) => vs.iter().any(has_int2),
+                spock_ir::Value::Map(es) => es.iter().any(|(k, v)| has_int2(k) || has_int2(v)),
+                _ => false,
+            }
+        }
+        has_int2(val)
+    };
+    for (mname, field_idx) in [("tup", 0), ("opt", 1), ("strct", 2), ("nested", 3), ("set_tup", 4)]
+    {
+        let prog = load_inline(comp_spec, Some(mname));
+        // 1. Symbolic checking trace must preserve the out-of-type entry
+        let sym =
+            check_symbolic(&prog, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+        match &sym.outcome {
+            SymbolicOutcome::InvariantViolated { trace, .. } => {
+                let last = trace.last().expect("non-empty trace");
+                assert!(
+                    check_has_2(&last.fields[field_idx]),
+                    "P2-AL composite symbolic {mname}: field[{field_idx}] dropped out-of-type entry: {:?}",
+                    last.fields[field_idx]
+                );
+            }
+            SymbolicOutcome::Unknown { .. } if mname == "nested" => {}
+            other => {
+                panic!(
+                    "P2-AL composite symbolic {mname}: expected InvariantViolated, got {other:#?}"
+                );
+            }
+        }
+        // 2. Prove CTI post-state must also preserve the out-of-type entry
+        let rep = prove(&prog, &ProveOptions { no_cache: true, ..Default::default() });
+        let ProveOutcome::Failed { failures } = rep.outcome else {
+            panic!("P2-AL composite prove {mname}: expected Failed, got {:?}", rep.outcome);
+        };
+        let mut saw_cti = false;
+        for fail in &failures {
+            if let Some(post) = fail.cti.post.as_ref() {
+                saw_cti = true;
+                assert!(
+                    check_has_2(&post.fields[field_idx]),
+                    "P2-AL composite prove {mname}: CTI post field[{field_idx}] dropped out-of-type entry: {:?}",
+                    post.fields[field_idx]
+                );
+            }
+        }
+        assert!(
+            saw_cti,
+            "P2-AL composite prove {mname}: expected at least one failed obligation with post-state CTI"
+        );
+    }
+}

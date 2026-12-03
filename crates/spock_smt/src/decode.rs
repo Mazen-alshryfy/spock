@@ -325,29 +325,40 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 .filter(|(_, is_in)| *is_in)
                 .map(|(pair, _)| pair)
                 .collect();
-            // For unbounded `Int` sets (whether or not an SMT path exists), verify strictly
+            // For unbounded integer (or composite-containing-integer) sets, verify strictly
             // that the finite probe captured the entire set (`(= arr recon)` evaluates to literal
             // `true`). When the solver answers `false` or an unevaluated quantifier (e.g. a
             // lambda with computed elements outside the probe window), enumerate missing elements
             // in a fresh solver session and fail closed if completeness cannot be proved.
-            if matches!(self.program().tys[elem.index()], Type::Int) {
-                let mut recon = "((as const (Array Int Bool)) false)".to_owned();
+            if self.ty_has_int(elem) {
+                let esort = self.enc.sort(elem);
+                let mut recon = format!("((as const (Array {esort} Bool)) false)");
                 for (smt_e, _) in &pairs {
                     recon = format!("(store {recon} {smt_e} true)");
                 }
                 let checks = self.session.get_values(&[format!("(= {arr} {recon})")])?;
                 let complete = checks.first().and_then(Sexp::as_atom) == Some("true");
                 if !complete {
-                    let known: Vec<i64> = pairs
-                        .iter()
-                        .filter_map(|(_, v)| match v {
-                            Value::Int(n) => Some(*n),
-                            _ => None,
-                        })
-                        .collect();
-                    let extra = self.enumerate_int_keys(sexp, None, &known)?;
-                    for k in extra {
-                        pairs.push((crate::encode::smt_int(k), Value::Int(k)));
+                    if matches!(self.program().tys[elem.index()], Type::Int | Type::Range { .. }) {
+                        let known: Vec<i64> = pairs
+                            .iter()
+                            .filter_map(|(_, v)| match v {
+                                Value::Int(n) => Some(*n),
+                                _ => None,
+                            })
+                            .collect();
+                        let extra = self.enumerate_int_keys(sexp, None, &known)?;
+                        for k in extra {
+                            pairs.push((crate::encode::smt_int(k), Value::Int(k)));
+                        }
+                    } else {
+                        let known_smt: Vec<String> = pairs.iter().map(|(s, _)| s.clone()).collect();
+                        let extra = self.enumerate_composite_keys(sexp, elem, None, &known_smt)?;
+                        for k_sexp in extra {
+                            let smt_k = format_sexp(&k_sexp);
+                            let kv = self.value(&k_sexp, elem, None)?;
+                            pairs.push((smt_k, kv));
+                        }
                     }
                 }
             }
@@ -544,9 +555,11 @@ impl<'a, 'p> Decoder<'a, 'p> {
         let mut default_some = false;
         let parsed = self.collect_array_stores(sexp, &mut entries, &mut default_some, false)?;
         let cv = self.enc.canonical_tys[vty.index()].0;
-        // For finite key domains (or lambda/`as-array` maps over `Int`), probing via `smt_path`
-        // gives the exact map and preserves live SMT paths into nested values (like `Map<Tower, Set<Disk>>`).
-        if (!parsed || default_some || smt_path.is_some())
+        // When `parsed && !default_some`, `entries` already holds every explicit store (including
+        // out-of-type keys of any sort) and preserves live `val_path` for nested values below.
+        // For lambda / `as-array` / co-finite maps (`!parsed || default_some`), probe the key
+        // domain and check array completeness whenever keys contain an unbounded integer sort.
+        if (!parsed || default_some)
             && let Some(dom) = self.probe_domain_values(kty, sexp)
         {
             let arr_owned;
@@ -574,33 +587,59 @@ impl<'a, 'p> Decoder<'a, 'p> {
                     pairs.push((kv, val));
                 }
             }
-            if matches!(self.program().tys[kty.index()], Type::Int) {
+            if self.ty_has_int(kty) {
+                let ksort = self.enc.sort(kty);
                 let mut recon =
-                    format!("((as const (Array Int Opt_{cv})) (as OptNone_{cv} Opt_{cv}))");
+                    format!("((as const (Array {ksort} Opt_{cv})) (as OptNone_{cv} Opt_{cv}))");
                 for smt_k in &matched_smt_keys {
                     recon = format!("(store {recon} {smt_k} (select {arr} {smt_k}))");
                 }
                 let checks = self.session.get_values(&[format!("(= {arr} {recon})")])?;
                 let complete = checks.first().and_then(Sexp::as_atom) == Some("true");
                 if !complete {
-                    let extra = self.enumerate_int_keys(sexp, Some(cv), &matched_ints)?;
-                    if !extra.is_empty() {
-                        let extra_queries: Vec<String> = extra
-                            .iter()
-                            .map(|k| format!("(select {arr} {})", crate::encode::smt_int(*k)))
-                            .collect();
-                        let extra_res = self.session.get_values(&extra_queries)?;
-                        for (k, opt_sexp) in extra.into_iter().zip(extra_res) {
-                            let smt_k = crate::encode::smt_int(k);
-                            let opt_sexp = expand_lets(&opt_sexp, &FxHashMap::default());
-                            let val_path = format!("(opt_val_{cv} (select {arr} {smt_k}))");
-                            let val = self
-                                .decode_opt(&opt_sexp, vty, Some(&val_path))?
-                                .ok_or_else(|| {
-                                    "integer-keyed map entry could not be decoded completely"
-                                        .to_owned()
-                                })?;
-                            pairs.push((Value::Int(k), val));
+                    if matches!(self.program().tys[kty.index()], Type::Int | Type::Range { .. }) {
+                        let extra = self.enumerate_int_keys(sexp, Some(cv), &matched_ints)?;
+                        if !extra.is_empty() {
+                            let extra_queries: Vec<String> = extra
+                                .iter()
+                                .map(|k| format!("(select {arr} {})", crate::encode::smt_int(*k)))
+                                .collect();
+                            let extra_res = self.session.get_values(&extra_queries)?;
+                            for (k, opt_sexp) in extra.into_iter().zip(extra_res) {
+                                let smt_k = crate::encode::smt_int(k);
+                                let opt_sexp = expand_lets(&opt_sexp, &FxHashMap::default());
+                                let val_path = format!("(opt_val_{cv} (select {arr} {smt_k}))");
+                                let val = self
+                                    .decode_opt(&opt_sexp, vty, Some(&val_path))?
+                                    .ok_or_else(|| {
+                                        "integer-keyed map entry could not be decoded completely"
+                                            .to_owned()
+                                    })?;
+                                pairs.push((Value::Int(k), val));
+                            }
+                        }
+                    } else {
+                        let extra =
+                            self.enumerate_composite_keys(sexp, kty, Some(cv), &matched_smt_keys)?;
+                        if !extra.is_empty() {
+                            let extra_smt: Vec<String> = extra.iter().map(format_sexp).collect();
+                            let extra_queries: Vec<String> =
+                                extra_smt.iter().map(|sk| format!("(select {arr} {sk})")).collect();
+                            let extra_res = self.session.get_values(&extra_queries)?;
+                            for ((k_sexp, smt_k), opt_sexp) in
+                                extra.into_iter().zip(extra_smt).zip(extra_res)
+                            {
+                                let kv = self.value(&k_sexp, kty, None)?;
+                                let opt_sexp = expand_lets(&opt_sexp, &FxHashMap::default());
+                                let val_path = format!("(opt_val_{cv} (select {arr} {smt_k}))");
+                                let val = self
+                                    .decode_opt(&opt_sexp, vty, Some(&val_path))?
+                                    .ok_or_else(|| {
+                                        "composite-keyed map entry could not be decoded completely"
+                                            .to_owned()
+                                    })?;
+                                pairs.push((kv, val));
+                            }
                         }
                     }
                 }
@@ -648,6 +687,91 @@ impl<'a, 'p> Decoder<'a, 'p> {
             pairs.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
         out.sort_by(|(a, _), (b, _)| cmp_value(a, b));
         Ok(Value::Map(out))
+    }
+
+    /// Returns true if `ty` (or any field/variant/tuple/element inside it) is encoded over
+    /// SMT `Int`, so an unconstrained model array may contain keys outside `ty`'s finite domain.
+    fn ty_has_int(&self, ty: Ty) -> bool {
+        match &self.program().tys[ty.index()] {
+            Type::Int | Type::Range { .. } => true,
+            Type::Bool => false,
+            Type::Tuple(elems) => elems.iter().any(|&t| self.ty_has_int(t)),
+            Type::Set(e) | Type::Seq(e) => self.ty_has_int(*e),
+            Type::Map(k, v) => self.ty_has_int(*k) || self.ty_has_int(*v),
+            Type::Def(id) => match &self.program().types[id.index()].kind {
+                TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
+                TypeDefKind::Struct(fields) => fields.iter().any(|f| self.ty_has_int(f.ty)),
+                TypeDefKind::Variant(ctors) => {
+                    ctors.iter().any(|c| c.fields.iter().any(|f| self.ty_has_int(f.ty)))
+                }
+            },
+        }
+    }
+
+    /// Enumerates composite keys (tuples, structs, variants/Options containing `Int`/`Range`)
+    /// present in a closed model array term `sexp` that were not in `known_smt`.
+    fn enumerate_composite_keys(
+        &self,
+        sexp: &Sexp,
+        kty: Ty,
+        opt_cv: Option<u32>,
+        known_smt: &[String],
+    ) -> Result<Vec<Sexp>, String> {
+        use std::fmt::Write as _;
+        const MAX_EXTRA_KEYS: usize = 64;
+        let ksort = self.enc.sort(kty);
+        let arr_term = format_sexp(sexp);
+        let membership = match opt_cv {
+            None => format!("(select {arr_term} __spock_enum_el)"),
+            Some(cv) => format!("((_ is OptSome_{cv}) (select {arr_term} __spock_enum_el))"),
+        };
+        let mut helper =
+            Session::start(self.session.solver(), std::time::Duration::from_secs(2), false)
+                .map_err(|_| "composite set/map could not be decoded completely".to_owned())?;
+        let mut blocked: Vec<String> = known_smt.to_vec();
+        let mut found = Vec::new();
+        loop {
+            let mut script = String::with_capacity(self.enc.preamble.len() + 512);
+            script.push_str(&self.enc.preamble);
+            let _ = writeln!(script, "(declare-const __spock_enum_el {ksort})");
+            let _ = writeln!(script, "(assert {membership})");
+            for k in &blocked {
+                let _ = writeln!(script, "(assert (not (= __spock_enum_el {k})))");
+            }
+            helper
+                .send(&script)
+                .map_err(|_| "composite set/map could not be decoded completely".to_owned())?;
+            match helper.check_sat() {
+                Ok(crate::solver::CheckSat::Unsat) => return Ok(found),
+                Ok(crate::solver::CheckSat::Sat) => {
+                    if found.len() >= MAX_EXTRA_KEYS {
+                        return Err(
+                            "composite set/map is too large to decode completely".to_owned()
+                        );
+                    }
+                    let vals =
+                        helper.get_values(&["__spock_enum_el".to_owned()]).map_err(|_| {
+                            "composite set/map could not be decoded completely".to_owned()
+                        })?;
+                    let raw = vals.into_iter().next().ok_or_else(|| {
+                        "composite set/map could not be decoded completely".to_owned()
+                    })?;
+                    let expanded = expand_lets(&raw, &FxHashMap::default());
+                    let smt_k = format_sexp(&expanded);
+                    if blocked.contains(&smt_k) {
+                        return Err("composite set/map could not be decoded completely".to_owned());
+                    }
+                    blocked.push(smt_k);
+                    found.push(expanded);
+                    helper.reset().map_err(|_| {
+                        "composite set/map could not be decoded completely".to_owned()
+                    })?;
+                }
+                Ok(crate::solver::CheckSat::Unknown(_)) | Err(_) => {
+                    return Err("composite set/map could not be decoded completely".to_owned());
+                }
+            }
+        }
     }
 
     /// Enumerates all `Int` members (when `opt_cv` is `None`) or `Int` map keys (when
