@@ -12,18 +12,44 @@ const dieHard = readFileSync(new URL("../../../specs/die_hard.spock", import.met
 const model = { model: "die_hard" };
 const open = '{"state": {}}\n';
 
-/** A spec whose invariant is a `||` of `n` terms, which the module's frames nest `n` deep. */
-function chain(n) {
-  const inv = Array.from({ length: n }, (_, i) => `self.x == ${i % 2}`).join(" || ");
+/** A spec of two states, whose step ends in `step` and whose invariant is `inv`. */
+function spec({ step = "Self { ..self, k: 1 }", inv }) {
   return `struct State { x: 0..=1, k: 0..=1 }
 impl State {
     action init() -> State { State { x: 0, k: 0 } }
-    action b(self) -> State { require self.k < 1; Self { ..self, k: 1 } }
+    action b(self) -> State { require self.k < 1; ${step} }
     fn inv(self) -> Bool { ${inv} }
 }
 model m { init = State::init; next = State::b; invariants = [State::inv]; deadlock = false; }
 `;
 }
+
+/** A spec whose invariant is a `||` of `n` terms, which the module's frames nest `n` deep. */
+const chain = (n) =>
+  spec({ inv: Array.from({ length: n }, (_, i) => `self.x == ${i % 2}`).join(" || ") });
+
+/** `n` lets, each bound to the one before it, the first to `first`. */
+const lets = (n, first) =>
+  Array.from({ length: n }, (_, i) => `let v${i} = ${i ? `v${i - 1}` : first};`).join(" ");
+
+/**
+ * Sources nested deeper than the front end takes, a shape each (the audit's P1-X and P1-Z),
+ * and what its error says is nested.
+ */
+const deep = 5000;
+const tooDeep = {
+  "an || chain": [chain(deep), "expression"],
+  "a fn's lets": [spec({ inv: `${lets(deep, "self.x")} v${deep - 1} <= 1` }), "expression"],
+  "an action's lets": [
+    spec({ step: `${lets(deep, "self.k")} Self { ..self, k: v${deep - 1} + 1 }`, inv: "true" }),
+    "expression",
+  ],
+  "a type": [`struct State { x: ${"Set<".repeat(deep)}0..=1${">".repeat(deep)} }`, "type"],
+  "a pattern": [
+    `fn f(x: Int) -> Bool { match x { ${"Some(".repeat(deep)}x${")".repeat(deep)} => true } }`,
+    "pattern",
+  ],
+};
 
 /** The instance the bindings call: `initSync` gives the one it has. */
 const instance = () => initSync();
@@ -90,9 +116,12 @@ test("options the module can't read throw a SpockError, and the instance stays",
 
 test("a spec nested too deep is an error the report gives, and the instance stays", () => {
   const was = instance();
-  const report = check(chain(3000));
-  assert.equal(report.outcome.kind, "error");
-  assert.match(report.outcome.message, /nested deeper than \d+ levels/);
+  for (const [shape, [source, what]] of Object.entries(tooDeep)) {
+    const report = check(source);
+    assert.equal(report.outcome.kind, "error", shape);
+    const says = new RegExp(`^${what} is nested deeper than \\d+ levels`);
+    assert.match(report.outcome.message, says, shape);
+  }
   assert.equal(instance(), was);
 });
 
