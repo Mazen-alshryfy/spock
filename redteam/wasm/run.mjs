@@ -1,0 +1,32 @@
+#!/usr/bin/env node
+// Runs spock's wasm module on one spec, for parity.py, through js/spock.js. Prints the report
+// as `spock check --json` or `spock trace --json` would, or what the call threw, and on stderr
+// how long the call took and how big the module's memory was after it.
+//   run.mjs check PKG SPEC MODEL MAX_DISTINCT
+//   run.mjs trace PKG SPEC MODEL TRACE
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [what, pkg, spec, model, arg] = process.argv.slice(2);
+const spock = await import(pathToFileURL(resolve(pkg, "spock.js")));
+spock.initSync({ module: readFileSync(resolve(pkg, "spock_wasm_bg.wasm")) });
+const source = readFileSync(spec, "utf8");
+// The instance the call runs in. After a call that doesn't return, spock.js replaces it, and
+// this still has the memory the call left.
+const instance = spock.initSync();
+const started = performance.now();
+let report;
+try {
+  report =
+    what === "check"
+      ? spock.check(source, { path: spec, model, maxDistinct: Number(arg) })
+      : spock.trace(source, readFileSync(arg, "utf8"), { path: spec, tracePath: arg, model });
+} catch (error) {
+  report = { thrown: `${error.name}: ${error.message}` };
+}
+const ms = performance.now() - started;
+console.log(JSON.stringify(report));
+// An instance's memory never shrinks, so this is the most the call used.
+const memory = instance.memory.buffer.byteLength;
+console.error(JSON.stringify({ ms, memory, renewed: spock.initSync() !== instance }));
