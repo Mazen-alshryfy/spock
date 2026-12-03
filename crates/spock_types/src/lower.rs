@@ -138,6 +138,7 @@ fn lower_files(
         callables: HashMap::new(),
         options: HashMap::new(),
         option_inner: HashMap::new(),
+        bound_consts: Vec::new(),
         closures: 0,
         steps_to: HashMap::new(),
     };
@@ -432,6 +433,10 @@ struct Lowerer<'a> {
     callables: HashMap<String, Callable<'a>>,
     options: HashMap<Ty, TypeId>,
     option_inner: HashMap<TypeId, Ty>,
+    /// Canonical range bound constants, keyed by span-stripped `(locals, value)` so identical
+    /// inline ranges (`0..=2`, `0..N`, ...) share a single `Ty` and `Option<0..=2>` gets one
+    /// canonical variant `TypeId` everywhere.
+    bound_consts: Vec<(Vec<ir::Local>, ir::Expr, ConstId)>,
     closures: u32,
     /// The action made for each action that `steps_to` or a refinement asks about, which
     /// steps to a given state (`make.rs`).
@@ -1096,28 +1101,50 @@ impl<'a> Lowerer<'a> {
         self.intern(Type::Def(id))
     }
 
-    /// A range's bound as a constant, minus `minus`.
+    /// A range's bound as a constant, minus `minus`, canonicalized by its lowered expression so
+    /// repeated inline ranges (`0..=2`, `0..N`, ...) share one `ConstId` and `Ty`.
     fn bound_const(&mut self, e: &Expr, minus: Option<i64>) -> R<ConstId> {
         let int = self.int_ty();
         let mut body = self.body(Ctx::Const { model: false });
         let mut value = self.expr(&mut body, e, Some(int))?;
+        let mut name = bound_text(e, minus);
         if let Some(minus) = minus {
-            let span = value.span;
-            let one = ir::Expr { kind: ir::ExprKind::Int(minus), ty: int, span };
-            value = ir::Expr {
-                kind: ir::ExprKind::Binary(ir::BinOp::Sub, Box::new(value), Box::new(one)),
-                ty: int,
-                span,
-            };
+            if let ir::ExprKind::Int(n) = value.kind
+                && let Some(folded) = n.checked_sub(minus)
+            {
+                value.kind = ir::ExprKind::Int(folded);
+                name = folded.to_string();
+            } else {
+                let span = value.span;
+                let one = ir::Expr { kind: ir::ExprKind::Int(minus), ty: int, span };
+                value = ir::Expr {
+                    kind: ir::ExprKind::Binary(ir::BinOp::Sub, Box::new(value), Box::new(one)),
+                    ty: int,
+                    span,
+                };
+            }
+        }
+        let key_locals: Vec<ir::Local> = body
+            .locals
+            .iter()
+            .map(|l| ir::Local { name: l.name.clone(), ty: l.ty, span: ir::Span::default() })
+            .collect();
+        let mut key_value = value.clone();
+        strip_expr_spans(&mut key_value);
+        if let Some((_, _, id)) =
+            self.bound_consts.iter().find(|(ls, v, _)| *ls == key_locals && *v == key_value)
+        {
+            return Ok(*id);
         }
         let id = ConstId(self.program.consts.len() as u32);
         self.program.consts.push(ir::Const {
-            name: bound_text(e, minus),
+            name,
             ty: int,
             locals: body.locals,
             value: Some(value),
             span: self.sp(e.span),
         });
+        self.bound_consts.push((key_locals, key_value, id));
         Ok(id)
     }
 
@@ -2669,9 +2696,19 @@ impl<'a> Lowerer<'a> {
     }
 
     fn domain(&mut self, b: &mut Body, domain: &ast::Domain) -> R<(ir::Domain, Ty)> {
+        self.domain_want(b, domain, None)
+    }
+
+    fn domain_want(
+        &mut self,
+        b: &mut Body,
+        domain: &ast::Domain,
+        elem_want: Option<Ty>,
+    ) -> R<(ir::Domain, Ty)> {
         match domain {
             ast::Domain::In(set) => {
-                let set = self.expr(b, set, None)?;
+                let set_want = elem_want.map(|t| self.intern(Type::Set(t)));
+                let set = self.expr(b, set, set_want)?;
                 let Type::Set(elem) = *self.program.ty(set.ty) else {
                     return err(
                         set.span.into_syntax(),
@@ -2742,9 +2779,9 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> R<ir::Expr> {
         use ir::ExprKind as K;
-        let value_want = match want.map(|w| self.program.ty(w).clone()) {
-            Some(Type::Map(_, v)) => Some(v),
-            _ => None,
+        let (key_want, value_want) = match want.map(|w| self.program.ty(w).clone()) {
+            Some(Type::Map(k, v)) => (Some(k), Some(v)),
+            _ => (None, None),
         };
         if let [binder] = binders
             && let (ExprKind::Path(k), PatternKind::Path(p)) = (&key.kind, &binder.pattern.kind)
@@ -2753,7 +2790,7 @@ impl<'a> Lowerer<'a> {
         {
             b.enter();
             let result = (|| {
-                let (domain, key_ty) = self.domain(b, &binder.domain)?;
+                let (domain, key_ty) = self.domain_want(b, &binder.domain, key_want)?;
                 let local = b.bind(&k.text(), key_ty, binder.pattern.span);
                 let value = self.expr(b, value, value_want)?;
                 let ty = self.intern(Type::Map(key_ty, value.ty));
@@ -4461,10 +4498,101 @@ fn bound_text(e: &Expr, minus: Option<i64>) -> String {
         }
     }
     match (&e.kind, minus) {
-        (ExprKind::Int(n), Some(m)) => (n - m).to_string(),
+        (ExprKind::Int(n), Some(m)) => match n.checked_sub(m) {
+            Some(v) => v.to_string(),
+            None => format!("{n} - {m}"),
+        },
         (ExprKind::Binary { .. }, Some(m)) => format!("({}) - {m}", text(e)),
         (_, Some(m)) => format!("{} - {m}", text(e)),
         (_, None) => text(e),
+    }
+}
+
+fn strip_expr_spans(e: &mut ir::Expr) {
+    e.span = ir::Span::default();
+    match &mut e.kind {
+        ir::ExprKind::Bool(_)
+        | ir::ExprKind::Int(_)
+        | ir::ExprKind::Atom(_, _)
+        | ir::ExprKind::Const(_)
+        | ir::ExprKind::Local(_) => {}
+        ir::ExprKind::Field(inner, _)
+        | ir::ExprKind::Component(inner, _)
+        | ir::ExprKind::Unary(_, inner) => strip_expr_spans(inner),
+        ir::ExprKind::Index(a, b) | ir::ExprKind::Binary(_, a, b) => {
+            strip_expr_spans(a);
+            strip_expr_spans(b);
+        }
+        ir::ExprKind::Builtin(_, args)
+        | ir::ExprKind::Call(_, args)
+        | ir::ExprKind::Struct(_, args)
+        | ir::ExprKind::Ctor(_, _, args)
+        | ir::ExprKind::Tuple(args)
+        | ir::ExprKind::Set(args)
+        | ir::ExprKind::Seq(args)
+        | ir::ExprKind::Enabled(_, args) => {
+            for a in args {
+                strip_expr_spans(a);
+            }
+        }
+        ir::ExprKind::If { cond, then, otherwise } => {
+            strip_expr_spans(cond);
+            strip_expr_spans(then);
+            strip_expr_spans(otherwise);
+        }
+        ir::ExprKind::Match { scrutinee, arms } => {
+            strip_expr_spans(scrutinee);
+            for (_, body) in arms {
+                strip_expr_spans(body);
+            }
+        }
+        ir::ExprKind::Let { value, body, .. } => {
+            strip_expr_spans(value);
+            strip_expr_spans(body);
+        }
+        ir::ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                strip_expr_spans(k);
+                strip_expr_spans(v);
+            }
+        }
+        ir::ExprKind::Update { base, updates } => {
+            strip_expr_spans(base);
+            for (path, val) in updates {
+                for step in path {
+                    if let ir::PathStep::Index(idx) = step {
+                        strip_expr_spans(idx);
+                    }
+                }
+                strip_expr_spans(val);
+            }
+        }
+        ir::ExprKind::Quant { binders, body, .. } => {
+            for (_, d) in binders {
+                if let ir::Domain::Set(s) = d {
+                    strip_expr_spans(s);
+                }
+            }
+            strip_expr_spans(body);
+        }
+        ir::ExprKind::Choose { domain, body, .. }
+        | ir::ExprKind::MapOf { domain, value: body, .. } => {
+            if let ir::Domain::Set(s) = domain.as_mut() {
+                strip_expr_spans(s);
+            }
+            strip_expr_spans(body);
+        }
+        ir::ExprKind::SetOf { binders, filter, value } => {
+            for (_, d) in binders {
+                if let ir::Domain::Set(s) = d {
+                    strip_expr_spans(s);
+                }
+            }
+            if let Some(f) = filter {
+                strip_expr_spans(f);
+            }
+            strip_expr_spans(value);
+        }
     }
 }
 

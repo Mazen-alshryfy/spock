@@ -1051,3 +1051,70 @@ model proof {
     let err = load("p.spock", source, Some("proof")).unwrap_err();
     assert!(err.message.contains("spock prove"), "got: {}", err.message);
 }
+
+#[test]
+fn inline_option_over_range_is_canonical() {
+    let source = "const N: Int;
+struct State {
+    i: 0..=2,
+    x: Option<0..=2>,
+    y: Option<0..3>,
+    z: Option<0..N>,
+    w: Option<0..N>,
+    s: Set<Option<0..=2>>,
+    m: Map<Option<0..=2>, 0..=3>,
+    m2: Map<Option<0..=2>, 0..=3>,
+}
+impl State {
+    action init() -> State {
+        State {
+            i: 0,
+            x: None,
+            y: Some(1),
+            z: None,
+            w: None,
+            s: {},
+            m: { k -> 0 for k: Option<0..=2> },
+            m2: { k -> 0 for k in {None, Some(1)} },
+        }
+    }
+    action next(self) -> State {
+        Self {
+            ..self,
+            i: if self.x == self.y && self.z == self.w { 1 } else { 2 },
+            x: self.y,
+            z: self.w,
+            s: self.s | {self.x},
+        }
+    }
+}
+model m {
+    const N = 3;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}";
+    let p = load("opt_range.spock", source, None).expect("inline Option<range> lowers cleanly");
+    assert_eq!(p.validate(), Ok(()));
+    // `x` (`Option<0..=2>`) and `y` (`Option<0..3>`) must share the exact same TypeId,
+    // and `z`/`w` (`Option<0..N>`) must share the exact same TypeId.
+    let fields = p.state_fields();
+    let ty_of = |name: &str| fields.iter().find(|f| f.name == name).unwrap().ty;
+    assert_eq!(ty_of("x"), ty_of("y"));
+    assert_eq!(ty_of("z"), ty_of("w"));
+
+    // Distinct ranges (`0..=2` vs `0..=3`) must stay distinct Option types so field range checks
+    // remain exact.
+    let distinct = "struct State { x: Option<0..=2>, y: Option<0..=3> }
+impl State {
+    action init() -> State { State { x: None, y: None } }
+    action next(self) -> State { Self { ..self, x: self.y } }
+}
+model m { init = State::init; next = State::next; }";
+    let err = load("distinct.spock", distinct, None).unwrap_err();
+    assert!(
+        err.message.contains("expected `Option<0..=2>`, found `Option<0..=3>`"),
+        "got: {}",
+        err.message
+    );
+}
