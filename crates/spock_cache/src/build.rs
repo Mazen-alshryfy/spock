@@ -3,10 +3,7 @@
 //!
 //! Hashing the binary costs a read of it, so its digest is remembered by its path and `stat`.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +45,7 @@ impl BuildId {
             }
             // SAFETY: `dli_fname` is a NUL-terminated string valid while the library is loaded.
             let name = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
-            std::path::absolute(Path::new(name.to_str().ok()?)).ok()
+            std::path::absolute(std::path::Path::new(name.to_str().ok()?)).ok()
         }
         // Not found elsewhere yet: the executable may be another program that loaded this code.
         #[cfg(not(unix))]
