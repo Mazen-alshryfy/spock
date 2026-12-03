@@ -318,6 +318,13 @@ export const ch1: Chapter = {
       a: ['No,', 'because `Level` is `1..=3`, and `0` is not in `1..=3`.'],
     },
     {
+      kind: 'law',
+      title: 'The Law of Or-Types',
+      body: [
+        'An enum holds one case **or** another — never more than one at the same time.',
+      ],
+    },
+    {
       kind: 'qa',
       id: 'f27',
       q: ['How many `Lamp` values are `Off`?'],
@@ -353,10 +360,9 @@ export const ch1: Chapter = {
     },
     {
       kind: 'law',
-      title: 'The Law of Or-Types',
+      title: 'The First Rule of Type Sizes',
       body: [
-        'An enum holds one case **or** another.',
-        'The size of an enum is the **sum** of the sizes of its cases.',
+        'The size of an or-type (an enum) is the **sum** of the sizes of its cases.',
       ],
     },
 
@@ -447,6 +453,13 @@ export const ch1: Chapter = {
       a: ['Write `d.light`, which is `On`.', 'In the same way, `d.presses` is `2`. A dot reads one field out of a `struct`.'],
     },
     {
+      kind: 'law',
+      title: 'The Law of And-Types',
+      body: [
+        'A struct holds one field **and** another — every field must be filled.',
+      ],
+    },
+    {
       kind: 'qa',
       id: 'f41',
       q: ['How many `DeskLamp` values have `light: Off`?'],
@@ -522,10 +535,9 @@ export const ch1: Chapter = {
     },
     {
       kind: 'law',
-      title: 'The Law of And-Types',
+      title: 'The Second Rule of Type Sizes',
       body: [
-        'A struct holds one field **and** another.',
-        'The size of a struct is the **product** of the sizes of its fields.',
+        'The size of an and-type (a struct) is the **product** of the sizes of its fields.',
       ],
     },
 
@@ -608,8 +620,7 @@ export const ch1: Chapter = {
       kind: 'law',
       title: 'The Law of State',
       body: [
-        'A state is a typed snapshot of everything the system remembers right now.',
-        'Every type has a shape, and every shape has a size: enums add, structs multiply. Keep your state’s shape tight, and illegal snapshots cannot even be written down.',
+        'A state is a typed snapshot of everything a system remembers right now.',
       ],
     },
   ],

@@ -170,6 +170,13 @@ export const ch2: Chapter = {
       ],
     },
     {
+      kind: 'law',
+      title: 'The Law of Immutability',
+      body: [
+        'An action never changes `self`; it returns a new next state.',
+      ],
+    },
+    {
       kind: 'qa',
       id: 'f7',
       q: ['Can an action change just one field of `TeaTray` — say `biscuit` to `Shortbread` — without copying `tea: self.tea` by hand?'],
@@ -199,9 +206,8 @@ export const ch2: Chapter = {
     },
     {
       kind: 'law',
-      title: 'The Law of Immutability',
+      title: 'The Rule of Updates',
       body: [
-        'An action never changes `self`; it returns a new next state.',
         'Write `Self { ..self, ... }` so every field you do not mention stays identical.',
       ],
     },
