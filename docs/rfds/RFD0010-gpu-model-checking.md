@@ -28,8 +28,7 @@ core-count bound on CPUs because:
 Unlike untyped TLA+ tools (which must infer fixed shapes from `TypeOK` and shell out to `rustc` on
 every edit), `spock_ir` already carries first-class static types (`Bool`, `lo..=hi`, finite atom
 sorts, algebraic sums, structs, and 1D/2D total maps), and Apple Silicon provides unified memory
-between CPU and GPU (48 GB on M4 Pro, zero PCIe copy overhead) plus sub-second in-process Metal MSL (warm ~7–40 ms; cold ~0.2–1.1 s with loop+switch dispatch) and Linux NVIDIA CUDA/PTX
-JIT compilation.
+between CPU and GPU (48 GB on M4 Pro, zero PCIe copy overhead) plus fast in-process Metal MSL (warm ~3–40 ms; cold ~0.25–2.6 s across corpus specs with loop+switch dispatch) and Linux NVIDIA CUDA/PTX (warm ~34–60 ms with content-addressed PTX disk cache; cold ~0.6–2.0 s) JIT compilation.
 
 ## Core Design
 
@@ -158,15 +157,15 @@ plus Linux NVIDIA GeForce RTX 2080 Ti (68 SMs, 11 GiB GDDR6, `sm_75`, 616 GB/s):
 
 | Model | Tier | Distinct | TLC (12w total) | `warpspec` Metal (fp64 BFS) | `spock_gpu` M4 Pro Metal (exact) | `spock_gpu` RTX 2080 Ti CUDA (exact) |
 |---|---|---:|---:|---:|---:|---:|
-| `paxos_commit::two_rms` | `SLAB` (6w) | 1,321,761 | 22.88 s | **30.2 ms** | 85.4 ms BFS (~0.23 s warm CLI) | **34.1 ms BFS** (1.14 s cold CLI) |
-| `tcommit` (`RM = 14`) | `QUOT32` (28b) | 4,799,352 | — | — | 76.0 ms BFS (0.65 s cold) | **32.1 ms BFS** (2.37 s cold) |
-| `ewd998` (`N = 4`, safety)* | `QUOT32` (49b) | 248,006,200 | 401.5 s* | 1.873 s (def) / 2.082 s (`--slots`) | 1.326 s BFS (2.2 s cold) | **0.755 s BFS** (2.01 s cold, 328.5M/s) |
-| `key_value_store` (`k2v2t4`, no sym) | `QUOT32` (40b) | 343,576,953 | — | — | 3.310 s BFS (4.5 s cold) | **1.916 s BFS** (3.21 s cold, 179.3M/s) |
+| `paxos_commit::two_rms` | `SLAB` (6w) | 1,321,761 | 22.88 s | 30.2 ms | 45.0 ms BFS (0.10 s warm CLI) | **22.4 ms BFS** (0.40 s warm / 0.99 s cold CLI) |
+| `tcommit` (`RM = 14`) | `QUOT32` (28b) | 4,799,352 | — | — | 76.0 ms BFS (0.65 s cold) | **27.5–32.1 ms BFS** (2.05–2.37 s cold) |
+| `ewd998` (`N = 4`, safety)* | `QUOT32` (49b) | 248,006,200 | 401.5 s* | 1.873 s (def) / 2.082 s (`--slots`) | 1.326 s BFS (2.2 s cold idle) | **0.702 s BFS** (1.24 s warm / 2.01–2.45 s cold, 353M/s) |
+| `key_value_store` (`k2v2t4`, no sym) | `QUOT32` (40b) | 343,576,953 | — | — | 3.310 s BFS (4.0 s cold idle) | **1.916 s BFS** (3.21 s cold, 179.3M/s) |
 | `lamport_mutex` (`N = 4, C = 5`) | `SLAB` (12w) | 561,679,480 | 1,824 s | 19.175 s (def) / 13.506 s (`2^31`) | **13.172 s BFS** (42.6M/s) | OOM (>11 GiB VRAM) |
 
-*TLC's `EWD998.cfg` checks temporal properties `Liveness` and `TDSpec`; GPU runs check safety only (`skip_liveness = true`).
+*TLC's `EWD998.cfg` checks temporal properties `Liveness` and `TDSpec`; GPU runs check safety only (`skip_liveness = true`). CUDA cold wall-clock clears `~/.cache/spock/cuda-ptx` while `~/.nv/ComputeCache` retains driver SASS.
 
-Corpus coverage: **100 / 184 (54.3%)** safety-eligible (0 parity failures on both Metal and CUDA);
-**56 / 179** models run directly on GPU under default `spock check --gpu` (temporal models fall back
+Corpus coverage: **100 / 184 (54.3%)** safety-eligible on Metal (0 parity failures; **41 / 41** `corpus_census` + 18-group strict adversarial regression verified with 0 mismatches on CUDA);
+**56 / 179** models run directly on GPU under default `spock check --gpu` on Metal (temporal models fall back
 to CPU for Tarjan liveness; 0 JSON-output differences against CPU across all 179 models).
 
