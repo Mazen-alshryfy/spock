@@ -270,7 +270,7 @@ const CUDA_QUOT32_DIRECT: &str = r#"struct Quot32DirectSink {
     uint2   batch[4];
     uint    bn;
 
-    __device__ inline void flush_pending(uint& flags, bool& aborted) {
+    __device__ __attribute__((noinline)) void flush_pending(uint& flags, bool& aborted) {
         uint es[4];
         es[0] = atomic_load32(&seen_table[p_home[0]]);
         if (pn > 1u) es[1] = atomic_load32(&seen_table[p_home[1]]);
@@ -394,7 +394,7 @@ const CUDA_QUOT32_SCATTER: &str = r#"struct Quot32ScatterSink {
     uint    np_mask;
     uint    scap;
 
-    __device__ inline void emit(const uint* next, uint&, bool&) {
+    __device__ __attribute__((noinline)) void emit(const uint* next, uint&, bool&) {
         uint2 nv = pack_u2(next);
         uint64_t h = biject_b(nv);
         uint b = uint(h >> pk) & np_mask;
@@ -634,7 +634,7 @@ const CUDA_INLINE63_DIRECT: &str = r#"struct Inline63DirectSink {
     uint2     batch[4];
     uint      bn;
 
-    __device__ inline void flush_pending(uint& flags, bool& aborted) {
+    __device__ __attribute__((noinline)) void flush_pending(uint& flags, bool& aborted) {
         uint64_t es[4];
         es[0] = atomic_load64(&seen_table[p_home[0]]);
         if (pn > 1u) es[1] = atomic_load64(&seen_table[p_home[1]]);
@@ -746,7 +746,7 @@ const CUDA_INLINE63_SCATTER: &str = r#"struct Inline63ScatterSink {
     uint    np_mask;
     uint    scap;
 
-    __device__ inline void emit(const uint* next, uint&, bool&) {
+    __device__ __attribute__((noinline)) void emit(const uint* next, uint&, bool&) {
         uint2 nv = pack_u2(next);
         uint h = hash_u2(nv);
         uint b = (h >> pk) & np_mask;
@@ -898,7 +898,7 @@ const CUDA_SLAB_KERNELS: &str = r#"struct SlabExpandSink {
     Status* status;
     uint    cand_cap;
 
-    __device__ inline void emit(const uint* next, uint&, bool&) {
+    __device__ __attribute__((noinline)) void emit(const uint* next, uint&, bool&) {
         uint ci = atomic_add32(&status->cand_count, 1u);
         if (ci < cand_cap) {
             size_t off = size_t(ci) * size_t(STATE_WORDS);
