@@ -1,25 +1,29 @@
 /**
  * /llms.txt: what an agent reads when someone pastes the onboarding prompt. Installs spock,
- * prints the built-in language reference (`spock skill`), and walks through checking, proving,
- * and validating real execution traces.
+ * prints the built-in language reference (`spock skill`), and walks through CPU/GPU checking,
+ * unbounded proving with CTI triage, and coverage-gated production trace validation.
  */
 export const ORIGIN = 'https://spock.leostera.dev';
 
 export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/llms.txt to set up spock in this project.`;
 
-export const onboarding = `# spock: statically typed, natively compiled model checking and proofs
+export const onboarding = `# spock: statically typed, natively compiled model checking and proofs (v0.11)
 
 spock is a modern, statically typed, natively compiled model checking and proof language
 combining Rust-like syntax with TLA+'s logic of actions. One \`.spock\` spec drives four
 verification modes:
 
-1. \`spock check\` — exhaustive explicit-state model checking compiled to native code via Cranelift
-   (exact states, parallel BFS, temporal liveness & weak/strong fairness, symmetry reduction).
+1. \`spock check\` (and \`spock check --gpu\`) — exhaustive 100%-exact-state model checking
+   compiled via Cranelift JIT on CPU and Apple Silicon Metal 3.2 / Linux NVIDIA CUDA/PTX on GPU
+   (zero lossy 64-bit fingerprints; parallel BFS; temporal liveness & weak/strong fairness;
+   symmetry reduction; fail-closed fallback to CPU).
 2. \`spock prove\` — automatic unbounded inductive invariant proofs over all N using a built-in
-   pure-Rust EPR prover + Z3/cvc5 SMT-LIB2 fallback, with per-VC BLAKE3 caching.
+   pure-Rust EPR/CDCL/RUP prover + Z3/cvc5 SMT-LIB2 fallback, with well-definedness (wd-INV)
+   guards, automatic CTI reachability triage (\`--triage-depth 6\`), and per-VC BLAKE3 caching.
 3. \`spock check --symbolic --depth k\` — bounded symbolic model checking via SMT.
 4. \`spock trace\` — runtime trace conformance linking real Rust (\`spock_trace\`) and TypeScript /
-   Vitest / Cloudflare Workers (\`vitest-spock\`) executions back to the spec.
+   Vitest / Cloudflare Workers (\`vitest-spock\`) executions back to the spec with action/field/
+   stutter coverage gates.
 
 ## Install
 
@@ -57,7 +61,7 @@ spock skill
 
 Read the output of \`spock skill\` before writing your first \`.spock\` file. It covers types,
 structs, tagged sums, sets/maps/sequences, actions, invariants, liveness/fairness, inductive
-proofs, and trace validation in full.
+proofs, GPU checking, and trace validation in full.
 
 ## Workflow in a project
 
@@ -73,19 +77,21 @@ spock test specs/
    \`spock test\` runs concrete models through the compiled model checker and abstract models
    through \`spock prove\`, caching unchanged results automatically.
 
-3. Check a single model explicitly or symbolically:
+3. Check a single model on CPU, GPU (Metal on macOS / CUDA on Linux), or symbolically:
 
 \`\`\`sh
 spock check specs/protocol.spock --model small
-spock prove specs/protocol.spock --model any_n
+spock check --gpu specs/protocol.spock --model large
+spock prove specs/protocol.spock --model any_n --triage-depth 6
 spock check specs/protocol.spock --model any_n --symbolic --depth 8
 \`\`\`
 
 4. Tie the spec to your real implementation's tests:
 
-- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.10", features = ["tracing"] }\`
+- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.11", features = ["tracing"] }\`
   under \`[dev-dependencies]\` (zero production dependency). Hook existing \`tracing\` / \`log\`
-  events, OTLP/JSON spans, or JSON logs and enforce coverage with \`Coverage::new().require_all_actions()\`.
+  events, OTLP/JSON spans, or JSON logs and enforce coverage with
+  \`Coverage::new().require_all_actions().require_all_fields()\`.
 - **TypeScript / Vitest / Cloudflare Workers:** install \`vitest-spock\` and \`spock-cli\` as
   devDependencies; enable \`spock({ spec, model, captureConsole: true, requireAllActions: true })\`,
   \`createOtelSpanProcessor()\`, or \`createSpockTailHandler({ session })\`.

@@ -16,12 +16,14 @@ for (const button of document.querySelectorAll('[data-copy]')) {
       copied = document.execCommand('copy');
       field.remove();
     }
-    toast.textContent = copied
-      ? (button.dataset.toast || 'Copied')
-      : 'Couldn’t copy. Please try again.';
-    toast.hidden = false;
-    clearTimeout(timer);
-    timer = setTimeout(() => (toast.hidden = true), 2500);
+    if (toast) {
+      toast.textContent = copied
+        ? (button.dataset.toast || 'Copied')
+        : 'Couldn’t copy. Please try again.';
+      toast.hidden = false;
+      clearTimeout(timer);
+      timer = setTimeout(() => (toast.hidden = true), 2500);
+    }
   });
 }
 
@@ -38,14 +40,15 @@ for (const tab of installTabs) {
   });
 }
 
-// Interactive session steps beside the window. Arrow keys move between them.
-const tabs = [...document.querySelectorAll('.steps [role="tab"]')];
+// Interactive 4-stage workbench. Arrow keys and 1-4 switch stages immediately.
+const tabs = [...document.querySelectorAll('.loop-rail [role="tab"]')];
 function show(tab) {
   for (const t of tabs) {
     const on = t === tab;
     t.setAttribute('aria-selected', String(on));
     t.tabIndex = on ? 0 : -1;
-    document.getElementById(t.getAttribute('aria-controls')).hidden = !on;
+    const panel = document.getElementById(t.getAttribute('aria-controls'));
+    if (panel) panel.hidden = !on;
   }
 }
 for (const tab of tabs) {
@@ -59,3 +62,13 @@ for (const tab of tabs) {
     next.focus();
   });
 }
+
+document.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  const idx = Number(e.key) - 1;
+  if (idx >= 0 && idx < tabs.length) {
+    show(tabs[idx]);
+  }
+});

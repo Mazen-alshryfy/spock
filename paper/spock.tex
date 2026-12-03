@@ -99,7 +99,7 @@
   Native Compilation, Automatic Proofs, and Trace Conformance\par}
   \vspace{0.7em}
   {\large Leandro Ostera}\\[0.2em]
-  {\small Cloudflare \quad$\cdot$\quad \texttt{leandro@ostera.io} \quad$\cdot$\quad December 2026 \quad$\cdot$\quad Artifact \texttt{v0.10.0} (+ post-release \texttt{main} fixes)}\\[0.15em]
+  {\small Cloudflare \quad$\cdot$\quad \texttt{leandro@ostera.io} \quad$\cdot$\quad December 2026 \quad$\cdot$\quad Artifact \texttt{v0.11.0}}\\[0.15em]
   {\small \url{https://spock.leostera.dev} \quad$\cdot$\quad \url{https://github.com/leostera/spock}}
 \end{center}
 
@@ -191,7 +191,7 @@ Every line of Figure~\ref{fig:tcommit} is valid, executable \spock{}. From this 
 Today, answering those four questions usually requires stitching together four separate ecosystems: \tlc{}~\cite{yu1999tlc} (untyped ZFC, JVM-interpreted, 64-bit fingerprints) for finite checking, \textsc{TLAPS}~\cite{cousineau2012tlaps} for deductive proofs, Apalache~\cite{konnov2019apalache} for symbolic checking, and custom trace harnesses for runtime validation~\cite{cirstea2024trace}---while code-level verifiers such as CBMC~\cite{clarke2004cbmc}, Kani~\cite{vanhattum2022kani}, and Verus~\cite{lattuada2023verus} live one layer lower, verifying memory safety and single-process code rather than distributed interleavings and fairness-dependent liveness.
 
 \paragraph{How this paper is organized.}
-We walk through \spock{} (\texttt{v0.10.0}) from the ground up:
+We walk through \spock{} (\texttt{v0.11.0}) from the ground up:
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
   \item \textbf{Section~\ref{sec:lang}} walks through writing and debugging specs in \spock{}---surface ergonomics, state diffs, and automatically triaged counterexamples to induction (CTIs).
   \item \textbf{Section~\ref{sec:arch}} presents the 12-crate workspace (65,398 lines of pure Rust) unified around one typed intermediate representation (\code{spock\_ir}).
@@ -312,7 +312,7 @@ Because only changed fields appear under \code{step:} and triage immediately cla
 \textbf{Total} & \textbf{65,398} & Pure-Rust workspace \code{src/} (zero \code{libz3} FFI) \\
 \bottomrule
 \end{tabularx}
-\caption{Workspace crate breakdown of \spock{} \texttt{v0.10.0} (\code{crates/*/src/**/*.rs}).}
+\caption{Workspace crate breakdown of \spock{} \texttt{v0.11.0} (\code{crates/*/src/**/*.rs}).}
 \label{tab:crates}
 \end{table}
 
@@ -427,7 +427,7 @@ Applications reuse existing \code{tracing}, \code{log}, structured JSON log file
 
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[language=RustCode]
-// [dev-dependencies]: spock_trace = { version = "0.10", features = ["tracing"] }
+// [dev-dependencies]: spock_trace = { version = "0.11", features = ["tracing"] }
 #[test]
 fn coordinator_conforms_to_tcommit() {
     let run = spock_trace::tracing::capture();
@@ -459,7 +459,7 @@ Both the CLI (\code{spock trace -{}-require-all-actions -{}-require-all-fields -
 \section{Empirical Evaluation and Adversarial Auditing}
 \label{sec:eval}
 
-All quiet-machine throughput and latency measurements (Tables~\ref{tab:check}--\ref{tab:prove}) were collected on an idle Apple M4 Pro (12 CPU cores, 48\,GiB RAM, macOS; \code{rustc 1.100.0}, Z3~\texttt{5.4.1}, cvc5~\texttt{1.4.2}), with the full regression oracle and Audit~\#16 verification suite re-run on \spock{} \texttt{v0.10.0}. Cold timings disable all caches via \code{-{}-no-cache} or \code{SPOCK\_NO\_CACHE=1}.
+All quiet-machine throughput and latency measurements (Tables~\ref{tab:check}--\ref{tab:prove}) were collected on an idle Apple M4 Pro (12 CPU cores, 48\,GiB RAM, macOS; \code{rustc 1.100.0}, Z3~\texttt{5.4.1}, cvc5~\texttt{1.4.2}), with the full regression oracle and Audit~\#16--\#21 verification suites re-run through \spock{} \texttt{v0.11.0}. Cold timings disable all caches via \code{-{}-no-cache} or \code{SPOCK\_NO\_CACHE=1}.
 
 \subsection{Oracle Parity Against \tlc{} and \code{everystate}}
 
@@ -468,7 +468,7 @@ We maintain a corpus of 126 specifications and 179 concrete models translated fr
   \item Verdict (pass, invariant violation, deadlock, or liveness violation; runtime errors are excluded rather than compared as answers); and
   \item Exact count of distinct reachable states on exhaustive passing runs.
 \end{enumerate}
-The recorded full \tlc{} oracle sweep achieved \textbf{176/176} matching models (0 differences), and the continuous \texttt{v0.10.0} regression baseline across all 179 models reports \textbf{179/179 identical models and 0 differences}.
+The recorded full \tlc{} oracle sweep achieved \textbf{176/176} matching models (0 differences), and the continuous regression baseline across 179 models reports \textbf{179/179 identical models and 0 differences}.
 
 \subsection{Explicit-State CPU and GPU Model Checking Throughput}
 
@@ -498,8 +498,8 @@ Table~\ref{tab:gpu} evaluates \code{spock\_gpu} across \textbf{two distinct GPU 
   \item \textbf{\code{EWD998} ($N=4$, 248.0M distinct, 2.61B generated, 49-bit \code{QUOT32}, safety-only):} Both \code{warpspec} and \code{spock\_gpu} check safety invariants and state constraints (omitting \tlc{}'s \code{Liveness} and \code{TDSpec} temporal properties, for which \tlc{} takes 401.5\,s total). On an idle M4 Pro (Metal), \code{spock\_gpu} finishes BFS in \textbf{1.33\,s} (187.1M dist/s, 1.97B gen/s; $\sim$2.0\,s warm / $\sim$2.2\,s cold total; under heavy load $\sim$10, 1.8--2.3\,s BFS and 2.0--2.9\,s total) vs.\ \code{warpspec} Metal's 1.87\,s BFS default (2.08\,s at \code{-{}-slots 536870912}). On RTX~2080~Ti CUDA, \code{spock\_gpu} completes BFS in \textbf{0.70--0.76\,s} (\textbf{328--353M exact dist/s, 3.46--3.72B gen/s}; \textbf{1.24\,s} warm total with PTX cache, \textbf{2.01--2.45\,s} cold with fresh \code{clang++} PTX compilation; NVIDIA's \code{\textasciitilde/.nv/ComputeCache} retains compiled SASS across runs).
   \item \textbf{\code{key\_value\_store} (\code{k2v2t4}: 2 keys, 2 values, 4 txns; 343.6M distinct, 7.53B generated, 40-bit \code{QUOT32}):} On this custom no-symmetry configuration (distinct from \texttt{MCKVSSafetyLarge} \code{k3v2t3} with symmetry, 594.6M states), \code{spock\_gpu} finishes BFS in \textbf{3.31\,s} on an idle M4 Pro (103.8M dist/s, 2.28B gen/s; $\sim$4.0\,s idle total; under load $\sim$10, 4.0--4.3\,s BFS and 4.2--4.9\,s total) and \textbf{1.92\,s} on RTX~2080~Ti CUDA (\textbf{179.3M exact dist/s, 3.93B gen/s}; \textbf{3.21\,s} cold total, fitting cleanly inside 11\,GiB VRAM).
   \item \textbf{\code{LamportMutex} ($N=4$, $\mathit{MAX\_CLOCK}=5$, 561.7M distinct, 4.00B generated, 12-word exact \code{SLAB}):} On M4 Pro Unified Memory, \code{spock\_gpu} finishes BFS in \textbf{13.17\,s} (42.6M dist/s) vs.\ \code{warpspec} Metal's 19.18\,s default (13.51\,s at \code{-{}-slots $2^{31}$}) and \tlc{}'s 1,824\,s, even while storing exact 48-byte states. Because 561.7M 48-byte states require $\sim$27\,GiB of slab memory, this workload hits a clean \code{CUDA\_ERROR\_OUT\_OF\_MEMORY} on the RTX~2080~Ti's 11\,GiB discrete VRAM---highlighting Unified Memory's capacity advantage for large multi-word exact slabs.
-  \item \textbf{Medium protocols and cold vs.\ warm JIT:} On \code{PaxosCommit} (\code{two\_rms}, 1.32M distinct, 6-word exact \code{SLAB}), the flat direct \code{SLAB} fast path with SIMD/warp-coalesced emission finishes M4 Pro Metal BFS in \textbf{45--51\,ms} (\textbf{0.10--0.13\,s} warm CLI / \textbf{0.95\,s} cold CLI vs.\ 1.16--1.65\,s for 12-core \spock{} CPU) and RTX~2080~Ti CUDA BFS in \textbf{22.4\,ms} (\textbf{0.40\,s} warm CLI / \textbf{0.99\,s} cold CLI)---\textbf{35\% faster than \code{warpspec}'s 30.2\,ms lossy 64-bit fingerprints while keeping 100\% exact 6-word states}. On \code{tcommit} ($\mathit{RM}=14$, 4.80M distinct, 28-bit \code{QUOT32}), BFS takes \textbf{76.0\,ms} on M4 Pro Metal and \textbf{27.5--32.1\,ms} on RTX~2080~Ti CUDA (150--174M dist/s; 2.02--2.37\,s cold total vs.\ 5.87\,s 12-core CPU).
-  \item \textbf{Corpus coverage and narrow-frontier workloads:} Dropping temporal liveness (\code{skip\_liveness}), \textbf{100/184 corpus models (54.3\%)} lower and pass exact parity on Metal (\textbf{0 parity failures}); on CUDA, all \textbf{41/41} \code{corpus\_census} models and all 18 adversarial strict-regression groups pass with \textbf{0 mismatches}. Through default \code{spock check -{}-gpu} on Metal (which routes models with temporal properties to the CPU engine for Tarjan liveness), \textbf{56/179 models} run directly on GPU with 0 JSON-output differences against CPU. On a 20,001-deep narrow chain (width 2), gated inline CPU coordination cut 12-core engine search time from 2.01\,s to \textbf{0.01\,s} (CLI wall-clock 2.15\,s $\to$ \textbf{0.05\,s} median, $\sim$40$\times$) and \code{QUOT32} indirect batching cut Metal BFS from 3.08\,s to \textbf{0.172\,s} (18$\times$).
+  \item \textbf{Medium protocols and cold vs.\ warm JIT:} On \code{PaxosCommit} (\code{two\_rms}, 1.32M distinct, 6-word exact \code{SLAB}), the flat direct \code{SLAB} fast path with SIMD/warp-coalesced emission finishes M4 Pro Metal BFS in \textbf{45--51\,ms} (\textbf{0.10--0.13\,s} warm CLI / \textbf{0.95\,s} cold CLI vs.\ 1.16--1.65\,s for 12-core \spock{} CPU)---1.5--1.7$\times$ slower than \code{warpspec} Metal's 30.2\,ms on the same M4 Pro while keeping 100\% exact 6-word states instead of lossy 64-bit fingerprints. On the discrete 616\,GB/s RTX~2080~Ti (CUDA), \code{spock\_gpu} finishes the same exact 6-word BFS in \textbf{22.4\,ms} (\textbf{0.40\,s} warm CLI / \textbf{0.99\,s} cold CLI). On \code{tcommit} ($\mathit{RM}=14$, 4.80M distinct, 28-bit \code{QUOT32}), BFS takes \textbf{76.0\,ms} on M4 Pro Metal and \textbf{27.5--32.1\,ms} on RTX~2080~Ti CUDA (150--174M dist/s; 2.02--2.37\,s cold total vs.\ 5.87\,s 12-core CPU).
+  \item \textbf{Corpus coverage and narrow-frontier workloads:} Dropping temporal liveness (\code{skip\_liveness}), \textbf{100/184 corpus models (54.3\%)} lower and pass exact parity on Metal (\textbf{0 parity failures}); on CUDA, all \textbf{41/41} \code{corpus\_census} models and all 18 adversarial strict-regression groups pass with \textbf{0 mismatches}. Through default \code{spock check -{}-gpu} on Metal (which routes temporal-liveness models to the CPU engine for Tarjan liveness and skips GPU dispatch for 7 models decided at initial states), \textbf{52/184 corpus models} run directly on GPU (59 counting the 7 init-decided models) with 0 JSON-output differences against CPU across all 179 models finishing within 30\,s (and \code{elevator::safety\_large} completing in 5.64\,s on GPU where 12-core CPU exceeds 30\,s). On a 20,001-deep narrow chain (width 2), gated inline CPU coordination cut 12-core engine search time from 2.01\,s to \textbf{0.01\,s} (CLI wall-clock 2.15\,s $\to$ \textbf{0.05\,s} median, $\sim$40$\times$) and \code{QUOT32} indirect batching cut Metal BFS from 3.08\,s to \textbf{0.172\,s} (18$\times$).
 \end{itemize}
 
 \begin{table}[t]
@@ -510,14 +510,14 @@ Table~\ref{tab:gpu} evaluates \code{spock\_gpu} across \textbf{two distinct GPU 
 \toprule
 \textbf{Benchmark} & \textbf{Tier} & \textbf{Distinct} & \textbf{\tlc{} (12w)} & \textbf{\code{warpspec} Metal} & \textbf{M4 Pro Metal} & \textbf{RTX 2080 Ti CUDA} \\
 \midrule
-\code{PaxosCommit} (\code{two\_rms}) & \code{SLAB} (6w)  &   1,321,761 &   22.88\,s &  0.030\,s & 0.045\,s (0.10\,s w) & \textbf{0.022\,s} (0.40\,s w) \\
-\code{tcommit} ($\mathit{RM}=14$)   & \code{QUOT32} (28b)&   4,799,352 &       --- &       --- & 0.076\,s (0.65\,s c) & \textbf{0.028\,s} (2.05\,s c) \\
-\code{EWD998} ($N=4$, safety)$^\dagger$ & \code{QUOT32} (49b)& 248,006,200 &  401.50\,s$^\dagger$ &  1.873\,s & 1.326\,s (2.2\,s c) & \textbf{0.702\,s} (1.24\,s w) \\
-\code{kvs} (\code{k2v2t4}, no sym)  & \code{QUOT32} (40b)& 343,576,953 &       --- &       --- & 3.310\,s (4.0\,s c) & \textbf{1.916\,s} (3.21\,s c) \\
+\code{PaxosCommit} (\code{two\_rms}) & \code{SLAB} (6w)  &   1,321,761 &   22.88\,s &  0.030\,s & 0.045\,s (0.10\,s w) & 0.022\,s (0.40\,s w) \\
+\code{tcommit} ($\mathit{RM}=14$)   & \code{QUOT32} (28b)&   4,799,352 &       --- &       --- & 0.076\,s (0.65\,s c) & 0.028\,s (2.05\,s c) \\
+\code{EWD998} ($N=4$, safety)$^\dagger$ & \code{QUOT32} (49b)& 248,006,200 &  401.50\,s$^\dagger$ &  1.873\,s & \textbf{1.326\,s} (2.2\,s c) & 0.702\,s (1.24\,s w) \\
+\code{kvs} (\code{k2v2t4}, no sym)  & \code{QUOT32} (40b)& 343,576,953 &       --- &       --- & 3.310\,s (4.0\,s c) & 1.916\,s (3.21\,s c) \\
 \code{LamportMutex} ($N=4,C=5$)     & \code{SLAB} (12w) & 561,679,480 & 1,824.0\,s & 19.175\,s & \textbf{13.172\,s} & OOM ($>$11\,GiB) \\
 \bottomrule
 \end{tabular}
-\caption{Exact-state GPU BFS kernel times (with same-run end-to-end \emph{c}=cold / \emph{w}=warm wall-clock in parentheses) on Apple M4 Pro (Metal~3.2, 48\,GiB Unified Memory) and NVIDIA RTX~2080~Ti (CUDA/PTX, 11\,GiB GDDR6) vs.\ \tlc{} (12w total) and \code{warpspec} v0.1.0 (Metal BFS, default slots, lossy 64-bit fingerprints) on the same M4 Pro. $^\dagger$\tlc{}'s \code{EWD998.cfg} also checks temporal properties \code{Liveness} and \code{TDSpec}; GPU runs check safety only. CUDA cold wall-clock clears \code{\textasciitilde/.cache/spock/cuda-ptx} while \code{\textasciitilde/.nv/ComputeCache} retains driver SASS.}
+\caption{Exact-state GPU BFS kernel times (with same-run end-to-end \emph{c}=cold / \emph{w}=warm wall-clock in parentheses) on Apple M4 Pro (Metal~3.2, 48\,GiB Unified Memory, 273\,GB/s) vs.\ \tlc{} (12w total) and \code{warpspec} v0.1.0 (Metal BFS, default slots, lossy 64-bit fingerprints) on the same M4 Pro; the rightmost column reports \code{spock\_gpu} separately on a discrete NVIDIA RTX~2080~Ti (CUDA/PTX, 11\,GiB GDDR6, 616\,GB/s). Bold highlights same-hardware M4 Pro wins over \code{warpspec}. $^\dagger$\tlc{}'s \code{EWD998.cfg} also checks temporal properties \code{Liveness} and \code{TDSpec}; GPU runs check safety only. CUDA cold wall-clock clears \code{\textasciitilde/.cache/spock/cuda-ptx} while \code{\textasciitilde/.nv/ComputeCache} retains driver SASS.}
 \label{tab:gpu}
 \end{table}
 
@@ -611,7 +611,7 @@ CBMC~\cite{clarke2004cbmc}, Kani~\cite{vanhattum2022kani}, and Verus~\cite{lattu
 \section{Limitations, Roadmap, and Conclusion}
 \label{sec:future}
 
-\spock{} \texttt{v0.10.0} has deliberate boundaries that shape its roadmap:
+\spock{} \texttt{v0.11.0} has deliberate boundaries that shape its roadmap:
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
   \item \textbf{Built-in solver theories:} Today the pure-Rust solver handles the decidable EPR fragment, delegating QF\_LIA, arrays, and datatypes to external Z3 or cvc5 binaries. Extending the built-in solver with native EUF and linear integer arithmetic will further reduce external dependencies.
   \item \textbf{Covering-trace and invariant synthesis:} Extending the verification loop with automatic covering-trace/schedule synthesis from \code{spock\_engine} (generating minimal test drivers hitting every action) and finite-model-guided inductive invariant synthesis (turning unreachable CTIs into candidate strengthening clauses automatically).

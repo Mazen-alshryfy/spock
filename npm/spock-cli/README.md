@@ -35,9 +35,10 @@ Other commands:
 ```sh
 bun run spock specs/                    # check all specs under specs/
 bun run spock --filter shard            # filter models by substring
-bun run spock check specs/foo.spock     # check one spec/model
+bun run spock check specs/foo.spock     # check one spec/model (Cranelift CPU)
+bun run spock check --gpu specs/foo.spock # exact-state Metal / CUDA GPU BFS
 bun run spock trace specs/foo.spock run.jsonl
-bun run spock prove specs/foo.spock     # inductive proof via SMT
+bun run spock prove specs/foo.spock     # unbounded inductive proof via EPR + SMT
 bun run spock skill                     # print coding-agent SKILL.md
 ```
 
