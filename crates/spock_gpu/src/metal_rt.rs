@@ -19,7 +19,7 @@ use metal::{
 use crate::{
     eval::PackedOutcome,
     lower::PackedProgram,
-    msl::{emit_msl, emit_msl_inline62},
+    msl::{emit_msl, emit_msl_inline62, emit_msl_inline62_scatter, emit_msl_quot32_scatter},
 };
 
 /// Timing breakdown from a GPU Metal run (useful for benchmarking and diagnostics).
@@ -50,6 +50,8 @@ struct StatusWords {
     gen_hi: u32,
     fault_kind: u32,
     fault_id: u32,
+    batch_flen: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -313,10 +315,10 @@ fn decode_fault(prog: &PackedProgram, st: StatusWords, depth: u32) -> Option<Pac
 const MAX_MSL_BYTES: usize = 8 * 1024 * 1024;
 const COMPILE_DEADLINE_SECS: u64 = 20;
 
-fn compile_pipelines_with_deadline(
+fn compile_library_with_deadline(
     msl: String,
     kernel_names: &'static [&'static str],
-) -> Result<Vec<ComputePipelineState>, String> {
+) -> Result<(metal::Library, Vec<ComputePipelineState>), String> {
     if msl.len() > MAX_MSL_BYTES {
         return Err(format!(
             "generated MSL ({} bytes) exceeds GPU compile cap of {} bytes",
@@ -326,7 +328,7 @@ fn compile_pipelines_with_deadline(
     }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let res = (|| -> Result<Vec<ComputePipelineState>, String> {
+        let res = (|| -> Result<(metal::Library, Vec<ComputePipelineState>), String> {
             let device = Device::system_default()
                 .ok_or_else(|| "no Metal GPU device available".to_owned())?;
             let opts = metal::CompileOptions::new();
@@ -343,7 +345,7 @@ fn compile_pipelines_with_deadline(
                     .map_err(|e| format!("pipeline {name}: {e}"))?;
                 pipes.push(p);
             }
-            Ok(pipes)
+            Ok((lib, pipes))
         })();
         let _ = tx.send(res);
     });
@@ -351,6 +353,32 @@ fn compile_pipelines_with_deadline(
         Ok(res) => res,
         Err(_) => Err(format!("Metal MSL compile exceeded {COMPILE_DEADLINE_SECS}s deadline")),
     }
+}
+
+fn compile_pipelines_with_deadline(
+    msl: String,
+    kernel_names: &'static [&'static str],
+) -> Result<Vec<ComputePipelineState>, String> {
+    compile_library_with_deadline(msl, kernel_names).map(|(_, pipes)| pipes)
+}
+
+fn lazy_pipeline<'a>(
+    slot: &'a mut Option<ComputePipelineState>,
+    device: &Device,
+    lib: &metal::Library,
+    name: &str,
+    compile_ms: &mut f64,
+) -> Result<&'a ComputePipelineState, String> {
+    if slot.is_none() {
+        let t = Instant::now();
+        let f = lib.get_function(name, None).map_err(|e| format!("missing kernel {name}: {e}"))?;
+        let p = device
+            .new_compute_pipeline_state_with_function(&f)
+            .map_err(|e| format!("pipeline {name}: {e}"))?;
+        *compile_ms += t.elapsed().as_secs_f64() * 1000.0;
+        *slot = Some(p);
+    }
+    Ok(slot.as_ref().unwrap())
 }
 
 pub fn run_metal(
@@ -367,57 +395,37 @@ pub fn run_metal(
     let msl = emit_msl(prog);
 
     if prog.layout.total_bits <= 52 {
-        let pipes = compile_pipelines_with_deadline(
-            msl,
-            &[
-                "expand_and_insert",
-                "expand_scatter",
-                "insert_partitions",
-                "rehash_table",
-                "quot32_prep_next",
-            ],
-        )?;
-        let [p_step, p_scatter, p_insert, p_rehash, p_prep] = pipes.as_slice() else {
-            unreachable!()
-        };
+        // Compile ONLY `expand_and_insert` upfront; lazily compile `rehash_table`,
+        // `expand_scatter`, `insert_partitions`, and `quot32_prep_next` on first use so small
+        // and medium models never pay AGX backend codegen for unused kernels.
+        let (lib, pipes) = compile_library_with_deadline(msl, &["expand_and_insert"])?;
+        let [p_step] = pipes.as_slice() else { unreachable!() };
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         if let Some(res) = run_quot32(
             &device,
             &queue,
+            &lib,
             prog,
             init_packed,
             init_generated,
             max_distinct,
             compile_ms,
             p_step,
-            p_scatter,
-            p_insert,
-            p_rehash,
-            p_prep,
         )? {
             return Ok(res);
         }
         // Rare fallback if QUOT32 hit probe-distance or frontier-buffer overflow: run inline62.
         let msl2 = emit_msl_inline62(prog);
-        let pipes2 = compile_pipelines_with_deadline(
+        let (lib2, pipes2) = compile_library_with_deadline(
             msl2,
-            &[
-                "expand_frontier",
-                "claim_candidates",
-                "expand_scatter",
-                "claim_partitions",
-                "commit_winners",
-                "rehash_table",
-            ],
+            &["expand_frontier", "claim_candidates", "commit_winners"],
         )?;
-        let [p_expand, p_claim, p_scatter, p_claim_part, p_commit, p_rehash] = pipes2.as_slice()
-        else {
-            unreachable!()
-        };
+        let [p_expand, p_claim, p_commit] = pipes2.as_slice() else { unreachable!() };
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         return run_inline62(
             &device,
             &queue,
+            &lib2,
             prog,
             init_packed,
             init_generated,
@@ -425,33 +433,21 @@ pub fn run_metal(
             compile_ms,
             p_expand,
             p_claim,
-            p_scatter,
-            p_claim_part,
             p_commit,
-            p_rehash,
         );
     }
 
     if prog.layout.total_bits <= 62 {
-        let pipes = compile_pipelines_with_deadline(
+        let (lib, pipes) = compile_library_with_deadline(
             msl,
-            &[
-                "expand_frontier",
-                "claim_candidates",
-                "expand_scatter",
-                "claim_partitions",
-                "commit_winners",
-                "rehash_table",
-            ],
+            &["expand_frontier", "claim_candidates", "commit_winners"],
         )?;
-        let [p_expand, p_claim, p_scatter, p_claim_part, p_commit, p_rehash] = pipes.as_slice()
-        else {
-            unreachable!()
-        };
+        let [p_expand, p_claim, p_commit] = pipes.as_slice() else { unreachable!() };
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         run_inline62(
             &device,
             &queue,
+            &lib,
             prog,
             init_packed,
             init_generated,
@@ -459,10 +455,7 @@ pub fn run_metal(
             compile_ms,
             p_expand,
             p_claim,
-            p_scatter,
-            p_claim_part,
             p_commit,
-            p_rehash,
         )
     } else {
         let pipes = compile_pipelines_with_deadline(
@@ -491,16 +484,13 @@ pub fn run_metal(
 fn run_quot32(
     device: &Device,
     queue: &metal::CommandQueue,
+    lib: &metal::Library,
     prog: &PackedProgram,
     init_packed: &[Vec<u32>],
     init_generated: u64,
     max_distinct: Option<u64>,
     compile_ms: f64,
     p_step: &ComputePipelineState,
-    p_scatter: &ComputePipelineState,
-    p_insert: &ComputePipelineState,
-    p_rehash: &ComputePipelineState,
-    p_prep: &ComputePipelineState,
 ) -> Result<Option<(PackedOutcome, GpuStats)>, String> {
     const QUOT_PART_K: u32 = 19; // 512K slots = 2 MiB/partition -> P=1024 at 2 GiB (5.4B/s scatter + 8.7B/s SLC CAS!)
     const SCATTER_TOTAL_SLOTS: usize = 1 << 27; // 128M uint2 slots = 1 GiB reusable scatter buf (0 chunking on EWD998!)
@@ -598,7 +588,11 @@ fn run_quot32(
         )));
     }
 
-    let insert_tg = (p_insert.max_total_threads_per_threadgroup() as usize).clamp(32, 256);
+    let mut scatter_pipes: Option<(ComputePipelineState, ComputePipelineState)> = None;
+    let mut p_rehash_slot: Option<ComputePipelineState> = None;
+    let mut p_prep_slot: Option<ComputePipelineState> = None;
+    let mut lazy_compile_ms: f64 = 0.0;
+    let mut narrow_streak: u32 = 0;
 
     while frontier_len > 0 {
         stats.levels += 1;
@@ -654,6 +648,13 @@ fn run_quot32(
                     ..ParamsWords::default()
                 },
             );
+            let p_rehash = lazy_pipeline(
+                &mut p_rehash_slot,
+                device,
+                lib,
+                "rehash_table",
+                &mut lazy_compile_ms,
+            )?;
             let cmd = queue.new_command_buffer();
             dispatch_1d(cmd, p_rehash, table_cap, |enc| {
                 enc.set_buffer(0, Some(&seen_table), 0);
@@ -681,27 +682,42 @@ fn run_quot32(
         // Only engage radix-partitioned scatter once the table exceeds SLC (num_parts >= 32 -> >= 64 MiB).
         let use_partitioned = num_parts >= 32 && est_gen >= (table_cap / 64).max(1 << 20);
 
-        // Multi-level indirect command-buffer batching for narrow frontiers: encodes up to 256
-        // back-to-back BFS levels inside one command buffer with zero host round-trips!
-        const INDIRECT_BATCH: usize = 256;
+        // Multi-level indirect command-buffer batching for genuinely deep narrow frontiers:
+        // only engages after 3 consecutive narrow levels (`frontier_len <= 1024`), ramping
+        // batch size 16 -> 32 -> 64 -> 128 -> 256 so wide graphs pay zero overhead while deep
+        // chains (e.g. chain20000) execute 256 levels per command buffer.
+        if frontier_len <= 1024 {
+            narrow_streak = narrow_streak.saturating_add(1);
+        } else {
+            narrow_streak = 0;
+        }
         let a_cap = (frontier_a.length() as usize) / 8;
         if !use_partitioned
+            && narrow_streak >= 3
             && max_distinct.is_none()
             && frontier_len <= 1024
             && seen_count * 100 < table_cap * 50
             && a_cap >= 16_384
             && b_cap >= 16_384
         {
+            let batch_steps = (16usize << (narrow_streak - 3).min(4)).min(256);
+            let p_prep = lazy_pipeline(
+                &mut p_prep_slot,
+                device,
+                lib,
+                "quot32_prep_next",
+                &mut lazy_compile_ms,
+            )?;
             let t1 = Instant::now();
             let tg_size = p_step.max_total_threads_per_threadgroup().clamp(1, 256) as u32;
             let fl_u32 = checked_u32(frontier_len, "quot32 batch frontier_len")?;
             let sc_u32 = checked_u32(seen_count, "quot32 batch seen_count")?;
             let cap_u32 = checked_u32(a_cap.min(b_cap), "quot32 batch cand_cap")?;
-            write_pod(&status_buf, StatusWords::default());
+            write_pod(&status_buf, StatusWords { batch_flen: fl_u32, ..StatusWords::default() });
             write_pod(
                 &params_buf,
                 ParamsWords {
-                    frontier_len: fl_u32,
+                    frontier_len: 0, // 0 => expand_and_insert reads dynamic status->batch_flen
                     seen_count: sc_u32,
                     table_mask: (table_cap - 1) as u32,
                     cand_cap: cap_u32,
@@ -720,7 +736,7 @@ fn run_quot32(
             let enc = cmd.new_compute_command_encoder();
             let tg_mtl = MTLSize::new(u64::from(tg_size), 1, 1);
             let one_mtl = MTLSize::new(1, 1, 1);
-            for step in 0..INDIRECT_BATCH {
+            for step in 0..batch_steps {
                 let (fin, fout) = if (step & 1) == 0 {
                     (&frontier_a, &frontier_b)
                 } else {
@@ -767,6 +783,9 @@ fn run_quot32(
                     stats.table_cap = table_cap;
                     return Ok(Some((out, stats)));
                 }
+            }
+            if stop_reason == 3 {
+                narrow_streak = 0;
             }
             if live_buf == 1 {
                 mem::swap(&mut frontier_a, &mut frontier_b);
@@ -821,6 +840,21 @@ fn run_quot32(
         } else {
             // Radix-partitioned SLC-resident mode: scatter into P slices at ~6.1B/s, then
             // insert in partition-ordered TG waves keeping 1-2 4 MiB partitions hot in SLC!
+            if scatter_pipes.is_none() {
+                let ts = Instant::now();
+                let msl_sc = emit_msl_quot32_scatter(prog);
+                let pipes = compile_pipelines_with_deadline(
+                    msl_sc,
+                    &["expand_scatter", "insert_partitions"],
+                )?;
+                let mut it = pipes.into_iter();
+                let ps = it.next().unwrap();
+                let pi = it.next().unwrap();
+                lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                scatter_pipes = Some((ps, pi));
+            }
+            let (p_scatter, p_insert) = scatter_pipes.as_ref().unwrap();
+            let insert_tg = (p_insert.max_total_threads_per_threadgroup() as usize).clamp(32, 256);
             if scatter_buf.is_none() {
                 let tg = Instant::now();
                 scatter_buf = Some(try_alloc_uninit(device, SCATTER_TOTAL_SLOTS * 8)?);
@@ -960,7 +994,8 @@ fn run_quot32(
         frontier_len = next_count;
     }
 
-    stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+    stats.compile_ms += lazy_compile_ms;
+    stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
     stats.table_cap = table_cap;
     Ok(Some((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats)))
 }
@@ -969,6 +1004,7 @@ fn run_quot32(
 fn run_inline62(
     device: &Device,
     queue: &metal::CommandQueue,
+    lib: &metal::Library,
     prog: &PackedProgram,
     init_packed: &[Vec<u32>],
     init_generated: u64,
@@ -976,10 +1012,7 @@ fn run_inline62(
     compile_ms: f64,
     p_expand: &ComputePipelineState,
     p_claim: &ComputePipelineState,
-    p_scatter: &ComputePipelineState,
-    p_claim_part: &ComputePipelineState,
     p_commit: &ComputePipelineState,
-    p_rehash: &ComputePipelineState,
 ) -> Result<(PackedOutcome, GpuStats), String> {
     const INLINE62_PART_K: u32 = 18; // 256K uint2 slots = 2 MiB/partition -> P=2048 at 4 GiB!
     const SCATTER_TOTAL_SLOTS: usize = 1 << 28; // 256M uint2 slots = 2 GiB (4x fewer 4 GiB SLC sweeps!)
@@ -1065,7 +1098,9 @@ fn run_inline62(
         ));
     }
 
-    let claim_tg = (p_claim_part.max_total_threads_per_threadgroup() as usize).clamp(32, 256);
+    let mut scatter_pipes: Option<(ComputePipelineState, ComputePipelineState)> = None;
+    let mut p_rehash_slot: Option<ComputePipelineState> = None;
+    let mut lazy_compile_ms: f64 = 0.0;
 
     while frontier_len > 0 {
         stats.levels += 1;
@@ -1162,6 +1197,13 @@ fn run_inline62(
                             ..ParamsWords::default()
                         },
                     );
+                    let p_rehash = lazy_pipeline(
+                        &mut p_rehash_slot,
+                        device,
+                        lib,
+                        "rehash_table",
+                        &mut lazy_compile_ms,
+                    )?;
                     let cmd = queue.new_command_buffer();
                     dispatch_1d(cmd, p_rehash, table_cap, |enc| {
                         enc.set_buffer(0, Some(&seen_table), 0);
@@ -1238,6 +1280,22 @@ fn run_inline62(
             }
         } else {
             // Radix-Partitioned SLC-resident INLINE62 mode!
+            if scatter_pipes.is_none() {
+                let ts = Instant::now();
+                let msl_sc = emit_msl_inline62_scatter(prog);
+                let pipes = compile_pipelines_with_deadline(
+                    msl_sc,
+                    &["expand_scatter", "claim_partitions"],
+                )?;
+                let mut it = pipes.into_iter();
+                let ps = it.next().unwrap();
+                let pc = it.next().unwrap();
+                lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                scatter_pipes = Some((ps, pc));
+            }
+            let (p_scatter, p_claim_part) = scatter_pipes.as_ref().unwrap();
+            let claim_tg =
+                (p_claim_part.max_total_threads_per_threadgroup() as usize).clamp(32, 256);
             if scatter_buf.is_none() {
                 let tg = Instant::now();
                 scatter_buf = Some(try_alloc_uninit(device, SCATTER_TOTAL_SLOTS * 8)?);
@@ -1283,6 +1341,13 @@ fn run_inline62(
                             ..ParamsWords::default()
                         },
                     );
+                    let p_rehash = lazy_pipeline(
+                        &mut p_rehash_slot,
+                        device,
+                        lib,
+                        "rehash_table",
+                        &mut lazy_compile_ms,
+                    )?;
                     let cmd = queue.new_command_buffer();
                     dispatch_1d(cmd, p_rehash, table_cap, |enc| {
                         enc.set_buffer(0, Some(&seen_table), 0);
@@ -1452,7 +1517,8 @@ fn run_inline62(
         frontier_len = next_count;
     }
 
-    stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+    stats.compile_ms += lazy_compile_ms;
+    stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
     stats.table_cap = table_cap;
     Ok((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats))
 }

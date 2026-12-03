@@ -11,7 +11,43 @@ use std::fmt::Write;
 use crate::lower::{FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef};
 
 /// Emits complete Metal Shading Language source for `prog`.
+///
+/// For QUOT32 (`total_bits <= 52`), emits ONLY the direct + rehash + prep kernels (a single
+/// instantiation of `run_actions`). Partitioned `expand_scatter` + `insert_partitions` are
+/// emitted lazily via [`emit_msl_quot32_scatter`] only when a model grows past 64 MiB.
 pub fn emit_msl(prog: &PackedProgram) -> String {
+    let mut s = emit_msl_body(prog);
+    if prog.layout.total_bits <= 52 {
+        s.push_str(QUOT32_COMMON);
+        s.push_str(QUOT32_DIRECT_KERNELS);
+        s.push_str(QUOT32_AUX_KERNELS);
+    } else if prog.layout.total_bits <= 62 {
+        s.push_str(INLINE62_COMMON);
+        s.push_str(INLINE62_DIRECT_KERNELS);
+        s.push_str(INLINE62_AUX_KERNELS);
+    } else {
+        s.push_str(SLAB_KERNELS);
+    }
+    s
+}
+
+/// Emits the partitioned QUOT32 scatter+insert kernels lazily when `table_cap >= 64 MiB`.
+pub fn emit_msl_quot32_scatter(prog: &PackedProgram) -> String {
+    let mut s = emit_msl_body(prog);
+    s.push_str(QUOT32_COMMON);
+    s.push_str(QUOT32_SCATTER_KERNELS);
+    s
+}
+
+/// Emits the partitioned INLINE62 scatter+claim kernels lazily when `table_cap >= 64 MiB`.
+pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> String {
+    let mut s = emit_msl_body(prog);
+    s.push_str(INLINE62_COMMON);
+    s.push_str(INLINE62_SCATTER_KERNELS);
+    s
+}
+
+fn emit_msl_body(prog: &PackedProgram) -> String {
     let w = prog.layout.words;
     let num_actions = prog.actions.len();
     let mask_words = num_actions.div_ceil(32).max(1);
@@ -77,6 +113,8 @@ struct Status {
     atomic_uint gen_hi;
     atomic_uint fault_kind;
     atomic_uint fault_id;
+    uint        batch_flen;
+    uint        _pad;
 };
 
 struct Params {
@@ -550,20 +588,6 @@ inline void record_fault(device Status* status, uint kind, uint id) {
     writeln!(s, "    }}").unwrap();
     writeln!(s, "}}\n").unwrap();
 
-    // Emit the wait-free exact-state BFS kernels!
-    // - `total_bits <= 52`: QUOT32 single-kernel 32-bit-CAS exact bijective quotient table
-    //   (4 bytes/slot, 1 kernel per level, zero candidates/claim/commit buffers, 100% exact!).
-    //   Also emits inline62 fallback kernels? No, separate compile only if rare fallback triggers.
-    // - `53..=62`: inline62 3-kernel uint2 exact table (zero seen_slab).
-    // - `> 62`: general multi-word exact slab.
-    if prog.layout.total_bits <= 52 {
-        s.push_str(QUOT32_KERNELS);
-    } else if prog.layout.total_bits <= 62 {
-        s.push_str(INLINE62_KERNELS);
-    } else {
-        s.push_str(SLAB_KERNELS);
-    }
-
     s
 }
 
@@ -574,7 +598,7 @@ pub fn emit_msl_inline62(prog: &PackedProgram) -> String {
     emit_msl(&tmp)
 }
 
-const QUOT32_KERNELS: &str = r#"inline uint64_t biject_b(uint2 s) {
+const QUOT32_COMMON: &str = r#"inline uint64_t biject_b(uint2 s) {
     uint64_t x = (uint64_t(s.x) | (uint64_t(s.y) << 32u)) & STATE_MASK;
     x = (x ^ (x >> BIJ_S1)) & STATE_MASK;
     x = (x * 0xbf58476d1ce4e5b9ULL) & STATE_MASK;
@@ -632,7 +656,9 @@ inline bool quot32_finish_probe(
     return false;
 }
 
-struct Quot32DirectSink {
+"#;
+
+const QUOT32_DIRECT_KERNELS: &str = r#"struct Quot32DirectSink {
     device atomic_uint* seen_table;
     device uint2*       frontier_out;
     device Status*      status;
@@ -725,7 +751,7 @@ kernel void expand_and_insert(
     device atomic_uint*      seen_table   [[buffer(1)]],
     device uint2*            frontier_out [[buffer(2)]],
     device Status*           status       [[buffer(3)]],
-    device const Params&     params       [[buffer(4)]],
+    constant Params&         params       [[buffer(4)]],
     uint                     gid          [[thread_position_in_grid]])
 {
     uint local_gen = 0u;
@@ -743,7 +769,8 @@ kernel void expand_and_insert(
     sink.pn             = 0u;
     sink.bn             = 0u;
 
-    if (gid < params.frontier_len) {
+    uint flen = (params.frontier_len == 0u) ? status->batch_flen : params.frontier_len;
+    if (gid < flen) {
         uint cur[STATE_WORDS];
         unpack_u2(frontier_in[params.frontier_base + gid], cur);
         run_actions(cur, status, local_gen, sink);
@@ -775,7 +802,9 @@ kernel void expand_and_insert(
     }
 }
 
-struct Quot32ScatterSink {
+"#;
+
+const QUOT32_SCATTER_KERNELS: &str = r#"struct Quot32ScatterSink {
     device uint2*       scatter_buf;
     device atomic_uint* bucket_counts;
     device Status*      status;
@@ -930,7 +959,9 @@ kernel void insert_partitions(
     }
 }
 
-// Exact QUOT32 parallel GPU rehash (partition-aware: old partition b maps into at most 2
+"#;
+
+const QUOT32_AUX_KERNELS: &str = r#"// Exact QUOT32 parallel GPU rehash (partition-aware: old partition b maps into at most 2
 // new 4 MiB partitions, so rehash naturally stays SLC-resident too!).
 kernel void rehash_table(
     device const uint*       old_table    [[buffer(0)]],
@@ -974,11 +1005,11 @@ kernel void rehash_table(
 //   [4] live_len     [5] live_buf (0=a, 1=b) [6] stop_reason (0=cont,1=fault,2=empty,3=cap)
 //   [7] tg_size
 kernel void quot32_prep_next(
-    device Status* status     [[buffer(0)]],
-    device Params* params     [[buffer(1)]],
-    device uint*   indirect   [[buffer(2)]],
-    device uint*   batch_meta [[buffer(3)]],
-    uint           gid        [[thread_position_in_grid]])
+    device Status*   status     [[buffer(0)]],
+    constant Params& params     [[buffer(1)]],
+    device uint*     indirect   [[buffer(2)]],
+    device uint*     batch_meta [[buffer(3)]],
+    uint             gid        [[thread_position_in_grid]])
 {
     if (gid != 0u) return;
     if (batch_meta[6] != 0u) {
@@ -1008,16 +1039,16 @@ kernel void quot32_prep_next(
     batch_meta[0] += 1u;
     batch_meta[4] = nxt;
     batch_meta[5] ^= 1u;
-    params->frontier_len = nxt;
-    params->seen_count += nxt;
+    status->batch_flen = nxt;
     atomic_store_explicit(&status->next_count, 0u, memory_order_relaxed);
     atomic_store_explicit(&status->gen_lo, 0u, memory_order_relaxed);
     atomic_store_explicit(&status->gen_hi, 0u, memory_order_relaxed);
-    uint half_plus_eighth = (params->table_mask >> 1u) + (params->table_mask >> 3u);
+    uint cur_seen = params.seen_count + batch_meta[3];
+    uint half_plus_eighth = (params.table_mask >> 1u) + (params.table_mask >> 3u);
     uint max_step_new = nxt * 8u;
     if (nxt > 1024u
-        || max_step_new > params->cand_cap
-        || params->seen_count + max_step_new > half_plus_eighth)
+        || max_step_new > params.cand_cap
+        || cur_seen + max_step_new > half_plus_eighth)
     {
         batch_meta[6] = 3u;
         indirect[0] = 0u; indirect[1] = 1u; indirect[2] = 1u;
@@ -1030,7 +1061,7 @@ kernel void quot32_prep_next(
 }
 "#;
 
-const INLINE62_KERNELS: &str = r#"inline uint hash_u2(uint2 s) {
+const INLINE62_COMMON: &str = r#"inline uint hash_u2(uint2 s) {
     uint64_t x = uint64_t(s.x) | (uint64_t(s.y) << 32u);
     x ^= x >> 30u;
     x *= 0xbf58476d1ce4e5b9ULL;
@@ -1049,7 +1080,9 @@ inline void unpack_u2(uint2 v, thread uint* s) {
     if (STATE_WORDS > 1u) s[1] = v.y;
 }
 
-struct Inline62DirectSink {
+"#;
+
+const INLINE62_DIRECT_KERNELS: &str = r#"struct Inline62DirectSink {
     device const uint2* seen_table;
     device uint2*       candidates;
     device Status*      status;
@@ -1218,7 +1251,9 @@ kernel void claim_candidates(
     }
 }
 
-struct Inline62ScatterSink {
+"#;
+
+const INLINE62_SCATTER_KERNELS: &str = r#"struct Inline62ScatterSink {
     device uint2*       scatter_buf;
     device atomic_uint* bucket_counts;
     device Status*      status;
@@ -1382,7 +1417,9 @@ kernel void claim_partitions(
     }
 }
 
-// Kernel 3 (Inline 62-bit exact states): minimal 4-byte commit of `hi | 0x80000000u`!
+"#;
+
+const INLINE62_AUX_KERNELS: &str = r#"// Kernel 3 (Inline 62-bit exact states): minimal 4-byte commit of `hi | 0x80000000u`!
 kernel void commit_winners(
     device uint*             seen_table   [[buffer(0)]],
     device const uint*       winner_slots [[buffer(1)]],
