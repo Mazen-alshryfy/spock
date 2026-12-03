@@ -32,6 +32,8 @@ const BLOCK_THREADS: u32 = 256;
 
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
+const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = 38;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
@@ -93,6 +95,7 @@ struct CudaApi {
     cuCtxDestroy_v2: unsafe extern "C" fn(CuContext) -> CuResult,
     cuMemAlloc_v2: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult,
     cuMemFree_v2: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
+    cuMemGetInfo_v2: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
     cuMemsetD8_v2: unsafe extern "C" fn(CuDevicePtr, u8, usize) -> CuResult,
     cuMemcpyHtoD_v2: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult,
     cuMemcpyDtoH_v2: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult,
@@ -160,6 +163,7 @@ impl CudaApi {
             cuCtxDestroy_v2: sym!("cuCtxDestroy_v2"),
             cuMemAlloc_v2: sym!("cuMemAlloc_v2"),
             cuMemFree_v2: sym!("cuMemFree_v2"),
+            cuMemGetInfo_v2: sym!("cuMemGetInfo_v2"),
             cuMemsetD8_v2: sym!("cuMemsetD8_v2"),
             cuMemcpyHtoD_v2: sym!("cuMemcpyHtoD_v2"),
             cuMemcpyDtoH_v2: sym!("cuMemcpyDtoH_v2"),
@@ -195,6 +199,8 @@ struct CudaCtx {
     ctx: CuContext,
     sm_major: i32,
     sm_minor: i32,
+    sm_count: usize,
+    l2_bytes: usize,
     total_mem: usize,
 }
 
@@ -208,7 +214,9 @@ impl CudaCtx {
         api.check(unsafe { (api.cuDeviceGet)(&mut dev, 0) }, "cuDeviceGet")?;
         let mut sm_major = 0;
         let mut sm_minor = 0;
-        // SAFETY: `sm_major` and `sm_minor` are valid out-pointers for device `dev`.
+        let mut sm_count = 0;
+        let mut l2_bytes = 0;
+        // SAFETY: `sm_major` is a valid out-pointer for device `dev`.
         api.check(
             unsafe {
                 (api.cuDeviceGetAttribute)(
@@ -230,13 +238,47 @@ impl CudaCtx {
             },
             "cuDeviceGetAttribute(minor)",
         )?;
+        // SAFETY: `sm_count` is a valid out-pointer for device `dev`.
+        let _ = unsafe {
+            (api.cuDeviceGetAttribute)(&mut sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev)
+        };
+        // SAFETY: `l2_bytes` is a valid out-pointer for device `dev`.
+        let _ = unsafe {
+            (api.cuDeviceGetAttribute)(&mut l2_bytes, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev)
+        };
         let mut total_mem = 0usize;
         // SAFETY: `total_mem` is a valid out-pointer for device `dev`.
         api.check(unsafe { (api.cuDeviceTotalMem_v2)(&mut total_mem, dev) }, "cuDeviceTotalMem")?;
         let mut ctx: CuContext = ptr::null_mut();
         // SAFETY: `ctx` receives a newly created per-thread CUDA context on `dev`.
         api.check(unsafe { (api.cuCtxCreate_v2)(&mut ctx, 0, dev) }, "cuCtxCreate")?;
-        Ok(Self { api, ctx, sm_major, sm_minor, total_mem })
+        Ok(Self {
+            api,
+            ctx,
+            sm_major,
+            sm_minor,
+            sm_count: sm_count.max(16) as usize,
+            l2_bytes: l2_bytes.max(2 << 20) as usize,
+            total_mem,
+        })
+    }
+
+    fn free_mem(&self) -> usize {
+        let mut free = 0usize;
+        let mut total = 0usize;
+        // SAFETY: `free` and `total` are valid out-pointers in the active CUDA context.
+        let rc = unsafe { (self.api.cuMemGetInfo_v2)(&mut free, &mut total) };
+        if rc == 0 { free } else { self.total_mem / 2 }
+    }
+
+    /// Computes hardware-tuned `(part_k, tgs_per_part)` so simultaneously executing partitions
+    /// fit cleanly inside the GPU's L2 cache (`<= L2 / 4` per partition, ~2–3 active partitions).
+    fn l2_part_params(&self, slot_bytes: usize) -> (u32, usize) {
+        let target_part_bytes = (self.l2_bytes / 4).clamp(1 << 20, 4 << 20);
+        let slots = (target_part_bytes / slot_bytes).max(1 << 16);
+        let part_k = (usize::BITS - 1 - slots.leading_zeros()).clamp(16, 20);
+        let tgs_per_part = (self.sm_count * 2).clamp(32, 256).next_power_of_two();
+        (part_k, tgs_per_part)
     }
 
     fn alloc(&self, bytes: usize) -> Result<CudaBuf<'_>, String> {
@@ -475,6 +517,7 @@ fn compile_cuda_to_ptx(src: String, sm_major: i32, sm_minor: i32) -> Result<Stri
             let Some(clang) = find_clang() else {
                 return Err("clang++ not found for CUDA->PTX compilation".to_owned());
             };
+            let opt_flag = std::env::var("SPOCK_CUDA_OPT").unwrap_or_else(|_| "-O2".to_owned());
             let mut child = Command::new(clang)
                 .args([
                     "-x",
@@ -483,7 +526,7 @@ fn compile_cuda_to_ptx(src: String, sm_major: i32, sm_minor: i32) -> Result<Stri
                     "-nocudainc",
                     "-nocudalib",
                     &format!("--cuda-gpu-arch={arch}"),
-                    "-O3",
+                    &opt_flag,
                     "-S",
                     "-",
                     "-o",
@@ -621,9 +664,24 @@ pub fn run_cuda(
     let ctx = CudaCtx::new()?;
     let t_compile = Instant::now();
     let src = emit_cuda(prog);
+    let t_clang = Instant::now();
     let ptx = compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor)?;
+    let clang_ms = t_clang.elapsed().as_secs_f64() * 1000.0;
+    let t_ptxas = Instant::now();
     let module = ctx.load_ptx(&ptx)?;
+    let ptxas_ms = t_ptxas.elapsed().as_secs_f64() * 1000.0;
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+    if std::env::var_os("SPOCK_CUDA_DEBUG").is_some() {
+        eprintln!(
+            "[cuda_rt] clang={clang_ms:.1}ms ptxas={ptxas_ms:.1}ms ptx={}KB sm={}.{} SMs={} L2={}KB free={}MB",
+            ptx.len() / 1024,
+            ctx.sm_major,
+            ctx.sm_minor,
+            ctx.sm_count,
+            ctx.l2_bytes / 1024,
+            ctx.free_mem() >> 20,
+        );
+    }
 
     if prog.layout.total_bits <= 52 {
         if let Some(res) =
@@ -662,8 +720,7 @@ fn run_quot32(
     max_distinct: Option<u64>,
     compile_ms: f64,
 ) -> Result<Option<(PackedOutcome, GpuStats)>, String> {
-    const QUOT_PART_K: u32 = 19; // 512K slots = 2 MiB/partition -> hot in RTX 2080 Ti 5.5 MiB L2!
-    const TGS_PER_PART: usize = 32;
+    let (quot_part_k, tgs_per_part) = ctx.l2_part_params(4);
 
     let f_step = module.func("expand_and_insert")?;
     let f_rehash = module.func("rehash_table")?;
@@ -681,7 +738,7 @@ fn run_quot32(
         return Ok(None);
     }
     let mut table_cap: usize = 1usize << table_k;
-    let mut part_k: u32 = table_k.min(QUOT_PART_K);
+    let mut part_k: u32 = table_k.min(quot_part_k);
     let mut part_mask: u32 = (1u32 << part_k) - 1;
     let mut disp_bits = quot32_disp_bits(total_bits, table_k);
 
@@ -730,7 +787,8 @@ fn run_quot32(
     let status_buf = ctx.alloc_zeroed(mem::size_of::<StatusWords>())?;
     let mut scatter_buf: Option<CudaBuf<'_>> = None;
     let mut bucket_counts_buf: Option<CudaBuf<'_>> = None;
-    let scatter_slots: usize = (ctx.total_mem / 16 / 8).clamp(1 << 24, 1 << 27).next_power_of_two();
+    let mut scatter_slots: usize =
+        (ctx.free_mem() / 16 / 8).clamp(1 << 22, 1 << 26).next_power_of_two();
 
     let mut frontier_len = seen_count;
     let mut generated = init_generated;
@@ -777,65 +835,79 @@ fn run_quot32(
 
         let est_seen = seen_count.saturating_add(est_new.max(frontier_len * 2));
         if est_seen * 100 > table_cap * 58 || seen_count * 100 > table_cap * 50 {
-            let tr = Instant::now();
             let grow_mul = if est_new * 4 >= table_cap { 4 } else { 2 };
             let mut new_cap = table_cap.saturating_mul(grow_mul);
             while est_seen * 100 > new_cap * 52 {
                 new_cap = new_cap.saturating_mul(2);
             }
-            if new_cap >= (1usize << 32) {
-                return Ok(None);
+            let headroom = 384usize << 20;
+            let mut free_now = ctx.free_mem();
+            if new_cap * 4 + headroom > free_now && scatter_buf.is_some() {
+                scatter_buf = None;
+                free_now = ctx.free_mem();
             }
-            let new_k = new_cap.trailing_zeros();
-            let new_part_k = new_k.min(QUOT_PART_K);
-            let new_part_mask = (1u32 << new_part_k) - 1;
-            let new_disp_bits = quot32_disp_bits(total_bits, new_k);
-            let new_table = ctx.alloc_zeroed(new_cap * 4)?;
-            let old_cap_u32 = checked_u32(table_cap, "cuda quot32 rehash old_cap")?;
-            status_buf.upload_pod(&StatusWords::default())?;
-            let mut params = ParamsWords {
-                seen_count: old_cap_u32,
-                table_mask: (table_cap - 1) as u32,
-                table_k,
-                new_mask: (new_cap - 1) as u32,
-                new_k,
-                disp_bits,
-                new_disp_bits,
-                part_k,
-                part_mask,
-                new_part_mask,
-                ..ParamsWords::default()
-            };
-            let mut p0 = seen_table.ptr;
-            let mut p1 = new_table.ptr;
-            let mut p2 = status_buf.ptr;
-            let mut args: [*mut c_void; 4] = [
-                (&mut p0 as *mut u64).cast(),
-                (&mut p1 as *mut u64).cast(),
-                (&mut p2 as *mut u64).cast(),
-                (&mut params as *mut ParamsWords).cast(),
-            ];
-            let grid = old_cap_u32.div_ceil(BLOCK_THREADS);
-            ctx.launch(f_rehash, grid, BLOCK_THREADS, &mut args)?;
-            ctx.sync()?;
-            let rst: StatusWords = status_buf.download_pod()?;
-            if rst.fault_kind != 0 {
-                return Ok(None);
+            while new_cap > table_cap * 2 && new_cap * 4 + headroom > free_now {
+                new_cap /= 2;
             }
-            seen_table = new_table;
-            table_cap = new_cap;
-            table_k = new_k;
-            part_k = new_part_k;
-            part_mask = new_part_mask;
-            disp_bits = new_disp_bits;
-            stats.rehashes += 1;
-            stats.rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
+            let can_grow = new_cap < (1usize << 32) && new_cap * 4 + headroom <= free_now;
+            if !can_grow && seen_count * 100 < table_cap * 78 {
+                // Keep running in the current table safely under 78% load.
+            } else {
+                if new_cap >= (1usize << 32) {
+                    return Ok(None);
+                }
+                let tr = Instant::now();
+                let new_k = new_cap.trailing_zeros();
+                let new_part_k = new_k.min(quot_part_k);
+                let new_part_mask = (1u32 << new_part_k) - 1;
+                let new_disp_bits = quot32_disp_bits(total_bits, new_k);
+                let new_table = ctx.alloc_zeroed(new_cap * 4)?;
+                let old_cap_u32 = checked_u32(table_cap, "cuda quot32 rehash old_cap")?;
+                status_buf.upload_pod(&StatusWords::default())?;
+                let mut params = ParamsWords {
+                    seen_count: old_cap_u32,
+                    table_mask: (table_cap - 1) as u32,
+                    table_k,
+                    new_mask: (new_cap - 1) as u32,
+                    new_k,
+                    disp_bits,
+                    new_disp_bits,
+                    part_k,
+                    part_mask,
+                    new_part_mask,
+                    ..ParamsWords::default()
+                };
+                let mut p0 = seen_table.ptr;
+                let mut p1 = new_table.ptr;
+                let mut p2 = status_buf.ptr;
+                let mut args: [*mut c_void; 4] = [
+                    (&mut p0 as *mut u64).cast(),
+                    (&mut p1 as *mut u64).cast(),
+                    (&mut p2 as *mut u64).cast(),
+                    (&mut params as *mut ParamsWords).cast(),
+                ];
+                let grid = old_cap_u32.div_ceil(BLOCK_THREADS);
+                ctx.launch(f_rehash, grid, BLOCK_THREADS, &mut args)?;
+                ctx.sync()?;
+                let rst: StatusWords = status_buf.download_pod()?;
+                if rst.fault_kind != 0 {
+                    return Ok(None);
+                }
+                seen_table = new_table;
+                table_cap = new_cap;
+                table_k = new_k;
+                part_k = new_part_k;
+                part_mask = new_part_mask;
+                disp_bits = new_disp_bits;
+                stats.rehashes += 1;
+                stats.rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
+            }
         }
 
         let num_parts = 1usize << (table_k - part_k);
         let est_gen = ((frontier_len as f64) * avg_fanout).ceil() as usize;
-        // Engage L2-resident radix-partitioned mode once table exceeds RTX 2080 Ti L2 (>= 16 MiB).
-        let use_partitioned = num_parts >= 8 && est_gen >= (table_cap / 64).max(1 << 19);
+        // Engage L2-resident radix-partitioned mode once table exceeds GPU L2 (>= 4 partitions).
+        let use_partitioned = num_parts >= 4 && est_gen >= 1 << 17;
 
         let (level_gen, next_count) = if !use_partitioned {
             let t1 = Instant::now();
@@ -896,8 +968,12 @@ fn run_quot32(
             let (_, f_scatter, f_insert) = scatter_mod.as_ref().unwrap();
             if scatter_buf.is_none() {
                 let tg = Instant::now();
+                scatter_slots =
+                    (ctx.free_mem() / 4 / 8).clamp(1 << 22, 1 << 26).next_power_of_two();
                 scatter_buf = Some(ctx.alloc(scatter_slots * 8)?);
-                bucket_counts_buf = Some(ctx.alloc_zeroed(16_384 * 64)?);
+                if bucket_counts_buf.is_none() {
+                    bucket_counts_buf = Some(ctx.alloc_zeroed(16_384 * 64)?);
+                }
                 stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
             }
             let sbuf = scatter_buf.as_ref().unwrap();
@@ -967,7 +1043,12 @@ fn run_quot32(
                 let needed_b = next_acc.saturating_add(chunk_gen as usize);
                 if needed_b > b_cap {
                     let tg = Instant::now();
-                    let new_b_cap = needed_b.next_power_of_two();
+                    let pow2 = needed_b.next_power_of_two();
+                    let new_b_cap = if pow2 * 8 <= ctx.free_mem().saturating_sub(256 << 20) {
+                        pow2
+                    } else {
+                        needed_b.next_multiple_of(1 << 20)
+                    };
                     checked_u32(new_b_cap, "cuda quot32 frontier_b grow")?;
                     let new_b = ctx.alloc(new_b_cap * 8)?;
                     if next_acc > 0 {
@@ -990,7 +1071,7 @@ fn run_quot32(
                     part_mask,
                     num_parts_mask: (num_parts - 1) as u32,
                     slice_cap: checked_u32(slice_cap, "cuda quot32 insert slice_cap")?,
-                    tgs_per_part: TGS_PER_PART as u32,
+                    tgs_per_part: tgs_per_part as u32,
                     ..ParamsWords::default()
                 };
                 let mut p0 = sbuf.ptr;
@@ -1008,7 +1089,7 @@ fn run_quot32(
                 ];
                 ctx.launch(
                     *f_insert,
-                    checked_u32(num_parts * TGS_PER_PART, "cuda quot32 insert grid")?,
+                    checked_u32(num_parts * tgs_per_part, "cuda quot32 insert grid")?,
                     BLOCK_THREADS,
                     &mut args,
                 )?;
@@ -1080,8 +1161,7 @@ fn run_inline63(
     max_distinct: Option<u64>,
     compile_ms: f64,
 ) -> Result<(PackedOutcome, GpuStats), String> {
-    const I63_PART_K: u32 = 18; // 256K * 8B = 2 MiB/partition -> hot in RTX 2080 Ti 5.5 MiB L2!
-    const TGS_PER_PART: usize = 32;
+    let (i63_part_k, tgs_per_part) = ctx.l2_part_params(8);
 
     let f_step = module.func("expand_and_insert_i63")?;
     let f_rehash = module.func("rehash_table_i63")?;
@@ -1094,7 +1174,7 @@ fn run_inline63(
         (init_packed.len().saturating_mul(4)).max(1 << 16).next_power_of_two().trailing_zeros();
     let mut table_k: u32 = init_k.max(16);
     let mut table_cap: usize = 1usize << table_k;
-    let mut part_k: u32 = table_k.min(I63_PART_K);
+    let mut part_k: u32 = table_k.min(i63_part_k);
     let mut part_mask: u32 = (1u32 << part_k) - 1;
 
     let mut host_table = vec![0u64; table_cap];
@@ -1134,7 +1214,8 @@ fn run_inline63(
     let status_buf = ctx.alloc_zeroed(mem::size_of::<StatusWords>())?;
     let mut scatter_buf: Option<CudaBuf<'_>> = None;
     let mut bucket_counts_buf: Option<CudaBuf<'_>> = None;
-    let scatter_slots: usize = (ctx.total_mem / 16 / 8).clamp(1 << 24, 1 << 27).next_power_of_two();
+    let mut scatter_slots: usize =
+        (ctx.free_mem() / 16 / 8).clamp(1 << 22, 1 << 26).next_power_of_two();
 
     let mut frontier_len = seen_count;
     let mut generated = init_generated;
@@ -1165,15 +1246,20 @@ fn run_inline63(
 
         let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
         let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
+        let free_cap_slots = (ctx.free_mem() / 3 / 8).max(1 << 20);
         let desired_front = est_new
             .saturating_mul(2)
             .max(frontier_len.saturating_mul(4))
             .min(max_possible)
+            .min(free_cap_slots)
             .max(1 << 20);
         let mut b_cap = frontier_b.len / 8;
         if desired_front > b_cap {
             let tg = Instant::now();
             b_cap = desired_front.next_power_of_two();
+            if b_cap * 8 > ctx.free_mem().saturating_sub(256 << 20) && b_cap > (1 << 21) {
+                b_cap /= 2;
+            }
             checked_u32(b_cap, "cuda inline63 frontier_b cap")?;
             frontier_b = ctx.alloc(b_cap * 8)?;
             stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
@@ -1181,43 +1267,62 @@ fn run_inline63(
 
         let est_seen = seen_count.saturating_add(est_new.max(frontier_len * 2));
         if est_seen * 100 > table_cap * 60 || seen_count * 100 > table_cap * 52 {
-            let tr = Instant::now();
             let mut new_cap = table_cap.saturating_mul(2);
             while est_seen * 100 > new_cap * 52 {
                 new_cap = new_cap.saturating_mul(2);
             }
-            let new_k = new_cap.trailing_zeros();
-            let new_part_k = new_k.min(I63_PART_K);
-            let new_part_mask = (1u32 << new_part_k) - 1;
-            let new_table = ctx.alloc_zeroed(new_cap * 8)?;
-            let old_cap_u32 = checked_u32(table_cap, "cuda inline63 rehash old_cap")?;
-            let mut params = ParamsWords {
-                seen_count: old_cap_u32,
-                new_mask: (new_cap - 1) as u32,
-                new_part_mask,
-                ..ParamsWords::default()
-            };
-            let mut p0 = seen_table.ptr;
-            let mut p1 = new_table.ptr;
-            let mut args: [*mut c_void; 3] = [
-                (&mut p0 as *mut u64).cast(),
-                (&mut p1 as *mut u64).cast(),
-                (&mut params as *mut ParamsWords).cast(),
-            ];
-            ctx.launch(f_rehash, old_cap_u32.div_ceil(BLOCK_THREADS), BLOCK_THREADS, &mut args)?;
-            ctx.sync()?;
-            seen_table = new_table;
-            table_cap = new_cap;
-            table_k = new_k;
-            part_k = new_part_k;
-            part_mask = new_part_mask;
-            stats.rehashes += 1;
-            stats.rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
+            let headroom = 384usize << 20;
+            let mut free_now = ctx.free_mem();
+            if new_cap * 8 + headroom > free_now && scatter_buf.is_some() {
+                scatter_buf = None;
+                free_now = ctx.free_mem();
+            }
+            while new_cap > table_cap * 2 && new_cap * 8 + headroom > free_now {
+                new_cap /= 2;
+            }
+            let can_grow = new_cap * 8 + headroom <= free_now;
+            if !can_grow && seen_count * 100 < table_cap * 80 {
+                // Stay at current table_cap to fit within discrete GPU VRAM (e.g. 11 GiB 2080 Ti).
+            } else {
+                let tr = Instant::now();
+                let new_k = new_cap.trailing_zeros();
+                let new_part_k = new_k.min(i63_part_k);
+                let new_part_mask = (1u32 << new_part_k) - 1;
+                let new_table = ctx.alloc_zeroed(new_cap * 8)?;
+                let old_cap_u32 = checked_u32(table_cap, "cuda inline63 rehash old_cap")?;
+                let mut params = ParamsWords {
+                    seen_count: old_cap_u32,
+                    new_mask: (new_cap - 1) as u32,
+                    new_part_mask,
+                    ..ParamsWords::default()
+                };
+                let mut p0 = seen_table.ptr;
+                let mut p1 = new_table.ptr;
+                let mut args: [*mut c_void; 3] = [
+                    (&mut p0 as *mut u64).cast(),
+                    (&mut p1 as *mut u64).cast(),
+                    (&mut params as *mut ParamsWords).cast(),
+                ];
+                ctx.launch(
+                    f_rehash,
+                    old_cap_u32.div_ceil(BLOCK_THREADS),
+                    BLOCK_THREADS,
+                    &mut args,
+                )?;
+                ctx.sync()?;
+                seen_table = new_table;
+                table_cap = new_cap;
+                table_k = new_k;
+                part_k = new_part_k;
+                part_mask = new_part_mask;
+                stats.rehashes += 1;
+                stats.rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
+            }
         }
 
         let num_parts = 1usize << (table_k - part_k);
         let est_gen = ((frontier_len as f64) * avg_fanout).ceil() as usize;
-        let use_partitioned = num_parts >= 8 && est_gen >= (table_cap / 64).max(1 << 19);
+        let use_partitioned = num_parts >= 4 && est_gen >= 1 << 17;
 
         let (level_gen, next_count) = if !use_partitioned {
             let t1 = Instant::now();
@@ -1275,8 +1380,12 @@ fn run_inline63(
             let (_, f_scatter, f_insert) = scatter_mod.as_ref().unwrap();
             if scatter_buf.is_none() {
                 let tg = Instant::now();
+                scatter_slots =
+                    (ctx.free_mem() / 4 / 8).clamp(1 << 22, 1 << 26).next_power_of_two();
                 scatter_buf = Some(ctx.alloc(scatter_slots * 8)?);
-                bucket_counts_buf = Some(ctx.alloc_zeroed(16_384 * 64)?);
+                if bucket_counts_buf.is_none() {
+                    bucket_counts_buf = Some(ctx.alloc_zeroed(16_384 * 64)?);
+                }
                 stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
             }
             let sbuf = scatter_buf.as_ref().unwrap();
@@ -1346,7 +1455,12 @@ fn run_inline63(
                 let needed_b = next_acc.saturating_add(chunk_gen as usize);
                 if needed_b > b_cap {
                     let tg = Instant::now();
-                    let new_b_cap = needed_b.next_power_of_two();
+                    let pow2 = needed_b.next_power_of_two();
+                    let new_b_cap = if pow2 * 8 <= ctx.free_mem().saturating_sub(256 << 20) {
+                        pow2
+                    } else {
+                        needed_b.next_multiple_of(1 << 20)
+                    };
                     checked_u32(new_b_cap, "cuda inline63 frontier_b grow")?;
                     let new_b = ctx.alloc(new_b_cap * 8)?;
                     if next_acc > 0 {
@@ -1367,7 +1481,7 @@ fn run_inline63(
                     part_mask,
                     num_parts_mask: (num_parts - 1) as u32,
                     slice_cap: checked_u32(slice_cap, "cuda inline63 insert slice_cap")?,
-                    tgs_per_part: TGS_PER_PART as u32,
+                    tgs_per_part: tgs_per_part as u32,
                     ..ParamsWords::default()
                 };
                 let mut p0 = sbuf.ptr;
@@ -1385,7 +1499,7 @@ fn run_inline63(
                 ];
                 ctx.launch(
                     *f_insert,
-                    checked_u32(num_parts * TGS_PER_PART, "cuda inline63 insert grid")?,
+                    checked_u32(num_parts * tgs_per_part, "cuda inline63 insert grid")?,
                     BLOCK_THREADS,
                     &mut args,
                 )?;
