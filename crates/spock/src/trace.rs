@@ -1,10 +1,9 @@
 //! `spock trace`: a trace of a system's run, checked against a model (RFD0008), and what the
 //! check found, for people or as RFD0003's JSON report.
 
-use std::{collections::BTreeSet, io::Read as _, process::ExitCode};
+use std::{io::Read as _, process::ExitCode};
 
-use spock_engine::trace::{Matched, Options, Outcome};
-use spock_ir::{Program, Seen, Trace, Ty, Type, TypeDefKind};
+use spock_engine::trace::{Options, Outcome};
 use spock_report::{Sources, TraceFile, json, json::TraceCoverage};
 
 use crate::{SPEC_ERROR, in_color, load, location};
@@ -89,7 +88,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
         Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
     let report = spock_engine::validate(&program, &trace, &options);
     let coverage = match &report.outcome {
-        Outcome::Matches { behavior } => Some(compute_coverage(&program, &trace, behavior)),
+        Outcome::Matches { behavior } => Some(TraceCoverage::of(&program, &trace, behavior)),
         _ => None,
     };
     let coverage_errors =
@@ -136,128 +135,6 @@ pub fn run(args: TraceArgs) -> ExitCode {
         Outcome::Diverges { .. } => DIVERGES,
         Outcome::Error { .. } => SPEC_ERROR,
     })
-}
-
-fn compute_coverage(program: &Program, trace: &Trace, behavior: &[Matched]) -> TraceCoverage {
-    let mut actions = BTreeSet::new();
-    let mut stutters = 0usize;
-    for (idx, step) in behavior.iter().enumerate() {
-        if let Some(id) = step.state.action {
-            actions.insert(program.actions[id.index()].name.clone());
-        } else if idx > 0 {
-            stutters += 1;
-        }
-    }
-    let leaf_actions = spock_engine::trace::step_actions(program);
-    let missing_actions = leaf_actions.iter().filter(|a| !actions.contains(*a)).cloned().collect();
-    let spec_fields = state_field_paths(program);
-    let mut observed = BTreeSet::new();
-    let state_ty = program.tys.iter().position(|t| *t == Type::Def(program.state));
-    if let Some(ty_idx) = state_ty {
-        let state_ty = Ty(ty_idx as u32);
-        for ev in &trace.events {
-            collect_observed_paths(program, state_ty, "", &ev.state, &mut observed);
-        }
-    }
-    let missing_fields = spec_fields.iter().filter(|f| !observed.contains(*f)).cloned().collect();
-    TraceCoverage {
-        actions: actions.into_iter().collect(),
-        leaf_actions,
-        missing_actions,
-        observed_fields: observed.into_iter().collect(),
-        spec_fields,
-        missing_fields,
-        stutters,
-    }
-}
-
-/// Lists every leaf field path on `State`, expanding nested structs as `p.a`, `p.b`
-/// (while keeping empty structs and non-struct fields as a single entry).
-fn state_field_paths(program: &Program) -> Vec<String> {
-    fn walk(program: &Program, ty: Ty, prefix: &str, out: &mut Vec<String>) {
-        if let Type::Def(id) = program.ty(ty)
-            && let TypeDefKind::Struct(fields) = &program.def(*id).kind
-            && !fields.is_empty()
-        {
-            for f in fields {
-                let path =
-                    if prefix.is_empty() { f.name.clone() } else { format!("{prefix}.{}", f.name) };
-                walk(program, f.ty, &path, out);
-            }
-            return;
-        }
-        if !prefix.is_empty() {
-            out.push(prefix.to_owned());
-        }
-    }
-    let mut out = Vec::new();
-    if let TypeDefKind::Struct(fields) = &program.def(program.state).kind {
-        for f in fields {
-            walk(program, f.ty, &f.name, &mut out);
-        }
-    }
-    out
-}
-
-fn seen_has_observation(seen: &Seen) -> bool {
-    match seen {
-        Seen::Unknown => false,
-        Seen::Is(_) => true,
-        Seen::Fields(parts) => parts.iter().any(seen_has_observation),
-        Seen::Keys(entries) => entries.iter().any(|(_, v)| seen_has_observation(v)),
-        Seen::Items(items) => items.iter().any(|(_, v)| seen_has_observation(v)),
-    }
-}
-
-fn collect_observed_paths(
-    program: &Program,
-    ty: Ty,
-    prefix: &str,
-    seen: &Seen,
-    out: &mut BTreeSet<String>,
-) {
-    match seen {
-        Seen::Unknown => {}
-        Seen::Is(_) => {
-            if let Type::Def(id) = program.ty(ty)
-                && let TypeDefKind::Struct(fields) = &program.def(*id).kind
-                && !fields.is_empty()
-            {
-                for f in fields {
-                    let path = if prefix.is_empty() {
-                        f.name.clone()
-                    } else {
-                        format!("{prefix}.{}", f.name)
-                    };
-                    collect_observed_paths(program, f.ty, &path, seen, out);
-                }
-            } else if !prefix.is_empty() {
-                out.insert(prefix.to_owned());
-            }
-        }
-        Seen::Fields(parts) => {
-            if let Type::Def(id) = program.ty(ty)
-                && let TypeDefKind::Struct(fields) = &program.def(*id).kind
-                && !fields.is_empty()
-            {
-                for (f, part) in fields.iter().zip(parts) {
-                    let path = if prefix.is_empty() {
-                        f.name.clone()
-                    } else {
-                        format!("{prefix}.{}", f.name)
-                    };
-                    collect_observed_paths(program, f.ty, &path, part, out);
-                }
-            } else if !prefix.is_empty() && seen_has_observation(seen) {
-                out.insert(prefix.to_owned());
-            }
-        }
-        Seen::Keys(_) | Seen::Items(_) => {
-            if !prefix.is_empty() && seen_has_observation(seen) {
-                out.insert(prefix.to_owned());
-            }
-        }
-    }
 }
 
 fn field_is_observed(cov: &TraceCoverage, wanted: &str) -> bool {

@@ -1,19 +1,21 @@
-//! spock in wasm (RFD0011): [`check`] for JavaScript, in Cloudflare Workers, Durable Objects
-//! and browsers. It takes a spec's source and options as JSON, and gives the report
-//! `spock check --json` gives, as JSON text, by the same code. There is no file system, so a
-//! spec that uses another can't be checked yet.
+//! spock in wasm (RFD0011): [`check`] and [`trace`] for JavaScript, in Cloudflare Workers,
+//! Durable Objects and browsers. Each takes a spec's source and options as JSON, and gives the
+//! report `spock check --json` or `spock trace --json` gives, as JSON text, by the same code.
+//! There is no file system, so a spec that uses another can't be checked yet.
 //!
 //! The engine runs the compiled code with the VM's loop here, on one worker, and takes no time
 //! by its clock: a report's `seconds` is 0.
 
 use serde::Deserialize;
-use spock_engine::{Options, Outcome};
-use spock_report::{Sources, json};
-use spock_syntax::{Diagnostic, Span, line_col};
+use spock_engine::{Options, Outcome, trace as engine_trace};
+use spock_report::{Sources, TraceFile, json, json::TraceCoverage};
+use spock_syntax::{Diagnostic, Span};
 use wasm_bindgen::prelude::*;
 
 /// The path a report gives a spec its options don't name.
 const SPEC: &str = "spec.spock";
+/// The path a report gives a trace its options don't name.
+const TRACE: &str = "trace.jsonl";
 
 /// How to check a spec: the options [`check`] takes, as a JSON object.
 #[derive(Debug, Default, Deserialize)]
@@ -29,6 +31,21 @@ pub struct CheckOptions {
     pub max_distinct: Option<u64>,
 }
 
+/// How to check a trace: the options [`trace`] takes, as a JSON object.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct TraceOptions {
+    /// The spec's path, as the report names it: `spec.spock` unless given.
+    pub path: Option<String>,
+    /// The trace's path, as the report names it: `trace.jsonl` unless given.
+    pub trace_path: Option<String>,
+    /// The model to check the trace against, which a spec with one model needn't name.
+    pub model: Option<String>,
+    /// Stop with an error when the run could be in more than this many states at one of the
+    /// trace's events, as `--max-states` does: 1,000,000 unless given.
+    pub max_states: Option<usize>,
+}
+
 /// Checks a model of `source`, a `.spock` file's text, and returns the report
 /// `spock check --json` prints. `options` is a JSON object of [`CheckOptions`], camel-cased:
 /// `{"model": "small", "maxDistinct": 100000}`. Throws if `options` isn't one.
@@ -36,6 +53,16 @@ pub struct CheckOptions {
 pub fn check(source: &str, options: &str) -> Result<String, JsError> {
     let options = options_of(options).map_err(|message| JsError::new(&message))?;
     Ok(check_report(source, &options))
+}
+
+/// Checks `trace`, a trace of a system's run as `spock trace` reads one (JSON lines, or a
+/// behavior as `--json` prints one), against a model of `source` (RFD0008), and returns the
+/// report `spock trace --json` prints. `options` is a JSON object of [`TraceOptions`],
+/// camel-cased. Throws if `options` isn't one.
+#[wasm_bindgen]
+pub fn trace(source: &str, trace: &str, options: &str) -> Result<String, JsError> {
+    let options = options_of(options).map_err(|message| JsError::new(&message))?;
+    Ok(trace_report(source, trace, &options))
 }
 
 /// The options in `json`, an object of camel-cased fields, or why they aren't.
@@ -64,6 +91,60 @@ pub fn check_report(source: &str, options: &CheckOptions) -> String {
     json::report(path, &program, &report, location)
 }
 
+/// What [`trace`] returns.
+pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String {
+    let path = options.path.as_deref().unwrap_or(SPEC);
+    let trace_path = options.trace_path.as_deref().unwrap_or(TRACE);
+    let model = options.model.as_deref();
+    let cannot = |message: &str, location: Option<json::Location>| {
+        json::trace_error(path, model, trace_path, message, location)
+    };
+    let program = match spock_types::load_all(path, source, model) {
+        Ok(program) => program,
+        Err(diagnostics) => {
+            let (message, location) = first_error(path, source, &diagnostics);
+            return cannot(message, location);
+        }
+    };
+    let trace = match spock_types::trace(&program, trace_path, text) {
+        Ok(trace) => trace,
+        Err(diagnostics) => {
+            let first = &diagnostics[0];
+            return cannot(&first.message, Some(location(trace_path, text, first.span)));
+        }
+    };
+    let defaults = engine_trace::Options::default();
+    let engine =
+        engine_trace::Options { max_states: options.max_states.unwrap_or(defaults.max_states) };
+    let report = spock_engine::validate(&program, &trace, &engine);
+    let coverage = match &report.outcome {
+        engine_trace::Outcome::Matches { behavior } => {
+            Some(TraceCoverage::of(&program, &trace, behavior))
+        }
+        _ => None,
+    };
+    let sources = Sources { spec: path, source, program: &program, color: false };
+    let file = TraceFile { path: trace_path, text, trace: &trace };
+    let location = match &report.outcome {
+        engine_trace::Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+        engine_trace::Outcome::Error { span: None, at: Some(at), .. } => {
+            Some(location(trace_path, text, file.line_span(*at)))
+        }
+        _ => None,
+    };
+    let lines: Vec<u32> = trace.events.iter().map(|e| e.line).collect();
+    json::trace_report(
+        path,
+        trace_path,
+        &program,
+        &lines,
+        &report,
+        location,
+        coverage.as_ref(),
+        &[],
+    )
+}
+
 /// A report's error, from the first of `diagnostics`: its message, and where it is.
 fn first_error<'d>(
     path: &str,
@@ -86,6 +167,5 @@ fn span_location(sources: &Sources, span: spock_ir::Span) -> Option<json::Locati
 }
 
 fn location(path: &str, source: &str, span: Span) -> json::Location {
-    let (line, column) = line_col(source, span.lo);
-    json::Location { file: path.to_owned(), line, column }
+    json::Location::at(path, source, span.lo)
 }

@@ -34,7 +34,7 @@ use spock_check::Cache;
 use spock_engine::{Options, Outcome};
 use spock_ir::Program;
 use spock_report::{Sources, json};
-use spock_syntax::{Span, line_col};
+use spock_syntax::Span;
 
 /// The exit code for an error in the spec, as TLC's.
 const SPEC_ERROR: u8 = 150;
@@ -322,6 +322,5 @@ fn in_color(stream: &impl std::io::IsTerminal) -> bool {
 }
 
 fn location(path: &str, source: &str, span: Span) -> json::Location {
-    let (line, column) = line_col(source, span.lo);
-    json::Location { file: path.to_owned(), line, column }
+    json::Location::at(path, source, span.lo)
 }

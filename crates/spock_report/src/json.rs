@@ -3,12 +3,14 @@
 //! them.
 
 use crate::show;
+use std::collections::BTreeSet;
+
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use spock_engine::{
     Ending, Outcome, Report, State, Value,
     trace::{self, Difference, Matched, Miss, Why},
 };
-use spock_ir::{Field, Program, TypeDefKind, positional};
+use spock_ir::{Field, Program, Seen, Trace, Ty, Type, TypeDefKind, positional};
 use spock_smt::{
     CtiReachability, DecodedState, Failure, ObligationKind, ProveOutcome, ProveReport,
     SymbolicOutcome, SymbolicReport, UnknownObligation,
@@ -26,12 +28,149 @@ pub struct TraceCoverage {
     pub stutters: usize,
 }
 
+impl TraceCoverage {
+    /// What `behavior`, a behavior of `program`'s model that matches `trace`, covers: the
+    /// actions its steps take, of those that can name a step, its stutters, and the fields
+    /// of the state the trace's events saw.
+    pub fn of(program: &Program, trace: &Trace, behavior: &[Matched]) -> TraceCoverage {
+        let mut actions = BTreeSet::new();
+        let mut stutters = 0usize;
+        for (idx, step) in behavior.iter().enumerate() {
+            if let Some(id) = step.state.action {
+                actions.insert(program.actions[id.index()].name.clone());
+            } else if idx > 0 {
+                stutters += 1;
+            }
+        }
+        let leaf_actions = spock_engine::trace::step_actions(program);
+        let missing_actions =
+            leaf_actions.iter().filter(|a| !actions.contains(*a)).cloned().collect();
+        let spec_fields = state_field_paths(program);
+        let mut observed = BTreeSet::new();
+        let state_ty = program.tys.iter().position(|t| *t == Type::Def(program.state));
+        if let Some(ty_idx) = state_ty {
+            let state_ty = Ty(ty_idx as u32);
+            for ev in &trace.events {
+                collect_observed_paths(program, state_ty, "", &ev.state, &mut observed);
+            }
+        }
+        let missing_fields =
+            spec_fields.iter().filter(|f| !observed.contains(*f)).cloned().collect();
+        TraceCoverage {
+            actions: actions.into_iter().collect(),
+            leaf_actions,
+            missing_actions,
+            observed_fields: observed.into_iter().collect(),
+            spec_fields,
+            missing_fields,
+            stutters,
+        }
+    }
+}
+
+/// Lists every leaf field path on `State`, expanding nested structs as `p.a`, `p.b`
+/// (while keeping empty structs and non-struct fields as a single entry).
+fn state_field_paths(program: &Program) -> Vec<String> {
+    fn walk(program: &Program, ty: Ty, prefix: &str, out: &mut Vec<String>) {
+        if let Type::Def(id) = program.ty(ty)
+            && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+            && !fields.is_empty()
+        {
+            for f in fields {
+                let path =
+                    if prefix.is_empty() { f.name.clone() } else { format!("{prefix}.{}", f.name) };
+                walk(program, f.ty, &path, out);
+            }
+            return;
+        }
+        if !prefix.is_empty() {
+            out.push(prefix.to_owned());
+        }
+    }
+    let mut out = Vec::new();
+    if let TypeDefKind::Struct(fields) = &program.def(program.state).kind {
+        for f in fields {
+            walk(program, f.ty, &f.name, &mut out);
+        }
+    }
+    out
+}
+
+fn seen_has_observation(seen: &Seen) -> bool {
+    match seen {
+        Seen::Unknown => false,
+        Seen::Is(_) => true,
+        Seen::Fields(parts) => parts.iter().any(seen_has_observation),
+        Seen::Keys(entries) => entries.iter().any(|(_, v)| seen_has_observation(v)),
+        Seen::Items(items) => items.iter().any(|(_, v)| seen_has_observation(v)),
+    }
+}
+
+fn collect_observed_paths(
+    program: &Program,
+    ty: Ty,
+    prefix: &str,
+    seen: &Seen,
+    out: &mut BTreeSet<String>,
+) {
+    match seen {
+        Seen::Unknown => {}
+        Seen::Is(_) => {
+            if let Type::Def(id) = program.ty(ty)
+                && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+                && !fields.is_empty()
+            {
+                for f in fields {
+                    let path = if prefix.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{prefix}.{}", f.name)
+                    };
+                    collect_observed_paths(program, f.ty, &path, seen, out);
+                }
+            } else if !prefix.is_empty() {
+                out.insert(prefix.to_owned());
+            }
+        }
+        Seen::Fields(parts) => {
+            if let Type::Def(id) = program.ty(ty)
+                && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+                && !fields.is_empty()
+            {
+                for (f, part) in fields.iter().zip(parts) {
+                    let path = if prefix.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{prefix}.{}", f.name)
+                    };
+                    collect_observed_paths(program, f.ty, &path, part, out);
+                }
+            } else if !prefix.is_empty() && seen_has_observation(seen) {
+                out.insert(prefix.to_owned());
+            }
+        }
+        Seen::Keys(_) | Seen::Items(_) => {
+            if !prefix.is_empty() && seen_has_observation(seen) {
+                out.insert(prefix.to_owned());
+            }
+        }
+    }
+}
+
 /// Where an error is: a file, and a 1-based line and column.
 #[derive(Serialize)]
 pub struct Location {
     pub file: String,
     pub line: usize,
     pub column: usize,
+}
+
+impl Location {
+    /// Where the byte `lo` of `source`, the text of the file at `path`, is.
+    pub fn at(path: &str, source: &str, lo: u32) -> Location {
+        let (line, column) = spock_syntax::line_col(source, lo);
+        Location { file: path.to_owned(), line, column }
+    }
 }
 
 #[derive(Serialize)]

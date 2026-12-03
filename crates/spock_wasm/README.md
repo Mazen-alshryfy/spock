@@ -1,8 +1,9 @@
 # spock_wasm
 
 [spock](https://github.com/leostera/spock) in wasm, for Cloudflare Workers, Durable
-Objects and browsers (RFD0011). It checks a spec from JavaScript and returns the report
-`spock check --json` prints, by the same code.
+Objects and browsers (RFD0011). It checks a spec, or a trace of a system's run against a
+spec, from JavaScript, and returns the report `spock check --json` or `spock trace --json`
+prints, by the same code.
 
 ```js
 import { initSync, check } from "./pkg/spock_wasm.js";
@@ -16,6 +17,9 @@ const report = JSON.parse(check(source, JSON.stringify({ model: "small", maxDist
   is a JSON object: `path`, the spec's path in the report (`spec.spock` unless given), `model`,
   which a spec with one model needn't name, and `maxDistinct`. It throws if `options` is
   something else.
+- **`trace(source, trace, options)`:** checks `trace`, JSON lines as `spock trace` reads
+  them, against a model of `source` (RFD0008). `options`: `path`, `tracePath` (`trace.jsonl`
+  unless given), `model` and `maxStates`.
 
 A Worker can't make code at run time, so the engine runs the compiled code with the VM's loop,
 on one thread. On five of RFD0004's models, one run each in node, a check takes 1.4 to 1.7
