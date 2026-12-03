@@ -125,15 +125,24 @@ pub fn check_with_options(
     backend: Backend,
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
+    // Reject obvious GPU-ineligible models before seeding (P2-AP: avoids silently bypassing
+    // liveness/unchecked handling or reporting "checked on GPU" for models that never ran there).
+    if !program.model.symmetry.is_empty() {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "symmetry sets are not yet supported on GPU",
+        )));
+    }
+    if program.model.view.is_some() {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "view functions are not yet supported on GPU",
+        )));
+    }
     let seed = spock_engine::seed(program, options);
     let (consts, init_states, init_generated) = match seed {
-        Seed::Done(report) => {
-            return Ok(GpuCheckResult::Checked {
-                report,
-                stats: GpuStats::default(),
-                int_bits: 0,
-                replayed_on_cpu: false,
-            });
+        Seed::Done(_) => {
+            return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+                "decided at the initial states",
+            )));
         }
         Seed::Ready { consts, init_states, init_generated } => {
             (consts, init_states, init_generated)
@@ -245,13 +254,9 @@ pub fn check_with_options(
                 Vec::new()
             }
             Err(PackError::RangeViolation { .. }) => {
-                let report = spock_engine::check(program, options);
-                return Ok(GpuCheckResult::Checked {
-                    report,
-                    stats: GpuStats::default(),
-                    int_bits,
-                    replayed_on_cpu: true,
-                });
+                return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+                    "initial state violates field range",
+                )));
             }
             Err(PackError::Unsupported(msg)) => {
                 return Ok(GpuCheckResult::Ineligible(Ineligible::new(msg)));

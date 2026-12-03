@@ -402,6 +402,9 @@ pub enum Seed {
 
 pub(crate) fn seed(program: &Program, options: &Options) -> Seed {
     let started = Instant::now();
+    let lowered = properties::lower(program);
+    let (program, initial) = (&*lowered.program, &lowered.initial[..]);
+    let unchecked = &lowered.unchecked;
     let workers = options.workers.clamp(1, 255);
     let store = Store::new(20, workers + 1);
     let mut heap = Heap::new(store.writer(0));
@@ -411,9 +414,9 @@ pub(crate) fn seed(program: &Program, options: &Options) -> Seed {
         depth,
         outcome,
         elapsed: started.elapsed(),
-        unchecked: Vec::new(),
+        unchecked: unchecked.clone(),
     };
-    let compiled = match compile(program, &[], &[], &mut heap) {
+    let compiled = match compile(program, initial, &[], &mut heap) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome =
@@ -1580,6 +1583,17 @@ fn expand_level<'s>(
                 batch.push(at, entry, hash);
                 if batch.is_full() {
                     stop = look.flush(heap, batch);
+                    if stop.is_none() {
+                        // P1-T: a single state can emit > 2^20 successors; check & park between
+                        // flushed batches (all inserted entries are published and arenas never
+                        // move across table growth).
+                        if shared.needs_growth() {
+                            shared.grow.requested.store(true, Ordering::Release);
+                        }
+                        if shared.grow.requested.load(Ordering::Acquire) {
+                            shared.park();
+                        }
+                    }
                 }
                 Ok(stop.is_none())
             });
@@ -1618,7 +1632,7 @@ fn expand_level<'s>(
                 }
                 level.cut.fetch_min(p, Ordering::Relaxed);
             }
-            if p % 16 == 0 && shared.needs_growth() {
+            if shared.needs_growth() {
                 shared.grow.requested.store(true, Ordering::Release);
             }
         }

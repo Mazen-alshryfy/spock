@@ -1907,3 +1907,40 @@ model struct_set_eq { init = State::init; next = State::step; invariants = [Stat
         assert_parity(&format!("p0v/{m}"), &load_src(src, m));
     }
 }
+
+/// Regression test for P2-AP: when `spock_engine::seed` decides a check at the initial states
+/// (invariant violation, eval error, or `--max-distinct`), `Seed::Done` must preserve
+/// `report.unchecked` AND `spock_gpu::check` must return `Ineligible` so the CLI falls back
+/// to the CPU path cleanly instead of dropping `unchecked` or printing "checked on Metal GPU".
+#[test]
+fn parity_p2ap_seed_done_unchecked() {
+    let src = r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { any v in 0..=2 { State { x: v } } }
+    action step(self) -> State { require self.x < 3; Self { x: self.x + 1 } }
+    fn inv(self) -> Bool { self.x != 2 }
+    fn inv_err(self) -> Bool { 10 / (self.x - 1) >= 0 }
+    fn ok_inv(self) -> Bool { self.x <= 3 }
+    fn reach3() -> Temporal { eventually(|s: State| s.x == 3) }
+}
+model viol { init = State::init; next = State::step; invariants = [State::inv]; properties = [State::reach3]; fairness = [weakly_fair(State::step)]; deadlock = false; }
+model err { init = State::init; next = State::step; invariants = [State::inv_err]; properties = [State::reach3]; fairness = [weakly_fair(State::step)]; deadlock = false; }
+model limit { init = State::init; next = State::step; invariants = [State::ok_inv]; properties = [State::reach3]; fairness = [weakly_fair(State::step)]; deadlock = false; }
+"#;
+    for (mname, max_d) in [("viol", None), ("err", None), ("limit", Some(2))] {
+        let prog = load_src(src, mname);
+        let opts = Options { max_distinct: max_d, ..Options::default() };
+        let cpu = cpu_check(&prog, &opts);
+        assert_eq!(cpu.unchecked, vec!["State::reach3".to_owned()], "P2-AP cpu {mname}");
+        let spock_engine::Seed::Done(seed_rep) = spock_engine::seed(&prog, &opts) else {
+            panic!("P2-AP {mname}: expected Seed::Done");
+        };
+        assert_eq!(seed_rep.unchecked, cpu.unchecked, "P2-AP seed {mname}");
+        let gpu = gpu_check(&prog, &opts, Backend::Auto).expect("gpu_check");
+        assert!(
+            matches!(gpu, GpuCheckResult::Ineligible(_)),
+            "P2-AP {mname}: expected Ineligible so CLI does not print checked on GPU, got {gpu:?}"
+        );
+    }
+}
