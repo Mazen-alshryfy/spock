@@ -41,6 +41,30 @@ for (const box of document.querySelectorAll('.install')) {
   }
 }
 
+// Trace hooks: one language at a time.
+const langs = [...document.querySelectorAll('.lang-list [role="tab"]')];
+const hookPanels = langs.map((t) => document.getElementById(t.getAttribute('aria-controls')));
+
+function showLang(index, focus) {
+  langs.forEach((tab, i) => {
+    const on = i === index;
+    tab.setAttribute('aria-selected', String(on));
+    tab.tabIndex = on ? 0 : -1;
+    hookPanels[i].dataset.active = String(on);
+  });
+  if (focus) langs[index].focus();
+}
+
+langs.forEach((tab, i) => {
+  tab.addEventListener('click', () => showLang(i, false));
+  tab.addEventListener('keydown', (e) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (e.key === 'Home') { e.preventDefault(); showLang(0, true); }
+    else if (e.key === 'End') { e.preventDefault(); showLang(langs.length - 1, true); }
+    else if (step) { e.preventDefault(); showLang((i + step + langs.length) % langs.length, true); }
+  });
+});
+
 // The loop: tabs, arrow keys, and 1-4 anywhere on the page.
 const tabs = [...document.querySelectorAll('.tabs [role="tab"]')];
 const panels = tabs.map((t) => document.getElementById(t.getAttribute('aria-controls')));

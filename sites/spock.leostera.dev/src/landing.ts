@@ -1,7 +1,7 @@
 /**
  * The spock.leostera.dev landing page: a white half with the pitch and the two ways in, and a
  * spock-teal half that prints the agent's loop on a real spec. Measured numbers and the Rust and
- * TypeScript trace hooks follow below the fold.
+ * TypeScript trace hooks, one language at a time, follow below the fold.
  */
 import { esc } from './html.ts';
 import { onboardPrompt } from './onboarding.ts';
@@ -17,24 +17,71 @@ const INSTALLS = [
   { label: 'curl', cmd: 'curl -fsSL https://spock.leostera.dev/install.sh | sh' },
 ];
 
-const RUST = `// Cargo.toml, [dev-dependencies]:
+/** Trace hooks, one per language. Add a language by adding an entry. */
+const HOOKS = [
+  {
+    id: 'rust',
+    name: 'Rust',
+    lib: 'spock_trace',
+    from: 'tracing, log, OTel',
+    code: `// Cargo.toml
+// [dev-dependencies]
 // spock_trace = { version = "0.11", features = ["tracing"] }
+
+// The coordinator logs each step with plain tracing events:
+tracing::info!(target: "spock", action = "prepare", arg = rm.name());
+
+// cargo test checks the run against the spec when the guard drops:
+const TCOMMIT: spock_trace::Spec<'static> =
+    spock_trace::Spec::new("specs/tcommit.spock", Some("three_rms"));
+
 #[test]
-fn coordinator_matches_spec() {
-    let collector = spock_trace::TracingCollector::new();
-    collector.with_default(|| run_two_phase_commit());
-    spock_trace::assert_conforms("specs/tcommit.spock", "three_rms", &collector.finish());
-}`;
-
-const TS = `// Vitest, in Node or in Cloudflare Workers and Durable Objects
+fn coordinator_follows_spec() {
+    let _guard = TCOMMIT.expect_tracing();
+    Coordinator::new(["r1", "r2", "r3"]).run();
+}`,
+  },
+  {
+    id: 'ts',
+    name: 'TypeScript',
+    lib: 'vitest-spock',
+    from: 'Vitest, Node, Workers',
+    code: `// npm install -D vitest-spock
+import { expect, test } from "vitest";
 import { createTrace } from "vitest-spock";
-import "vitest-spock/node/setup";
 
-test("coordinator matches the spec", async () => {
-  const trace = createTrace({ rm_state: { r1: "Working", r2: "Working", r3: "Working" } });
-  await coordinator.prepare("r1", trace);
+test("coordinator follows the spec", async () => {
+  const trace = createTrace({
+    rm_state: { r1: "Working", r2: "Working", r3: "Working" },
+  });
+
+  // The coordinator records each step it takes:
+  const tx = new Coordinator(["r1", "r2", "r3"], {
+    onStep: (action, args) => trace.step(action, args),
+  });
+  await tx.run();
+
   await expect(trace).toConformTo("specs/tcommit.spock", { model: "three_rms" });
-});`;
+});`,
+  },
+];
+
+function hooks(): string {
+  const tabs = HOOKS.map(
+    (h, i) =>
+      `<button type="button" role="tab" id="lang-${h.id}" aria-controls="hook-${h.id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}"><span class="lang-name">${esc(h.name)}</span><span class="lang-meta"><code>${esc(h.lib)}</code> · ${esc(h.from)}</span></button>`,
+  ).join('');
+  const panels = HOOKS.map(
+    (h, i) =>
+      `<pre role="tabpanel" id="hook-${h.id}" aria-labelledby="lang-${h.id}" tabindex="0" data-active="${i === 0}">${paintCode(h.code)}</pre>`,
+  ).join('\n      ');
+  return `<div class="langs">
+      <div class="lang-list" role="tablist" aria-orientation="vertical" aria-label="Language">${tabs}</div>
+      <div class="hooks">
+      ${panels}
+      </div>
+    </div>`;
+}
 
 function onboardButton(): string {
   const marks = AGENTS.map((a) => `<img src="/logos/${a}.svg" width="18" height="18" alt="">`).join('');
@@ -146,12 +193,9 @@ export function landing(): string {
   <section class="band code" aria-labelledby="traces">
     <div class="band-head">
       <h2 id="traces">Trace checking for implementations</h2>
-      <p><code>spock_trace</code> reads <code>tracing</code>, <code>log</code>, and OpenTelemetry events in <code>cargo test</code>. <code>vitest-spock</code> records runs in Vitest, Node, and Cloudflare Workers. Both are dev dependencies.</p>
+      <p>Your tests record each step the implementation takes, and spock checks the run against the spec, with optional action and field coverage. The recording libraries are dev dependencies.</p>
     </div>
-    <div class="pair">
-      <figure><figcaption>Rust</figcaption><pre>${paintCode(RUST)}</pre></figure>
-      <figure><figcaption>TypeScript</figcaption><pre>${paintCode(TS)}</pre></figure>
-    </div>
+    ${hooks()}
   </section>
 
   <section class="close" aria-labelledby="start">

@@ -113,8 +113,8 @@ export const GPU_RUN = `$ spock check --gpu --model two_rms specs/paxos_commit.s
 spock: checked on Metal GPU (6 words, 6b ints, jit 6.1 ms, bfs 48.7 ms)
 two_rms: ok, 1,321,761 distinct states, depth 28 (15,242,979 generated in 0.13 s) 🖖`;
 
-const KEYWORDS =
-  /\b(type|struct|impl|action|fn|model|let|require|any|all|in|if|else|match|for|self|Self|true|false|use|async|await|import|from|const|test|expect)\b/g;
+/** Rust and TypeScript keywords, for the trace hooks. */
+const KEYWORDS = /\b(fn|let|const|use|struct|impl|async|await|import|from|new|true|false)\b/g;
 
 /** Highlights a terminal transcript line by line. */
 export function paintTerminal(text: string): string {
