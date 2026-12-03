@@ -1392,13 +1392,11 @@ fn run_inline62(
             let mut next_acc: usize = 0;
 
             while chunk_start < frontier_len {
-                // Ensure seen_table has plenty of room before scattering this chunk.
-                let chunk_est_max =
-                    SCATTER_TOTAL_SLOTS
-                        .min((((frontier_len - chunk_start) as f64) * avg_fanout * 1.5).ceil()
-                            as usize);
-                let needed_seen = seen_count.saturating_add(chunk_est_max);
-                if needed_seen * 100 > table_cap * 65 {
+                // Only pre-grow when current load already exceeds 58%; the post-scatter check
+                // below grows from exact chunk_gen + max_bucket (avoids 4 GiB over-rehash on
+                // dead-end last levels with huge frontiers and 0 successors).
+                let needed_seen = seen_count;
+                if seen_count * 100 > table_cap * 58 {
                     let tr = Instant::now();
                     let mut new_cap = table_cap.saturating_mul(2);
                     while needed_seen * 100 > new_cap * 58 {

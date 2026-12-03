@@ -772,9 +772,11 @@ impl Search<'_, '_> {
     fn levels(&mut self) -> (Outcome, u32) {
         const INLINE_FRONTIER_MAX: usize = 128;
         const INLINE_GEN_MAX: u64 = 4096;
+        const INLINE_LEVEL_US_MAX: u128 = 200;
         let shared = self.shared;
         let mut depth = u32::from(!self.frontiers[0].is_empty());
         let mut prev_generated: u64 = 0;
+        let mut prev_level_us: u128 = 0;
         // Coordinator-owned writer & scratch for small, low-fanout frontiers: avoids waking
         // worker barriers on deep narrow graphs while keeping narrow high-fanout levels parallel.
         let mut inline_writer = shared.seen.writer(shared.workers);
@@ -793,8 +795,11 @@ impl Search<'_, '_> {
                 counts: (0..frontier.len()).map(|_| AtomicU64::new(0)).collect(),
                 frontier: frontier.clone(),
             });
-            let mut found =
-                if frontier.len() <= INLINE_FRONTIER_MAX && prev_generated <= INLINE_GEN_MAX {
+            let level_start = Instant::now();
+            let mut found = if frontier.len() <= INLINE_FRONTIER_MAX
+                && prev_generated <= INLINE_GEN_MAX
+                && prev_level_us <= INLINE_LEVEL_US_MAX
+            {
                     *shared.grow.state.lock().expect("the grow lock") = (1, 0, 0);
                     let mut one = Found::default();
                     expand_level(
@@ -836,6 +841,7 @@ impl Search<'_, '_> {
             let level_gen: u64 =
                 level.counts.iter().map(|c| c.load(Ordering::Relaxed)).sum::<u64>();
             prev_generated = level_gen;
+            prev_level_us = level_start.elapsed().as_micros();
             self.generated += level_gen;
             self.distinct += new.len();
             if !new.is_empty() {

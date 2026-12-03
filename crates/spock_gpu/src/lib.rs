@@ -298,7 +298,7 @@ pub fn check_with_options(
                     Ok(res) => res,
                     Err(reason) => {
                         return Ok(GpuCheckResult::Ineligible(Ineligible::new(format!(
-                            "GPU backend fell back to CPU: {reason}"
+                            "GPU execution failed: {reason}"
                         ))));
                     }
                 }
@@ -315,7 +315,7 @@ pub fn check_with_options(
                         Ok(res) => res,
                         Err(reason) => {
                             return Ok(GpuCheckResult::Ineligible(Ineligible::new(format!(
-                                "Metal backend fell back to CPU: {reason}"
+                                "Metal execution failed: {reason}"
                             ))));
                         }
                     }
@@ -339,7 +339,7 @@ pub fn check_with_options(
                         Ok(res) => res,
                         Err(reason) => {
                             return Ok(GpuCheckResult::Ineligible(Ineligible::new(format!(
-                                "CUDA backend fell back to CPU: {reason}"
+                                "CUDA execution failed: {reason}"
                             ))));
                         }
                     }

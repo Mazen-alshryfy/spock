@@ -794,8 +794,8 @@ fn decode_fault(prog: &PackedProgram, st: StatusWords, depth: u32) -> Option<Pac
                     .layout
                     .fields
                     .get(idx)
-                    .map(|f| format!("TypeOK ({})", f.name))
-                    .unwrap_or_else(|| "TypeOK".to_owned());
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| "State".to_owned());
                 Some(PackedOutcome::InvariantViolated { name, depth: depth + 1 })
             } else {
                 let name = prog
@@ -862,9 +862,11 @@ pub fn run_cuda(
             return Ok(res);
         }
         let t2 = Instant::now();
-        let d2 = t2 + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
         let src2 = emit_cuda_inline63(prog);
-        let ptx2 = compile_cuda_to_ptx(src2, ctx.sm_major, ctx.sm_minor, d2)?;
+        let ptx2 = compile_cuda_to_ptx(src2, ctx.sm_major, ctx.sm_minor, deadline)?;
+        if Instant::now() >= deadline {
+            return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s deadline before ptxas"));
+        }
         let mod2 = ctx.load_ptx(&ptx2)?;
         let c2 = compile_ms + t2.elapsed().as_secs_f64() * 1000.0;
         if let Some(res) =
@@ -873,9 +875,11 @@ pub fn run_cuda(
             return Ok(res);
         }
         let t3 = Instant::now();
-        let d3 = t3 + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
         let src3 = emit_cuda_slab(prog);
-        let ptx3 = compile_cuda_to_ptx(src3, ctx.sm_major, ctx.sm_minor, d3)?;
+        let ptx3 = compile_cuda_to_ptx(src3, ctx.sm_major, ctx.sm_minor, deadline)?;
+        if Instant::now() >= deadline {
+            return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s deadline before ptxas"));
+        }
         let mod3 = ctx.load_ptx(&ptx3)?;
         let c3 = c2 + t3.elapsed().as_secs_f64() * 1000.0;
         return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
@@ -893,9 +897,11 @@ pub fn run_cuda(
             return Ok(res);
         }
         let t3 = Instant::now();
-        let d3 = t3 + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
         let src3 = emit_cuda_slab(prog);
-        let ptx3 = compile_cuda_to_ptx(src3, ctx.sm_major, ctx.sm_minor, d3)?;
+        let ptx3 = compile_cuda_to_ptx(src3, ctx.sm_major, ctx.sm_minor, deadline)?;
+        if Instant::now() >= deadline {
+            return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s deadline before ptxas"));
+        }
         let mod3 = ctx.load_ptx(&ptx3)?;
         let c3 = compile_ms + t3.elapsed().as_secs_f64() * 1000.0;
         return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
