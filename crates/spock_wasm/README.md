@@ -6,20 +6,27 @@ spec, from JavaScript, and returns the report `spock check --json` or `spock tra
 prints, by the same code.
 
 ```js
-import { initSync, check } from "./pkg/spock_wasm.js";
+import { initSync, check } from "./pkg/spock.js";
 import wasm from "./pkg/spock_wasm_bg.wasm";
 
 initSync({ module: wasm });
-const report = JSON.parse(check(source, JSON.stringify({ model: "small", maxDistinct: 200_000 })));
+const report = check(source, { model: "small", maxDistinct: 200_000 });
 ```
 
-- **`check(source, options)`:** checks a model of `source`, a `.spock` file's text. `options`
-  is a JSON object: `path`, the spec's path in the report (`spec.spock` unless given), `model`,
-  which a spec with one model needn't name, and `maxDistinct`. It throws if `options` is
-  something else.
+- **`check(source, options)`:** checks a model of `source`, a `.spock` file's text. `options`:
+  `path`, the spec's path in the report (`spec.spock` unless given), `model`, which a spec
+  with one model needn't name, and `maxDistinct`.
 - **`trace(source, trace, options)`:** checks `trace`, JSON lines as `spock trace` reads
   them, against a model of `source` (RFD0008). `options`: `path`, `tracePath` (`trace.jsonl`
   unless given), `model` and `maxStates`.
+
+Both throw a `SpockError` for options they can't read. Use them from `spock.js`, which
+replaces the module's instance after a call that stops any other way: at a trap, or when
+V8 runs out of its own stack, a `RangeError`, as a call made with little of it left does. Such
+a call leaves the instance's memory as it was in the middle of the call, so an instance kept
+after it could fail, or answer wrong (RFD0011). The bindings in `spock_wasm.js` take and give
+JSON text, and replace nothing: the call after one that stopped is refused, and the one after
+that gets a new instance. A spec nested deeper than 512 levels is an error its report gives.
 
 A Worker can't make code at run time, so the engine runs the compiled code with the VM's loop,
 on one thread. On five of RFD0004's models, one run each in node, a check takes 1.4 to 1.7
@@ -32,5 +39,6 @@ A spec that uses another can't be checked yet: there is no file system to read i
 
 ## Building
 
-`./build.sh` builds the module and its bindings into `pkg/`. It needs the
+`./build.sh` builds the module, its bindings and `spock.js` into `pkg/`. It needs the
 `wasm32-unknown-unknown` target and the wasm-bindgen CLI at the version in `Cargo.lock`.
+`node --test js` then runs the tests of `spock.js` and the bindings.

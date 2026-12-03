@@ -5,6 +5,13 @@
 //!
 //! The engine runs the compiled code with the VM's loop here, on one worker, and takes no time
 //! by its clock: a report's `seconds` is 0.
+//!
+//! A call that stops without returning, at a trap or when V8 runs out of its own stack, leaves
+//! the instance's memory as it was in the middle of the call, and the instance can't be
+//! trusted with another: `js/spock.js` replaces it after one, and a call into one that wasn't
+//! replaced is refused ([`Call`]).
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
 use spock_engine::{Options, Outcome, trace as engine_trace};
@@ -48,21 +55,86 @@ pub struct TraceOptions {
 
 /// Checks a model of `source`, a `.spock` file's text, and returns the report
 /// `spock check --json` prints. `options` is a JSON object of [`CheckOptions`], camel-cased:
-/// `{"model": "small", "maxDistinct": 100000}`. Throws if `options` isn't one.
+/// `{"model": "small", "maxDistinct": 100000}`. Throws a `SpockError` if `options` isn't one.
 #[wasm_bindgen]
-pub fn check(source: &str, options: &str) -> Result<String, JsError> {
-    let options = options_of(options).map_err(|message| JsError::new(&message))?;
+pub fn check(source: &str, options: &str) -> Result<String, JsValue> {
+    let _call = Call::enter().ok_or_else(refused)?;
+    let options = options_of(options).map_err(|message| spock_error(&message))?;
     Ok(check_report(source, &options))
 }
 
 /// Checks `trace`, a trace of a system's run as `spock trace` reads one (JSON lines, or a
 /// behavior as `--json` prints one), against a model of `source` (RFD0008), and returns the
 /// report `spock trace --json` prints. `options` is a JSON object of [`TraceOptions`],
-/// camel-cased. Throws if `options` isn't one.
+/// camel-cased. Throws a `SpockError` if `options` isn't one.
 #[wasm_bindgen]
-pub fn trace(source: &str, trace: &str, options: &str) -> Result<String, JsError> {
-    let options = options_of(options).map_err(|message| JsError::new(&message))?;
+pub fn trace(source: &str, trace: &str, options: &str) -> Result<String, JsValue> {
+    let _call = Call::enter().ok_or_else(refused)?;
+    let options = options_of(options).map_err(|message| spock_error(&message))?;
     Ok(trace_report(source, trace, &options))
+}
+
+/// Whether a call into the module is under way: set as one starts and cleared as it returns,
+/// so a call that stopped without returning leaves it set. A trap, or V8 running out of its
+/// own stack, unwinds the module's frames without their epilogues: the stack pointer, the
+/// allocator and whatever else the call was changing stay as they were (RFD0011), and a later
+/// call could fail or answer wrong.
+static CALLING: AtomicBool = AtomicBool::new(false);
+
+/// A call into the module, from [`Call::enter`] until it returns.
+struct Call;
+
+impl Call {
+    /// The call, or none if the last one stopped without returning.
+    fn enter() -> Option<Call> {
+        (!CALLING.swap(true, Ordering::Relaxed)).then_some(Call)
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        CALLING.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The error for a call into an instance whose last call stopped without returning. The glue
+/// makes a fresh instance as it throws it, for the next call.
+fn refused() -> JsValue {
+    // Only where the call returns an error: the glue makes the new instance before it frees
+    // what the call returned, and would free memory of the old instance in the new one
+    // (wasm-bindgen 0.2.130).
+    wasm_bindgen::handler::schedule_reinit();
+    JsError::new(
+        "the last call into this instance of spock stopped without returning, at a trap or \
+         when JavaScript's stack ran out, so its memory can't be trusted: this call is \
+         refused, and the next one gets a new instance (RFD0011)",
+    )
+    .into()
+}
+
+/// The error the module throws for a call it refuses having run as it should, so its
+/// instance is as sound as before: for options it can't read. Its name is `SpockError`;
+/// `js/spock.js` keeps the instance after one, and replaces it after any other exception.
+fn spock_error(message: &str) -> JsValue {
+    let error = js::Error::new(message);
+    error.set_name("SpockError");
+    error.into()
+}
+
+mod js {
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        /// JavaScript's `Error`.
+        pub type Error;
+
+        #[wasm_bindgen(constructor)]
+        pub fn new(message: &str) -> Error;
+
+        #[wasm_bindgen(method, setter)]
+        pub fn set_name(this: &Error, name: &str);
+    }
 }
 
 /// The options in `json`, an object of camel-cased fields, or why they aren't.
@@ -168,4 +240,18 @@ fn span_location(sources: &Sources, span: spock_ir::Span) -> Option<json::Locati
 
 fn location(path: &str, source: &str, span: Span) -> json::Location {
     json::Location::at(path, source, span.lo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_that_never_returned_turns_away_the_next() {
+        drop(Call::enter().expect("no call under way"));
+        let call = Call::enter().expect("the last call returned");
+        // As a trap leaves it: the call's frames are gone, and its guard never dropped.
+        std::mem::forget(call);
+        assert!(Call::enter().is_none(), "a call after one that never returned");
+    }
 }

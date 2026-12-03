@@ -13,5 +13,8 @@ if [ "$have" != "$want" ]; then
   exit 1
 fi
 cargo gc build -p spock_wasm --target wasm32-unknown-unknown --profile wasm-release
-wasm-bindgen --target web --out-dir crates/spock_wasm/pkg \
+# The reset function lets js/spock.js replace an instance a call didn't return from.
+wasm-bindgen --target web --experimental-reset-state-function --out-dir crates/spock_wasm/pkg \
   target/wasm32-unknown-unknown/wasm-release/spock_wasm.wasm
+cp crates/spock_wasm/js/spock.js crates/spock_wasm/js/spock.d.ts crates/spock_wasm/pkg/
+printf '{ "type": "module" }\n' > crates/spock_wasm/pkg/package.json
