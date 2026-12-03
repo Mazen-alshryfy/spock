@@ -1,0 +1,6 @@
+# spock_wasm (RFD0011). The stack is part of a wasm module's memory, which a Worker's 128 MB
+# includes, so it is 8 MiB rather than the 256 MiB native checks run on: the loop keeps a
+# spec's calls on its own stack, and Rust's recursion follows only the nesting of a spec's
+# expressions and values. Rust's default in wasm is 1 MiB.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-zstack-size=8388608"]

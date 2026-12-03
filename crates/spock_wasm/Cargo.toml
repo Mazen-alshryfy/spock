@@ -1,0 +1,26 @@
+[package]
+name = "spock_wasm"
+description = "spock in wasm, for Cloudflare Workers, Durable Objects and browsers: check specs and traces from JavaScript"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["model-checking", "tla", "formal-methods", "verification", "wasm"]
+categories = ["development-tools", "wasm"]
+# The module ships as a package for JavaScript, not as a crate.
+publish = false
+
+[lib]
+# A cdylib is the module, and an rlib lets the tests call it natively.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+spock_engine = { workspace = true }
+spock_ir = { workspace = true }
+spock_report = { workspace = true }
+spock_syntax = { workspace = true }
+spock_types = { workspace = true }
+wasm-bindgen = { workspace = true }

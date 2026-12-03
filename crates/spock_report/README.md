@@ -14,6 +14,8 @@ own tools in the same words.
 - **`diagnostics(&errors, path, source, color)`:** the errors in a spec or a trace, as rustc
   prints them.
 - **`show`:** values as spock literals, behaviors, paths such as `pc[a]`, and counts.
+- **`json`:** the same reports for programs, as `spock check --json`, `spock trace --json`
+  and `spock prove --json` print them, and as spock_wasm returns them.
 
 ```rust
 let program = spock_types::load(path, &source, Some("two_procs"))?;

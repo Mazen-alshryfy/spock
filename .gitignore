@@ -1,2 +1,3 @@
 /target
 /bench/results/raw/
+/crates/spock_wasm/pkg/
