@@ -1264,44 +1264,47 @@ impl<'a> Lowerer<'a> {
                 )
             }
             (Type::Map(fk, fv), Type::Map(_, tv)) => {
-                let map_local = b.bind("(map)", expr.ty, span);
-                let map_ref_keys = self.mk(ir::ExprKind::Local(map_local), expr.ty, span);
-                let keys_ty = self.intern(Type::Set(fk));
-                let keys = self.mk(
-                    ir::ExprKind::Builtin(ir::Builtin::Keys, vec![map_ref_keys]),
-                    keys_ty,
-                    span,
-                );
-                let key_local = b.bind("(key)", fk, span);
-                let map_ref_val = self.mk(ir::ExprKind::Local(map_local), expr.ty, span);
-                let key_ref = self.mk(ir::ExprKind::Local(key_local), fk, span);
-                let indexed = self.mk(
-                    ir::ExprKind::Index(Box::new(map_ref_val), Box::new(key_ref)),
-                    fv,
-                    span,
-                );
-                let coerced = self.coerce_expr(b, indexed, tv);
-                let rebuilt = self.mk(
-                    ir::ExprKind::MapOf {
-                        local: key_local,
-                        domain: Box::new(ir::Domain::Set(keys)),
-                        value: Box::new(coerced),
-                    },
-                    want,
-                    span,
-                );
-                self.mk(
-                    ir::ExprKind::Let {
-                        local: map_local,
-                        value: Box::new(expr),
-                        body: Box::new(rebuilt),
-                    },
-                    want,
-                    span,
-                )
+                self.coerce_map_expr(b, expr, fk, fv, tv, want, span)
             }
             _ => expr,
         }
+    }
+
+    fn coerce_map_expr(
+        &mut self,
+        b: &mut Body,
+        expr: ir::Expr,
+        fk: Ty,
+        fv: Ty,
+        tv: Ty,
+        want: Ty,
+        span: Span,
+    ) -> ir::Expr {
+        let map_local = b.bind("(map)", expr.ty, span);
+        let map_ref_keys = self.mk(ir::ExprKind::Local(map_local), expr.ty, span);
+        let keys_ty = self.intern(Type::Set(fk));
+        let keys =
+            self.mk(ir::ExprKind::Builtin(ir::Builtin::Keys, vec![map_ref_keys]), keys_ty, span);
+        let key_local = b.bind("(key)", fk, span);
+        let map_ref_val = self.mk(ir::ExprKind::Local(map_local), expr.ty, span);
+        let key_ref = self.mk(ir::ExprKind::Local(key_local), fk, span);
+        let indexed =
+            self.mk(ir::ExprKind::Index(Box::new(map_ref_val), Box::new(key_ref)), fv, span);
+        let coerced = self.coerce_expr(b, indexed, tv);
+        let rebuilt = self.mk(
+            ir::ExprKind::MapOf {
+                local: key_local,
+                domain: Box::new(ir::Domain::Set(keys)),
+                value: Box::new(coerced),
+            },
+            want,
+            span,
+        );
+        self.mk(
+            ir::ExprKind::Let { local: map_local, value: Box::new(expr), body: Box::new(rebuilt) },
+            want,
+            span,
+        )
     }
 
     /// Whether `from` can be used where `to` is expected without mutating `program.types`:
