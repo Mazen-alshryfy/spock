@@ -19,7 +19,10 @@ benchmark models, and a third of the time Pulley, Cranelift's interpreter, takes
 in wasm has one worker and no clock, so its budgets count states. The engine's part is
 implemented (08419fc), and so are the crate's `check` and `trace`, with a JavaScript wrapper
 that replaces the module's instance after a call that doesn't return (214acd4, 3f3ee09,
-66b78bb). `TraceSession`, the budgets and the tests in workerd are next.
+66b78bb), and the engine's trace sessions (ea0c5fb). On every model in `specs/` that the
+module can check, it gives the native build's report (8a9a8ca). Its first tables are small,
+so a check of a few states takes about 10 MiB of a Worker's 128 MB (54ea5af).
+`TraceSession`'s bindings, the budgets and the tests in workerd are next.
 
 ## Motivation
 
@@ -112,7 +115,8 @@ export class Counter extends DurableObject {
   x = 0;
 
   incr(by: string): number {
-    const verdict = this.session.push({ action: "incr", args: [by], state: { x: this.x + 1 } });
+    const step = { action: "incr", args: [by], state: { x: this.x + 1 } };
+    const verdict = this.session.push(step);
     if (!verdict.ok) throw new Error(verdict.reason);
     this.x += 1;
     return this.x;
@@ -171,8 +175,8 @@ This is how the loop avoids being the second engine RFD0004 rejected. The meanin
 construct lives in the compiler and the shared functions. The backends only decide how
 the bytecode's control flow runs, and comparisons check that they agree:
 
-- `tests/backends.rs`: both backends on every model in `specs/` but the 13 that a debug build
-  takes over two seconds on, to 1,000 distinct states. It takes 4 s.
+- `tests/backends.rs`: both backends on every model in `specs/` but the 13 that a debug
+  build takes over two seconds on, to 1,000 distinct states. It takes 4 s.
 - `SPOCK_VM=1 cargo gc test -p spock_engine`: the engine's tests, with the answers they
   expect, on the loop.
 - `redteam/engine/backend_diff.py specs`: `spock check --json` on both, every model, in
@@ -205,13 +209,30 @@ compute many. Both budgets end the check with an error that names the budget, as
 `--max-distinct` does. A budget is an option that changes the answer, so it is in the
 report's cache key (RFD0002).
 
-### Memory (estimates, to be measured)
+### Memory (measured: 8a9a8ca, 54ea5af)
 
-Natively, peak memory over distinct states is 161 to 765 bytes on five benchmark models
-(paxos_commit 161, lamport_mutex 183, multi_paxos 354, bakery 411, sailfish 765), and a
-small check, vote_proof's 6,962 states, takes 36 MiB. A state's words are 64-bit in wasm too, so 128 MB should
-hold between about 100,000 and 700,000 states. The seen set and the store start with
-2^20 slots each. In wasm, smaller tables would leave more room for states.
+A module's memory never shrinks, so its size after a check is what the check needed of a
+Worker's 128 MB. `redteam/wasm/parity.py` measures it on every model (Validation).
+
+In wasm, a table's memory is taken whole when it is made, where natively a page costs
+nothing until it is used (`zeroed_slots`). So the tables start small in wasm (54ea5af). The
+store and the seen set start at 2^14 slots rather than 2^20. A store's chunk is 2^16 words
+rather than 2^20, with 2^13 chunks to an arena, which make the 4 GiB wasm32 has, and a seen
+set's chunk is 2^12 states rather than 2^16. The tables grow as they fill, as natively. A
+smaller chunk changes values' ids, and no answer: sets, maps and symmetry order values by
+their contents (`order::cmp`), and the search keeps states in the order it finds them.
+
+A check of 1,000 states or fewer now takes 9.1 to 17.2 MiB, 10.4 at the median, where it
+took 25.9 to 61.2 MiB (60 models), and 8 MiB of it is the stack. The median model takes
+11.8 MiB, and 129 of the 149 models the module checks fit in 128 MiB. Past 100,000 states,
+a state takes 100 to 993 bytes, 271 at the median, and the largest check in `specs/` takes
+577 MiB.
+
+`max_distinct` bounds a search's states, not a liveness check's product graph, which grows
+with the states and the property's automaton. bcast_folklore's `four` has 501,552 states,
+and its check takes 7.6 GB natively. In wasm, a vector of its product passes wasm32's limit
+of 2 GiB on one allocation, at 2,368 MiB, and the panic aborts the call, as
+`RuntimeError: unreachable` (Unresolved: a memory budget).
 
 ### Calls that don't return (implemented, 66b78bb)
 
@@ -264,27 +285,38 @@ the new instance. A Durable Object would open a new session on the events it has
 
 `crates/spock_wasm` is a `cdylib` built with wasm-bindgen (decided by Leo, 2026-12-03). It
 parses and type-checks a spec with `spock_syntax` and `spock_types`, which read no files,
-and checks it with `spock_engine`. Its reports are `spock check --json`'s and
-`spock trace --json`'s, written by the same code, `spock_report::json`, which the JSON moved
-to from `crates/spock/src/json.rs` (c6db20f). Its bindings, `check` and `trace`, take and
-give JSON text. `js/spock.js` wraps them for JavaScript: options as an object, the report
-parsed, and a new instance after a call that doesn't return. A Worker loads the module with
-Wrangler's static import, `import wasm from "./spock_wasm_bg.wasm"`. The `wasm-release`
-profile builds it: release, with fat LTO, and `strip = false`, since stripping drops the
-`target_features` section wasm-bindgen reads. At 66b78bb the module is 1.55 MB, and 505 KB
-gzipped.
+and checks it with `spock_engine`. So it can't check a spec that uses another file
+(RFD0005), as 34 of the 184 models in `specs/` do. Its reports are `spock check --json`'s
+and `spock trace --json`'s, written by the same code, `spock_report::json`, which the JSON
+moved to from `crates/spock/src/json.rs` (c6db20f). Its bindings, `check` and `trace`, take
+and give JSON text. `js/spock.js` wraps them for JavaScript: options as an object, the
+report parsed, and a new instance after a call that doesn't return. A Worker loads the
+module with Wrangler's static import, `import wasm from "./spock_wasm_bg.wasm"`. The
+`wasm-release` profile builds it: release, with fat LTO, and `strip = false`, since
+stripping drops the `target_features` section wasm-bindgen reads. At 54ea5af the module is
+1.59 MB, and 517 KB gzipped.
 
-`TraceSession` (planned) is RFD0008's validation, a step at a time. `trace::validate`
-matches a whole trace, line by line. A session keeps the frontier after the lines pushed so
-far, and `push` takes the next line's step from it.
+`TraceSession` is RFD0008's validation, a step at a time. The engine's side is
+`trace::Session` (ea0c5fb). `open` compiles the model. `push` takes the next event and
+answers how many states the run could be in after it, or gives the report of why no
+behavior matches it, and leaves the session as it was before. `behavior` gives a behavior
+that matches the events so far. `trace::validate` is a client of it. A session's calls run
+on a big stack natively, as `validate`'s do, and where they are called in wasm. The bindings
+are planned. A session keeps each event's line and the states the run could be in after
+it, so its memory grows with the trace (Unresolved).
 
-### Validation (planned)
+### Validation (in part: 8a9a8ca)
 
-- **Parity in wasm.** A script runs every model in `specs/` with native `spock check --json`,
-  and with the `.wasm` under node, and compares the reports.
-- **workerd.** Tests in `workers/` run on `@cloudflare/vitest-pool-workers`: a Worker checks
-  specs and compares the reports with native JSON, and a Durable Object validates its own
-  transitions and rejects one the spec doesn't allow.
+- **Parity in wasm (implemented, 8a9a8ca).** `redteam/wasm/parity.py` runs every model in
+  `specs/` with native `spock check --json`, and with the module under node through
+  `spock.js`, and compares the reports, timings aside. It compares `spock trace --json` with
+  the module's `trace` too, on `redteam/engine/trace_diff.py`'s traces: each counterexample
+  as it is, its states alone, its actions alone and reversed, and lines that observe
+  nothing. At 54ea5af, 149 models and 559 traces give the same reports, and none differ. 34
+  models use another file, and bcast_folklore's `four` throws (Memory).
+- **workerd (planned).** Tests in `workers/` run on `@cloudflare/vitest-pool-workers`: a
+  Worker checks specs and compares the reports with native JSON, and a Durable Object
+  validates its own transitions and rejects one the spec doesn't allow.
 
 ## Drawbacks
 
@@ -394,10 +426,20 @@ Object couldn't validate its steps synchronously, inside its own transaction.
 
 ### During implementation
 
-- **The loop's speed in V8.**
-- **The `.wasm`'s size** with `opt-level = "z"`, against release's 1.55 MB.
-- **Memory in wasm:** states per megabyte, the initial tables' sizes, and whether 128 MB
-  holds the estimate above.
+- **The loop's speed in V8.** Under node, at a load of about 11, the module took 2.97 times
+  as long as native machine code at the median, and 1.41 to 4.73 times, on the 31 models
+  native takes 0.5 s or more for (54ea5af). A measurement on a quiet machine is to come.
+- **The `.wasm`'s size** with `opt-level = "z"`, against release's 1.59 MB.
+- **A memory budget (for Leo).** `max_distinct` doesn't bound a liveness check's product
+  (Memory), and a state takes 100 to 993 bytes. A budget in bytes, counted by the module's
+  allocator and checked where `max_distinct` is and as the product grows, would end a check
+  with an error that names it before the check outgrows a Worker.
+- **A session's memory (for Leo).** A session keeps each event's line and states, so a
+  Durable Object's session grows with its trace. Natively, `spock trace` on a counter's
+  trace, which keeps the same and the trace too, peaks at 19.6 MiB at 10,000 events, 87.5
+  MiB at 100,000, and 756 MiB at 1,000,000. A session that gives out its frontier, the
+  states the run could be in, and opens from one, would keep a Durable Object's memory flat
+  and outlive an eviction. A refusal would then explain only the steps since it opened.
 - **The session's frontier.** A trace with hidden steps may keep many states between lines.
   `max_states` bounds it, and the right default for a Durable Object is to be measured.
 

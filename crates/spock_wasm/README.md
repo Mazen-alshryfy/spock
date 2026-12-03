@@ -13,29 +13,33 @@ initSync({ module: wasm });
 const report = check(source, { model: "small", maxDistinct: 200_000 });
 ```
 
-- **`check(source, options)`:** checks a model of `source`, a `.spock` file's text. `options`:
-  `path`, the spec's path in the report (`spec.spock` unless given), `model`, which a spec
-  with one model needn't name, and `maxDistinct`.
+- **`check(source, options)`:** checks a model of `source`, a `.spock` file's text.
+  `options`: `path`, the spec's path in the report (`spec.spock` unless given), `model`,
+  which a spec with one model needn't name, and `maxDistinct`.
 - **`trace(source, trace, options)`:** checks `trace`, JSON lines as `spock trace` reads
-  them, against a model of `source` (RFD0008). `options`: `path`, `tracePath` (`trace.jsonl`
-  unless given), `model` and `maxStates`.
+  them, against a model of `source` (RFD0008). `options`: `path`, `tracePath`
+  (`trace.jsonl` unless given), `model` and `maxStates`.
 
 Both throw a `SpockError` for options they can't read. Use them from `spock.js`, which
 replaces the module's instance after a call that stops any other way: at a trap, or when
-V8 runs out of its own stack, a `RangeError`, as a call made with little of it left does. Such
-a call leaves the instance's memory as it was in the middle of the call, so an instance kept
-after it could fail, or answer wrong (RFD0011). The bindings in `spock_wasm.js` take and give
-JSON text, and replace nothing: the call after one that stopped is refused, and the one after
-that gets a new instance. A spec nested deeper than 512 levels is an error its report gives.
+V8 runs out of its own stack, a `RangeError`, as a call made with little of it left does.
+Such a call leaves the instance's memory as it was in the middle of the call, so an
+instance kept after it could fail, or answer wrong (RFD0011). The bindings in
+`spock_wasm.js` take and give JSON text, and replace nothing: the call after one that
+stopped is refused, and the one after that gets a new instance. A spec nested deeper than
+512 levels is an error its report gives.
 
-A Worker can't make code at run time, so the engine runs the compiled code with the VM's loop,
-on one thread. On five of RFD0004's models, one run each in node, a check takes 1.4 to 1.7
-times as long as natively on the loop, and 2.7 to 4.0 times as long as on machine code:
-3.3 s for MCLamportMutex's 724,274 states. A Worker has 128 MB of memory, and a check takes
-150 to 800 bytes a state, so checks of more than a few hundred thousand states need a smaller
-model or `maxDistinct`.
+A Worker can't make code at run time, so the engine runs the compiled code with the VM's
+loop, on one thread. On five of RFD0004's models, one run each in node, a check takes 1.4 to
+1.7 times as long as natively on the loop, and 2.7 to 4.0 times as long as on machine code:
+3.3 s for MCLamportMutex's 724,274 states. A Worker has 128 MB of memory. A check of a few
+states takes about 10 MiB, 8 of it the stack, and past 100,000 states a state takes 100 to
+1,000 bytes, so checks of more than a few hundred thousand states need a smaller model or
+`maxDistinct`. `maxDistinct` doesn't bound a liveness check's product, though (RFD0011).
 
 A spec that uses another can't be checked yet: there is no file system to read it from.
+`redteam/wasm/parity.py` compares the module's reports with the native build's on every
+model in `specs/`.
 
 ## Building
 
