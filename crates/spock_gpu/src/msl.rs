@@ -177,14 +177,16 @@ pub(crate) fn emit_body(
     //   4 = RangeViol   (TypeOK range violation on state write)
     //   8  = SeqOverflow (BoundedSeq exceeded seq_cap -> host widens seq_cap & retries)
     //   16 = SetOob      (runtime set element outside GPU bitset domain -> host CPU fallback)
+    //   32 = LoopBudget  (a runtime-bounded loop is wider than the per-thread budget -> CPU)
     writeln!(s, "{q_const} uint FLAG_OVERFLOW     = 1u;").unwrap();
     writeln!(s, "{q_const} uint FLAG_EVAL_ERR     = 2u;").unwrap();
     writeln!(s, "{q_const} uint FLAG_RANGE_VIOL   = 4u;").unwrap();
     writeln!(s, "{q_const} uint FLAG_SEQ_OVERFLOW = 8u;").unwrap();
     writeln!(s, "{q_const} uint FLAG_SET_OOB      = 16u;").unwrap();
+    writeln!(s, "{q_const} uint FLAG_LOOP_BUDGET  = 32u;").unwrap();
     writeln!(
         s,
-        "\n{q_fn} uint fault_code_for(uint flags) {{\n    if (flags & FLAG_OVERFLOW) return 4u;\n    if (flags & FLAG_SEQ_OVERFLOW) return 8u;\n    if (flags & FLAG_SET_OOB) return 9u;\n    return 5u;\n}}\n"
+        "\n{q_fn} uint fault_code_for(uint flags) {{\n    if (flags & FLAG_OVERFLOW) return 4u;\n    if (flags & FLAG_SEQ_OVERFLOW) return 8u;\n    if (flags & FLAG_SET_OOB) return 9u;\n    if (flags & FLAG_LOOP_BUDGET) return 10u;\n    return 5u;\n}}\n"
     )
     .unwrap();
     let atomic_u32 = match target {
@@ -685,6 +687,11 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
         .unwrap();
         writeln!(s, "            else if (flags & FLAG_SET_OOB) record_fault(status, 9u, 0u);")
             .unwrap();
+        writeln!(
+            s,
+            "            else if (flags & FLAG_LOOP_BUDGET) record_fault(status, 10u, 0u);"
+        )
+        .unwrap();
         writeln!(s, "            else if (flags & FLAG_RANGE_VIOL) record_fault(status, 1u, 0x80000000u | range_id);").unwrap();
         writeln!(s, "            else record_fault(status, 5u, 0u);").unwrap();
         writeln!(s, "            aborted = true;").unwrap();
@@ -713,6 +720,11 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
             .unwrap();
             writeln!(s, "            else if (flags & FLAG_SET_OOB) record_fault(status, 9u, 0u);")
                 .unwrap();
+            writeln!(
+                s,
+                "            else if (flags & FLAG_LOOP_BUDGET) record_fault(status, 10u, 0u);"
+            )
+            .unwrap();
             writeln!(s, "            else if (flags & FLAG_RANGE_VIOL) record_fault(status, 1u, 0x80000000u | range_id);").unwrap();
             writeln!(s, "            else record_fault(status, 5u, 0u);").unwrap();
             writeln!(s, "            aborted = true;").unwrap();
@@ -2499,7 +2511,10 @@ fn expr_is_pure(e: &PExpr, use_i32: bool) -> bool {
         }
         PExpr::Let { val, body, .. } => expr_is_pure(val, use_i32) && expr_is_pure(body, use_i32),
         PExpr::QuantRange { lo, hi, body, .. } => {
-            expr_is_pure(lo, use_i32) && expr_is_pure(hi, use_i32) && expr_is_pure(body, use_i32)
+            !crate::lower::quant_range_is_dynamic(lo, hi)
+                && expr_is_pure(lo, use_i32)
+                && expr_is_pure(hi, use_i32)
+                && expr_is_pure(body, use_i32)
         }
         PExpr::QuantBits { words, body, .. } => {
             words.iter().all(|w| expr_is_pure(w, use_i32)) && expr_is_pure(body, use_i32)
@@ -2850,8 +2865,19 @@ impl ExprGen {
                 let hit_val = if *exists { "Val(1)" } else { "Val(0)" };
                 writeln!(out, "{ind}Val {dst} = {init_val};").unwrap();
                 writeln!(out, "{ind}if (flags == 0u && {lv} <= {hv}) {{").unwrap();
+                if crate::lower::quant_range_is_dynamic(lo, hi) {
+                    // Runtime bounds: a span over the per-thread budget faults to the CPU
+                    // instead of running one thread for minutes (P1-W). `lo <= hi` here, so
+                    // the unsigned difference is exact.
+                    let max = crate::lower::MAX_QUANT_RANGE_SPAN;
+                    writeln!(
+                        out,
+                        "{ind}    if (UVal({hv}) - UVal({lv}) >= UVal({max})) flags |= FLAG_LOOP_BUDGET;"
+                    )
+                    .unwrap();
+                }
                 writeln!(out, "{ind}    Val _v{var} = {lv};").unwrap();
-                writeln!(out, "{ind}    for (;;) {{").unwrap();
+                writeln!(out, "{ind}    for (;flags == 0u;) {{").unwrap();
                 let bv = self.emit(out, body, has_next, &format!("{ind}        "));
                 writeln!(out, "{ind}        if (flags != 0u) break;").unwrap();
                 writeln!(out, "{ind}        if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}")

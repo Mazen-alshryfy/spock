@@ -22,7 +22,9 @@ const MAX_REC_DEPTH: usize = 16;
 /// Maximum constant integer range size materialized into a Value::Set on GPU.
 const MAX_CONST_RANGE_MATERIALIZE: i64 = 4096;
 /// Maximum constant integer range span lowered to an MSL QuantRange loop (avoids GPU watchdog).
-const MAX_QUANT_RANGE_SPAN: i64 = 65_536;
+/// A `QuantRange` whose bounds are only known at runtime checks its span against this too and
+/// faults to the CPU when it is wider (P1-W).
+pub(crate) const MAX_QUANT_RANGE_SPAN: i64 = 65_536;
 /// Maximum constant set size unrolled into a quantifier PExpr tree.
 const MAX_CONST_QUANT_UNROLL: usize = 512;
 /// Most `PExpr` nodes that unrolling quantifiers may produce while lowering one program. Each
@@ -33,6 +35,29 @@ const MAX_UNROLL_NODES: usize = 1 << 22;
 /// Most `PExpr` nodes in one lowered program. Code size grows linearly with it, so this keeps
 /// a program that would blow past the MSL/CUDA source caps from being emitted at all (P1-V).
 const MAX_PROGRAM_NODES: usize = 1 << 20;
+/// Most expression nodes one GPU thread may evaluate for one state, counting a loop body once
+/// per trip (`program_work`). One thread runs one state to completion inside a single dispatch,
+/// so this bounds how long a dispatch can run whatever the spec; without it, nested set loops
+/// ran one thread for minutes, long enough for the OS GPU watchdog (P1-W). At the measured
+/// 10-15 ns per node on an M4 Pro and on a 2080 Ti, the limit is about 50 ms per state; the
+/// corpus peaks at about 1.8M (`paxos three_ballots`).
+const MAX_THREAD_WORK: u64 = 1 << 22;
+/// Most `lower_expr` calls while lowering one program. A body re-lowered once per element of
+/// its domain (unrolled `choose`, set comprehensions, quantifiers) grows with the product of
+/// the domains it is nested in; this stops the lowering itself before it runs out of memory,
+/// whichever construct does the re-lowering, inlined recursive calls included (P1-V
+/// residual). The corpus peaks at about 375,000 (`vote_proof three_acceptors`).
+const MAX_LOWER_CALLS: usize = 1 << 21;
+/// Deepest nesting of `lower_expr`, `lower_step` and `collect_step_yields` calls. Lowering
+/// recurses once per level of the spec's expressions and steps, inlined calls included, so a
+/// long `else if` chain overflowed the lowering thread's stack and aborted the process (P1-Y).
+/// Past this the spec runs on the CPU. The corpus peaks at 66.
+const MAX_LOWER_NESTING: usize = 2_000;
+/// Deepest `PExpr` (and `FieldWrite::Cond`) nesting in a lowered program. The emitters and the
+/// packed evaluator recurse once per level on the caller's threads, which have ordinary stacks,
+/// and builders that chain terms (`x in {a, b, ...}`, say) nest deeper than the spec does (P1-Y).
+/// The corpus peaks at 115.
+const MAX_PEXPR_DEPTH: usize = 2_000;
 
 /// Combine associative short-circuiting PBinOp::And / PBinOp::Or terms into a balanced binary
 /// tree (O(log2 N) depth) while preserving exact left-to-right short-circuiting and error order.
@@ -511,6 +536,8 @@ pub fn lower(
         next_var: 0,
         quant_trip_budget: 1,
         unroll_nodes: 0,
+        lower_calls: 0,
+        nesting: 0,
     };
 
     // Lower `next` into flat ground actions.
@@ -557,13 +584,327 @@ pub fn lower(
         deadlock: program.model.deadlock,
         terminal,
     };
+    // Before any pass that recurses over the program (P1-Y).
+    if let Some(depth) = program_depth_over(&prog, MAX_PEXPR_DEPTH) {
+        return Err(Ineligible::new(format!(
+            "lowered GPU expressions nest {depth} deep, over the limit of {MAX_PEXPR_DEPTH}"
+        )));
+    }
     let nodes = count_program_nodes(&prog);
     if nodes > MAX_PROGRAM_NODES {
         return Err(Ineligible::new(format!(
             "lowered GPU program has {nodes} expression nodes, over the limit of {MAX_PROGRAM_NODES}"
         )));
     }
+    let work = program_work(&prog);
+    if work > MAX_THREAD_WORK {
+        return Err(Ineligible::new(format!(
+            "one state needs up to {work} GPU expression evaluations, over the per-thread limit of {MAX_THREAD_WORK}"
+        )));
+    }
     Ok(prog)
+}
+
+/// Whether a `QuantRange` must check its span at runtime: its bounds are not both constants.
+pub(crate) fn quant_range_is_dynamic(lo: &PExpr, hi: &PExpr) -> bool {
+    !matches!((lo, hi), (PExpr::Int(_), PExpr::Int(_)))
+}
+
+/// Intervals of the loop and `Let` variables in scope, for `value_range`; `None` is unknown.
+type VarRanges = Vec<(u32, Option<(i64, i64)>)>;
+
+/// The values a scalar slot of `kind` can hold.
+fn kind_range(kind: ScalarKind) -> Option<(i64, i64)> {
+    let pow = |bits: u32| 1i64.checked_shl(bits).filter(|_| bits < 63);
+    match kind {
+        ScalarKind::Bool => Some((0, 1)),
+        ScalarKind::Range { lo, hi, .. } => Some((lo, hi)),
+        ScalarKind::SignedInt { bits } => {
+            let half = pow(bits.checked_sub(1)?)?;
+            Some((-half, half - 1))
+        }
+        ScalarKind::UnsignedInt { bits } | ScalarKind::RawBits { bits } => {
+            Some((0, pow(bits)? - 1))
+        }
+        ScalarKind::Enum { count, .. } => Some((0, i64::from(count.max(1)) - 1)),
+        ScalarKind::BitSet64 { .. } => None,
+    }
+}
+
+/// A sound interval for the integer value of `e`, or `None` when none is known. Used only to
+/// bound loop trip counts for `program_work`; arithmetic that leaves `Val` faults at runtime,
+/// so exact interval arithmetic covers every value that evaluation can return.
+fn value_range(e: &PExpr, vars: &mut VarRanges) -> Option<(i64, i64)> {
+    let mag = |(lo, hi): (i64, i64)| lo.checked_abs().map(|l| l.max(hi.saturating_abs()));
+    let fit = |lo: i128, hi: i128| -> Option<(i64, i64)> {
+        Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
+    };
+    match e {
+        PExpr::Int(n) => Some((*n, *n)),
+        PExpr::Var(id) => vars.iter().rev().find(|(v, _)| v == id)?.1,
+        PExpr::Read { kind, .. }
+        | PExpr::ReadIndexed { kind, .. }
+        | PExpr::ExtractBits { kind, .. } => kind_range(*kind),
+        PExpr::MapLen { count, .. } => Some((0, i64::from(*count))),
+        PExpr::CheckSeqCap { cap, .. } => Some((0, i64::from(*cap))),
+        PExpr::BitLen(_) => Some((0, 64)),
+        PExpr::BitExtremum { domain_lo, .. } => Some((*domain_lo, domain_lo.checked_add(63)?)),
+        PExpr::Bool(_)
+        | PExpr::Not(_)
+        | PExpr::HasKey { .. }
+        | PExpr::BitIn { .. }
+        | PExpr::QuantRange { .. }
+        | PExpr::QuantBits { .. } => Some((0, 1)),
+        PExpr::Neg(x) => {
+            let (lo, hi) = value_range(x, vars)?;
+            Some((hi.checked_neg()?, lo.checked_neg()?))
+        }
+        PExpr::Bin { op, lhs, rhs } => match op {
+            PBinOp::And
+            | PBinOp::Or
+            | PBinOp::Implies
+            | PBinOp::Eq
+            | PBinOp::Ne
+            | PBinOp::Lt
+            | PBinOp::Le
+            | PBinOp::Gt
+            | PBinOp::Ge
+            | PBinOp::BitSubset => Some((0, 1)),
+            PBinOp::Add | PBinOp::Sub | PBinOp::Mul | PBinOp::Div | PBinOp::Rem => {
+                let (a, b) = (value_range(lhs, vars)?, value_range(rhs, vars)?);
+                let (a0, a1, b0, b1) = (a.0 as i128, a.1 as i128, b.0 as i128, b.1 as i128);
+                match op {
+                    PBinOp::Add => fit(a0 + b0, a1 + b1),
+                    PBinOp::Sub => fit(a0 - b1, a1 - b0),
+                    PBinOp::Mul => {
+                        let p = [a0 * b0, a0 * b1, a1 * b0, a1 * b1];
+                        fit(*p.iter().min()?, *p.iter().max()?)
+                    }
+                    // Truncating division never grows the magnitude of the dividend.
+                    PBinOp::Div => {
+                        let m = mag(a)?;
+                        Some((-m, m))
+                    }
+                    // The remainder is smaller than the divisor and no larger than the dividend.
+                    _ => {
+                        let m = mag(a)?.min(mag(b)?.saturating_sub(1).max(0));
+                        Some((-m, m))
+                    }
+                }
+            }
+            PBinOp::BitOr | PBinOp::BitAnd | PBinOp::BitDiff => None,
+        },
+        PExpr::If { then, otherwise, .. } => {
+            let (t, o) = (value_range(then, vars)?, value_range(otherwise, vars)?);
+            Some((t.0.min(o.0), t.1.max(o.1)))
+        }
+        PExpr::Let { var, val, body } => {
+            let r = value_range(val, vars);
+            vars.push((*var, r));
+            let out = value_range(body, vars);
+            vars.pop();
+            out
+        }
+        PExpr::Bits(_)
+        | PExpr::BitSingleton { .. }
+        | PExpr::BitRange { .. }
+        | PExpr::PackBits { .. } => None,
+    }
+}
+
+/// Most times one GPU thread can run a `QuantRange` body: the span of the bounds' intervals,
+/// capped by the runtime check that every loop with runtime bounds makes, and the
+/// interval its variable takes.
+fn quant_range_trips(lo: &PExpr, hi: &PExpr, vars: &mut VarRanges) -> (u64, Option<(i64, i64)>) {
+    match (value_range(lo, vars), value_range(hi, vars)) {
+        (Some((lo_min, _)), Some((_, hi_max))) if hi_max < lo_min => (0, None),
+        (Some((lo_min, _)), Some((_, hi_max))) => {
+            let span = i128::from(hi_max) - i128::from(lo_min) + 1;
+            (span.min(i128::from(MAX_QUANT_RANGE_SPAN)) as u64, Some((lo_min, hi_max)))
+        }
+        _ => (MAX_QUANT_RANGE_SPAN as u64, None),
+    }
+}
+
+/// Upper bound on the expression nodes one GPU thread evaluates for `e`: like
+/// `count_pexpr_nodes`, but a loop body counts once per trip.
+fn pexpr_work(e: &PExpr, vars: &mut VarRanges) -> u64 {
+    match e {
+        PExpr::Bool(_)
+        | PExpr::Int(_)
+        | PExpr::Bits(_)
+        | PExpr::Var(_)
+        | PExpr::Read { .. }
+        | PExpr::MapLen { .. } => 1,
+        PExpr::ReadIndexed { index, .. }
+        | PExpr::HasKey { index, .. }
+        | PExpr::BitSingleton { idx: index, .. }
+        | PExpr::Not(index)
+        | PExpr::Neg(index)
+        | PExpr::BitLen(index)
+        | PExpr::BitExtremum { set: index, .. }
+        | PExpr::CheckSeqCap { len: index, .. }
+        | PExpr::ExtractBits { val: index, .. } => 1 + pexpr_work(index, vars),
+        PExpr::Bin { lhs, rhs, .. }
+        | PExpr::BitIn { idx: lhs, set: rhs, .. }
+        | PExpr::BitRange { lo: lhs, hi: rhs, .. } => {
+            1 + pexpr_work(lhs, vars) + pexpr_work(rhs, vars)
+        }
+        PExpr::If { cond, then, otherwise } => {
+            1 + pexpr_work(cond, vars) + pexpr_work(then, vars) + pexpr_work(otherwise, vars)
+        }
+        PExpr::Let { var, val, body } => {
+            let w = 1 + pexpr_work(val, vars);
+            let r = value_range(val, vars);
+            vars.push((*var, r));
+            let wb = pexpr_work(body, vars);
+            vars.pop();
+            w.saturating_add(wb)
+        }
+        PExpr::QuantRange { var, lo, hi, body, .. } => {
+            let (trips, r) = quant_range_trips(lo, hi, vars);
+            let bounds = 2 + pexpr_work(lo, vars) + pexpr_work(hi, vars);
+            vars.push((*var, r));
+            let wb = pexpr_work(body, vars);
+            vars.pop();
+            bounds.saturating_add(trips.saturating_mul(1 + wb))
+        }
+        PExpr::QuantBits { var, words, body, domain_lo, domain_len, .. } => {
+            let words_work: u64 = words.iter().map(|w| pexpr_work(w, vars)).sum();
+            let last = domain_lo.checked_add(i64::from(*domain_len) - 1);
+            vars.push((*var, last.map(|hi| (*domain_lo, hi))));
+            let wb = pexpr_work(body, vars);
+            vars.pop();
+            (2 + words_work).saturating_add(u64::from(*domain_len).saturating_mul(1 + wb))
+        }
+        PExpr::PackBits { parts } => {
+            1 + parts.iter().map(|(_, _, p)| pexpr_work(p, vars)).sum::<u64>()
+        }
+    }
+}
+
+fn writes_work(writes: &[FieldWrite], vars: &mut VarRanges) -> u64 {
+    writes
+        .iter()
+        .map(|w| match w {
+            FieldWrite::Scalar { value, .. } => 1 + pexpr_work(value, vars),
+            FieldWrite::Indexed { index, value, .. } => {
+                2 + pexpr_work(index, vars) + pexpr_work(value, vars)
+            }
+            FieldWrite::RemoveKey { index, .. } => 1 + pexpr_work(index, vars),
+            FieldWrite::ZeroBits { .. } => 1,
+            FieldWrite::Cond { cond, then, otherwise } => {
+                1 + pexpr_work(cond, vars) + writes_work(then, vars) + writes_work(otherwise, vars)
+            }
+        })
+        .sum()
+}
+
+/// An action's guards and `let`s run in order, and its writes see every `let`.
+fn action_work(a: &FlatAction) -> u64 {
+    let mut vars = VarRanges::new();
+    let mut work = 0u64;
+    for p in &a.pre {
+        match p {
+            PreStep::Guard(g) => work = work.saturating_add(pexpr_work(g, &mut vars)),
+            PreStep::Let { var, val } => {
+                work = work.saturating_add(pexpr_work(val, &mut vars));
+                let r = value_range(val, &mut vars);
+                vars.push((*var, r));
+            }
+        }
+    }
+    work.saturating_add(writes_work(&a.writes, &mut vars))
+}
+
+/// Upper bound on the expression nodes one GPU thread evaluates to expand one state: every
+/// action, the checks on each successor it may produce, and the terminal predicate.
+pub(crate) fn program_work(prog: &PackedProgram) -> u64 {
+    let actions: u64 = prog.actions.iter().map(action_work).sum();
+    let per_successor: u64 = prog
+        .invariants
+        .iter()
+        .chain(&prog.step_properties)
+        .map(|(_, e)| e)
+        .chain(&prog.constraints)
+        .chain(&prog.step_constraints)
+        .map(|e| pexpr_work(e, &mut VarRanges::new()))
+        .sum();
+    let successors = prog.actions.len().max(1) as u64;
+    let terminal = prog.terminal.as_ref().map_or(0, |e| pexpr_work(e, &mut VarRanges::new()));
+    actions.saturating_add(successors.saturating_mul(per_successor)).saturating_add(terminal)
+}
+
+/// The direct children of `e`.
+fn pexpr_children(e: &PExpr) -> Vec<&PExpr> {
+    match e {
+        PExpr::Bool(_)
+        | PExpr::Int(_)
+        | PExpr::Bits(_)
+        | PExpr::Var(_)
+        | PExpr::Read { .. }
+        | PExpr::MapLen { .. } => Vec::new(),
+        PExpr::ReadIndexed { index, .. }
+        | PExpr::HasKey { index, .. }
+        | PExpr::BitSingleton { idx: index, .. }
+        | PExpr::Not(index)
+        | PExpr::Neg(index)
+        | PExpr::BitLen(index)
+        | PExpr::BitExtremum { set: index, .. }
+        | PExpr::CheckSeqCap { len: index, .. }
+        | PExpr::ExtractBits { val: index, .. } => vec![index],
+        PExpr::Bin { lhs, rhs, .. }
+        | PExpr::BitIn { idx: lhs, set: rhs, .. }
+        | PExpr::BitRange { lo: lhs, hi: rhs, .. }
+        | PExpr::Let { val: lhs, body: rhs, .. } => vec![lhs, rhs],
+        PExpr::If { cond, then, otherwise } => vec![cond, then, otherwise],
+        PExpr::QuantRange { lo, hi, body, .. } => vec![lo, hi, body],
+        PExpr::QuantBits { words, body, .. } => words.iter().chain([&**body]).collect(),
+        PExpr::PackBits { parts } => parts.iter().map(|(_, _, p)| p).collect(),
+    }
+}
+
+/// The depth of the deepest expression in `prog`, counting a `FieldWrite::Cond` as a level,
+/// if it is over `cap`. Iterative, so it is safe on any depth (P1-Y).
+fn program_depth_over(prog: &PackedProgram, cap: usize) -> Option<usize> {
+    let mut exprs: Vec<(&PExpr, usize)> = Vec::new();
+    let mut writes: Vec<(&FieldWrite, usize)> = Vec::new();
+    for a in &prog.actions {
+        for p in &a.pre {
+            match p {
+                PreStep::Guard(e) | PreStep::Let { val: e, .. } => exprs.push((e, 1)),
+            }
+        }
+        writes.extend(a.writes.iter().map(|w| (w, 1)));
+    }
+    let preds = prog.invariants.iter().chain(&prog.step_properties).map(|(_, e)| e);
+    let preds = preds.chain(&prog.constraints).chain(&prog.step_constraints).chain(&prog.terminal);
+    exprs.extend(preds.map(|e| (e, 1)));
+    while let Some((w, d)) = writes.pop() {
+        if d > cap {
+            return Some(d);
+        }
+        match w {
+            FieldWrite::Scalar { value, .. } => exprs.push((value, d + 1)),
+            FieldWrite::Indexed { index, value, .. } => {
+                exprs.push((index, d + 1));
+                exprs.push((value, d + 1));
+            }
+            FieldWrite::RemoveKey { index, .. } => exprs.push((index, d + 1)),
+            FieldWrite::ZeroBits { .. } => {}
+            FieldWrite::Cond { cond, then, otherwise } => {
+                exprs.push((cond, d + 1));
+                writes.extend(then.iter().chain(otherwise).map(|w| (w, d + 1)));
+            }
+        }
+    }
+    while let Some((e, d)) = exprs.pop() {
+        if d > cap {
+            return Some(d);
+        }
+        exprs.extend(pexpr_children(e).into_iter().map(|c| (c, d + 1)));
+    }
+    None
 }
 
 /// Number of `PExpr` nodes in `e`.
@@ -746,6 +1087,10 @@ struct LowerCtx<'a> {
     quant_trip_budget: i64,
     /// `PExpr` nodes produced by quantifier unrolling so far, against `MAX_UNROLL_NODES`.
     unroll_nodes: usize,
+    /// `lower_expr` calls so far, against `MAX_LOWER_CALLS`.
+    lower_calls: usize,
+    /// Current depth of `lower_expr`/`lower_step`/`collect_step_yields` calls (P1-Y).
+    nesting: usize,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -753,6 +1098,133 @@ impl<'a> LowerCtx<'a> {
         let id = self.next_var;
         self.next_var += 1;
         id
+    }
+
+    /// Lowers call arguments into a callee environment. Soundness (P2-AU): the engine evaluates
+    /// every argument, but a parameter is substituted only where the body reads it, so a scalar
+    /// argument that can fail is bound to a variable, and a composite one is kept for
+    /// `finish_args` to run.
+    #[allow(clippy::type_complexity)]
+    fn bind_args(
+        &mut self,
+        args: &[Expr],
+        locals: usize,
+        env: &[Option<Sym>],
+        depth: usize,
+    ) -> Result<(Vec<Option<Sym>>, Vec<(u32, PExpr)>, Vec<Sym>), Ineligible> {
+        let mut callee_env = vec![None; locals];
+        let mut bound = Vec::new();
+        let mut kept = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            callee_env[i] = Some(match self.lower_expr(a, env, depth)? {
+                // Bounded arithmetic stays inline: it cannot fail, and the callee may fold it
+                // (a recursive call's bound check, say). Packed composites stay inline too, as
+                // the callee may take them apart by shape; they are kept instead.
+                Sym::Expr(pe, ty)
+                    if can_fail(&pe)
+                        && matches!(
+                            self.program.ty(a.ty),
+                            Type::Bool | Type::Int | Type::Range { .. }
+                        ) =>
+                {
+                    let v = self.alloc_var();
+                    bound.push((v, pe));
+                    Sym::Expr(PExpr::Var(v), ty)
+                }
+                other => {
+                    let fails = match &other {
+                        Sym::Expr(pe, _) => can_fail(pe),
+                        o => sym_is_composite(o),
+                    };
+                    if fails && !is_bound(a) {
+                        kept.push(other.clone());
+                    }
+                    other
+                }
+            });
+        }
+        Ok((callee_env, bound, kept))
+    }
+
+    /// Wraps a call's result in the bindings and kept arguments from `bind_args`.
+    fn finish_args(
+        &mut self,
+        out: Sym,
+        bound: Vec<(u32, PExpr)>,
+        kept: &[Sym],
+        ty: Ty,
+    ) -> Result<Sym, Ineligible> {
+        let kept: Vec<&Sym> = kept.iter().collect();
+        let mut out = self.keep_errors(&kept, out, ty)?;
+        for (v, pe) in bound.into_iter().rev() {
+            out = self.bind_let(v, &pe, out, ty)?;
+        }
+        Ok(out)
+    }
+
+    /// Picks part `i` of a literal, still running the other parts' errors (P2-AU).
+    fn pick_part(&mut self, mut parts: Vec<Sym>, i: usize, ty: Ty) -> Result<Sym, Ineligible> {
+        let picked = parts.swap_remove(i);
+        let dropped: Vec<&Sym> = parts.iter().collect();
+        self.keep_errors(&dropped, picked, ty)
+    }
+
+    /// Binds `var` to `val` around `sym`. Soundness (P2-AU): the engine evaluates a `let`, an
+    /// argument or an operand whether or not the result reads it, so a `val` that can fail must
+    /// run even when `sym` never reads `var` (a constant, a state slice): such a `sym` becomes an
+    /// expression that carries the binding.
+    fn bind_let(&self, var: u32, val: &PExpr, sym: Sym, ty: Ty) -> Result<Sym, Ineligible> {
+        if pexpr_is_total(val) || sym_carries_expr(&sym) {
+            return Ok(wrap_let_sym(var, val, sym));
+        }
+        if let Ok(body) = self.sym_to_expr_typed(&sym, ty) {
+            let e = PExpr::Let { var, val: Box::new(val.clone()), body: Box::new(body) };
+            return Ok(Sym::Expr(e, ty));
+        }
+        // A sequence slice carries the binding in its length.
+        if let Sym::Slice { ty: PackedTy::BoundedSeq { .. }, ir_ty, .. } = &sym {
+            let (elem_ty, len, elems) = self.sym_as_seq(&sym, *ir_ty)?;
+            return Ok(wrap_let_sym(var, val, Sym::Seq { elem_ty, len, elems }));
+        }
+        Err(Ineligible::new("an unused value that can fail has no GPU expression to run in"))
+    }
+
+    /// Soundness (P2-AU): runs every part of `dropped` that can fail before `result`, for its
+    /// errors only. Lowering is symbolic, so a part is emitted only where its value is used: a
+    /// projection drops the other fields, a comparison stops at the first field that differs, an
+    /// ignored argument is never read. The engine evaluates literals, operands and arguments
+    /// eagerly, and reports their errors whatever the result needs.
+    fn keep_errors(&mut self, dropped: &[&Sym], result: Sym, ty: Ty) -> Result<Sym, Ineligible> {
+        let mut parts = Vec::new();
+        for d in dropped {
+            collect_live_parts(d, &PExpr::Bool(true), &mut parts);
+        }
+        let mut checks = Vec::with_capacity(parts.len());
+        for (live, part) in parts {
+            // `true` once `part` ran: the variable is never read.
+            let check = PExpr::Let {
+                var: self.alloc_var(),
+                val: Box::new(part),
+                body: Box::new(PExpr::Bool(true)),
+            };
+            checks.push(match live {
+                PExpr::Bool(true) => check,
+                cond => PExpr::If {
+                    cond: Box::new(cond),
+                    then: Box::new(check),
+                    otherwise: Box::new(PExpr::Bool(true)),
+                },
+            });
+        }
+        let Some(all) = checks.into_iter().reduce(|acc, c| PExpr::Bin {
+            op: PBinOp::And,
+            lhs: Box::new(acc),
+            rhs: Box::new(c),
+        }) else {
+            return Ok(result);
+        };
+        let var = self.alloc_var();
+        self.bind_let(var, &all, result, ty)
     }
 
     /// Charges one unrolled quantifier body against `MAX_UNROLL_NODES`.
@@ -786,6 +1258,17 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn lower_step(
+        &mut self,
+        step: &Step,
+        env: &[Option<Sym>],
+        action_name: &str,
+        guards: &mut Vec<PreStep>,
+        out: &mut Vec<FlatAction>,
+    ) -> Result<(), Ineligible> {
+        self.nested(|this| this.lower_step_kind(step, env, action_name, guards, out))
+    }
+
+    fn lower_step_kind(
         &mut self,
         step: &Step,
         env: &[Option<Sym>],
@@ -1730,7 +2213,38 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// Runs `f` one nesting level deeper, failing past `MAX_LOWER_NESTING` (P1-Y).
+    fn nested<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Ineligible>,
+    ) -> Result<T, Ineligible> {
+        if self.nesting >= MAX_LOWER_NESTING {
+            return Err(Ineligible::new(format!(
+                "expressions nest deeper than the GPU lowering limit of {MAX_LOWER_NESTING}"
+            )));
+        }
+        self.nesting += 1;
+        let res = f(self);
+        self.nesting -= 1;
+        res
+    }
+
     fn lower_expr(
+        &mut self,
+        expr: &Expr,
+        env: &[Option<Sym>],
+        depth: usize,
+    ) -> Result<Sym, Ineligible> {
+        self.lower_calls += 1;
+        if self.lower_calls > MAX_LOWER_CALLS {
+            return Err(Ineligible::new(format!(
+                "lowering for the GPU exceeds {MAX_LOWER_CALLS} expression visits"
+            )));
+        }
+        self.nested(|this| this.lower_expr_kind(expr, env, depth))
+    }
+
+    fn lower_expr_kind(
         &mut self,
         expr: &Expr,
         env: &[Option<Sym>],
@@ -1772,7 +2286,8 @@ impl<'a> LowerCtx<'a> {
                             "field access on non-struct slice {other:?}"
                         ))),
                     },
-                    Sym::Struct { fields } => Ok(fields[*fi as usize].clone()),
+                    Sym::Struct { fields } if is_bound(base) => Ok(fields[*fi as usize].clone()),
+                    Sym::Struct { fields } => self.pick_part(fields, *fi as usize, expr.ty),
                     Sym::Const(Value::Struct(_, vs)) => Ok(Sym::Const(vs[*fi as usize].clone())),
                     Sym::Expr(e, ty) => {
                         let mut has_int = false;
@@ -1820,7 +2335,8 @@ impl<'a> LowerCtx<'a> {
                             ir_ty: sub.ty_id,
                         })
                     }
-                    Sym::Struct { fields } => Ok(fields[*ci as usize].clone()),
+                    Sym::Struct { fields } if is_bound(base) => Ok(fields[*ci as usize].clone()),
+                    Sym::Struct { fields } => self.pick_part(fields, *ci as usize, expr.ty),
                     Sym::Const(Value::Tuple(vs)) => Ok(Sym::Const(vs[*ci as usize].clone())),
                     Sym::Expr(e, ty) => {
                         let mut has_int = false;
@@ -2176,221 +2692,28 @@ impl<'a> LowerCtx<'a> {
             ExprKind::Index(map_e, key_e) => {
                 let m = self.lower_expr(map_e, env, depth)?;
                 let k = self.lower_expr(key_e, env, depth)?;
-                if matches!(self.program.ty(map_e.ty), Type::Seq(_)) {
-                    let (elem_ty, len, elems) = self.sym_as_seq(&m, map_e.ty)?;
-                    return self.index_seq_sym(elem_ty, &len, &elems, &k);
-                }
-                match m {
-                    Sym::Slice {
-                        which,
-                        bit_offset,
-                        ty: PackedTy::TotalMap { key_ty, val_ty, keys, val, stride_bits, .. },
-                        ..
-                    } => {
-                        let idx_expr = self.key_index_expr(&keys, key_ty, &k)?;
-                        if let PExpr::Int(i) = idx_expr {
-                            if i < 0 || (i as usize) >= keys.len() {
-                                return Err(Ineligible::new("static out-of-domain map index"));
-                            }
-                            return Ok(Sym::Slice {
-                                which,
-                                bit_offset: bit_offset + (i as u32) * stride_bits,
-                                ty: *val,
-                                ir_ty: val_ty,
-                            });
-                        }
-                        let kind = ScalarKind::from_packed(&val)?;
-                        Ok(Sym::Expr(
-                            PExpr::ReadIndexed {
-                                which,
-                                base_offset: bit_offset,
-                                stride_bits,
-                                count: keys.len() as u32,
-                                is_partial: false,
-                                index: Box::new(idx_expr),
-                                kind,
-                            },
-                            val_ty,
-                        ))
-                    }
-                    Sym::Slice {
-                        which,
-                        bit_offset,
-                        ty: PackedTy::PartialMap { key_ty, val_ty, keys, val, slot_bits, .. },
-                        ..
-                    } => {
-                        let idx_expr = self.key_index_expr(&keys, key_ty, &k)?;
-                        let kind = ScalarKind::from_packed(&val)?;
-                        Ok(Sym::Expr(
-                            PExpr::ReadIndexed {
-                                which,
-                                base_offset: bit_offset,
-                                stride_bits: slot_bits,
-                                count: keys.len() as u32,
-                                is_partial: true,
-                                index: Box::new(idx_expr),
-                                kind,
-                            },
-                            val_ty,
-                        ))
-                    }
-                    Sym::MapOf { keys, entries, .. } => {
-                        if let Sym::Const(kv) = k
-                            && let Some(i) = keys.iter().position(|dk| dk == &kv)
-                        {
-                            return Ok(entries[i].clone());
-                        }
-                        Err(Ineligible::new("runtime index into MapOf"))
-                    }
-                    Sym::MapUpd { base, updates, .. } => {
-                        let (key_ty, keys) = extract_map_keys(&base)?;
-                        let idx = self.key_index_expr(&keys, key_ty, &k)?;
-                        if let PExpr::Int(ki) = idx {
-                            for (op, _) in updates.iter().rev() {
-                                if let MapOp::Set(PExpr::Int(ui), vs) = op
-                                    && *ui == ki
-                                {
-                                    return Ok(vs.clone());
-                                }
-                            }
-                            if let Sym::Slice {
-                                which,
-                                bit_offset,
-                                ty: PackedTy::TotalMap { val_ty, val, stride_bits, .. },
-                                ..
-                            } = *base
-                            {
-                                return Ok(Sym::Slice {
-                                    which,
-                                    bit_offset: bit_offset + (ki as u32) * stride_bits,
-                                    ty: *val,
-                                    ir_ty: val_ty,
-                                });
-                            }
-                        }
-                        // Runtime key into updated map: check pending updates in reverse, else read base.
-                        let Type::Map(_, val_ty) = self.program.ty(map_e.ty) else {
-                            return Err(Ineligible::new("MapUpd without Map type"));
-                        };
-                        let kvar = self.alloc_var();
-                        let base_expr = match *base {
-                            Sym::Slice {
-                                which,
-                                bit_offset,
-                                ty: PackedTy::TotalMap { val, stride_bits, .. },
-                                ..
-                            } => PExpr::ReadIndexed {
-                                which,
-                                base_offset: bit_offset,
-                                stride_bits,
-                                count: keys.len() as u32,
-                                is_partial: false,
-                                index: Box::new(PExpr::Var(kvar)),
-                                kind: ScalarKind::from_packed(&val)?,
-                            },
-                            Sym::Slice {
-                                which,
-                                bit_offset,
-                                ty: PackedTy::PartialMap { val, slot_bits, .. },
-                                ..
-                            } => PExpr::ReadIndexed {
-                                which,
-                                base_offset: bit_offset,
-                                stride_bits: slot_bits,
-                                count: keys.len() as u32,
-                                is_partial: true,
-                                index: Box::new(PExpr::Var(kvar)),
-                                kind: ScalarKind::from_packed(&val)?,
-                            },
-                            _ => return Err(Ineligible::new("runtime index into updated map")),
-                        };
-                        let mut chain = base_expr;
-                        for (op, _) in updates {
-                            match op {
-                                MapOp::Set(ui, vs) => {
-                                    let ve = self.sym_to_expr_typed(&vs, *val_ty)?;
-                                    chain = PExpr::If {
-                                        cond: Box::new(PExpr::Bin {
-                                            op: PBinOp::Eq,
-                                            lhs: Box::new(PExpr::Var(kvar)),
-                                            rhs: Box::new(ui),
-                                        }),
-                                        then: Box::new(ve),
-                                        otherwise: Box::new(chain),
-                                    };
-                                }
-                                MapOp::Remove(ui) => {
-                                    chain = PExpr::If {
-                                        cond: Box::new(PExpr::Bin {
-                                            op: PBinOp::Eq,
-                                            lhs: Box::new(PExpr::Var(kvar)),
-                                            rhs: Box::new(ui),
-                                        }),
-                                        then: Box::new(PExpr::Bin {
-                                            op: PBinOp::Div,
-                                            lhs: Box::new(PExpr::Int(1)),
-                                            rhs: Box::new(PExpr::Int(0)),
-                                        }),
-                                        otherwise: Box::new(chain),
-                                    };
-                                }
-                                MapOp::SetDynNested { .. } => {
-                                    return Err(Ineligible::new(
-                                        "runtime index into dynamic nested updated map",
-                                    ));
-                                }
-                            }
-                        }
-                        Ok(Sym::Expr(
-                            PExpr::Let { var: kvar, val: Box::new(idx), body: Box::new(chain) },
-                            *val_ty,
-                        ))
-                    }
-                    Sym::Const(Value::Map(entries)) => {
-                        if let Sym::Const(kv) = &k
-                            && let Some((_, v)) = entries.iter().find(|(ek, _)| ek == kv)
-                        {
-                            return Ok(Sym::Const(v.clone()));
-                        }
-                        let Type::Map(key_ty, val_ty) = self.program.ty(map_e.ty) else {
-                            return Err(Ineligible::new("const map index without Map type"));
-                        };
-                        let ke = self.sym_to_expr_typed(&k, *key_ty)?;
-                        let kvar = self.alloc_var();
-                        let mut chain = PExpr::Bin {
-                            op: PBinOp::Div,
-                            lhs: Box::new(PExpr::Int(1)),
-                            rhs: Box::new(PExpr::Int(0)),
-                        };
-                        for (ek, ev) in entries.iter().rev() {
-                            let ek_e = self.sym_to_expr_typed(&Sym::Const(ek.clone()), *key_ty)?;
-                            let ev_e = self.sym_to_expr_typed(&Sym::Const(ev.clone()), *val_ty)?;
-                            chain = PExpr::If {
-                                cond: Box::new(PExpr::Bin {
-                                    op: PBinOp::Eq,
-                                    lhs: Box::new(PExpr::Var(kvar)),
-                                    rhs: Box::new(ek_e),
-                                }),
-                                then: Box::new(ev_e),
-                                otherwise: Box::new(chain),
-                            };
-                        }
-                        Ok(Sym::Expr(
-                            PExpr::Let { var: kvar, val: Box::new(ke), body: Box::new(chain) },
-                            *val_ty,
-                        ))
-                    }
-                    other => Err(Ineligible::new(format!("unsupported index into {other:?}"))),
+                // Soundness (P2-AU): reading one entry or slot of a literal map or sequence
+                // still runs the errors of the others.
+                let whole = (sym_is_composite(&m) && !is_bound(map_e)).then(|| m.clone());
+                let res = self.index_sym(m, k, map_e.ty)?;
+                match whole {
+                    Some(m) => self.keep_errors(&[&m], res, expr.ty),
+                    None => Ok(res),
                 }
             }
 
             ExprKind::Update { base, updates } => {
                 let mut cur = self.lower_expr(base, env, depth)?;
+                // Soundness (P2-AU): an update may overwrite a part of the base that can fail.
+                let whole = (sym_is_composite(&cur) && !is_bound(base)).then(|| cur.clone());
                 for (path, val_e) in updates {
                     let val = self.lower_expr(val_e, env, depth)?;
                     cur = self.apply_update(cur, path, val, env, depth)?;
                 }
-                Ok(cur)
+                match whole {
+                    Some(b) => self.keep_errors(&[&b], cur, expr.ty),
+                    None => Ok(cur),
+                }
             }
 
             ExprKind::Unary(op, inner) => {
@@ -2427,8 +2750,21 @@ impl<'a> LowerCtx<'a> {
                     let lo = self.lower_expr(&args[0], env, depth)?;
                     let hi = self.lower_expr(&args[1], env, depth)?;
                     let le = self.sym_to_expr(&l)?;
+                    // Soundness (P2-AU): `&&` skips `hi` once `lo <= x` fails, but the engine
+                    // evaluates both bounds, so bind those that can fail.
+                    let mut bounds = Vec::new();
+                    let mut bind_bound = |this: &mut Self, e: PExpr| {
+                        if !can_fail(&e) {
+                            return e;
+                        }
+                        let v = this.alloc_var();
+                        bounds.push((v, e));
+                        PExpr::Var(v)
+                    };
                     let lo_e = self.sym_to_expr(&lo)?;
+                    let lo_e = bind_bound(self, lo_e);
                     let hi_e = self.sym_to_expr(&hi)?;
+                    let hi_e = bind_bound(self, hi_e);
                     let xvar = self.alloc_var();
                     let hi_op =
                         if matches!(b, Builtin::RangeSetExcl) { PBinOp::Lt } else { PBinOp::Le };
@@ -2445,8 +2781,12 @@ impl<'a> LowerCtx<'a> {
                             rhs: Box::new(hi_e),
                         }),
                     };
+                    let mut body = cond;
+                    for (v, e) in bounds.into_iter().rev() {
+                        body = PExpr::Let { var: v, val: Box::new(e), body: Box::new(body) };
+                    }
                     return Ok(Sym::Expr(
-                        PExpr::Let { var: xvar, val: Box::new(le), body: Box::new(cond) },
+                        PExpr::Let { var: xvar, val: Box::new(le), body: Box::new(body) },
                         expr.ty,
                     ));
                 }
@@ -2458,9 +2798,28 @@ impl<'a> LowerCtx<'a> {
                     if items.is_empty() {
                         return Ok(Sym::Const(Value::Bool(false)));
                     }
+                    // Soundness (P2-AU): `||` stops at the first match, but the engine evaluates
+                    // every element: bind scalars that can fail, and keep composite parts.
+                    let mut bound = Vec::new();
+                    let mut kept = Vec::new();
+                    if sym_is_composite(&l) && !is_bound(lhs_e) {
+                        kept.push(l.clone());
+                    }
                     let mut acc: Option<PExpr> = None;
                     for it in items {
-                        let r_it = self.lower_expr(it, env, depth)?;
+                        let r_it = match self.lower_expr(it, env, depth)? {
+                            Sym::Expr(pe, ty) if can_fail(&pe) => {
+                                let v = self.alloc_var();
+                                bound.push((v, pe));
+                                Sym::Expr(PExpr::Var(v), ty)
+                            }
+                            other => {
+                                if sym_is_composite(&other) && !is_bound(it) {
+                                    kept.push(other.clone());
+                                }
+                                other
+                            }
+                        };
                         let eq = self.lower_eq(&l, &r_it, lhs_e.ty)?;
                         acc = Some(match acc {
                             None => eq,
@@ -2471,251 +2830,31 @@ impl<'a> LowerCtx<'a> {
                             },
                         });
                     }
-                    return Ok(Sym::Expr(acc.unwrap(), expr.ty));
+                    let kept: Vec<&Sym> = kept.iter().collect();
+                    let mut out =
+                        self.keep_errors(&kept, Sym::Expr(acc.unwrap(), expr.ty), expr.ty)?;
+                    for (v, pe) in bound.into_iter().rev() {
+                        out = self.bind_let(v, &pe, out, expr.ty)?;
+                    }
+                    return Ok(out);
                 }
                 let l = self.lower_expr(lhs_e, env, depth)?;
                 let r = self.lower_expr(rhs_e, env, depth)?;
-                if let Some(folded) = fold_const_bin(*op, &l, &r)? {
-                    return Ok(Sym::Const(folded));
+                let res = self.lower_binary_syms(*op, &l, &r, lhs_e.ty, rhs_e.ty, expr.ty)?;
+                // Soundness (P2-AU): composite operands are combined part by part, and a part the
+                // result skips (a later field once one differs, the payload once the tags differ)
+                // still has to run. `&&`, `||` and `=>` are lazy in the engine too.
+                if matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) {
+                    return Ok(res);
                 }
-                if matches!(op, BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le)
-                    && let (Ok(le), Ok(re)) = (self.sym_to_expr(&l), self.sym_to_expr(&r))
-                    && let (Some((l_lo, l_hi)), Some((r_lo, r_hi))) =
-                        (int_bounds(&le), int_bounds(&re))
-                {
-                    let decided = match op {
-                        BinOp::Gt if l_lo > r_hi => Some(true),
-                        BinOp::Gt if l_hi <= r_lo => Some(false),
-                        BinOp::Ge if l_lo >= r_hi => Some(true),
-                        BinOp::Ge if l_hi < r_lo => Some(false),
-                        BinOp::Lt if l_hi < r_lo => Some(true),
-                        BinOp::Lt if l_lo >= r_hi => Some(false),
-                        BinOp::Le if l_hi <= r_lo => Some(true),
-                        BinOp::Le if l_lo > r_hi => Some(false),
-                        _ => None,
-                    };
-                    if let Some(b) = decided {
-                        return Ok(Sym::Const(Value::Bool(b)));
-                    }
+                let mut dropped = Vec::new();
+                if sym_is_composite(&l) && !is_bound(lhs_e) {
+                    dropped.push(&l);
                 }
-                if matches!(op, BinOp::In) {
-                    return self.lower_in(&l, &r, lhs_e.ty, rhs_e.ty);
+                if sym_is_composite(&r) && !is_bound(rhs_e) {
+                    dropped.push(&r);
                 }
-                if matches!(op, BinOp::Union | BinOp::Intersect | BinOp::Diff | BinOp::Subset) {
-                    // Handle `(finite const set) - {e0, e1, ...}` (e.g. `(0..N) - {i}` where
-                    // the element type is `Int` and has no finite type domain!) by building a
-                    // `WideSet` over the concrete `base` elements.
-                    if matches!(op, BinOp::Diff)
-                        && let Sym::Const(Value::Set(base_vals)) = &l
-                        && let Sym::SetElems { elem_ty, elems, .. } = &r
-                        && base_vals.len() <= MAX_BITSET_ELEMS
-                    {
-                        let n_chunks = base_vals.len().div_ceil(64).max(1);
-                        let mut chunks = vec![PExpr::Bits(0); n_chunks];
-                        let mut possible = vec![0u64; n_chunks];
-                        for (bi, bv) in base_vals.iter().enumerate() {
-                            let mut keep: Option<PExpr> = None;
-                            let bv_sym = Sym::Const(bv.clone());
-                            for re in elems {
-                                let neq =
-                                    PExpr::Not(Box::new(self.lower_eq(&bv_sym, re, *elem_ty)?));
-                                keep = Some(match keep {
-                                    None => neq,
-                                    Some(prev) => PExpr::Bin {
-                                        op: PBinOp::And,
-                                        lhs: Box::new(prev),
-                                        rhs: Box::new(neq),
-                                    },
-                                });
-                            }
-                            let ci = bi / 64;
-                            let bit = 1u64 << ((bi % 64) as u32);
-                            possible[ci] |= bit;
-                            let term = match keep {
-                                None => PExpr::Bits(bit),
-                                Some(cond) => PExpr::If {
-                                    cond: Box::new(cond),
-                                    then: Box::new(PExpr::Bits(bit)),
-                                    otherwise: Box::new(PExpr::Bits(0)),
-                                },
-                            };
-                            chunks[ci] = pexpr_bitor(chunks[ci].clone(), term);
-                        }
-                        return Ok(Sym::WideSet {
-                            elem_ty: *elem_ty,
-                            domain: base_vals.clone(),
-                            chunks,
-                            possible,
-                            ir_ty: expr.ty,
-                        });
-                    }
-                    if matches!(op, BinOp::Diff)
-                        && let Sym::WideSet { elem_ty, domain, chunks, possible, ir_ty } = &l
-                        && let Sym::SetElems { elems, .. } = &r
-                    {
-                        let mut new_chunks = chunks.clone();
-                        for (bi, bv) in domain.iter().enumerate() {
-                            let ci = bi / 64;
-                            let bit = 1u64 << ((bi % 64) as u32);
-                            if (possible[ci] & bit) == 0 {
-                                continue;
-                            }
-                            let bv_sym = Sym::Const(bv.clone());
-                            for re in elems {
-                                let eq = self.lower_eq(&bv_sym, re, *elem_ty)?;
-                                let clr = PExpr::If {
-                                    cond: Box::new(eq),
-                                    then: Box::new(PExpr::Bits(bit)),
-                                    otherwise: Box::new(PExpr::Bits(0)),
-                                };
-                                new_chunks[ci] = PExpr::Bin {
-                                    op: PBinOp::BitDiff,
-                                    lhs: Box::new(new_chunks[ci].clone()),
-                                    rhs: Box::new(clr),
-                                };
-                            }
-                        }
-                        return Ok(Sym::WideSet {
-                            elem_ty: *elem_ty,
-                            domain: domain.clone(),
-                            chunks: new_chunks,
-                            possible: possible.clone(),
-                            ir_ty: *ir_ty,
-                        });
-                    }
-                    if let (Ok(le), Ok(re)) =
-                        (self.sym_to_expr_typed(&l, lhs_e.ty), self.sym_to_expr_typed(&r, rhs_e.ty))
-                    {
-                        let pop = match op {
-                            BinOp::Union => PBinOp::BitOr,
-                            BinOp::Intersect => PBinOp::BitAnd,
-                            BinOp::Diff => PBinOp::BitDiff,
-                            BinOp::Subset => PBinOp::BitSubset,
-                            _ => unreachable!(),
-                        };
-                        return Ok(Sym::Expr(
-                            PExpr::Bin { op: pop, lhs: Box::new(le), rhs: Box::new(re) },
-                            expr.ty,
-                        ));
-                    }
-                    let (elem_ty, dom, lchunks, lposs) =
-                        self.sym_as_set_chunks(&l, lhs_e.ty, true)?;
-                    let (_, rdom, rchunks, rposs) = self.sym_as_set_chunks(&r, rhs_e.ty, true)?;
-                    if dom != rdom {
-                        return Err(Ineligible::new("set operation between incompatible domains"));
-                    }
-                    if matches!(op, BinOp::Subset) {
-                        // Soundness (P0-U): bind fallible chunks before short-circuiting `And`.
-                        let mut bound_lets = Vec::new();
-                        let mut lbound = Vec::with_capacity(lchunks.len());
-                        for lc in lchunks {
-                            if !pexpr_is_total(&lc) {
-                                let v = self.alloc_var();
-                                bound_lets.push((v, lc));
-                                lbound.push(PExpr::Var(v));
-                            } else {
-                                lbound.push(lc);
-                            }
-                        }
-                        let mut rbound = Vec::with_capacity(rchunks.len());
-                        for rc in rchunks {
-                            if !pexpr_is_total(&rc) {
-                                let v = self.alloc_var();
-                                bound_lets.push((v, rc));
-                                rbound.push(PExpr::Var(v));
-                            } else {
-                                rbound.push(rc);
-                            }
-                        }
-                        let mut acc: Option<PExpr> = None;
-                        for (lc, rc) in lbound.into_iter().zip(rbound) {
-                            let sub = PExpr::Bin {
-                                op: PBinOp::BitSubset,
-                                lhs: Box::new(lc),
-                                rhs: Box::new(rc),
-                            };
-                            acc = Some(match acc {
-                                None => sub,
-                                Some(prev) => PExpr::Bin {
-                                    op: PBinOp::And,
-                                    lhs: Box::new(prev),
-                                    rhs: Box::new(sub),
-                                },
-                            });
-                        }
-                        let mut body = acc.unwrap_or(PExpr::Bool(true));
-                        for (v, val) in bound_lets.into_iter().rev() {
-                            body = PExpr::Let { var: v, val: Box::new(val), body: Box::new(body) };
-                        }
-                        return Ok(Sym::Expr(body, expr.ty));
-                    }
-                    let possible: Vec<u64> = lposs
-                        .into_iter()
-                        .zip(rposs)
-                        .map(|(lp, rp)| match op {
-                            BinOp::Union => lp | rp,
-                            BinOp::Intersect => lp & rp,
-                            BinOp::Diff => lp,
-                            _ => unreachable!(),
-                        })
-                        .collect();
-                    let chunks: Vec<PExpr> = lchunks
-                        .into_iter()
-                        .zip(rchunks)
-                        .map(|(lc, rc)| match op {
-                            BinOp::Union => pexpr_bitor(lc, rc),
-                            BinOp::Intersect => pexpr_bitand(lc, rc),
-                            BinOp::Diff => PExpr::Bin {
-                                op: PBinOp::BitDiff,
-                                lhs: Box::new(lc),
-                                rhs: Box::new(rc),
-                            },
-                            _ => unreachable!(),
-                        })
-                        .collect();
-                    return Ok(Sym::WideSet {
-                        elem_ty,
-                        domain: dom,
-                        chunks,
-                        possible,
-                        ir_ty: expr.ty,
-                    });
-                }
-                if matches!(op, BinOp::Eq | BinOp::Ne) {
-                    let eq = self.lower_eq(&l, &r, lhs_e.ty)?;
-                    let res = if matches!(op, BinOp::Ne) { PExpr::Not(Box::new(eq)) } else { eq };
-                    return Ok(Sym::Expr(res, expr.ty));
-                }
-                if matches!(op, BinOp::Concat) {
-                    let (elem_ty, a_len, a_elems) = self.sym_as_seq(&l, lhs_e.ty)?;
-                    let (_, b_len, b_elems) = self.sym_as_seq(&r, rhs_e.ty)?;
-                    return self.concat_seq_syms(elem_ty, &a_len, &a_elems, &b_len, &b_elems);
-                }
-                let le = self.sym_to_expr_typed(&l, lhs_e.ty)?;
-                let re = self.sym_to_expr_typed(&r, rhs_e.ty)?;
-                let pop = match op {
-                    BinOp::And => PBinOp::And,
-                    BinOp::Or => PBinOp::Or,
-                    BinOp::Implies => PBinOp::Implies,
-                    BinOp::Eq => PBinOp::Eq,
-                    BinOp::Ne => PBinOp::Ne,
-                    BinOp::Lt => PBinOp::Lt,
-                    BinOp::Le => PBinOp::Le,
-                    BinOp::Gt => PBinOp::Gt,
-                    BinOp::Ge => PBinOp::Ge,
-                    BinOp::Add => PBinOp::Add,
-                    BinOp::Sub => PBinOp::Sub,
-                    BinOp::Mul => PBinOp::Mul,
-                    BinOp::Div => PBinOp::Div,
-                    BinOp::Rem => PBinOp::Rem,
-                    BinOp::Concat => {
-                        return Err(Ineligible::new("Seq concat not supported on GPU"));
-                    }
-                    BinOp::Union | BinOp::Intersect | BinOp::Diff | BinOp::In | BinOp::Subset => {
-                        unreachable!()
-                    }
-                };
-                Ok(Sym::Expr(PExpr::Bin { op: pop, lhs: Box::new(le), rhs: Box::new(re) }, expr.ty))
+                self.keep_errors(&dropped, res, expr.ty)
             }
 
             ExprKind::If { cond, then, otherwise } => {
@@ -2745,22 +2884,36 @@ impl<'a> LowerCtx<'a> {
                     | Sym::MapOf { .. }
                     | Sym::MapUpd { .. }
                     | Sym::SetElems { .. } => {
+                        // Soundness (P2-AU): the engine evaluates the value even if the body
+                        // never reads it.
+                        let whole = (sym_is_composite(&v) && !is_bound(value)).then(|| v.clone());
                         let mut env2 = env.to_vec();
                         env2[local.index()] = Some(v);
-                        self.lower_expr(body, &env2, depth)
+                        let b = self.lower_expr(body, &env2, depth)?;
+                        match whole {
+                            Some(v) => self.keep_errors(&[&v], b, expr.ty),
+                            None => Ok(b),
+                        }
                     }
                     Sym::Seq { elem_ty, len, elems } => {
                         if !pexpr_is_total(&len) {
                             let lvar = self.alloc_var();
+                            let whole = Sym::Seq { elem_ty, len: PExpr::Var(lvar), elems };
                             let mut env2 = env.to_vec();
-                            env2[local.index()] =
-                                Some(Sym::Seq { elem_ty, len: PExpr::Var(lvar), elems });
+                            env2[local.index()] = Some(whole.clone());
                             let b = self.lower_expr(body, &env2, depth)?;
-                            Ok(wrap_let_sym(lvar, &len, b))
+                            let b = self.keep_errors(&[&whole], b, expr.ty)?;
+                            self.bind_let(lvar, &len, b, expr.ty)
                         } else {
+                            let whole = Sym::Seq { elem_ty, len, elems };
                             let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(Sym::Seq { elem_ty, len, elems });
-                            self.lower_expr(body, &env2, depth)
+                            env2[local.index()] = Some(whole.clone());
+                            let b = self.lower_expr(body, &env2, depth)?;
+                            if is_bound(value) {
+                                Ok(b)
+                            } else {
+                                self.keep_errors(&[&whole], b, expr.ty)
+                            }
                         }
                     }
                     Sym::WideSet { elem_ty, domain, chunks, possible, ir_ty } => {
@@ -2785,7 +2938,7 @@ impl<'a> LowerCtx<'a> {
                         });
                         let mut b = self.lower_expr(body, &env2, depth)?;
                         for (v, ce) in bound.into_iter().rev() {
-                            b = wrap_let_sym(v, &ce, b);
+                            b = self.bind_let(v, &ce, b, expr.ty)?;
                         }
                         Ok(b)
                     }
@@ -2794,7 +2947,7 @@ impl<'a> LowerCtx<'a> {
                         let mut env2 = env.to_vec();
                         env2[local.index()] = Some(Sym::Expr(PExpr::Var(var), ty));
                         let b = self.lower_expr(body, &env2, depth)?;
-                        Ok(wrap_let_sym(var, &pe, b))
+                        self.bind_let(var, &pe, b, expr.ty)
                     }
                 }
             }
@@ -2807,11 +2960,10 @@ impl<'a> LowerCtx<'a> {
                         f.name
                     )));
                 }
-                let mut callee_env = vec![None; f.locals.len()];
-                for (i, a) in args.iter().enumerate() {
-                    callee_env[i] = Some(self.lower_expr(a, env, depth)?);
-                }
-                self.lower_expr(&f.body, &callee_env, depth + usize::from(f.recursive))
+                let (callee_env, bound, kept) = self.bind_args(args, f.locals.len(), env, depth)?;
+                let out =
+                    self.lower_expr(&f.body, &callee_env, depth + usize::from(f.recursive))?;
+                self.finish_args(out, bound, &kept, expr.ty)
             }
 
             ExprKind::Quant { exists, binders, body } => {
@@ -2847,7 +2999,7 @@ impl<'a> LowerCtx<'a> {
                         }
                     });
                 }
-                Ok(wrap_let_sym(var, &se, chain.unwrap()))
+                self.bind_let(var, &se, chain.unwrap(), expr.ty)
             }
 
             ExprKind::Choose { local, domain, body } => {
@@ -2933,6 +3085,7 @@ impl<'a> LowerCtx<'a> {
                         }
                         other => {
                             let be = self.sym_to_expr(&other)?;
+                            self.charge_unroll(&be)?;
                             let cond = match mem_cond {
                                 None => be,
                                 Some(m) => PExpr::Bin {
@@ -2974,10 +3127,8 @@ impl<'a> LowerCtx<'a> {
 
             ExprKind::Enabled(action_id, args) => {
                 let callee = &self.program.actions[action_id.index()];
-                let mut callee_env = vec![None; callee.locals.len()];
-                for (i, a) in args.iter().enumerate() {
-                    callee_env[i] = Some(self.lower_expr(a, env, depth)?);
-                }
+                let (callee_env, bound, kept) =
+                    self.bind_args(args, callee.locals.len(), env, depth)?;
                 let mut yields: Vec<(Vec<PExpr>, Sym)> = Vec::new();
                 let mut cguards = Vec::new();
                 self.collect_step_yields(&callee.body, &callee_env, &mut cguards, &mut yields)?;
@@ -3024,8 +3175,455 @@ impl<'a> LowerCtx<'a> {
                         },
                     });
                 }
-                Ok(Sym::Expr(disjs.unwrap_or(PExpr::Bool(false)), expr.ty))
+                let out = Sym::Expr(disjs.unwrap_or(PExpr::Bool(false)), expr.ty);
+                self.finish_args(out, bound, &kept, expr.ty)
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_binary_syms(
+        &mut self,
+        op: BinOp,
+        l: &Sym,
+        r: &Sym,
+        lhs_ty: Ty,
+        rhs_ty: Ty,
+        ty: Ty,
+    ) -> Result<Sym, Ineligible> {
+        if let Some(folded) = fold_const_bin(op, l, r)? {
+            return Ok(Sym::Const(folded));
+        }
+        if matches!(op, BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le)
+            && let (Ok(le), Ok(re)) = (self.sym_to_expr(l), self.sym_to_expr(r))
+            && let (Some((l_lo, l_hi)), Some((r_lo, r_hi))) = (int_bounds(&le), int_bounds(&re))
+        {
+            let decided = match op {
+                BinOp::Gt if l_lo > r_hi => Some(true),
+                BinOp::Gt if l_hi <= r_lo => Some(false),
+                BinOp::Ge if l_lo >= r_hi => Some(true),
+                BinOp::Ge if l_hi < r_lo => Some(false),
+                BinOp::Lt if l_hi < r_lo => Some(true),
+                BinOp::Lt if l_lo >= r_hi => Some(false),
+                BinOp::Le if l_hi <= r_lo => Some(true),
+                BinOp::Le if l_lo > r_hi => Some(false),
+                _ => None,
+            };
+            if let Some(b) = decided {
+                return Ok(Sym::Const(Value::Bool(b)));
+            }
+        }
+        if matches!(op, BinOp::In) {
+            return self.lower_in(l, r, lhs_ty, rhs_ty);
+        }
+        if matches!(op, BinOp::Union | BinOp::Intersect | BinOp::Diff | BinOp::Subset) {
+            // Handle `(finite const set) - {e0, e1, ...}` (e.g. `(0..N) - {i}` where
+            // the element type is `Int` and has no finite type domain!) by building a
+            // `WideSet` over the concrete `base` elements.
+            if matches!(op, BinOp::Diff)
+                && let Sym::Const(Value::Set(base_vals)) = l
+                && let Sym::SetElems { elem_ty, elems, .. } = r
+                && base_vals.len() <= MAX_BITSET_ELEMS
+            {
+                let n_chunks = base_vals.len().div_ceil(64).max(1);
+                let mut chunks = vec![PExpr::Bits(0); n_chunks];
+                let mut possible = vec![0u64; n_chunks];
+                for (bi, bv) in base_vals.iter().enumerate() {
+                    let mut keep: Option<PExpr> = None;
+                    let bv_sym = Sym::Const(bv.clone());
+                    for re in elems {
+                        let neq = PExpr::Not(Box::new(self.lower_eq(&bv_sym, re, *elem_ty)?));
+                        keep = Some(match keep {
+                            None => neq,
+                            Some(prev) => PExpr::Bin {
+                                op: PBinOp::And,
+                                lhs: Box::new(prev),
+                                rhs: Box::new(neq),
+                            },
+                        });
+                    }
+                    let ci = bi / 64;
+                    let bit = 1u64 << ((bi % 64) as u32);
+                    possible[ci] |= bit;
+                    let term = match keep {
+                        None => PExpr::Bits(bit),
+                        Some(cond) => PExpr::If {
+                            cond: Box::new(cond),
+                            then: Box::new(PExpr::Bits(bit)),
+                            otherwise: Box::new(PExpr::Bits(0)),
+                        },
+                    };
+                    chunks[ci] = pexpr_bitor(chunks[ci].clone(), term);
+                }
+                return Ok(Sym::WideSet {
+                    elem_ty: *elem_ty,
+                    domain: base_vals.clone(),
+                    chunks,
+                    possible,
+                    ir_ty: ty,
+                });
+            }
+            if matches!(op, BinOp::Diff)
+                && let Sym::WideSet { elem_ty, domain, chunks, possible, ir_ty } = l
+                && let Sym::SetElems { elems, .. } = r
+            {
+                let mut new_chunks = chunks.clone();
+                for (bi, bv) in domain.iter().enumerate() {
+                    let ci = bi / 64;
+                    let bit = 1u64 << ((bi % 64) as u32);
+                    if (possible[ci] & bit) == 0 {
+                        continue;
+                    }
+                    let bv_sym = Sym::Const(bv.clone());
+                    for re in elems {
+                        let eq = self.lower_eq(&bv_sym, re, *elem_ty)?;
+                        let clr = PExpr::If {
+                            cond: Box::new(eq),
+                            then: Box::new(PExpr::Bits(bit)),
+                            otherwise: Box::new(PExpr::Bits(0)),
+                        };
+                        new_chunks[ci] = PExpr::Bin {
+                            op: PBinOp::BitDiff,
+                            lhs: Box::new(new_chunks[ci].clone()),
+                            rhs: Box::new(clr),
+                        };
+                    }
+                }
+                return Ok(Sym::WideSet {
+                    elem_ty: *elem_ty,
+                    domain: domain.clone(),
+                    chunks: new_chunks,
+                    possible: possible.clone(),
+                    ir_ty: *ir_ty,
+                });
+            }
+            if let (Ok(le), Ok(re)) =
+                (self.sym_to_expr_typed(l, lhs_ty), self.sym_to_expr_typed(r, rhs_ty))
+            {
+                let pop = match op {
+                    BinOp::Union => PBinOp::BitOr,
+                    BinOp::Intersect => PBinOp::BitAnd,
+                    BinOp::Diff => PBinOp::BitDiff,
+                    BinOp::Subset => PBinOp::BitSubset,
+                    _ => unreachable!(),
+                };
+                return Ok(Sym::Expr(
+                    PExpr::Bin { op: pop, lhs: Box::new(le), rhs: Box::new(re) },
+                    ty,
+                ));
+            }
+            let (elem_ty, dom, lchunks, lposs) = self.sym_as_set_chunks(l, lhs_ty, true)?;
+            let (_, rdom, rchunks, rposs) = self.sym_as_set_chunks(r, rhs_ty, true)?;
+            if dom != rdom {
+                return Err(Ineligible::new("set operation between incompatible domains"));
+            }
+            if matches!(op, BinOp::Subset) {
+                // Soundness (P0-U): bind fallible chunks before short-circuiting `And`.
+                let mut bound_lets = Vec::new();
+                let mut lbound = Vec::with_capacity(lchunks.len());
+                for lc in lchunks {
+                    if !pexpr_is_total(&lc) {
+                        let v = self.alloc_var();
+                        bound_lets.push((v, lc));
+                        lbound.push(PExpr::Var(v));
+                    } else {
+                        lbound.push(lc);
+                    }
+                }
+                let mut rbound = Vec::with_capacity(rchunks.len());
+                for rc in rchunks {
+                    if !pexpr_is_total(&rc) {
+                        let v = self.alloc_var();
+                        bound_lets.push((v, rc));
+                        rbound.push(PExpr::Var(v));
+                    } else {
+                        rbound.push(rc);
+                    }
+                }
+                let mut acc: Option<PExpr> = None;
+                for (lc, rc) in lbound.into_iter().zip(rbound) {
+                    let sub =
+                        PExpr::Bin { op: PBinOp::BitSubset, lhs: Box::new(lc), rhs: Box::new(rc) };
+                    acc = Some(match acc {
+                        None => sub,
+                        Some(prev) => {
+                            PExpr::Bin { op: PBinOp::And, lhs: Box::new(prev), rhs: Box::new(sub) }
+                        }
+                    });
+                }
+                let mut body = acc.unwrap_or(PExpr::Bool(true));
+                for (v, val) in bound_lets.into_iter().rev() {
+                    body = PExpr::Let { var: v, val: Box::new(val), body: Box::new(body) };
+                }
+                return Ok(Sym::Expr(body, ty));
+            }
+            let possible: Vec<u64> = lposs
+                .into_iter()
+                .zip(rposs)
+                .map(|(lp, rp)| match op {
+                    BinOp::Union => lp | rp,
+                    BinOp::Intersect => lp & rp,
+                    BinOp::Diff => lp,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let chunks: Vec<PExpr> = lchunks
+                .into_iter()
+                .zip(rchunks)
+                .map(|(lc, rc)| match op {
+                    BinOp::Union => pexpr_bitor(lc, rc),
+                    BinOp::Intersect => pexpr_bitand(lc, rc),
+                    BinOp::Diff => {
+                        PExpr::Bin { op: PBinOp::BitDiff, lhs: Box::new(lc), rhs: Box::new(rc) }
+                    }
+                    _ => unreachable!(),
+                })
+                .collect();
+            return Ok(Sym::WideSet { elem_ty, domain: dom, chunks, possible, ir_ty: ty });
+        }
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let eq = self.lower_eq(l, r, lhs_ty)?;
+            let res = if matches!(op, BinOp::Ne) { PExpr::Not(Box::new(eq)) } else { eq };
+            return Ok(Sym::Expr(res, ty));
+        }
+        if matches!(op, BinOp::Concat) {
+            let (elem_ty, a_len, a_elems) = self.sym_as_seq(l, lhs_ty)?;
+            let (_, b_len, b_elems) = self.sym_as_seq(r, rhs_ty)?;
+            return self.concat_seq_syms(elem_ty, &a_len, &a_elems, &b_len, &b_elems);
+        }
+        let le = self.sym_to_expr_typed(l, lhs_ty)?;
+        let re = self.sym_to_expr_typed(r, rhs_ty)?;
+        let pop = match op {
+            BinOp::And => PBinOp::And,
+            BinOp::Or => PBinOp::Or,
+            BinOp::Implies => PBinOp::Implies,
+            BinOp::Eq => PBinOp::Eq,
+            BinOp::Ne => PBinOp::Ne,
+            BinOp::Lt => PBinOp::Lt,
+            BinOp::Le => PBinOp::Le,
+            BinOp::Gt => PBinOp::Gt,
+            BinOp::Ge => PBinOp::Ge,
+            BinOp::Add => PBinOp::Add,
+            BinOp::Sub => PBinOp::Sub,
+            BinOp::Mul => PBinOp::Mul,
+            BinOp::Div => PBinOp::Div,
+            BinOp::Rem => PBinOp::Rem,
+            BinOp::Concat => {
+                return Err(Ineligible::new("Seq concat not supported on GPU"));
+            }
+            BinOp::Union | BinOp::Intersect | BinOp::Diff | BinOp::In | BinOp::Subset => {
+                unreachable!()
+            }
+        };
+        Ok(Sym::Expr(PExpr::Bin { op: pop, lhs: Box::new(le), rhs: Box::new(re) }, ty))
+    }
+
+    fn index_sym(&mut self, m: Sym, k: Sym, map_ty: Ty) -> Result<Sym, Ineligible> {
+        if matches!(self.program.ty(map_ty), Type::Seq(_)) {
+            let (elem_ty, len, elems) = self.sym_as_seq(&m, map_ty)?;
+            return self.index_seq_sym(elem_ty, &len, &elems, &k);
+        }
+        match m {
+            Sym::Slice {
+                which,
+                bit_offset,
+                ty: PackedTy::TotalMap { key_ty, val_ty, keys, val, stride_bits, .. },
+                ..
+            } => {
+                let idx_expr = self.key_index_expr(&keys, key_ty, &k)?;
+                if let PExpr::Int(i) = idx_expr {
+                    if i < 0 || (i as usize) >= keys.len() {
+                        return Err(Ineligible::new("static out-of-domain map index"));
+                    }
+                    return Ok(Sym::Slice {
+                        which,
+                        bit_offset: bit_offset + (i as u32) * stride_bits,
+                        ty: *val,
+                        ir_ty: val_ty,
+                    });
+                }
+                let kind = ScalarKind::from_packed(&val)?;
+                Ok(Sym::Expr(
+                    PExpr::ReadIndexed {
+                        which,
+                        base_offset: bit_offset,
+                        stride_bits,
+                        count: keys.len() as u32,
+                        is_partial: false,
+                        index: Box::new(idx_expr),
+                        kind,
+                    },
+                    val_ty,
+                ))
+            }
+            Sym::Slice {
+                which,
+                bit_offset,
+                ty: PackedTy::PartialMap { key_ty, val_ty, keys, val, slot_bits, .. },
+                ..
+            } => {
+                let idx_expr = self.key_index_expr(&keys, key_ty, &k)?;
+                let kind = ScalarKind::from_packed(&val)?;
+                Ok(Sym::Expr(
+                    PExpr::ReadIndexed {
+                        which,
+                        base_offset: bit_offset,
+                        stride_bits: slot_bits,
+                        count: keys.len() as u32,
+                        is_partial: true,
+                        index: Box::new(idx_expr),
+                        kind,
+                    },
+                    val_ty,
+                ))
+            }
+            Sym::MapOf { keys, entries, .. } => {
+                if let Sym::Const(kv) = k
+                    && let Some(i) = keys.iter().position(|dk| dk == &kv)
+                {
+                    return Ok(entries[i].clone());
+                }
+                Err(Ineligible::new("runtime index into MapOf"))
+            }
+            Sym::MapUpd { base, updates, .. } => {
+                let (key_ty, keys) = extract_map_keys(&base)?;
+                let idx = self.key_index_expr(&keys, key_ty, &k)?;
+                if let PExpr::Int(ki) = idx {
+                    for (op, _) in updates.iter().rev() {
+                        if let MapOp::Set(PExpr::Int(ui), vs) = op
+                            && *ui == ki
+                        {
+                            return Ok(vs.clone());
+                        }
+                    }
+                    if let Sym::Slice {
+                        which,
+                        bit_offset,
+                        ty: PackedTy::TotalMap { val_ty, val, stride_bits, .. },
+                        ..
+                    } = *base
+                    {
+                        return Ok(Sym::Slice {
+                            which,
+                            bit_offset: bit_offset + (ki as u32) * stride_bits,
+                            ty: *val,
+                            ir_ty: val_ty,
+                        });
+                    }
+                }
+                // Runtime key into updated map: check pending updates in reverse, else read base.
+                let Type::Map(_, val_ty) = self.program.ty(map_ty) else {
+                    return Err(Ineligible::new("MapUpd without Map type"));
+                };
+                let kvar = self.alloc_var();
+                let base_expr = match *base {
+                    Sym::Slice {
+                        which,
+                        bit_offset,
+                        ty: PackedTy::TotalMap { val, stride_bits, .. },
+                        ..
+                    } => PExpr::ReadIndexed {
+                        which,
+                        base_offset: bit_offset,
+                        stride_bits,
+                        count: keys.len() as u32,
+                        is_partial: false,
+                        index: Box::new(PExpr::Var(kvar)),
+                        kind: ScalarKind::from_packed(&val)?,
+                    },
+                    Sym::Slice {
+                        which,
+                        bit_offset,
+                        ty: PackedTy::PartialMap { val, slot_bits, .. },
+                        ..
+                    } => PExpr::ReadIndexed {
+                        which,
+                        base_offset: bit_offset,
+                        stride_bits: slot_bits,
+                        count: keys.len() as u32,
+                        is_partial: true,
+                        index: Box::new(PExpr::Var(kvar)),
+                        kind: ScalarKind::from_packed(&val)?,
+                    },
+                    _ => return Err(Ineligible::new("runtime index into updated map")),
+                };
+                let mut chain = base_expr;
+                for (op, _) in updates {
+                    match op {
+                        MapOp::Set(ui, vs) => {
+                            let ve = self.sym_to_expr_typed(&vs, *val_ty)?;
+                            chain = PExpr::If {
+                                cond: Box::new(PExpr::Bin {
+                                    op: PBinOp::Eq,
+                                    lhs: Box::new(PExpr::Var(kvar)),
+                                    rhs: Box::new(ui),
+                                }),
+                                then: Box::new(ve),
+                                otherwise: Box::new(chain),
+                            };
+                        }
+                        MapOp::Remove(ui) => {
+                            chain = PExpr::If {
+                                cond: Box::new(PExpr::Bin {
+                                    op: PBinOp::Eq,
+                                    lhs: Box::new(PExpr::Var(kvar)),
+                                    rhs: Box::new(ui),
+                                }),
+                                then: Box::new(PExpr::Bin {
+                                    op: PBinOp::Div,
+                                    lhs: Box::new(PExpr::Int(1)),
+                                    rhs: Box::new(PExpr::Int(0)),
+                                }),
+                                otherwise: Box::new(chain),
+                            };
+                        }
+                        MapOp::SetDynNested { .. } => {
+                            return Err(Ineligible::new(
+                                "runtime index into dynamic nested updated map",
+                            ));
+                        }
+                    }
+                }
+                Ok(Sym::Expr(
+                    PExpr::Let { var: kvar, val: Box::new(idx), body: Box::new(chain) },
+                    *val_ty,
+                ))
+            }
+            Sym::Const(Value::Map(entries)) => {
+                if let Sym::Const(kv) = &k
+                    && let Some((_, v)) = entries.iter().find(|(ek, _)| ek == kv)
+                {
+                    return Ok(Sym::Const(v.clone()));
+                }
+                let Type::Map(key_ty, val_ty) = self.program.ty(map_ty) else {
+                    return Err(Ineligible::new("const map index without Map type"));
+                };
+                let ke = self.sym_to_expr_typed(&k, *key_ty)?;
+                let kvar = self.alloc_var();
+                let mut chain = PExpr::Bin {
+                    op: PBinOp::Div,
+                    lhs: Box::new(PExpr::Int(1)),
+                    rhs: Box::new(PExpr::Int(0)),
+                };
+                for (ek, ev) in entries.iter().rev() {
+                    let ek_e = self.sym_to_expr_typed(&Sym::Const(ek.clone()), *key_ty)?;
+                    let ev_e = self.sym_to_expr_typed(&Sym::Const(ev.clone()), *val_ty)?;
+                    chain = PExpr::If {
+                        cond: Box::new(PExpr::Bin {
+                            op: PBinOp::Eq,
+                            lhs: Box::new(PExpr::Var(kvar)),
+                            rhs: Box::new(ek_e),
+                        }),
+                        then: Box::new(ev_e),
+                        otherwise: Box::new(chain),
+                    };
+                }
+                Ok(Sym::Expr(
+                    PExpr::Let { var: kvar, val: Box::new(ke), body: Box::new(chain) },
+                    *val_ty,
+                ))
+            }
+            other => Err(Ineligible::new(format!("unsupported index into {other:?}"))),
         }
     }
 
@@ -3268,6 +3866,11 @@ impl<'a> LowerCtx<'a> {
                         }
                         Ok(Sym::Expr(acc.unwrap_or(PExpr::Int(0)), ret_ty))
                     }
+                    // P2-AU: the length alone still runs the elements' errors.
+                    (Sym::Seq { len, .. }, _) if !is_bound(&args[0]) => {
+                        let res = Sym::Expr(len.clone(), ret_ty);
+                        self.keep_errors(&[&a], res, ret_ty)
+                    }
                     (Sym::Seq { len, .. }, _) => Ok(Sym::Expr(len.clone(), ret_ty)),
                     (
                         Sym::Slice {
@@ -3364,8 +3967,18 @@ impl<'a> LowerCtx<'a> {
                     Sym::Const(Value::Map(entries)) => {
                         Ok(Sym::Const(canonical_set(entries.into_iter().map(|(k, _)| k).collect())))
                     }
-                    Sym::Slice { ty: PackedTy::TotalMap { keys, .. }, .. }
-                    | Sym::MapOf { keys, .. } => Ok(Sym::Const(canonical_set(keys))),
+                    Sym::Slice { ty: PackedTy::TotalMap { keys, .. }, .. } => {
+                        Ok(Sym::Const(canonical_set(keys)))
+                    }
+                    // P2-AU: the keys alone still run the values' errors.
+                    Sym::MapOf { keys, .. } if is_bound(&args[0]) => {
+                        Ok(Sym::Const(canonical_set(keys)))
+                    }
+                    Sym::MapOf { keys, entries, key_ty } => {
+                        let res = Sym::Const(canonical_set(keys.clone()));
+                        let whole = Sym::MapOf { key_ty, keys, entries };
+                        self.keep_errors(&[&whole], res, ret_ty)
+                    }
                     Sym::Slice {
                         which,
                         bit_offset,
@@ -3459,11 +4072,13 @@ impl<'a> LowerCtx<'a> {
                 let (elem_ty, len, elems) = self.sym_as_seq(&s, args[0].ty)?;
                 let non_empty =
                     PExpr::Bin { op: PBinOp::Gt, lhs: Box::new(len), rhs: Box::new(PExpr::Int(0)) };
-                if let Some(first) = elems.first() {
-                    self.guard_sym(&non_empty, first, elem_ty)
+                let res = if let Some(first) = elems.first() {
+                    self.guard_sym(&non_empty, first, elem_ty)?
                 } else {
-                    Ok(Sym::Expr(div_zero(), ret_ty))
-                }
+                    Sym::Expr(div_zero(), ret_ty)
+                };
+                // P2-AU: the first element alone still runs the others' errors.
+                if is_bound(&args[0]) { Ok(res) } else { self.keep_errors(&[&s], res, ret_ty) }
             }
             Builtin::Tail => {
                 let s = self.lower_expr(&args[0], env, depth)?;
@@ -3501,7 +4116,13 @@ impl<'a> LowerCtx<'a> {
                     }),
                 };
                 let tail_elems = if elems.is_empty() { Vec::new() } else { elems[1..].to_vec() };
-                Ok(Sym::Seq { elem_ty, len: new_len, elems: tail_elems })
+                let res = Sym::Seq { elem_ty, len: new_len, elems: tail_elems };
+                // P2-AU: dropping the first element still runs its errors.
+                if sym_is_composite(&s) && !is_bound(&args[0]) {
+                    self.keep_errors(&[&s], res, ret_ty)
+                } else {
+                    Ok(res)
+                }
             }
             Builtin::Push => {
                 let s = self.lower_expr(&args[0], env, depth)?;
@@ -3570,7 +4191,13 @@ impl<'a> LowerCtx<'a> {
                 let (elem_ty, len, elems) = self.sym_as_seq(&s, args[0].ty)?;
                 let from_e = self.sym_to_expr(&from_s)?;
                 let to_e = self.sym_to_expr(&to_s)?;
-                self.slice_seq_sym(elem_ty, &len, &elems, &from_e, &to_e)
+                let res = self.slice_seq_sym(elem_ty, &len, &elems, &from_e, &to_e)?;
+                // P2-AU: the elements outside the slice still run their errors.
+                if sym_is_composite(&s) && !is_bound(&args[0]) {
+                    self.keep_errors(&[&s], res, ret_ty)
+                } else {
+                    Ok(res)
+                }
             }
             Builtin::Elements => {
                 let s = self.lower_expr(&args[0], env, depth)?;
@@ -4145,18 +4772,16 @@ impl<'a> LowerCtx<'a> {
                         .all(|(v, i)| !matches!(v, Value::Int(n) if *n != i)),
                     "QuantBits needs a contiguous integer domain"
                 );
-                // Multi-word loops nest like `QuantRange`s, so they share its per-thread trip
-                // budget; one-word loops keep their old, unbudgeted behaviour.
+                // Set loops nest like `QuantRange`s, so they share its per-thread trip budget,
+                // whatever their width (P1-W); `program_work` then bounds the whole state.
                 let prev_budget = self.quant_trip_budget;
-                if chunks.len() > 1 {
-                    let prod = self.quant_trip_budget.saturating_mul(dom_len as i64);
-                    if prod > MAX_QUANT_RANGE_SPAN {
-                        return Err(Ineligible::new(format!(
-                            "quantifier trip product {prod} exceeds GPU loop budget {MAX_QUANT_RANGE_SPAN}"
-                        )));
-                    }
-                    self.quant_trip_budget = prod;
+                let prod = self.quant_trip_budget.saturating_mul(dom_len as i64);
+                if prod > MAX_QUANT_RANGE_SPAN {
+                    return Err(Ineligible::new(format!(
+                        "quantifier trip product {prod} exceeds GPU loop budget {MAX_QUANT_RANGE_SPAN}"
+                    )));
                 }
+                self.quant_trip_budget = prod;
                 let var = self.alloc_var();
                 let mut env2 = env.to_vec();
                 env2[local.index()] = Some(Sym::Expr(PExpr::Var(var), elem_ty));
@@ -4980,17 +5605,20 @@ impl<'a> LowerCtx<'a> {
         otherwise: &Sym,
         ty: Ty,
     ) -> Result<Sym, Ineligible> {
-        // Identical state slices: skip the If completely!
+        // Identical branches: skip the If, unless the condition can fail (P2-AU).
+        let cond_total = pexpr_is_total(cond);
         if let (
             Sym::Slice { which: w1, bit_offset: o1, .. },
             Sym::Slice { which: w2, bit_offset: o2, .. },
         ) = (then, otherwise)
+            && cond_total
             && w1 == w2
             && o1 == o2
         {
             return Ok(then.clone());
         }
         if let (Sym::Const(v1), Sym::Const(v2)) = (then, otherwise)
+            && cond_total
             && v1 == v2
         {
             return Ok(then.clone());
@@ -5949,6 +6577,11 @@ impl<'a> LowerCtx<'a> {
             } else {
                 self.key_index_expr(out_dom, elem_ty, &vs)?
             };
+            // Each leaf is one unrolled copy of the comprehension body (P1-V residual).
+            self.charge_unroll(&idx)?;
+            if let Some(c) = &full_cond {
+                self.charge_unroll(c)?;
+            }
             self.or_singleton_into_chunks(acc, out_dom.len(), idx, full_cond);
             return Ok(());
         };
@@ -6120,6 +6753,7 @@ impl<'a> LowerCtx<'a> {
                     otherwise: Box::new(PExpr::Bits(0)),
                 },
             };
+            self.charge_unroll(&contrib)?;
             *acc = PExpr::Bin {
                 op: PBinOp::BitOr,
                 lhs: Box::new(acc.clone()),
@@ -6222,6 +6856,16 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn collect_step_yields(
+        &mut self,
+        step: &Step,
+        env: &[Option<Sym>],
+        guards: &mut Vec<PExpr>,
+        out: &mut Vec<(Vec<PExpr>, Sym)>,
+    ) -> Result<(), Ineligible> {
+        self.nested(|this| this.collect_step_yields_kind(step, env, guards, out))
+    }
+
+    fn collect_step_yields_kind(
         &mut self,
         step: &Step,
         env: &[Option<Sym>],
@@ -6925,6 +7569,112 @@ fn div_zero() -> PExpr {
     PExpr::Bin { op: PBinOp::Div, lhs: Box::new(PExpr::Int(1)), rhs: Box::new(PExpr::Int(0)) }
 }
 
+/// Whether evaluating `e` can raise an error: bounded integer arithmetic cannot.
+fn can_fail(e: &PExpr) -> bool {
+    !pexpr_is_total(e) && int_bounds(e).is_none()
+}
+
+/// Whether `e` names a bound variable. Soundness (P2-AU): every binder (`let`, a parameter, an
+/// action's `let`) already runs its value's errors, so a use of the variable doesn't repeat them.
+fn is_bound(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Local(_))
+}
+
+/// Whether `wrap_let_sym` puts a binding around `sym` somewhere, so it runs with `sym`.
+fn sym_carries_expr(sym: &Sym) -> bool {
+    match sym {
+        Sym::Expr(..) | Sym::Seq { .. } => true,
+        Sym::MapUpd { base, updates, .. } => !updates.is_empty() || sym_carries_expr(base),
+        Sym::WideSet { chunks, .. } => chunks.iter().any(|c| !matches!(c, PExpr::Bits(_))),
+        Sym::Struct { fields: parts }
+        | Sym::Ctor { args: parts, .. }
+        | Sym::MapOf { entries: parts, .. }
+        | Sym::SetElems { elems: parts, .. } => parts.iter().any(sym_carries_expr),
+        Sym::State(_) | Sym::Const(_) | Sym::Slice { .. } => false,
+    }
+}
+
+/// Collects the parts of `sym` that can fail and that the engine would evaluate, each with the
+/// condition under which it is live: every part of a literal, but only the live slots of a
+/// sequence (slot `i` is live iff `i < len`; a dead slot may hold a placeholder that always
+/// fails) and only the updated key's value of a nested map update.
+fn collect_live_parts(sym: &Sym, live: &PExpr, out: &mut Vec<(PExpr, PExpr)>) {
+    let push = |e: &PExpr, out: &mut Vec<(PExpr, PExpr)>| {
+        if can_fail(e) {
+            out.push((live.clone(), e.clone()));
+        }
+    };
+    match sym {
+        Sym::Expr(pe, _) => push(pe, out),
+        Sym::Struct { fields: parts }
+        | Sym::Ctor { args: parts, .. }
+        | Sym::MapOf { entries: parts, .. }
+        | Sym::SetElems { elems: parts, .. } => {
+            for p in parts {
+                collect_live_parts(p, live, out);
+            }
+        }
+        Sym::MapUpd { base, updates, .. } => {
+            collect_live_parts(base, live, out);
+            for (op, _) in updates {
+                match op {
+                    MapOp::Set(idx, v) => {
+                        push(idx, out);
+                        collect_live_parts(v, live, out);
+                    }
+                    MapOp::Remove(idx) => push(idx, out),
+                    MapOp::SetDynNested { index, per_key } => {
+                        push(index, out);
+                        for (i, v) in per_key.iter().enumerate() {
+                            let at = PExpr::Bin {
+                                op: PBinOp::Eq,
+                                lhs: Box::new(index.clone()),
+                                rhs: Box::new(PExpr::Int(i as i64)),
+                            };
+                            collect_live_parts(v, &and_live(live, at), out);
+                        }
+                    }
+                }
+            }
+        }
+        Sym::Seq { len, elems, .. } => {
+            push(len, out);
+            for (i, e) in elems.iter().enumerate() {
+                if let PExpr::Int(n) = len {
+                    if (i as i64) < *n {
+                        collect_live_parts(e, live, out);
+                    }
+                    continue;
+                }
+                let at = PExpr::Bin {
+                    op: PBinOp::Lt,
+                    lhs: Box::new(PExpr::Int(i as i64)),
+                    rhs: Box::new(len.clone()),
+                };
+                collect_live_parts(e, &and_live(live, at), out);
+            }
+        }
+        Sym::WideSet { chunks, .. } => {
+            for c in chunks {
+                push(c, out);
+            }
+        }
+        Sym::State(_) | Sym::Const(_) | Sym::Slice { .. } => {}
+    }
+}
+
+fn and_live(live: &PExpr, cond: PExpr) -> PExpr {
+    match live {
+        PExpr::Bool(true) => cond,
+        l => PExpr::Bin { op: PBinOp::And, lhs: Box::new(l.clone()), rhs: Box::new(cond) },
+    }
+}
+
+/// Whether `sym` is built from parts that lowering may evaluate only in part (P2-AU).
+fn sym_is_composite(sym: &Sym) -> bool {
+    !matches!(sym, Sym::State(_) | Sym::Const(_) | Sym::Slice { .. } | Sym::Expr(..))
+}
+
 fn collect_fallible_sym_exprs(sym: &Sym, out: &mut Vec<PExpr>) {
     match sym {
         Sym::Expr(pe, _) => {
@@ -7047,8 +7797,12 @@ fn pexpr_is_total(e: &PExpr) -> bool {
             pexpr_is_total(cond) && pexpr_is_total(then) && pexpr_is_total(otherwise)
         }
         PExpr::Let { val, body, .. } => pexpr_is_total(val) && pexpr_is_total(body),
+        // A loop with runtime bounds can fault on its span check (P1-W).
         PExpr::QuantRange { lo, hi, body, .. } => {
-            pexpr_is_total(lo) && pexpr_is_total(hi) && pexpr_is_total(body)
+            !quant_range_is_dynamic(lo, hi)
+                && pexpr_is_total(lo)
+                && pexpr_is_total(hi)
+                && pexpr_is_total(body)
         }
         PExpr::QuantBits { words, body, .. } => {
             words.iter().all(pexpr_is_total) && pexpr_is_total(body)

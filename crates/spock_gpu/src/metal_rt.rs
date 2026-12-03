@@ -310,6 +310,7 @@ fn decode_fault(prog: &PackedProgram, st: StatusWords, depth: u32) -> Option<Pac
         4 => Some(PackedOutcome::IntOverflow),
         8 => Some(PackedOutcome::SeqOverflow),
         9 => Some(PackedOutcome::SetDomainExceeded),
+        10 => Some(PackedOutcome::LoopBudgetExceeded),
         _ => Some(PackedOutcome::EvalError),
     }
 }

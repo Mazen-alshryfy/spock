@@ -169,12 +169,13 @@ pub fn check_with_options(
     loop {
         let int_bits = int_widths[int_idx];
         let seq_cap = SEQ_CAPS[seq_idx];
-        // Defence in depth (P1-S): lower on a scoped thread with a 16 MiB stack so even
-        // pathological deeply-nested specs cannot overflow the main thread stack.
+        // Defence in depth (P1-S, P1-Y): lower on a scoped thread with the engine's 256 MiB
+        // stack, so lowering reaches its nesting limit (`MAX_LOWER_NESTING`), and falls back
+        // to the CPU, long before the stack runs out.
         let lower_res = std::thread::scope(|s| {
             std::thread::Builder::new()
                 .name("spock-gpu-lower".into())
-                .stack_size(16 * 1024 * 1024)
+                .stack_size(256 * 1024 * 1024)
                 .spawn_scoped(s, || {
                     lower(
                         program,
@@ -408,6 +409,11 @@ pub fn check_with_options(
             PackedOutcome::SetDomainExceeded => {
                 return Ok(GpuCheckResult::Ineligible(Ineligible::new(
                     "runtime set element exceeded finite GPU bitset domain",
+                )));
+            }
+            PackedOutcome::LoopBudgetExceeded => {
+                return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+                    "a loop with runtime bounds exceeded the GPU per-thread loop budget",
                 )));
             }
             PackedOutcome::Ok { distinct, generated, depth } => {

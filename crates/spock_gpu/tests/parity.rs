@@ -2290,13 +2290,313 @@ model type3 { init = State::init; next = State::b; invariants = [State::type3]; 
         let res = gpu_check(&prog, &opts, Backend::Auto).expect("p1v gpu_check");
         let elapsed = t.elapsed();
         match res {
-            GpuCheckResult::Ineligible(e) => {
-                assert!(e.reason.contains(why), "p1v::{m}: wrong reason: {e}")
-            }
+            // The visit budget may stop a nested unroll before the node budget does.
+            GpuCheckResult::Ineligible(e) => assert!(
+                e.reason.contains(why) || e.reason.contains("expression visits"),
+                "p1v::{m}: wrong reason: {e}"
+            ),
             GpuCheckResult::Checked { .. } => panic!("p1v::{m}: unexpectedly ran on the GPU"),
         }
         assert!(elapsed.as_secs_f64() < 10.0, "p1v::{m}: took {elapsed:?} to give up");
         let cpu = cpu_check(&prog, &opts);
         assert!(matches!(cpu.outcome, Outcome::Ok), "p1v::{m}: cpu {:?}", cpu.outcome);
     }
+}
+
+/// Lowers `model` for the GPU without running it, returning how long that took and the reason
+/// it is ineligible, if it is. Used for specs that must never reach a GPU dispatch.
+fn lower_only(src: &str, model: &str) -> (std::time::Duration, Option<String>) {
+    let prog = load_src(src, model);
+    let opts = Options::default();
+    let (consts, init_states) = match spock_engine::seed(&prog, &opts) {
+        spock_engine::Seed::Ready { consts, init_states, .. } => (consts, init_states),
+        spock_engine::Seed::Done(_) => panic!("{model}: unexpected Seed::Done"),
+    };
+    let t = std::time::Instant::now();
+    let res = spock_gpu::lower::lower(&prog, &consts, &init_states, 8, 3, true);
+    (t.elapsed(), res.err().map(|e| e.reason))
+}
+
+/// P1-W: per-state work is bounded whatever the loop shape: one-word set loops share the trip
+/// budget, unrolled bodies inside a loop count once per trip, and loops in sequence add up.
+/// Lowered only: on Metal, heavy2 alone would hold one dispatch for about 17 s.
+#[test]
+fn p1w_per_thread_work_is_bounded() {
+    let src = r#"
+type R64 = 0..=63;
+struct State { k: 0..=1, s: Set<0..=63>, z: 0..=20000 }
+impl State {
+    action init() -> State { State { k: 0, s: {}, z: 15000 } }
+    action fill(self) -> State { require self.k == 0; Self { ..self, k: 1, s: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63} } }
+    fn heavy1(self) -> Bool { all i in 0..=65535 { all a in self.s { a + i >= 0 } } }
+    fn heavy2(self) -> Bool { all i in 0..=65535 { all a in self.s { all b in self.s { a + b + i >= 0 } } } }
+    fn ta2(self) -> Bool { all i in 0..=65535 { all a: R64 { all b: R64 { (a * 31 + b * 17 + i) % 9973 != self.z } } } }
+    fn seq5(self) -> Bool { (all i in 0..=60000 { (i * 3 + self.z) % 7 != 100 && (i * 5 - self.z) % 11 != 100 }) && (all i in 0..=60000 { (i * 3 + self.z) % 7 != 100 && (i * 5 - self.z) % 11 != 100 }) && (all i in 0..=60000 { (i * 3 + self.z) % 7 != 100 && (i * 5 - self.z) % 11 != 100 }) && (all i in 0..=60000 { (i * 3 + self.z) % 7 != 100 && (i * 5 - self.z) % 11 != 100 }) && (all i in 0..=60000 { (i * 3 + self.z) % 7 != 100 && (i * 5 - self.z) % 11 != 100 }) }
+}
+model heavy1 { init = State::init; next = State::fill; invariants = [State::heavy1]; deadlock = false; }
+model heavy2 { init = State::init; next = State::fill; invariants = [State::heavy2]; deadlock = false; }
+model ta2 { init = State::init; next = State::fill; invariants = [State::ta2]; deadlock = false; }
+model seq5 { init = State::init; next = State::fill; invariants = [State::seq5]; deadlock = false; }
+"#;
+    for (m, why) in [
+        ("heavy1", "trip product"),
+        ("heavy2", "trip product"),
+        ("ta2", "per-thread limit"),
+        ("seq5", "per-thread limit"),
+    ] {
+        let (elapsed, reason) = lower_only(src, m);
+        let reason = reason.unwrap_or_else(|| panic!("p1w::{m}: lowered for the GPU"));
+        assert!(reason.contains(why), "p1w::{m}: wrong reason: {reason}");
+        assert!(elapsed.as_secs_f64() < 5.0, "p1w::{m}: took {elapsed:?} to give up");
+    }
+}
+
+/// P1-W: a loop whose bounds are only known at runtime faults to the CPU when its span is over
+/// the per-thread budget, on the packed CPU and on the GPU alike, and runs when it is not.
+#[test]
+fn p1w_runtime_loop_span_falls_back_to_cpu() {
+    use spock_gpu::{
+        eval::{PackedOutcome, run_packed_cpu},
+        lower::lower,
+        run_native_gpu,
+    };
+    let src = r#"
+struct State { k: 0..=1, z: 0..=100000 }
+impl State {
+    action init() -> State { State { k: 0, z: 1000 } }
+    action grow(self) -> State { require self.k == 0; Self { k: 1, z: 70000 } }
+    fn spans(self) -> Bool { all i in 0..=self.z { i >= 0 } }
+}
+model spans { init = State::init; next = State::grow; invariants = [State::spans]; deadlock = false; }
+"#;
+    let prog = load_src(src, "spans");
+    let opts = Options::default();
+    let (consts, init_states, init_gen) = match spock_engine::seed(&prog, &opts) {
+        spock_engine::Seed::Ready { consts, init_states, init_generated } => {
+            (consts, init_states, init_generated)
+        }
+        spock_engine::Seed::Done(_) => panic!("spans: unexpected Seed::Done"),
+    };
+    let p = lower(&prog, &consts, &init_states, 32, 3, false).expect("spans lowers");
+    let init_packed: Vec<Vec<u32>> =
+        init_states.iter().map(|s| p.layout.pack_state(s).expect("pack")).collect();
+    let po = run_packed_cpu(&p, &init_packed, init_gen, None);
+    assert!(matches!(po, PackedOutcome::LoopBudgetExceeded), "packed: {po:?}");
+    let (mo, _) = run_native_gpu(&p, &init_packed, init_gen, None).expect("gpu runs");
+    assert!(matches!(mo, PackedOutcome::LoopBudgetExceeded), "gpu: {mo:?}");
+    match gpu_check(&prog, &opts, Backend::Auto).expect("gpu_check") {
+        GpuCheckResult::Ineligible(e) => assert!(e.reason.contains("loop budget"), "{e}"),
+        GpuCheckResult::Checked { .. } => panic!("spans: a 70,001-step loop ran on the GPU"),
+    }
+    let cpu = cpu_check(&prog, &opts);
+    assert!(matches!(cpu.outcome, Outcome::Ok), "cpu {:?}", cpu.outcome);
+    // Under the budget the same loop stays on the GPU and agrees with the CPU.
+    assert_parity("spans_small", &load_src(&src.replace("z: 70000", "z: 60000"), "spans"));
+}
+
+/// P1-V residual: `choose`, set and map comprehensions, and constant-argument recursion all
+/// re-lower their body per element or call; the unroll and visit budgets stop each quickly.
+#[test]
+fn p1v_residual_relowering_is_bounded() {
+    let src = r#"
+struct State { f: Set<0..=99>, x: Int, k: 0..=3 }
+impl State {
+    action init() -> State { State { f: {0, 49, 63, 95}, x: 1, k: 0 } }
+    action b(self) -> State { require self.k < 3; Self { ..self, k: self.k + 1 } }
+    fn ch4(self) -> Bool { (choose a in self.f { (choose b in self.f { (choose c in self.f { (choose d in self.f { d >= c }) >= b }) >= a }) >= a }) >= 0 }
+    fn so4(self) -> Bool { ({ a for a in self.f if ({ b for b in self.f if ({ c for c in self.f if ({ d for d in self.f if d >= c }).len() > 0 && c >= b }).len() > 0 && b >= a }).len() > 0 }).len() >= 0 }
+    fn t4(self, n: 0..=15) -> Int { if n == 0 { self.x } else { self.t4(n - 1) + self.t4(n - 1) + self.t4(n - 1) + self.t4(n - 1) } }
+    fn q13(self) -> Bool { self.t4(13) >= 0 }
+}
+model ch4 { init = State::init; next = State::b; invariants = [State::ch4]; deadlock = false; }
+model so4 { init = State::init; next = State::b; invariants = [State::so4]; deadlock = false; }
+model q13 { init = State::init; next = State::b; invariants = [State::q13]; deadlock = false; }
+"#;
+    for m in ["ch4", "so4", "q13"] {
+        let (elapsed, reason) = lower_only(src, m);
+        let reason = reason.unwrap_or_else(|| panic!("p1v residual::{m}: lowered for the GPU"));
+        assert!(
+            reason.contains("unrolling") || reason.contains("expression visits"),
+            "p1v residual::{m}: wrong reason: {reason}"
+        );
+        assert!(elapsed.as_secs_f64() < 5.0, "p1v residual::{m}: took {elapsed:?} to give up");
+    }
+}
+
+/// P2-AU: lowering is symbolic, so a part of a literal, an operand or an argument is emitted only
+/// where its value is used, while the engine evaluates them eagerly. Each model drops a failing
+/// `1 / self.k` (k = 0) a different way, and the GPU must report the CPU's error; the `ctl_*`
+/// controls (`||`, `&&`, `if` and `==>`, lazy in the engine too) must stay ok.
+#[test]
+fn parity_p2au_dropped_parts_keep_errors() {
+    let src = r#"
+type Opt = | No | Yes(0..=3)
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { k: 0..=2, x: 0..=3, s: Set<0..=3>, q: Seq<0..=3> }
+impl State {
+    action init() -> State { State { k: 0, x: 0, s: {1, 2}, q: [1] } }
+    action init1() -> State { State { k: 1, x: 0, s: {1, 2}, q: [1] } }
+    action dec(self) -> State { require self.k > 0; Self { ..self, k: self.k - 1, x: 1 } }
+    fn ign(self, v: 0..=3) -> Bool { true }
+    fn igq(self, q: Q) -> Bool { true }
+    fn igt(self, t: (Int, Int)) -> Bool { true }
+    action use_arg(self, v: 0..=3) -> State { Self { ..self, x: 2 } }
+    fn letc(self) -> Bool { let v = 1 / self.k; true }
+    fn lets(self) -> Bool { let q = [1, (1 / self.k)]; q.len() == 2 }
+    fn mwild(self) -> Bool { match Opt::Yes(1 / self.k) { Yes(_) => true, No => false } }
+    fn inv_set(self) -> Bool { 1 in {1, (1 / self.k)} }
+    fn inv_rin(self) -> Bool { !((0 - 1) in 4..=(1 / self.k)) }
+    fn inv_proj(self) -> Bool { Q { a: 1, c: (1 / self.k) }.a == 1 }
+    fn inv_ign(self) -> Bool { self.ign(1 / self.k) }
+    action p_rin_hi(self) -> State { require (0 - 1) in 4..=(1 / self.k); Self { ..self, x: 1 } }
+    action p_rin_ex(self) -> State { require (0 - 1) in 4..(1 / self.k); Self { ..self, x: 1 } }
+    action p_rin_var(self) -> State { require self.x in (self.x + 1)..=(1 / self.k); Self { ..self, x: 1 } }
+    action p_rin_lo(self) -> State { require 9 in (1 / self.k)..=4; Self { ..self, x: 1 } }
+    action p_setlit(self) -> State { require 1 in {1, (1 / self.k)}; Self { ..self, x: 1 } }
+    action p_setlit2(self) -> State { require 3 in {1, (1 / self.k)}; Self { ..self, x: 1 } }
+    action p_structeq(self) -> State { require !(Q { a: 0, c: (1 / self.k) } == Q { a: 1, c: 0 }); Self { ..self, x: 1 } }
+    action p_tupproj(self) -> State { require (1, (1 / self.k)).0 == 1; Self { ..self, x: 1 } }
+    action p_fieldproj(self) -> State { require Q { a: 1, c: (1 / self.k) }.a == 1; Self { ..self, x: 1 } }
+    action p_updover(self) -> State { require Q { ..Q { a: 0, c: (1 / self.k) }, c: 1 }.c == 1; Self { ..self, x: 1 } }
+    action p_ctoreq(self) -> State { require !(Opt::Yes((1 / self.k)) == Opt::No); Self { ..self, x: 1 } }
+    action p_maplit(self) -> State { require {0 -> 1, 1 -> (1 / self.k)}[0] == 1; Self { ..self, x: 1 } }
+    action p_ifsame(self) -> State { require (if (1 / self.k) == 0 { 1 } else { 1 }) == 1; Self { ..self, x: 1 } }
+    action p_fnarg(self) -> State { require self.ign((1 / self.k)); Self { ..self, x: 1 } }
+    action p_enab(self) -> State { require enabled(self.use_arg((1 / self.k))); Self { ..self, x: 1 } }
+    action p_letc(self) -> State { require self.letc(); Self { ..self, x: 1 } }
+    action p_lets(self) -> State { require self.lets(); Self { ..self, x: 1 } }
+    action p_mwild(self) -> State { require self.mwild(); Self { ..self, x: 1 } }
+    action p_seqidx(self) -> State { require [1, (1 / self.k)][0] == 1; Self { ..self, x: 1 } }
+    action p_seqlen(self) -> State { require [1, (1 / self.k)].len() == 2; Self { ..self, x: 1 } }
+    action p_head(self) -> State { require [1, (1 / self.k)].head() == 1; Self { ..self, x: 1 } }
+    action p_tail(self) -> State { require [(1 / self.k), 1].tail().len() == 1; Self { ..self, x: 1 } }
+    action p_slice(self) -> State { require [1, (1 / self.k), 2].slice(0, 1).len() == 1; Self { ..self, x: 1 } }
+    action p_keys(self) -> State { require { i -> (1 / self.k) for i: 0..=1 }.keys().len() == 2; Self { ..self, x: 1 } }
+    action p_tupne(self) -> State { require (1, (1 / self.k)) != (2, 0); Self { ..self, x: 1 } }
+    action p_nested(self) -> State { require ((1, (1 / self.k)), 2).1 == 2; Self { ..self, x: 1 } }
+    action p_structarg(self) -> State { require self.igq(Q { a: 1, c: (1 / self.k) }); Self { ..self, x: 1 } }
+    action p_tuparg(self) -> State { require self.igt((1, (1 / self.k))); Self { ..self, x: 1 } }
+    action p_ifstruct(self) -> State { require (if (1 / self.k) == 0 { Q { a: 1, c: 1 } } else { Q { a: 1, c: 1 } }).a == 1; Self { ..self, x: 1 } }
+    action p_setin_struct(self) -> State { require Q { a: 1, c: 1 } in {Q { a: 1, c: 1 }, Q { a: 2, c: (1 / self.k) }}; Self { ..self, x: 1 } }
+    action p_seteq(self) -> State { require self.s != {3, (1 / self.k)}; Self { ..self, x: 1 } }
+    action p_cat(self) -> State { require (self.q ++ [(1 / self.k)]).len() == 2; Self { ..self, x: 1 } }
+    action p_ctl_or(self) -> State { require (self.k == 0) || ((1 / self.k) == 0); Self { ..self, x: 1 } }
+    action p_ctl_and(self) -> State { require (self.k > 0) && ((1 / self.k) == 0); Self { ..self, x: 1 } }
+    action p_ctl_if(self) -> State { require if self.k == 0 { true } else { (1 / self.k) == 0 }; Self { ..self, x: 1 } }
+    action p_ctl_impl(self) -> State { require (self.k > 0) ==> ((1 / self.k) == 1); Self { ..self, x: 1 } }
+    action p_ctl_qtail(self) -> State { require self.q.len() > 0 && self.q.tail().len() == 0; Self { ..self, q: [] } }
+}
+model inv_set { init = State::init1; next = State::dec; invariants = [State::inv_set]; deadlock = false; }
+model inv_rin { init = State::init1; next = State::dec; invariants = [State::inv_rin]; deadlock = false; }
+model inv_proj { init = State::init1; next = State::dec; invariants = [State::inv_proj]; deadlock = false; }
+model inv_ign { init = State::init1; next = State::dec; invariants = [State::inv_ign]; deadlock = false; }
+"#;
+    let actions = [
+        "rin_hi",
+        "rin_ex",
+        "rin_var",
+        "rin_lo",
+        "setlit",
+        "setlit2",
+        "structeq",
+        "tupproj",
+        "fieldproj",
+        "updover",
+        "ctoreq",
+        "maplit",
+        "ifsame",
+        "fnarg",
+        "enab",
+        "letc",
+        "lets",
+        "mwild",
+        "seqidx",
+        "seqlen",
+        "head",
+        "tail",
+        "slice",
+        "keys",
+        "tupne",
+        "nested",
+        "structarg",
+        "tuparg",
+        "ifstruct",
+        "setin_struct",
+        "seteq",
+        "cat",
+        "ctl_or",
+        "ctl_and",
+        "ctl_if",
+        "ctl_impl",
+        "ctl_qtail",
+    ];
+    let mut src = src.to_owned();
+    for a in actions {
+        src.push_str(&format!(
+            "model {a} {{ init = State::init; next = State::p_{a}; deadlock = false; }}\n"
+        ));
+    }
+    let opts = Options::default();
+    for m in actions.into_iter().chain(["inv_set", "inv_rin", "inv_proj", "inv_ign"]) {
+        let prog = load_src(&src, m);
+        let cpu = cpu_check(&prog, &opts);
+        let expect_error = !m.starts_with("ctl_");
+        assert_eq!(
+            matches!(cpu.outcome, Outcome::Error { .. }),
+            expect_error,
+            "p2au::{m}: cpu {:?}",
+            cpu.outcome
+        );
+        assert_parity(&format!("p2au::{m}"), &prog);
+    }
+}
+
+/// P1-Y: lowering recurses once per level of nesting, so a long `else if` or `||` chain
+/// overflowed the lowering thread's stack and aborted the process. Past the nesting limit the
+/// spec falls back to the CPU; below it, it still runs on the GPU.
+#[test]
+fn p1y_deep_nesting_falls_back_to_cpu() {
+    fn spec(f: &str) -> String {
+        format!(
+            "struct State {{ x: 0..=7 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0 }} }}
+    action step(self) -> State {{ Self {{ x: (self.x + 1) % 8 }} }}
+    fn f(self) -> Bool {{ {f} }}
+}}
+model m {{ init = State::init; next = State::step; invariants = [State::f]; deadlock = false; }}
+"
+        )
+    }
+    fn elif(n: usize) -> String {
+        let mut f = String::new();
+        for i in 0..n {
+            f.push_str(&format!("if self.x == {} {{ {} }} else ", i % 8, i % 8 != 7 || i < 8));
+        }
+        f.push_str("{ true }");
+        f
+    }
+    fn or(n: usize) -> String {
+        (0..n).map(|i| format!("self.x == {}", i % 9)).collect::<Vec<_>>().join(" || ")
+    }
+    // The front end recurses too: give it the engine's stack.
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            let opts = Options::default();
+            for (shape, f) in [("elif", elif(3_000)), ("or", or(3_000))] {
+                let prog = load_src(&spec(&f), "m");
+                match gpu_check(&prog, &opts, Backend::PackedCpu).expect("packed cpu") {
+                    GpuCheckResult::Ineligible(e) => {
+                        assert!(e.reason.contains("nest"), "p1y::{shape}: wrong reason: {e}")
+                    }
+                    GpuCheckResult::Checked { .. } => panic!("p1y::{shape}: lowered for the GPU"),
+                }
+                assert!(matches!(cpu_check(&prog, &opts).outcome, Outcome::Ok), "p1y::{shape}");
+            }
+            assert_parity("p1y::elif_1500", &load_src(&spec(&elif(1_500)), "m"));
+        })
+        .expect("spawn")
+        .join()
+        .expect("p1y thread");
 }

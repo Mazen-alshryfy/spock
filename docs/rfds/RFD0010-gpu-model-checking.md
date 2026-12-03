@@ -151,6 +151,24 @@ Compiler & codegen highlights:
   unrolls is charged against a program-wide budget of 4M expression nodes, a lowered program may
   hold at most 1M nodes (the corpus peaks at 929K and 124K), and MSL/CUDA emission stops as soon as
   the source passes 8 MiB instead of building it whole first. All three fall back to the CPU.
+- Bounded work per state (P1-W). One thread expands one state inside a single dispatch, so the
+  lowering bounds what that costs: every set loop, one-word ones included, shares the trip
+  budget (65,536), and `program_work` counts each expression node once per loop trip and rejects
+  a program over 4M evaluations per state (about 50 ms at 10–15 ns per node; the corpus peaks at
+  1.8M). A loop whose bounds are known only at runtime checks its span when it starts and faults
+  to the CPU past the budget (`LoopBudgetExceeded`, fault 10). Lowering itself is bounded by 2M
+  `lower_expr` visits, which also stops recursion that inlines a call per element (the corpus
+  peaks at 375K), and by 2,000 levels of nesting, on a 256 MiB lowering thread; a lowered
+  program may nest at most 2,000 deep, since the emitters and the packed evaluator recurse on
+  ordinary stacks (P1-Y; the corpus peaks at 66 and 115). Each limit falls back to the CPU.
+- Eager errors (P2-AU). Lowering is symbolic: a part of a literal, an operand or an argument is
+  emitted only where its value is used, so a projection, a comparison that stops at the first
+  differing field, an ignored argument or an `if` with equal branches used to drop a part that
+  fails, which the engine evaluates and reports. Binders (`let`, parameters, an action's `let`)
+  now run every part that can fail, and the consumers of a literal (projections, indexing,
+  updates, comparisons, `in`, `len`, `head`, `tail`, `slice`, `keys`) run the errors of the
+  parts they drop; only the live slots of a sequence count. `&&`, `||`, `=>` and `if` stay lazy,
+  as in the engine.
 - `PreStep::Let` common subexpression elimination, straight-line per-action `run_actions`
   (eliminating `enabled_mask` + `switch(k)` warp divergence), constant-indexed `get_word`/`set_word`
   switches (`w <= 16`) for Apple GPU LLVM SROA register promotion, automatic per-action `noinline`

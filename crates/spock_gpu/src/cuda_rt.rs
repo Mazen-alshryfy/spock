@@ -864,6 +864,7 @@ fn decode_fault(prog: &PackedProgram, st: StatusWords, depth: u32) -> Option<Pac
         4 => Some(PackedOutcome::IntOverflow),
         8 => Some(PackedOutcome::SeqOverflow),
         9 => Some(PackedOutcome::SetDomainExceeded),
+        10 => Some(PackedOutcome::LoopBudgetExceeded),
         _ => Some(PackedOutcome::EvalError),
     }
 }
@@ -2071,6 +2072,14 @@ fn run_slab(
                     stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
                 }
 
+                // A table entry is a claim (bit 31 set) or a committed `sid + 1`, so every id
+                // must stay below 2^31: past it a committed entry reads as a claim (P3).
+                if seen_count.saturating_add(cand_count) >= 1 << 31 {
+                    return Err(format!(
+                        "CUDA SLAB would hold {} states, over its limit of 2^31 - 1",
+                        seen_count.saturating_add(cand_count)
+                    ));
+                }
                 let t2 = Instant::now();
                 status_buf.upload_pod(&StatusWords::default())?;
                 let cc_u32 = checked_u32(cand_count, "cuda slab cand_count")?;

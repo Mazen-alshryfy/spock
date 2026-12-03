@@ -40,6 +40,9 @@ pub enum PackedOutcome {
     /// A runtime set expression produced an element outside the finite GPU bitset domain
     /// (P0-U / P2-AN); caller should fall back to Cranelift CPU for exact set semantics.
     SetDomainExceeded,
+    /// A loop with runtime bounds was wider than the per-thread GPU loop budget (P1-W); caller
+    /// should fall back to Cranelift CPU.
+    LoopBudgetExceeded,
     /// A runtime evaluation error (division by zero, out-of-domain map read, etc.) occurred;
     /// caller should fall back to `spock_engine` to report the exact error trace.
     EvalError,
@@ -56,6 +59,7 @@ enum EvalFault {
     IntOverflow,
     SeqOverflow,
     SetDomainExceeded,
+    LoopBudget,
     RangeViolation(usize),
     EvalError,
 }
@@ -312,6 +316,13 @@ fn eval_expr(
         PExpr::QuantRange { exists, var, lo, hi, body } => {
             let a = eval_expr(lo, cur, next, vars)?;
             let b = eval_expr(hi, cur, next, vars)?;
+            // The same span check as the emitted loop (P1-W).
+            if a <= b
+                && crate::lower::quant_range_is_dynamic(lo, hi)
+                && (b as u64).wrapping_sub(a as u64) >= crate::lower::MAX_QUANT_RANGE_SPAN as u64
+            {
+                return Err(EvalFault::LoopBudget);
+            }
             for v in a..=b {
                 vars.push((*var, v));
                 let res = eval_expr(body, cur, next, vars);
@@ -508,6 +519,7 @@ pub fn run_packed_cpu(
                             Err(EvalFault::SetDomainExceeded) => {
                                 return PackedOutcome::SetDomainExceeded;
                             }
+                            Err(EvalFault::LoopBudget) => return PackedOutcome::LoopBudgetExceeded,
                             Err(EvalFault::EvalError | EvalFault::RangeViolation(_)) => {
                                 return PackedOutcome::EvalError;
                             }
@@ -519,6 +531,7 @@ pub fn run_packed_cpu(
                             Err(EvalFault::SetDomainExceeded) => {
                                 return PackedOutcome::SetDomainExceeded;
                             }
+                            Err(EvalFault::LoopBudget) => return PackedOutcome::LoopBudgetExceeded,
                             Err(EvalFault::EvalError | EvalFault::RangeViolation(_)) => {
                                 return PackedOutcome::EvalError;
                             }
@@ -539,6 +552,7 @@ pub fn run_packed_cpu(
                         EvalFault::IntOverflow => PackedOutcome::IntOverflow,
                         EvalFault::SeqOverflow => PackedOutcome::SeqOverflow,
                         EvalFault::SetDomainExceeded => PackedOutcome::SetDomainExceeded,
+                        EvalFault::LoopBudget => PackedOutcome::LoopBudgetExceeded,
                         EvalFault::RangeViolation(_) => {
                             PackedOutcome::InvariantViolated { name: fname, depth: depth + 1 }
                         }
@@ -563,6 +577,7 @@ pub fn run_packed_cpu(
                             Err(EvalFault::SetDomainExceeded) => {
                                 return PackedOutcome::SetDomainExceeded;
                             }
+                            Err(EvalFault::LoopBudget) => return PackedOutcome::LoopBudgetExceeded,
                             Err(_) => return PackedOutcome::EvalError,
                         }
                     }
@@ -583,6 +598,7 @@ pub fn run_packed_cpu(
                         Err(EvalFault::SetDomainExceeded) => {
                             return PackedOutcome::SetDomainExceeded;
                         }
+                        Err(EvalFault::LoopBudget) => return PackedOutcome::LoopBudgetExceeded,
                         Err(_) => return PackedOutcome::EvalError,
                     }
                 }
@@ -601,6 +617,7 @@ pub fn run_packed_cpu(
                         Err(EvalFault::SetDomainExceeded) => {
                             return PackedOutcome::SetDomainExceeded;
                         }
+                        Err(EvalFault::LoopBudget) => return PackedOutcome::LoopBudgetExceeded,
                         Err(_) => return PackedOutcome::EvalError,
                     }
                 }
@@ -617,6 +634,7 @@ pub fn run_packed_cpu(
                             Err(EvalFault::SetDomainExceeded) => {
                                 return PackedOutcome::SetDomainExceeded;
                             }
+                            Err(EvalFault::LoopBudget) => return PackedOutcome::LoopBudgetExceeded,
                             Err(_) => return PackedOutcome::EvalError,
                         }
                     }
@@ -637,6 +655,7 @@ pub fn run_packed_cpu(
                         Err(EvalFault::SetDomainExceeded) => {
                             return PackedOutcome::SetDomainExceeded;
                         }
+                        Err(EvalFault::LoopBudget) => return PackedOutcome::LoopBudgetExceeded,
                         Err(_) => return PackedOutcome::EvalError,
                     },
                 };
