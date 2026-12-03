@@ -345,3 +345,23 @@ model every {
         run.stdout
     );
 }
+
+#[test]
+fn spock_test_handles_deep_expressions_without_stack_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = 1_500usize;
+    let terms = (0..n).map(|i| format!("self.x == {}", i % 2)).collect::<Vec<_>>().join(" || ");
+    let spec = format!(
+        "struct State {{ x: 0..=1, k: 0..=1 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0, k: 0 }} }}
+    action b(self) -> State {{ require self.k < 1; Self {{ ..self, k: 1 }} }}
+    fn inv(self) -> Bool {{ {terms} }}
+}}
+model m {{ init = State::init; next = State::b; invariants = [State::inv]; deadlock = false; }}"
+    );
+    fs::write(dir.path().join("deep.spock"), spec).unwrap();
+    let run = spock(dir.path(), &["test", "deep.spock"]);
+    assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("ok    deep.spock m ("), "{}", run.stdout);
+}

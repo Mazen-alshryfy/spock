@@ -20,6 +20,18 @@ use spock_syntax::{Diagnostic, ast};
 pub use lower::{lower, lower_abstract, lower_with_expect, lower_with_expect_abstract};
 pub use trace::trace;
 
+#[inline(always)]
+pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        f()
+    }
+}
+
 /// What outcome `spock test` expects a model to produce. Without `expect = ..;`, a model
 /// expects [`Expect::Ok`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

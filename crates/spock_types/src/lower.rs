@@ -1757,6 +1757,10 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr_inner(&mut self, b: &mut Body, e: &Expr, want: Option<Ty>) -> R<ir::Expr> {
+        crate::grow_stack(|| self.expr_inner_body(b, e, want))
+    }
+
+    fn expr_inner_body(&mut self, b: &mut Body, e: &Expr, want: Option<Ty>) -> R<ir::Expr> {
         use ir::ExprKind as K;
         let span = e.span;
         match &e.kind {
@@ -2728,6 +2732,10 @@ impl<'a> Lowerer<'a> {
     /// `{}`, `[]`, a constructor of a used file's type, which the expected type names, and
     /// `Some(..)`, sets, sequences and `if`s of those.
     fn needs_context(&self, b: &Body, e: &Expr) -> bool {
+        crate::grow_stack(|| self.needs_context_inner(b, e))
+    }
+
+    fn needs_context_inner(&self, b: &Body, e: &Expr) -> bool {
         let used_ctor = |p: &ast::Path| matches!(p.segments.as_slice(), [name] if self.used_ctor(b, &name.text));
         match &e.kind {
             ExprKind::Path(p) => p.text() == "None" || used_ctor(p),
@@ -3401,6 +3409,10 @@ impl<'a> Lowerer<'a> {
 
     /// The step `e` takes: a state, an action call, or a choice of steps.
     fn step(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {
+        crate::grow_stack(|| self.step_inner(b, e, state))
+    }
+
+    fn step_inner(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {
         match &e.kind {
             ExprKind::AnyOf(branches) => Ok(ir::Step::Any(
                 branches.iter().map(|br| self.step_branch(b, br, state)).collect::<R<_>>()?,
@@ -4555,6 +4567,10 @@ impl Head {
 
 /// Every one-segment name in `e`.
 fn names_in<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
+    crate::grow_stack(|| names_in_inner(e, out));
+}
+
+fn names_in_inner<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
     let mut walk = |e: &'e Expr| names_in(e, out);
     match &e.kind {
         ExprKind::Path(p) => {
@@ -4680,6 +4696,10 @@ fn bound_text(e: &Expr, minus: Option<i64>) -> String {
 }
 
 fn strip_expr_spans(e: &mut ir::Expr) {
+    crate::grow_stack(|| strip_expr_spans_inner(e));
+}
+
+fn strip_expr_spans_inner(e: &mut ir::Expr) {
     e.span = ir::Span::default();
     match &mut e.kind {
         ir::ExprKind::Bool(_)

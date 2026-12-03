@@ -189,6 +189,10 @@ fn visit(
 }
 
 fn expr(e: &mut Expr, new: &[ConstId]) {
+    crate::grow_stack(|| expr_inner(e, new));
+}
+
+fn expr_inner(e: &mut Expr, new: &[ConstId]) {
     match &mut e.kind {
         ExprKind::Const(id) => *id = new[id.index()],
         ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Atom(..) | ExprKind::Local(_) => {}
@@ -259,6 +263,10 @@ fn domain(d: &mut Domain, new: &[ConstId]) {
 }
 
 fn step(s: &mut Step, new: &[ConstId]) {
+    crate::grow_stack(|| step_inner(s, new));
+}
+
+fn step_inner(s: &mut Step, new: &[ConstId]) {
     match s {
         Step::Yield(e) => expr(e, new),
         Step::Stop => {}
@@ -288,6 +296,10 @@ fn step(s: &mut Step, new: &[ConstId]) {
 }
 
 fn temporal(t: &mut Temporal, new: &[ConstId]) {
+    crate::grow_stack(|| temporal_inner(t, new));
+}
+
+fn temporal_inner(t: &mut Temporal, new: &[ConstId]) {
     match t {
         Temporal::State(_, args) | Temporal::Step(_, args) => {
             args.iter_mut().for_each(|a| expr(a, new))

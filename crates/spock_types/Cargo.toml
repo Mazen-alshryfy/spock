@@ -11,3 +11,6 @@ repository.workspace = true
 spock_ir = { workspace = true }
 spock_syntax = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+stacker = { workspace = true }

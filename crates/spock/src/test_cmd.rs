@@ -134,23 +134,27 @@ pub fn run(args: TestArgs) -> ExitCode {
         (0..tasks.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..jobs {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= tasks.len() {
-                        break;
+            std::thread::Builder::new()
+                .name("spock-test".to_owned())
+                .stack_size(16 << 20)
+                .spawn_scoped(scope, || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= tasks.len() {
+                            break;
+                        }
+                        let res = run_task(
+                            &tasks[i],
+                            &options,
+                            cache.as_ref(),
+                            no_cache,
+                            cache_dir.as_deref(),
+                            color,
+                        );
+                        *results[i].lock().expect("slot lock") = Some(res);
                     }
-                    let res = run_task(
-                        &tasks[i],
-                        &options,
-                        cache.as_ref(),
-                        no_cache,
-                        cache_dir.as_deref(),
-                        color,
-                    );
-                    *results[i].lock().expect("slot lock") = Some(res);
-                }
-            });
+                })
+                .expect("spawn spock test worker");
         }
     });
 

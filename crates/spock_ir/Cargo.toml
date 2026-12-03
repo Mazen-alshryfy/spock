@@ -10,3 +10,6 @@ repository.workspace = true
 [dependencies]
 # The engine's reports and the cache's keys (RFD0002) serialize the program's ids and the program.
 serde = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+stacker = { workspace = true }

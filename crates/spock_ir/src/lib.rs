@@ -554,6 +554,10 @@ impl Step {
     /// Calls `expr` on every expression in the step, as [`Expr::visit`] does, and `bind` on the
     /// action of every [`Step::Bind`].
     pub fn visit(&self, expr: &mut dyn FnMut(&Expr), bind: &mut dyn FnMut(ActionId)) {
+        grow_stack(|| self.visit_inner(expr, bind));
+    }
+
+    fn visit_inner(&self, expr: &mut dyn FnMut(&Expr), bind: &mut dyn FnMut(ActionId)) {
         match self {
             Step::Yield(e) => e.visit(expr),
             Step::Stop => {}
@@ -589,6 +593,10 @@ impl Step {
 impl Expr {
     /// Calls `f` on this expression and every expression inside it, outside in.
     pub fn visit(&self, f: &mut dyn FnMut(&Expr)) {
+        grow_stack(|| self.visit_inner(f));
+    }
+
+    fn visit_inner(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         let domain = |d: &Domain, f: &mut dyn FnMut(&Expr)| {
             if let Domain::Set(set) = d {
@@ -668,6 +676,18 @@ impl Expr {
                 f(id);
             }
         });
+    }
+}
+
+#[inline(always)]
+pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        f()
     }
 }
 

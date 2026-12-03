@@ -264,6 +264,10 @@ impl<'p> Validator<'p> {
     }
 
     fn step(&self, step: &Step, scope: &Scope) -> Result {
+        crate::grow_stack(|| self.step_inner(step, scope))
+    }
+
+    fn step_inner(&self, step: &Step, scope: &Scope) -> Result {
         match step {
             Step::Yield(state) => self.expr(state, scope),
             Step::Stop => Ok(()),
@@ -386,6 +390,10 @@ impl<'p> Validator<'p> {
     }
 
     fn expr(&self, expr: &Expr, scope: &Scope) -> Result {
+        crate::grow_stack(|| self.expr_inner(expr, scope))
+    }
+
+    fn expr_inner(&self, expr: &Expr, scope: &Scope) -> Result {
         let span = expr.span;
         self.ty(expr.ty, span)?;
         match &expr.kind {

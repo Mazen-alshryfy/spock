@@ -650,6 +650,10 @@ impl Parser {
 
     /// An expression whose operators are all at `min_level` or tighter.
     fn binary(&mut self, min_level: u8, r: Restrict) -> Result<Expr> {
+        grow_stack(|| self.binary_inner(min_level, r))
+    }
+
+    fn binary_inner(&mut self, min_level: u8, r: Restrict) -> Result<Expr> {
         let mut lhs = self.prefix(r)?;
         let mut last_level = None;
         while let Some((op, level, assoc)) = infix(self.peek()) {
@@ -682,6 +686,10 @@ impl Parser {
     }
 
     fn prefix(&mut self, r: Restrict) -> Result<Expr> {
+        grow_stack(|| self.prefix_inner(r))
+    }
+
+    fn prefix_inner(&mut self, r: Restrict) -> Result<Expr> {
         let op = match self.peek() {
             Tok::Punct(Punct::Bang) => UnaryOp::Not,
             Tok::Punct(Punct::Minus) => UnaryOp::Neg,
@@ -981,24 +989,30 @@ impl Parser {
     }
 
     fn if_expr(&mut self) -> Result<Expr> {
-        let start = self.expect_kw(Keyword::If)?;
-        let cond = self.expr_restricted(NO_STRUCT)?;
-        let then = self.block()?;
-        let otherwise = if self.eat_kw(Keyword::Else) {
-            if self.at_kw(Keyword::If) {
-                Some(Box::new(self.if_expr()?))
-            } else {
-                let block = self.block()?;
-                Some(Box::new(Expr { span: block.span, kind: ExprKind::Block(block) }))
+        let mut branches = Vec::new();
+        let mut acc: Option<Expr> = None;
+        loop {
+            let start = self.expect_kw(Keyword::If)?;
+            let cond = self.expr_restricted(NO_STRUCT)?;
+            let then = self.block()?;
+            branches.push((start, cond, then));
+            if !self.eat_kw(Keyword::Else) {
+                break;
             }
-        } else {
-            None
-        };
-        let end = otherwise.as_ref().map_or(then.span, |e| e.span);
-        Ok(Expr {
-            kind: ExprKind::If { cond: Box::new(cond), then, otherwise },
-            span: start.to(end),
-        })
+            if !self.at_kw(Keyword::If) {
+                let block = self.block()?;
+                acc = Some(Expr { span: block.span, kind: ExprKind::Block(block) });
+                break;
+            }
+        }
+        for (start, cond, then) in branches.into_iter().rev() {
+            let end = acc.as_ref().map_or(then.span, |e| e.span);
+            acc = Some(Expr {
+                kind: ExprKind::If { cond: Box::new(cond), then, otherwise: acc.map(Box::new) },
+                span: start.to(end),
+            });
+        }
+        Ok(acc.expect("at least one if branch"))
     }
 
     fn match_expr(&mut self) -> Result<Expr> {
@@ -1135,6 +1149,18 @@ impl Parser {
             }
             _ => Err(self.unexpected("a pattern")),
         }
+    }
+}
+
+#[inline(always)]
+fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        f()
     }
 }
 

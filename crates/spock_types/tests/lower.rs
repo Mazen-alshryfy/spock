@@ -1138,3 +1138,47 @@ model m { init = State::init; next = State::next; deadlock = false; }";
     let ty2 = |name: &str| f2.iter().find(|f| f.name == name).unwrap().ty;
     assert_ne!(ty2("o"), ty2("p"));
 }
+
+#[test]
+fn deeply_nested_expressions_do_not_overflow_stack() {
+    // Regression test for P1-X: 3,000-level expressions across all shapes must parse, lower,
+    // and validate cleanly even on a small 2 MiB thread stack.
+    let n = 3_000usize;
+    let shapes = [
+        ("or", (0..n).map(|i| format!("self.x == {}", i % 2)).collect::<Vec<_>>().join(" || ")),
+        ("add", format!("({}) == 0", vec!["0"; n].join(" + "))),
+        (
+            "elseif",
+            format!(
+                "{} {{ true }}",
+                (0..n)
+                    .map(|i| format!("if self.x == {} {{ false }} else", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        ),
+        ("not", format!("{}(self.x >= 0)", "!".repeat(n))),
+        ("rsub", format!("{}0{} == 0", "0 - (".repeat(n), ")".repeat(n))),
+    ];
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            for (name, expr) in shapes {
+                let source = format!(
+                    "struct State {{ x: 0..=1, k: 0..=1 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0, k: 0 }} }}
+    action b(self) -> State {{ require self.k < 1; Self {{ ..self, k: 1 }} }}
+    fn inv(self) -> Bool {{ {expr} }}
+}}
+model m {{ init = State::init; next = State::b; invariants = [State::inv]; deadlock = false; }}"
+                );
+                let p = load(&format!("{name}.spock"), &source, None)
+                    .unwrap_or_else(|e| panic!("{name}: {}", e.message));
+                assert_eq!(p.validate(), Ok(()), "{name}");
+            }
+        })
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("no stack overflow");
+}
