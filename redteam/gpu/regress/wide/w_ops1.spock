@@ -1,0 +1,51 @@
+// Wide (multi-word) BitSet probes: s mirrors the shadow bitmask m over 8 values at word
+// boundaries (0, 31, 32, 63, 64, 95, 96, 99). Invariants cross-check every set operation against m.
+fn val(i: 0..=7) -> 0..=99 { if i == 0 { 0 } else if i == 1 { 31 } else if i == 2 { 32 } else if i == 3 { 63 } else if i == 4 { 64 } else if i == 5 { 95 } else if i == 6 { 96 } else { 99 } }
+fn pow2(i: 0..=7) -> 1..=128 { if i == 0 { 1 } else if i == 1 { 2 } else if i == 2 { 4 } else if i == 3 { 8 } else if i == 4 { 16 } else if i == 5 { 32 } else if i == 6 { 64 } else { 128 } }
+fn bit(m: 0..=255, i: 0..=7) -> Bool { (m / pow2(i)) % 2 == 1 }
+fn popc(m: 0..=255) -> 0..=8 { (m % 2) + ((m / 2) % 2) + ((m / 4) % 2) + ((m / 8) % 2) + ((m / 16) % 2) + ((m / 32) % 2) + ((m / 64) % 2) + ((m / 128) % 2) }
+
+const EDGE: Set<0..=99> = {31, 32, 63, 64, 95, 96};
+struct State { s: Set<0..=99>, m: 0..=255 }
+
+impl State {
+    action init() -> State { State { s: {}, m: 0 } }
+    action add(self, i: 0..=7) -> State { require !bit(self.m, i); Self { s: self.s | {val(i)}, m: self.m + pow2(i) } }
+    action del(self, i: 0..=7) -> State { require bit(self.m, i); Self { s: self.s - {val(i)}, m: self.m - pow2(i) } }
+    action next(self) -> State { any { any i in 0..=7 { self.add(i) }, any i in 0..=7 { self.del(i) } } }
+    fn member(self) -> Bool { all i in 0..=7 { (val(i) in self.s) == bit(self.m, i) } }
+    fn others_absent(self) -> Bool { !(1 in self.s) && !(30 in self.s) && !(33 in self.s) && !(62 in self.s) && !(65 in self.s) && !(98 in self.s) }
+    fn length(self) -> Bool { self.s.len() == popc(self.m) }
+    fn edge_inter(self) -> Bool { (self.s & EDGE).len() == popc(self.m) - (if bit(self.m, 0) { 1 } else { 0 }) - (if bit(self.m, 7) { 1 } else { 0 }) }
+    fn edge_union(self) -> Bool { (self.s | EDGE).len() == 6 + (if bit(self.m, 0) { 1 } else { 0 }) + (if bit(self.m, 7) { 1 } else { 0 }) }
+    fn diff(self) -> Bool { (self.s - EDGE).len() + (self.s & EDGE).len() == self.s.len() }
+    fn subset(self) -> Bool { (self.s <= EDGE) == (!bit(self.m, 0) && !bit(self.m, 7)) }
+    fn eq_self(self) -> Bool { (self.s | {}) == self.s && self.s & self.s == self.s }
+    fn quant_all(self) -> Bool { all x in self.s { x == 0 || x == 31 || x == 32 || x == 63 || x == 64 || x == 95 || x == 96 || x == 99 } }
+    fn quant_any(self) -> Bool { (any x in self.s { x > 63 }) == (bit(self.m, 4) || bit(self.m, 5) || bit(self.m, 6) || bit(self.m, 7)) }
+    fn comp(self) -> Bool { { x for x in self.s if x >= 64 }.len() == (if bit(self.m, 4) { 1 } else { 0 }) + (if bit(self.m, 5) { 1 } else { 0 }) + (if bit(self.m, 6) { 1 } else { 0 }) + (if bit(self.m, 7) { 1 } else { 0 }) }
+    fn minmax(self) -> Bool { self.m == 0 || (self.s.min() == val(if bit(self.m, 0) { 0 } else { if bit(self.m, 1) { 1 } else { if bit(self.m, 2) { 2 } else { if bit(self.m, 3) { 3 } else { if bit(self.m, 4) { 4 } else { if bit(self.m, 5) { 5 } else { if bit(self.m, 6) { 6 } else { 7 } } } } } } }) && self.s.max() == val(if bit(self.m, 7) { 7 } else { if bit(self.m, 6) { 6 } else { if bit(self.m, 5) { 5 } else { if bit(self.m, 4) { 4 } else { if bit(self.m, 3) { 3 } else { if bit(self.m, 2) { 2 } else { if bit(self.m, 1) { 1 } else { 0 } } } } } } })) }
+    fn chooser(self) -> Bool { !(bit(self.m, 4) || bit(self.m, 5)) || (choose x in self.s { x >= 64 }) == (if bit(self.m, 4) { 64 } else { 95 }) }
+    fn never_63_64(self) -> Bool { !(63 in self.s && 64 in self.s) }
+    fn never_full(self) -> Bool { self.s.len() < 8 }
+    fn never_31_96_99(self) -> Bool { !({31, 96, 99} <= self.s) }
+}
+
+model ops { init = State::init; next = State::next; invariants = [State::member, State::others_absent, State::length, State::edge_inter, State::edge_union, State::diff, State::subset, State::eq_self, State::quant_all, State::quant_any, State::comp, State::minmax, State::chooser]; deadlock = false; }
+model v63_64 { init = State::init; next = State::next; invariants = [State::member, State::never_63_64]; deadlock = false; }
+model vfull { init = State::init; next = State::next; invariants = [State::length, State::never_full]; deadlock = false; }
+model v31_96_99 { init = State::init; next = State::next; invariants = [State::never_31_96_99]; deadlock = false; }
+
+model o_member { init = State::init; next = State::next; invariants = [State::member]; deadlock = false; }
+model o_others_absent { init = State::init; next = State::next; invariants = [State::others_absent]; deadlock = false; }
+model o_length { init = State::init; next = State::next; invariants = [State::length]; deadlock = false; }
+model o_edge_inter { init = State::init; next = State::next; invariants = [State::edge_inter]; deadlock = false; }
+model o_edge_union { init = State::init; next = State::next; invariants = [State::edge_union]; deadlock = false; }
+model o_diff { init = State::init; next = State::next; invariants = [State::diff]; deadlock = false; }
+model o_subset { init = State::init; next = State::next; invariants = [State::subset]; deadlock = false; }
+model o_eq_self { init = State::init; next = State::next; invariants = [State::eq_self]; deadlock = false; }
+model o_quant_all { init = State::init; next = State::next; invariants = [State::quant_all]; deadlock = false; }
+model o_quant_any { init = State::init; next = State::next; invariants = [State::quant_any]; deadlock = false; }
+model o_comp { init = State::init; next = State::next; invariants = [State::comp]; deadlock = false; }
+model o_minmax { init = State::init; next = State::next; invariants = [State::minmax]; deadlock = false; }
+model o_chooser { init = State::init; next = State::next; invariants = [State::chooser]; deadlock = false; }

@@ -1,0 +1,18 @@
+// Seqs in step properties and in enabled.
+struct State { s: Seq<0..=2>, n: 0..=4 }
+
+impl State {
+    action init() -> State { State { s: [], n: 0 } }
+    action put(self, v: 0..=2) -> State { require self.n < 4 && self.s.len() < 3; Self { s: self.s.push(v), n: self.n + 1 } }
+    action take(self) -> State { require self.s.len() > 0; Self { s: self.s.tail(), n: self.n } }
+    action next(self) -> State { any { any v in 0..=2 { self.put(v) }, self.take() } }
+    fn grows_or_shrinks(self, next: State) -> Bool {
+        next.s.len() == self.s.len() + 1 && next.s.slice(0, self.s.len()) == self.s
+            || next.s.len() + 1 == self.s.len() && next.s == self.s.tail()
+    }
+    fn fifo(self, next: State) -> Bool { next.s.len() <= self.s.len() || next.s[next.s.len() - 1] != 2 || self.n != 2 }
+    fn can_take(self) -> Bool { enabled(self.take()) == (self.s.len() > 0) }
+}
+
+model ok { init = State::init; next = State::next; step_properties = [State::grows_or_shrinks]; invariants = [State::can_take]; deadlock = false; }
+model fifo { init = State::init; next = State::next; step_properties = [State::fifo]; deadlock = false; }

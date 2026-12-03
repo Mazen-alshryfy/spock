@@ -1,0 +1,17 @@
+// Scale model for spock_gpu: 512 state bits (16 words; the get_word/set_word switch covers w <= 16).
+// 131,072 initial states, each a chain of 256: exactly 33,554,432 distinct = generated, depth 256.
+struct State { c: 0..=255, w: 0..=131071, p0: 0..=1073741823, p1: 0..=1073741823, p2: 0..=1073741823, p3: 0..=1073741823, p4: 0..=1073741823, p5: 0..=1073741823, p6: 0..=1073741823, p7: 0..=1073741823, p8: 0..=1073741823, p9: 0..=1073741823, p10: 0..=1073741823, p11: 0..=1073741823, p12: 0..=1073741823, p13: 0..=1073741823, p14: 0..=1073741823, p15: 0..=1073741823, p16: 0..=127 }
+
+impl State {
+    action init() -> State { any v in 0..=131071 { State { c: 0, w: v, p0: 357913941, p1: 357913941, p2: 357913941, p3: 357913941, p4: 357913941, p5: 357913941, p6: 357913941, p7: 357913941, p8: 357913941, p9: 357913941, p10: 357913941, p11: 357913941, p12: 357913941, p13: 357913941, p14: 357913941, p15: 357913941, p16: 42 } } }
+    action next(self) -> State {
+        require self.c < 255;
+        Self { ..self, c: self.c + 1 }
+    }
+}
+
+model conv {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}

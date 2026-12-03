@@ -1,0 +1,20 @@
+// P0 probe: without `*`, bitsets or constants beyond 1e6 the Metal kernel evaluates in int32,
+// and range fields up to 31 bits wide make sums wrap.
+struct State { x: 0..=1000000000, bad: Bool }
+
+impl State {
+    action init() -> State { State { x: 1000000000, bad: false } }
+    action flag(self) -> State {
+        require !self.bad && self.x + self.x + self.x > self.x;
+        Self { ..self, bad: true }
+    }
+    action next(self) -> State { any { self.flag(), self } }
+    fn not_bad(self) -> Bool { !self.bad }
+}
+
+model wrap {
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_bad];
+    deadlock = false;
+}

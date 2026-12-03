@@ -1,0 +1,19 @@
+// Probe: a guard comparing with a runtime payload constructor (PackBits with a range part).
+struct State { o: Option<0..=2>, x: 0..=2 }
+
+impl State {
+    action init() -> State { State { o: Some(1), x: 0 } }
+    action bump(self) -> State {
+        require self.x < 2 && self.o != Some(self.x);
+        Self { ..self, x: self.x + 1 }
+    }
+    action next(self) -> State { self.bump() }
+    fn ok(self) -> Bool { self.x <= 2 }
+}
+
+model pb {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+    deadlock = false;
+}

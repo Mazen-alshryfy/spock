@@ -1,0 +1,9 @@
+struct P { a: 0..=2, c: Bool }
+struct State { p: P, b: Bool }
+
+impl State {
+    action init() -> State { State { p: P { a: 2, c: true }, b: false } }
+    action next(self) -> State { Self { ..self, b: self.p == P { a: 2 + 1, c: true } } }
+}
+
+model m { init = State::init; next = State::next; deadlock = false; }

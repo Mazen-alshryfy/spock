@@ -1,0 +1,18 @@
+// spock_engine: one state with 2^19 new successors (the seen set starts at 2^20 slots and grows
+// only between states). A narrow chain long enough to start a batch (3753385: three narrow levels, then 16 to 256
+// levels per command buffer), then one state with 262144 successors inside the batch: more than
+// the batch's frontier and table budgets (8 new states per frontier state). Exact counts:
+// 13 chain states + 262144 leaves.
+struct State { phase: 0..=40, a: 0..=63, b: 0..=63, c: 0..=63, d: 0..=63 }
+impl State {
+    action init() -> State { State { phase: 0, a: 0, b: 0, c: 0, d: 0 } }
+    action walk(self) -> State { require self.phase < 12; Self { ..self, phase: self.phase + 1 } }
+    action burst(self) -> State {
+        require self.phase == 12;
+        any a in 0..=63, b in 0..=63, c in 0..=63, d in 0..=1 { Self { phase: self.phase + 1, a, b, c, d } }
+    }
+
+    action next(self) -> State { any { self.walk(), self.burst() } }
+    fn inv(self) -> Bool { true }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }

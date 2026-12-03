@@ -1,0 +1,36 @@
+// P2-AI: a Metal compiler failure makes spock_gpu::check return Err on a valid spec (no CPU fallback).
+// Engine: "step property State::sp is violated" (depth 2). PackedCpu: property:State::sp@2.
+// Metal (gpu4, 04:06 tree): run_error "pipeline expand_frontier: Compilation failed due to an interrupted
+// connection: XPC_ERROR_CONNECTION_INTERRUPTED. This error occurred after multiple retries." (3/3 runs).
+// MTLCompilerService dies with SIGSEGV (KERN_INVALID_ADDRESS 0x10) in
+// llvm::DominatorTreeBase<BasicBlock>::findNearestCommonDominator under AGXCompilePlan::execute /
+// AIRNTEmitPipelineImage (Apple AGX backend bug). The trigger is the inlined check_step_props
+// (msl.rs:336 emits `inline int check_step_props`) holding steps_to(a1) where a1 requires !enabled(a0)
+// and a0 has a `%` guard and an overflowing branch; emitting that one function noinline compiles in 163 ms.
+// Ours: lib.rs:203 `metal_rt::run_metal(...)?` propagates the compile error out of check_with_options.
+// Found by gpu_fuzz.py seed 21671 (gfz9); the same Err hits specs/paxos.spock three_acceptors (compiler
+// OOM on 192 MB of MSL).
+struct State {
+    f0: -2..=2,
+    f1: -1000000000..=1000000000,
+    f2: 0..=3,
+    c: Bool,
+    pad0: 0..=1073741823,
+    pad1: 0..=1073741823,
+}
+
+impl State {
+    action init() -> State { State { f0: -2, f1: -1000000000, f2: 3, c: false, pad0: 7, pad1: 9 } }
+    action a0(self) -> State {
+        require self.f2 % self.f1 <= 1000000;
+        any { Self { ..self, c: true }, Self { ..self, f1: self.f1 - self.f1 + 2147483647 + 1000001 } }
+    }
+    action a1(self) -> State {
+        require !enabled(self.a0());
+        if self.f2 == 2 { Self { ..self, f0: 0 } } else { Self { ..self, f0: self.f0 + (self.f0 + self.f0) * 3, c: false } }
+    }
+    action next(self) -> State { any { self.a0(), self.a1() } }
+    fn sp(self, next: State) -> Bool { next == self || steps_to(self.a1(), next) }
+}
+
+model m { init = State::init; next = State::next; step_properties = [State::sp]; deadlock = false; }

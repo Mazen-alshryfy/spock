@@ -1,0 +1,26 @@
+// flatten over a constant map of sets (reachable.spock's shape): { SUCC[n] for n in s }.flatten(),
+// with a filter, the empty frontier, and a self-loop.
+const SUCC: Map<0..=5, Set<0..=5>> = { 0 -> {1, 2}, 1 -> {3}, 2 -> {3, 4}, 3 -> {}, 4 -> {4, 5}, 5 -> {0} };
+
+struct State { s: Set<0..=5>, seen: Set<0..=5>, n: 0..=6 }
+
+impl State {
+    action init() -> State { any r in 0..=5 { require r % 2 == 0; State { s: {r}, seen: {r}, n: 0 } } }
+    action step(self) -> State {
+        require self.n < 6;
+        let nxt = { SUCC[v] for v in self.s }.flatten();
+        Self { s: nxt - self.seen, seen: self.seen | nxt, n: self.n + 1 }
+    }
+    action filt(self) -> State {
+        require self.n < 6;
+        let nxt = { SUCC[v] for v in self.s if v != 2 }.flatten();
+        Self { s: nxt, seen: self.seen | nxt, n: self.n + 1 }
+    }
+    action next(self) -> State { any { self.step(), self.filt() } }
+    fn inv(self) -> Bool { !(5 in self.seen && 3 in self.seen && self.n == 3) }
+    fn reach(self) -> Bool { self.seen.len() < 6 }
+}
+
+model inv { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model reach { init = State::init; next = State::next; invariants = [State::reach]; deadlock = false; }
+model sweep { init = State::init; next = State::next; deadlock = false; }

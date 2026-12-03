@@ -1,0 +1,18 @@
+type R3 = 0..=3;
+struct P { v: 0..=7 }
+
+struct State { m: Map<0..=1, 0..=3>, t: 0..=1 }
+
+impl State {
+    action init() -> State { State { m: { k -> 0 for k in 0..=1 }, t: 0 } }
+    action next(self) -> State {
+        require self.t == 0;
+        Self { ..self, m: { k -> 1 for k in 0..=2 }, t: 1 }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}

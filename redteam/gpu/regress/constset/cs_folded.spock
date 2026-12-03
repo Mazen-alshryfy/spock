@@ -1,0 +1,17 @@
+const BIG: Int = 9;
+
+struct State { s: Set<0..=3>, t: 0..=1 }
+
+impl State {
+    action init() -> State { State { s: {}, t: 0 } }
+    action next(self) -> State {
+        require self.t == 0;
+        Self { ..self, s: self.s | {(2 / 2) + 6}, t: 1 }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}

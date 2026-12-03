@@ -1,0 +1,19 @@
+// Probe: a set literal with a runtime element outside the element type, written to a state field.
+struct State { s: Set<0..=3>, x: 0..=3 }
+
+impl State {
+    action init() -> State { State { s: {}, x: 3 } }
+    action put(self) -> State {
+        require self.s.len() == 0;
+        Self { ..self, s: {self.x + 1} }
+    }
+    action next(self) -> State { self.put() }
+    fn ok(self) -> Bool { true }
+}
+
+model oot {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+    deadlock = false;
+}

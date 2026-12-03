@@ -1,0 +1,28 @@
+// P2-AQ: c765f59 made the CUDA compile deadline one instant for the whole QUOT32 -> INLINE63 ->
+// SLAB cascade, `deadline = t_compile + 20 s` (cuda_rt.rs:834), set before the first tier's
+// BFS, and INLINE63's compile checks it after QUOT32's BFS has run (866-868; SLAB's 879-881).
+// A 600,000-level chain (about 45 us a level on an RTX 2080 Ti, so QUOT32 runs past 20 s), then
+// big2's burst, which overflows QUOT32 and cascades: the cascade fails with "CUDA->PTX compile
+// exceeded 20s deadline", though clang never got to run (it is killed at once), and the check
+// runs on the CPU. With a cached PTX it fails one line later ("CUDA JIT exceeded 20s deadline
+// before ptxas"). At cde0a43 (a deadline per compile) it ran on the GPU in 114.7 s, running the
+// chain once per tier. The CPU takes 9.3 s (8 workers), so here the fallback is faster; the bugs
+// are the wrong diagnostic and that a long GPU run is thrown away. On Metal (c765f59) it runs
+// for over 90 s: the cascade restarts in INLINE62, which runs the chain unbatched (P2-AT).
+// Exact: 600,000 + (2^20 - 1) + 2^25 = 35,203,007 states (= generated), depth 600,021. 50 bits.
+// Not in regress.py's groups (minutes on either GPU). Fixed in 5bbd6e4: the budget sums
+// compile time (clang + ptxas) across the cascade and its lazy scatter compiles. Verified at
+// 7b6d966: exact on CUDA in 116.5 s; a clang that sleeps 45 s fails at 20.4 s with "CUDA->PTX
+// compile exceeded 20s compile budget". On Metal it still runs past 90 s (P2-AT).
+struct State { c: 0..=600000, lvl: 0..=20, path: 0..=524287, d: 0..=63 }
+impl State {
+    action init() -> State { State { c: 0, lvl: 0, path: 0, d: 0 } }
+    action walk(self) -> State { require self.c < 600000; Self { ..self, c: self.c + 1 } }
+    action grow(self) -> State { require self.c == 600000 && self.lvl < 19; any v in 0..=1 { Self { ..self, lvl: self.lvl + 1, path: self.path * 2 + v } } }
+    action burst(self) -> State { require self.c == 600000 && self.lvl == 19; any d in 0..=63 { Self { ..self, lvl: 20, d } } }
+    action next(self) -> State { any { self.walk(), self.grow(), self.burst() } }
+    fn inv(self) -> Bool { self.lvl <= 20 }
+    fn one(self) -> Bool { !(self.lvl == 20 && self.path == 524287 && self.d == 63) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }

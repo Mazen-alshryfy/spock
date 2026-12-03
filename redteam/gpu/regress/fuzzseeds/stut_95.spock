@@ -1,0 +1,45 @@
+type Phase = | A | B | C
+type Opt = | No | Yes(0..=2)
+type Node;
+struct Pair { a: 0..=3, b: Bool }
+
+struct State {
+    f0: Set<Phase>,
+    f1: Set<Phase>,
+    f2: Opt,
+}
+
+impl State {
+    action init() -> State { State { f0: {}, f1: {A, C}, f2: Yes(0) } }
+    action a0(self) -> State {
+        require (all x in self.f0 { (0 <= 2) });
+        require ((0 > 2) || (B in self.f1));
+        Self { ..self, f0: ((if false { self.f1 } else { self.f0 }) - {}) }
+    }
+    action a1(self) -> State {
+        require true;
+        Self { ..self, f1: {B, C}, f2: self.f2 }
+    }
+    action a2(self) -> State {
+        require (C in self.f0);
+        Self { ..self, f0: ({C} | (((self.f1 - self.f1) - (if false { self.f0 } else { {A, B} })) | (self.f0 | {A}))) }
+    }
+    action a3(self) -> State {
+        require (any n: Node { (self.f0 != self.f0) });
+        require !(all n: Node { false });
+        require self.f0.is_empty();
+        Self { ..self, f0: self.f0 }
+    }
+    action next(self) -> State { any { self.a0(), self.a1(), self.a2(), self.a3() } }
+    fn inv0(self) -> Bool { (self.f1 != ((if true { (self.f0 | self.f0) } else { (if true { self.f0 } else { self.f1 }) }) | (if false { (if true { self.f1 } else { {C} }) } else { (self.f0 | {B}) }))) }
+    fn sp0(self, next: State) -> Bool { (next == self) || (((any n: Node { (B in self.f1) }) ==> false)) }
+}
+
+model m {
+    type Node = {n1, n2, n3};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv0];
+    step_properties = [State::sp0];
+    deadlock = false;
+}

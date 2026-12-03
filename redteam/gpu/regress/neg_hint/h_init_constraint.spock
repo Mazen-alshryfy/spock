@@ -1,0 +1,15 @@
+// state_constraint x <= 5 gives x an Unsigned(3) hint (0..=7); an initial state with x = 9
+// violates the constraint (so it's not explored) but must still be packed and counted.
+struct State { x: Int, y: 0..=3 }
+
+impl State {
+    action init() -> State { any v in {1, 9} { State { x: v, y: 0 } } }
+    action next(self) -> State {
+        require self.y < 3;
+        Self { ..self, y: self.y + 1 }
+    }
+    fn bound(self) -> Bool { self.x <= 5 && self.x >= 0 }
+    fn inv(self) -> Bool { self.x != 9 || self.y == 0 }
+}
+
+model m { init = State::init; next = State::next; constraints = [State::bound]; invariants = [State::inv]; deadlock = false; }

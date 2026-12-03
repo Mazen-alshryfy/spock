@@ -1,0 +1,8 @@
+struct State { o: Option<0..=2>, b: Bool }
+
+impl State {
+    action init() -> State { State { o: Some(2), b: false } }
+    action next(self) -> State { Self { ..self, b: self.o == Some(2 + 1) } }
+}
+
+model m { init = State::init; next = State::next; deadlock = false; }

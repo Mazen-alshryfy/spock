@@ -1,0 +1,23 @@
+// Membership in runtime ranges: x in lo..=hi and lo..hi with runtime bounds, empty ranges,
+// negative bounds and bounds past the field's range.
+struct State { x: -3..=6, lo: -2..=4, hi: -2..=4 }
+
+impl State {
+    action init() -> State { State { x: 0, lo: 0, hi: 0 } }
+    action next(self) -> State {
+        any dx in -1..=1, dl in -1..=1, dh in -1..=1 {
+            require self.x + dx >= -3 && self.x + dx <= 6;
+            require self.lo + dl >= -2 && self.lo + dl <= 4 && self.hi + dh >= -2 && self.hi + dh <= 4;
+            Self { x: self.x + dx, lo: self.lo + dl, hi: self.hi + dh }
+        }
+    }
+    fn incl(self) -> Bool { (self.x in self.lo..=self.hi) == (self.lo <= self.x && self.x <= self.hi) }
+    fn excl(self) -> Bool { (self.x in self.lo..self.hi) == (self.lo <= self.x && self.x < self.hi) }
+    fn hit(self) -> Bool { !(self.x in self.hi..=self.lo + 1) || self.x != 5 }
+    fn neg(self) -> Bool { !(self.x - 4 in self.lo - 3..self.hi - 3) || self.x > -3 || self.lo != -2 }
+}
+
+model incl { init = State::init; next = State::next; invariants = [State::incl]; deadlock = false; }
+model excl { init = State::init; next = State::next; invariants = [State::excl]; deadlock = false; }
+model hit { init = State::init; next = State::next; invariants = [State::hit]; deadlock = false; }
+model neg { init = State::init; next = State::next; invariants = [State::neg]; deadlock = false; }

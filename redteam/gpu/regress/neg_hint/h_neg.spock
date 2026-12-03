@@ -1,0 +1,14 @@
+// x >= 0 && x <= 5 gives Unsigned(3); the successor writes -1.
+struct State { x: Int, y: 0..=1 }
+
+impl State {
+    action init() -> State { State { x: 2, y: 0 } }
+    action next(self) -> State {
+        require self.y == 0;
+        Self { x: self.x - 3, y: 1 }
+    }
+    fn bound(self) -> Bool { self.x >= 0 && self.x <= 5 }
+}
+
+model m { init = State::init; next = State::next; invariants = [State::bound]; deadlock = false; }
+model c { init = State::init; next = State::next; constraints = [State::bound]; deadlock = false; }

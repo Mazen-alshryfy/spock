@@ -1,0 +1,34 @@
+// P0-W: spock_gpu's CUDA backend dropped new states silently when a level's new states exceeded
+// the seen table's free slots. CUDA INLINE63 (53..=63 bits; QUOT32 falls back to it after a
+// probe overflow) inserted during expansion into a table sized before the level from an
+// estimate: est_new = frontier x growth_ratio, the ratio smoothed and clamped to 16
+// (cuda_rt.rs run_inline63). When a partition was full, inline63_finish_probe (cuda.rs) returned
+// false, which the sink read as "seen": the state was never checked or expanded, and nothing
+// faulted. Here 4,096 states have 128 successors each: the table held 262,144, and the rest of
+// the 524,288 went, systematically the later successors of every thread.
+//
+// Raw CUDA (run_native_gpu) and spock_gpu::check(Backend::Auto), RTX 2080 Ti, cb22fd1:
+//   m ok 262,144 distinct (engine: ok 528,459 at depth 14); one_viol and many_viol (4,096
+//   violating states) ok, where the engine reports invariant@14. Reachable from
+//   `spock check --gpu` on Linux since 7763fe5 (Backend::Auto).
+// Fixed in e685b54 (fault 7 on a full partition; tables sized for frontier x actions, cascading
+// QUOT32 -> INLINE63 -> SLAB -> CPU) and 64586e4 (the proactive burst size capped at 2^23 for
+// frontiers up to 2^18). Exact on CUDA and Metal from 64586e4; see also gpu/probes/burst/.
+// Four padding fields make it 55 bits: INLINE62 on Metal, INLINE63 on CUDA.
+struct State { phase: 0..=15, a: 0..=63, b: 0..=63, c: 0..=63, g: 0..=1, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255 }
+impl State {
+    action init() -> State { State { phase: 0, a: 0, b: 0, c: 0, g: 0, p1: 0, p2: 0, p3: 0, p4: 0 } }
+    action walk(self) -> State { require self.phase < 10; Self { ..self, phase: self.phase + 1 } }
+    action fan_a(self) -> State { require self.phase == 10; any a in 0..=63 { Self { ..self, phase: 11, a } } }
+    action fan_b(self) -> State { require self.phase == 11; any b in 0..=63 { Self { ..self, phase: 12, b } } }
+    action fan_c(self) -> State { require self.phase == 12; any c in 0..=63, g in 0..=1 { Self { ..self, phase: 13, c, g } } }
+    action next(self) -> State { any { self.walk(), self.fan_a(), self.fan_b(), self.fan_c() } }
+    fn inv(self) -> Bool { true }
+    fn one(self) -> Bool { !(self.phase == 13 && self.a == 41 && self.b == 23 && self.c == 57 && self.g == 1) }
+    fn many(self) -> Bool { !(self.phase == 13 && self.c == 57 && self.g == 1) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+// One violating state among the last level's 524,288.
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }
+// 4,096 violating states among them.
+model many_viol { init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }

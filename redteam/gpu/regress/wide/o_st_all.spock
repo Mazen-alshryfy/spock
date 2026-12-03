@@ -1,0 +1,12 @@
+// lower_quant static-mask order: a statically decided element must not short-circuit an error
+// at a lower element, which the engine (ascending order) raises first.
+struct P { a: 0..=9, b: Bool }
+struct State { s: Set<P>, k: 0..=1, v: 0..=63 }
+impl State {
+    action init() -> State { State { s: {P { a: 5, b: false }, P { a: 8, b: true }}, k: 0, v: 5 } }
+    action next(self) -> State { require self.k == 0; Self { s: self.s | {P { a: 9, b: true }}, k: 1, v: 5 } }
+    action again(self) -> State { require self.k == 1; Self { ..self, k: 1 } }
+    action step(self) -> State { any { self.next(), self.again() } }
+    fn inv(self) -> Bool { self.k == 0 || (all x in self.s { 10 / (x.a - 5) > 3 }) }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

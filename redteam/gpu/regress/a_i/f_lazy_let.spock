@@ -1,0 +1,24 @@
+// Probe: an action's `let` that fails (missing map key), before a false `require`.
+struct State { m: Map<0..=1, 0..=3>, flag: Bool, n: 0..=1 }
+
+impl State {
+    action init() -> State { State { m: {0 -> 0}, flag: false, n: 0 } }
+    action a(self) -> State {
+        let v = self.m[1];
+        require self.flag;
+        Self { ..self, m: self.m.update(0, v) }
+    }
+    action tick(self) -> State {
+        require self.n == 0;
+        Self { ..self, n: 1 }
+    }
+    action next(self) -> State { any { self.a(), self.tick() } }
+    fn ok(self) -> Bool { true }
+}
+
+model lazy {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+    deadlock = false;
+}

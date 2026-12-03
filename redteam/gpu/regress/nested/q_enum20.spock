@@ -1,0 +1,45 @@
+type E = | E0 | E1 | E2 | E3 | E4 | E5 | E6 | E7 | E8 | E9 | E10 | E11 | E12 | E13 | E14 | E15 | E16 | E17 | E18 | E19
+struct State { i: 0..=4, k: 0..=4, s: Set<E> }
+
+impl State {
+    action init() -> State { State { i: 0, k: 0, s: {} } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 5 },
+            Self { ..self, k: (self.k + 1) % 5 },
+            Self { ..self, s: if self.s.len() < 2 { self.s | {if self.i == 1 && self.k == 2 { E7 } else { E3 }} } else { self.s } },
+        }
+    }
+    fn const_in(self) -> Bool { !(E7 in self.s) }
+    fn any_eq(self) -> Bool { !(any x in self.s { x == E7 }) }
+    fn any_field(self) -> Bool { !(any x in self.s { x == E7 }) }
+    fn all_ne(self) -> Bool { all x in self.s { x != E7 } }
+}
+
+model const_in {
+    init = State::init;
+    next = State::next;
+    invariants = [State::const_in];
+    deadlock = false;
+}
+
+model any_eq {
+    init = State::init;
+    next = State::next;
+    invariants = [State::any_eq];
+    deadlock = false;
+}
+
+model any_field {
+    init = State::init;
+    next = State::next;
+    invariants = [State::any_field];
+    deadlock = false;
+}
+
+model all_ne {
+    init = State::init;
+    next = State::next;
+    invariants = [State::all_ne];
+    deadlock = false;
+}

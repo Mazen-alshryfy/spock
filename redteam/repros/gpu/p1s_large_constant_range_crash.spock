@@ -1,0 +1,33 @@
+// P1-S: `spock check --gpu` dies on large constant ranges that the engine never enumerates, or
+// enumerates in milliseconds. spock_gpu unrolls `all`/`any` over a constant range into a linear
+// PExpr chain one node per element, and the derived Clone/Drop and the MSL emitter recurse once
+// per node, so the process overflows its stack (SIGABRT, no CPU fallback): in lowering from
+// ~100k elements (lower_state_pred -> PExpr::clone), in the Metal path from ~30k. A RangeSet with
+// constant bounds is materialized whole (lower.rs:3474-3479 at d6c7b13,
+// `(*a..*c).map(Value::Int).collect()`), so `.len()`, `choose` and binders over 0..2^31 allocate
+// without bound before any GPU limit applies. The engine checks every model below: x counts 0, 1,
+// 2, so `big` is never enabled.
+//   spock check --gpu FILE --model all_1e6     stack overflow (lowering)
+//   spock check --gpu FILE --model any_30k     stack overflow (Metal path; an invariant violation on the CPU)
+//   spock check --gpu FILE --model len_2e31    allocates until killed (2.8 GB in 0.2 s)
+//   spock check --gpu FILE --model choose_2e31 allocates until killed
+//   spock check --gpu FILE --model bind_2e31   allocates until killed
+// Run the last three under a memory cap (redteam/gpu/bigrange's rsscap.py, or the fuzzer's).
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { require self.x < 2; Self { x: self.x + 1 } }
+    action len_big(self) -> State { require self.x == 3; Self { x: (0..2147483647).len() % 4 } }
+    action choose_big(self) -> State { require self.x == 3; Self { x: choose i in 0..2147483647 { i == 1 } } }
+    action bind_big(self) -> State { require self.x == 3; any i in 0..2147483647 { Self { x: 0 } } }
+    action n_len(self) -> State { any { self.step(), self.len_big() } }
+    action n_choose(self) -> State { any { self.step(), self.choose_big() } }
+    action n_bind(self) -> State { any { self.step(), self.bind_big() } }
+    fn all_1e6(self) -> Bool { all i in 0..=1000000 { i >= 0 } }
+    fn any_30k(self) -> Bool { any i in 0..=30000 { i == self.x + 30000 } }
+}
+model all_1e6 { init = State::init; next = State::step; invariants = [State::all_1e6]; deadlock = false; }
+model any_30k { init = State::init; next = State::step; invariants = [State::any_30k]; deadlock = false; }
+model len_2e31 { init = State::init; next = State::n_len; deadlock = false; }
+model choose_2e31 { init = State::init; next = State::n_choose; deadlock = false; }
+model bind_2e31 { init = State::init; next = State::n_bind; deadlock = false; }

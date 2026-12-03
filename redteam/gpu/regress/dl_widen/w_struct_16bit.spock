@@ -1,0 +1,20 @@
+struct P { v: Int, b: Bool }
+struct State { p: P, n: 0..=1000 }
+
+impl State {
+    action init() -> State { State { p: P { v: 0, b: false }, n: 0 } }
+    action next(self) -> State {
+        require self.p.v < 200;
+        Self { ..self, p: P { v: self.p.v + 7, b: !self.p.b }, n: self.n + 1 }
+    }
+    // The value is exactly n * 7 (n steps), so only a wrapped slot breaks this.
+    fn exact(self) -> Bool { self.p.v == self.n * 7 }
+    fn below(self) -> Bool { self.p.v < 200 + 7 }
+}
+
+model w {
+    init = State::init;
+    next = State::next;
+    invariants = [State::exact, State::below];
+    deadlock = false;
+}

@@ -1,0 +1,19 @@
+struct State { x: Int, n: 0..=1000 }
+
+impl State {
+    action init() -> State { State { x: 0, n: 0 } }
+    action next(self) -> State {
+        require (-self.x) < 3000000000;
+        Self { ..self, x: self.x - 99999989, n: self.n + 1 }
+    }
+    // The value is exactly n * 99999989 (n steps), so only a wrapped slot breaks this.
+    fn exact(self) -> Bool { (-self.x) == self.n * 99999989 }
+    fn below(self) -> Bool { (-self.x) < 3000000000 + 99999989 }
+}
+
+model w {
+    init = State::init;
+    next = State::next;
+    invariants = [State::exact, State::below];
+    deadlock = false;
+}

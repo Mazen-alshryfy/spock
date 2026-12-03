@@ -1,0 +1,9 @@
+// Wide (multi-word) BitSet probes: s mirrors the shadow bitmask m over 8 values at word
+// boundaries (0, 31, 32, 63, 64, 95, 96, 99). Invariants cross-check every set operation against m.
+// out-of-type writes into a wide set: the engine reports the type invariant.
+struct State { s: Set<0..=99>, n: 0..=3 }
+impl State {
+    action init() -> State { State { s: {}, n: 0 } }
+    action next(self) -> State { require self.n < 3; Self { s: self.s | {98 + self.n}, n: self.n + 1 } }
+}
+model oot { init = State::init; next = State::next; deadlock = false; }

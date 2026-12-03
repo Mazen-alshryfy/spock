@@ -1,0 +1,12 @@
+// Doubling to 2048 states over 11 levels (batch mode, then out of it), merging back to one
+// state at t = 12, then a narrow chain again (back into batch mode).
+struct State { t: 0..=900, bits: 0..=4095 }
+impl State {
+    action init() -> State { State { t: 0, bits: 0 } }
+    action step(self) -> State {
+        require self.t < 900;
+        if self.t < 11 { any b in 0..=1 { Self { t: self.t + 1, bits: self.bits * 2 + b } } } else { Self { t: self.t + 1, bits: 0 } }
+    }
+    fn inv(self) -> Bool { true }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

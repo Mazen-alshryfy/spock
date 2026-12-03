@@ -1,0 +1,36 @@
+// P2-AR: bbe00c5 sized CUDA SLAB's slab for the new states it expects, not for the candidates
+// it has: est_new = clamp(cand_count x novel_ratio x 3, cand_count / 3, cand_count)
+// (cuda_rt.rs:1949-1952 at c765f59), where novel_ratio is a running average of wins over
+// candidates, floored at 0.05. Six levels of heavy duplication (1/64 of the candidates are new)
+// drive the ratio to its floor; the burst level's 1,048,576 candidates are all new, so the claim
+// runs out of slab (sid >= slab_cap), records fault 6, and run_slab returns
+// Err("CUDA SLAB claim overflow (fault 6)") (2061-2062): the check runs on the CPU. At cde0a43
+// the slab was sized for seen + cand_count and this ran on the GPU (bfs 12.1 ms).
+// Metal's flat SLAB (08618aa) has the same estimate (x 2.5, at least cand_count / 4;
+// metal_rt.rs:1903) and hands the level to the partitioned SLAB, which starts over and gives
+// up on the duplication (P2-AS): the CPU at cde0a43 and at c765f59.
+// No wrong answer: the fault falls back. The cost, on gpu/probes/burst/big/nov_spike_big (17.2M
+// states), `spock check --gpu` on an RTX 2080 Ti: 1.62-1.64 s on the GPU at cde0a43;
+// 4.24-4.27 s and 2.48 GB on the CPU at c765f59, slower than without --gpu (3.73 s).
+// Exact: 7 x 4,096 + 4,096 x 256 = 1,077,248 states, generated 2,625,536, depth 8 (one_viol:
+// 1,052,873; many_viol: 28,928). Six padding bytes make it 71 bits: SLAB on CUDA and Metal.
+// Fixed in 5bbd6e4: both backends size the slab for seen + cand_count, the estimate sizing
+// only the table. Verified at 7b6d966: all three models on the GPU, exact, on Metal (BFS 67 ms)
+// and CUDA; nov_spike_big m on CUDA in 126 ms of BFS (495 ms in all, warm).
+struct State { ph: 0..=7, w: 0..=4095, b: 0..=255, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255 }
+impl State {
+    action init() -> State { any w in 0..=4095 { State { ph: 0, w, b: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6 } } }
+    action dup(self) -> State { require self.ph < 6; any d in 0..=63 { Self { ..self, ph: self.ph + 1, w: (self.w + d) % 4096 } } }
+    // Four actions of 64 (spock_gpu's OneOf span limit is 64).
+    action burst0(self) -> State { require self.ph == 6; any b in 0..=63 { Self { ..self, ph: 7, b } } }
+    action burst1(self) -> State { require self.ph == 6; any b in 64..=127 { Self { ..self, ph: 7, b } } }
+    action burst2(self) -> State { require self.ph == 6; any b in 128..=191 { Self { ..self, ph: 7, b } } }
+    action burst3(self) -> State { require self.ph == 6; any b in 192..=255 { Self { ..self, ph: 7, b } } }
+    action next(self) -> State { any { self.dup(), self.burst0(), self.burst1(), self.burst2(), self.burst3() } }
+    fn inv(self) -> Bool { self.ph <= 7 }
+    fn one(self) -> Bool { !(self.ph == 7 && self.w == 4000 && self.b == 200) }
+    fn many(self) -> Bool { !(self.ph == 7 && self.b == 255) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }
+model many_viol { init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }

@@ -1,0 +1,18 @@
+// Canonical slots: [x, y] reached directly (push, push) and via tail of [w, x, y]. If tail
+// leaves the vacated slot dirty, the GPU counts the two as different states.
+struct State { s: Seq<0..=3>, n: 0..=4 }
+
+impl State {
+    action init() -> State { State { s: [], n: 0 } }
+    action push(self) -> State {
+        require self.n < 4 && self.s.len() < 3;
+        any v in 0..=3 { Self { s: self.s.push(v), n: self.n + 1 } }
+    }
+    action pop_front(self) -> State {
+        require self.s.len() > 0;
+        Self { ..self, s: self.s.tail() }
+    }
+    action next(self) -> State { any { self.push(), self.pop_front() } }
+}
+
+model m { init = State::init; next = State::next; deadlock = false; }

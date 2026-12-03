@@ -1,0 +1,13 @@
+// Candidate chunking on Metal's flat SLAB (08618aa): 262,144 states per level, 64 successors
+// each, all but 1/64 duplicates, so a level makes 16,777,216 candidates, twice the flat
+// path's candidate buffer (2^23 for 3-word states): the level is expanded in chunks.
+// Exact: 4 x 262,144 = 1,048,576 states, depth 4.
+struct State { ph: 0..=3, w: 0..=262143, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255 }
+impl State {
+    action init() -> State { any w in 0..=262143 { State { ph: 0, w, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6 } } }
+    action dup(self) -> State { require self.ph < 3; any d in 0..=63 { Self { ..self, ph: self.ph + 1, w: (self.w + d) % 262144 } } }
+    fn inv(self) -> Bool { self.ph <= 3 }
+    fn one(self) -> Bool { !(self.ph == 3 && self.w == 77777) }
+}
+model m { init = State::init; next = State::dup; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::dup; invariants = [State::one]; deadlock = false; }

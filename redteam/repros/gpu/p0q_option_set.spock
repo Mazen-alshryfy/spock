@@ -1,0 +1,36 @@
+// P0-Q (Option): a runtime `Some(self.i)` inserted into a Set<Option<0..=2>> lands on the bit of
+// its packed raw bits (tag | payload << tag_bits) while constants and domains use the canonical
+// position, so `x in s` and `any x in s` disagree. Model m: spock_engine ok (48 states), the GPU
+// a spurious runtime_member violation; model reach: the GPU reports not_two a level early.
+// spock_gpu lower.rs key_index_expr. Fixed by packed_domain_lookup.
+struct State { i: 0..=2, j: Bool, s: Set<Option<0..=2>> }
+
+impl State {
+    action init() -> State { State { i: 0, j: false, s: {} } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 3 },
+            Self { ..self, j: !self.j },
+            Self { ..self, s: self.s | {Some(self.i)} },
+        }
+    }
+    // Once a value is in the set, a constant equal to it must be a member, and vice versa.
+    fn one_found(self) -> Bool { (Some(1) in self.s) == (any x in self.s { x == Some(1) }) }
+    fn two_found(self) -> Bool { (Some(2) in self.s) == (any x in self.s { x == Some(2) }) }
+    fn runtime_member(self) -> Bool { !(Some(self.i) in self.s) || (any x in self.s { x == Some(self.i) }) }
+    fn not_two(self) -> Bool { !(Some(2) in self.s) }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::one_found, State::two_found, State::runtime_member];
+    deadlock = false;
+}
+
+model reach {
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_two];
+    deadlock = false;
+}

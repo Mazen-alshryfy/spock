@@ -4,7 +4,7 @@ spock with a timeout and parse its JSON, and pick an output directory.
 Every tool takes --spock BIN (default: $SPOCK, else <repo>/target/release/spock) and
 --out DIR (default: <repo>/target/redteam/<tool>). Each run gets its own SPOCK_CACHE_DIR
 unless you set one, so fuzzing never reads or fills your cache."""
-import argparse, json, os, shutil, signal, subprocess, tempfile
+import argparse, json, os, shutil, signal, subprocess, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -45,23 +45,59 @@ def add_common_args(ap, tool):
                     help="spock binary (default: $SPOCK or target/release/spock)")
     ap.add_argument("--out", default=None, help=f"output directory (default: target/redteam/{tool})")
 
-def run(cmd, timeout, env=None):
+def run(cmd, timeout, env=None, max_rss_mb=None):
     """Runs cmd in a process group of its own; returns (exit code or 'timeout', stdout, stderr).
 
     On a timeout the whole group is killed, so the z3 processes spock started die with it: z3
-    can run past its own :timeout, and killing spock alone leaves it spinning at full CPU."""
+    can run past its own :timeout, and killing spock alone leaves it spinning at full CPU.
+    With max_rss_mb, the command is also killed once its resident memory passes that many MiB
+    (polled every 0.1 s; macOS doesn't enforce `ulimit -v`), and the code is 'rss': a lowering
+    that materializes 2^31 elements reaches 3 GB in 0.2 s (P1-S)."""
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                          start_new_session=True)
-    try:
-        out, err = p.communicate(timeout=timeout)
-        return p.returncode, out, err
-    except subprocess.TimeoutExpired:
+    if max_rss_mb is None:
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        p.communicate()
-        return "timeout", "", ""
+            out, err = p.communicate(timeout=timeout)
+            return p.returncode, out, err
+        except subprocess.TimeoutExpired:
+            _kill_group(p)
+            p.communicate()
+            return "timeout", "", ""
+    # Read the pipes on threads, so a chatty child can't block on a full pipe while we poll.
+    import threading
+    bufs = {"out": [], "err": []}
+    readers = [threading.Thread(target=lambda f, k: bufs[k].append(f.read()), args=(p.stdout, "out"), daemon=True),
+               threading.Thread(target=lambda f, k: bufs[k].append(f.read()), args=(p.stderr, "err"), daemon=True)]
+    for t in readers:
+        t.start()
+    deadline, code = time.time() + timeout, None
+    while p.poll() is None:
+        if time.time() > deadline:
+            code = "timeout"
+        elif rss_mb(p.pid) > max_rss_mb:
+            code = "rss"
+        if code:
+            _kill_group(p)
+            break
+        time.sleep(0.1)
+    p.wait()
+    for t in readers:
+        t.join(5)
+    out, err = "".join(bufs["out"]), "".join(bufs["err"])
+    if code == "rss":
+        err += f"\nredteam: killed after passing {max_rss_mb} MiB resident\n"
+    return (code or p.returncode), out, err
+
+def rss_mb(pid):
+    """Resident memory of pid in MiB (0 once it has exited)."""
+    out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return int(out) // 1024 if out.isdigit() else 0
+
+def _kill_group(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 def run_json(cmd, timeout, env=None):
     """Runs a spock command with --json; returns (parsed dict or None, exit code, stderr)."""

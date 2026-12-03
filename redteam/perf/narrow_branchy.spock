@@ -1,0 +1,9 @@
+// A narrow frontier (100 states per level) with heavy branching (2,000 successors per state, all
+// but one duplicates) for 200 levels: 40M successors. bc94ff5's engine expands frontiers of 128
+// states or fewer on the coordinator alone.
+struct State { t: 0..=200, x: 0..=99 }
+impl State {
+    action init() -> State { any x in 0..=99 { State { t: 0, x: x } } }
+    action step(self) -> State { require self.t < 200; any y in 0..=1999 { Self { t: self.t + 1, x: (self.x + y * 0) % 100 } } }
+}
+model m { init = State::init; next = State::step; deadlock = false; }

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Shared GPU (and heavy CPU) slot for every session on this Mac.
+#   gpu-run "<session>: <what>" cmd args...   waits for the slot, runs cmd, releases on exit
+#   gpu-run --try "<who>" cmd args...          exits 75 at once if the slot is busy
+#   cat /tmp/axo-gpu.holder                    who holds it, since when (empty: free)
+# The lock is lockf(1) on /tmp/axo-gpu.lock: the kernel drops it when the process exits or dies,
+# so it can't go stale. Keep each hold short (split long fuzz runs into chunks of a few minutes).
+try=""
+if [ "$1" = "--try" ]; then try="-t 0"; shift; fi
+who="$1"; shift
+exec lockf -k $try /tmp/axo-gpu.lock sh -c '
+  printf "%s\tpid %s\tsince %s\n" "$0" "$$" "$(date +%H:%M:%S)" > /tmp/axo-gpu.holder
+  "$@"; rc=$?
+  : > /tmp/axo-gpu.holder
+  exit $rc' "$who" "$@"

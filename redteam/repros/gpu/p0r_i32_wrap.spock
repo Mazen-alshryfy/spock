@@ -1,0 +1,19 @@
+// P0 probe: the int32 kernel wraps 3 * 10^9 (no folding: compared with an unbounded Int field).
+struct State { x: 0..=1000000000, y: Int, bad: Bool }
+
+impl State {
+    action init() -> State { State { x: 1000000000, y: 0, bad: false } }
+    action flag(self) -> State {
+        require !self.bad && self.x + self.x + self.x > self.y;
+        Self { ..self, bad: true }
+    }
+    action next(self) -> State { any { self.flag(), self } }
+    fn not_bad(self) -> Bool { !self.bad }
+}
+
+model wrap {
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_bad];
+    deadlock = false;
+}

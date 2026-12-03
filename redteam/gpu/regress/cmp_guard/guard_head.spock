@@ -1,0 +1,17 @@
+// A Seq evaluation error (head) at a require guard: the engine must stop with an error.
+struct State { s: Seq<0..=3>, n: 0..=3 }
+
+impl State {
+    action init() -> State { State { s: [], n: 0 } }
+    action tick(self) -> State { require self.n < 3; Self { ..self, n: self.n + 1 } }
+    action bad(self) -> State {
+        require self.n == 2 && self.s.head() > 0;
+        Self { ..self, n: 0 }
+    }
+    action next(self) -> State { any { self.tick(), self.bad() } }
+    fn inv(self) -> Bool { true }
+    fn sp(self, next: State) -> Bool { true }
+    fn con(self) -> Bool { true }
+}
+
+model m { init = State::init; next = State::next; invariants = [State::inv]; step_properties = [State::sp]; constraints = [State::con]; deadlock = false; }

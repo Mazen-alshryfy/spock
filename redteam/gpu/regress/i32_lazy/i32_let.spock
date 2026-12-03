@@ -1,0 +1,19 @@
+type R2 = 0..=2;
+struct P { v: 0..=7 }
+const K: Int = 1000000000;
+
+struct State { x: 0..=7 }
+
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { Self { ..self, x: (self.x + 1) % 8 } }
+    fn sq(self, v: Int) -> Int { v * v }
+    fn big(self) -> Bool { self.sq(self.x * 70000) < 2147483647 }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::big];
+    deadlock = false;
+}

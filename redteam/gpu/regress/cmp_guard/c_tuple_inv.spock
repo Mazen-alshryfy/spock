@@ -1,0 +1,10 @@
+// Comparing a (0..=2, Bool) field with a tuple outside the type is just false in the engine.
+struct State { p: (0..=2, Bool), b: Bool }
+
+impl State {
+    action init() -> State { State { p: (2, true), b: false } }
+    action next(self) -> State { Self { ..self, b: !self.b } }
+    fn inv(self) -> Bool { self.p != (2 + 1, self.b) }
+}
+
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }

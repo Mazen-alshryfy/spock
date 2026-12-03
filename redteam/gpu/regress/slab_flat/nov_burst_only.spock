@@ -1,0 +1,19 @@
+// P2-AR's burst straight from the 4,096 initial states (novelty 1 from the start). Exact:
+// 1,052,672 states (= generated), depth 2. 71 bits.
+struct State { ph: 0..=7, w: 0..=4095, b: 0..=255, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255 }
+impl State {
+    action init() -> State { any w in 0..=4095 { State { ph: 0, w, b: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6 } } }
+    action dup(self) -> State { require self.ph == 99; any d in 0..=63 { Self { ..self, ph: self.ph + 1, w: (self.w + d) % 4096 } } }
+    // Four actions of 64 (spock_gpu's OneOf span limit is 64).
+    action burst0(self) -> State { require self.ph == 0; any b in 0..=63 { Self { ..self, ph: 7, b } } }
+    action burst1(self) -> State { require self.ph == 0; any b in 64..=127 { Self { ..self, ph: 7, b } } }
+    action burst2(self) -> State { require self.ph == 0; any b in 128..=191 { Self { ..self, ph: 7, b } } }
+    action burst3(self) -> State { require self.ph == 0; any b in 192..=255 { Self { ..self, ph: 7, b } } }
+    action next(self) -> State { any { self.dup(), self.burst0(), self.burst1(), self.burst2(), self.burst3() } }
+    fn inv(self) -> Bool { self.ph <= 7 }
+    fn one(self) -> Bool { !(self.ph == 7 && self.w == 4000 && self.b == 200) }
+    fn many(self) -> Bool { !(self.ph == 7 && self.b == 255) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }
+model many_viol { init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }

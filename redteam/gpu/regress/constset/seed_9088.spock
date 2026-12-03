@@ -1,0 +1,51 @@
+type R1 = 0..=1;
+type R3 = 0..=3;
+type R20 = 0..=20;
+type V = | Nil | Val(0..=19)
+struct Q { a: 0..=4, c: 0..=4 }
+type Phase = | A | B | C
+type Opt = | No | Yes(0..=2)
+type Node;
+struct Pair { a: 0..=3, b: Bool }
+
+struct State {
+    f0: Phase,
+    f1: Int,
+    f2: Set<0..=5>,
+    f3: (0..=2, Bool),
+    pad0: 0..=1073741823,
+    pad1: 0..=1073741823,
+    pad2: 0..=1073741823,
+    pad3: 0..=1073741823,
+    pad4: 0..=1023,
+}
+
+impl State {
+    action init() -> State { State { f0: B, f1: 2, f2: {0, 2}, f3: (1, true), pad0: 723960538, pad1: 436618107, pad2: 844769875, pad3: 276282609, pad4: 414 } }
+    action a0(self) -> State {
+        require !(self.f1 != self.f1);
+        require (any x in self.f2 { (all n: Node { false }) });
+        Self { ..self, f0: self.f0 }
+    }
+    action a1(self, n: Node) -> State {
+        let v = true;
+        Self { ..self, f1: self.f1, f2: (self.f2 | {((2 / 2) + 40000)}) }
+    }
+    action next(self) -> State { any { self.a0(), any n: Node { self.a1(n) } } }
+    fn inv0(self) -> Bool { !((all x in self.f2 { !false }) && ((5 * 2) in self.f2) && ((self.f0 == self.f0) && (true ==> true))) }
+    fn inv1(self) -> Bool { (((self.f1 + self.f1) + (if false { self.f1 } else { 0 })) != -1) }
+    fn sp0(self, next: State) -> Bool { ((self.f1 / 0) == 1000000) }
+    fn bound_f1(self) -> Bool { self.f1 <= 12 && self.f1 >= -12 }
+    fn term(self) -> Bool { true }
+}
+
+model m {
+    type Node = {n1, n2, n3};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv0, State::inv1];
+    step_properties = [State::sp0];
+    constraints = [State::bound_f1];
+    deadlock = true;
+    terminal = State::term;
+}

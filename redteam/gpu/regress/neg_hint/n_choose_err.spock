@@ -1,0 +1,26 @@
+// choose on an exhausted set: the engine reports an evaluation error on the 4th step.
+// choose over sets of negative ints, Options and structs: the engine and the GPU must pick the
+// same element, or the successors differ.
+type Opt = Option<-2..=2>;
+struct P { a: -1..=1, b: Bool }
+struct State { s: Set<-3..=3>, o: Set<Opt>, p: Set<P>, c: -3..=3, oc: Opt, pc: P, n: 0..=4 }
+
+impl State {
+    action init() -> State {
+        State { s: {-3, -1, 2}, o: {None, Some(-2), Some(1)}, p: {P { a: 1, b: false }, P { a: -1, b: true }, P { a: 0, b: false }},
+                c: 0, oc: None, pc: P { a: 0, b: true }, n: 0 }
+    }
+    action next(self) -> State {
+        require self.n < 4;
+        let c = choose x in self.s { true };
+        let oc = choose y in self.o { true };
+        let pc = choose z in self.p { true };
+        Self { s: self.s - {c}, o: self.o - {oc}, p: self.p - {pc}, c: c, oc: oc, pc: pc, n: self.n + 1 }
+    }
+    // Each step records its choices; a different pick order changes the reachable states.
+    fn first(self) -> Bool { self.n != 1 || (self.c == -3 && self.oc == None && self.pc.a == -1) }
+}
+
+model first { init = State::init; next = State::next; invariants = [State::first]; deadlock = false; }
+
+model sweep { init = State::init; next = State::next; deadlock = false; }

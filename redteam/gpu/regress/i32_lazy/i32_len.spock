@@ -1,0 +1,18 @@
+type R2 = 0..=2;
+struct P { v: 0..=7 }
+const K: Int = 1000000000;
+
+struct State { s: Set<0..=5> }
+
+impl State {
+    action init() -> State { State { s: {} } }
+    action next(self) -> State { Self { ..self, s: self.s | {self.s.len()} } }
+    fn big(self) -> Bool { self.s.len() * 1073741824 < 2147483647 }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::big];
+    deadlock = false;
+}

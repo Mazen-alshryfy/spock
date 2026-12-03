@@ -1,0 +1,8 @@
+struct State { x: 0..=2, b: Bool }
+
+impl State {
+    action init() -> State { State { x: 2, b: false } }
+    action next(self) -> State { Self { ..self, b: self.x == 2 + 1 } }
+}
+
+model m { init = State::init; next = State::next; deadlock = false; }

@@ -1,0 +1,113 @@
+// Order differential for P0-V (5644506): choose q in LIT { true } != C for every C in LIT; the engine violates exactly the model whose C is its least element (spock_engine::order).
+// Merged from 34 single-model probes (r21); run with redteam/gpu/verify.py.
+
+type Phase = | A | B | C
+type V = | Nil | Val(0..=19)
+struct Pair { a: 0..=3, b: Bool }
+struct State { k: 0..=1 }
+impl State {
+    action init() -> State { State { k: 0 } }
+    action step_o_bool_0(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_bool_0(self) -> Bool { self.k == 0 || (choose q in {true, false} { true }) != (true) }
+    action step_o_bool_1(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_bool_1(self) -> Bool { self.k == 0 || (choose q in {true, false} { true }) != (false) }
+    action step_o_enum_0(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_enum_0(self) -> Bool { self.k == 0 || (choose q in {C, A, B} { true }) != (C) }
+    action step_o_enum_1(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_enum_1(self) -> Bool { self.k == 0 || (choose q in {C, A, B} { true }) != (A) }
+    action step_o_enum_2(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_enum_2(self) -> Bool { self.k == 0 || (choose q in {C, A, B} { true }) != (B) }
+    action step_o_neg_int_0(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_neg_int_0(self) -> Bool { self.k == 0 || (choose q in {3, -1, 0, -5} { true }) != (3) }
+    action step_o_neg_int_1(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_neg_int_1(self) -> Bool { self.k == 0 || (choose q in {3, -1, 0, -5} { true }) != (-1) }
+    action step_o_neg_int_2(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_neg_int_2(self) -> Bool { self.k == 0 || (choose q in {3, -1, 0, -5} { true }) != (0) }
+    action step_o_neg_int_3(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_neg_int_3(self) -> Bool { self.k == 0 || (choose q in {3, -1, 0, -5} { true }) != (-5) }
+    action step_o_nested_set_0(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_nested_set_0(self) -> Bool { self.k == 0 || (choose q in {{3}, {0, 1}, {2}, {1, 3}} { true }) != ({3}) }
+    action step_o_nested_set_1(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_nested_set_1(self) -> Bool { self.k == 0 || (choose q in {{3}, {0, 1}, {2}, {1, 3}} { true }) != ({0, 1}) }
+    action step_o_nested_set_2(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_nested_set_2(self) -> Bool { self.k == 0 || (choose q in {{3}, {0, 1}, {2}, {1, 3}} { true }) != ({2}) }
+    action step_o_nested_set_3(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_nested_set_3(self) -> Bool { self.k == 0 || (choose q in {{3}, {0, 1}, {2}, {1, 3}} { true }) != ({1, 3}) }
+    action step_o_option_0(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_option_0(self) -> Bool { self.k == 0 || (choose q in {Some(2), None, Some(0)} { true }) != (Some(2)) }
+    action step_o_option_1(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_option_1(self) -> Bool { self.k == 0 || (choose q in {Some(2), None, Some(0)} { true }) != (None) }
+    action step_o_option_2(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_option_2(self) -> Bool { self.k == 0 || (choose q in {Some(2), None, Some(0)} { true }) != (Some(0)) }
+    action step_o_powerset_0(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_powerset_0(self) -> Bool { self.k == 0 || (choose s: Set<0..=3> { s.len() == 2 && !(0 in s && 1 in s) && !(0 in s && 2 in s) }) != ({1, 2}) }
+    action step_o_powerset_1(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_powerset_1(self) -> Bool { self.k == 0 || (choose s: Set<0..=3> { s.len() == 2 && !(0 in s && 1 in s) && !(0 in s && 2 in s) }) != ({0, 3}) }
+    action step_o_powerset_2(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_powerset_2(self) -> Bool { self.k == 0 || (choose s: Set<0..=3> { s.len() == 2 && !(0 in s && 1 in s) && !(0 in s && 2 in s) }) != ({1, 3}) }
+    action step_o_powerset_3(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_powerset_3(self) -> Bool { self.k == 0 || (choose s: Set<0..=3> { s.len() == 2 && !(0 in s && 1 in s) && !(0 in s && 2 in s) }) != ({2, 3}) }
+    action step_o_seq_0(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_seq_0(self) -> Bool { self.k == 0 || (choose q in {[1], [0, 0], [0], [2, 0]} { true }) != ([1]) }
+    action step_o_seq_1(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_seq_1(self) -> Bool { self.k == 0 || (choose q in {[1], [0, 0], [0], [2, 0]} { true }) != ([0, 0]) }
+    action step_o_seq_2(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_seq_2(self) -> Bool { self.k == 0 || (choose q in {[1], [0, 0], [0], [2, 0]} { true }) != ([0]) }
+    action step_o_seq_3(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_seq_3(self) -> Bool { self.k == 0 || (choose q in {[1], [0, 0], [0], [2, 0]} { true }) != ([2, 0]) }
+    action step_o_struct_0(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_struct_0(self) -> Bool { self.k == 0 || (choose q in {Pair { a: 1, b: false }, Pair { a: 0, b: true }, Pair { a: 1, b: true }, Pair { a: 0, b: false }} { true }) != (Pair { a: 1, b: false }) }
+    action step_o_struct_1(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_struct_1(self) -> Bool { self.k == 0 || (choose q in {Pair { a: 1, b: false }, Pair { a: 0, b: true }, Pair { a: 1, b: true }, Pair { a: 0, b: false }} { true }) != (Pair { a: 0, b: true }) }
+    action step_o_struct_2(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_struct_2(self) -> Bool { self.k == 0 || (choose q in {Pair { a: 1, b: false }, Pair { a: 0, b: true }, Pair { a: 1, b: true }, Pair { a: 0, b: false }} { true }) != (Pair { a: 1, b: true }) }
+    action step_o_struct_3(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_struct_3(self) -> Bool { self.k == 0 || (choose q in {Pair { a: 1, b: false }, Pair { a: 0, b: true }, Pair { a: 1, b: true }, Pair { a: 0, b: false }} { true }) != (Pair { a: 0, b: false }) }
+    action step_o_tuple_0(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_tuple_0(self) -> Bool { self.k == 0 || (choose q in {(2, false), (0, true), (0, false)} { true }) != ((2, false)) }
+    action step_o_tuple_1(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_tuple_1(self) -> Bool { self.k == 0 || (choose q in {(2, false), (0, true), (0, false)} { true }) != ((0, true)) }
+    action step_o_tuple_2(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_tuple_2(self) -> Bool { self.k == 0 || (choose q in {(2, false), (0, true), (0, false)} { true }) != ((0, false)) }
+    action step_o_variant_0(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_variant_0(self) -> Bool { self.k == 0 || (choose q in {Val(3), Nil, Val(1)} { true }) != (Val(3)) }
+    action step_o_variant_1(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_variant_1(self) -> Bool { self.k == 0 || (choose q in {Val(3), Nil, Val(1)} { true }) != (Nil) }
+    action step_o_variant_2(self) -> State { require self.k == 0; Self { k: 1 } }
+    fn inv_o_variant_2(self) -> Bool { self.k == 0 || (choose q in {Val(3), Nil, Val(1)} { true }) != (Val(1)) }
+}
+
+model o_bool_0 { init = State::init; next = State::step_o_bool_0; invariants = [State::inv_o_bool_0]; deadlock = false; }
+model o_bool_1 { init = State::init; next = State::step_o_bool_1; invariants = [State::inv_o_bool_1]; deadlock = false; }
+model o_enum_0 { init = State::init; next = State::step_o_enum_0; invariants = [State::inv_o_enum_0]; deadlock = false; }
+model o_enum_1 { init = State::init; next = State::step_o_enum_1; invariants = [State::inv_o_enum_1]; deadlock = false; }
+model o_enum_2 { init = State::init; next = State::step_o_enum_2; invariants = [State::inv_o_enum_2]; deadlock = false; }
+model o_neg_int_0 { init = State::init; next = State::step_o_neg_int_0; invariants = [State::inv_o_neg_int_0]; deadlock = false; }
+model o_neg_int_1 { init = State::init; next = State::step_o_neg_int_1; invariants = [State::inv_o_neg_int_1]; deadlock = false; }
+model o_neg_int_2 { init = State::init; next = State::step_o_neg_int_2; invariants = [State::inv_o_neg_int_2]; deadlock = false; }
+model o_neg_int_3 { init = State::init; next = State::step_o_neg_int_3; invariants = [State::inv_o_neg_int_3]; deadlock = false; }
+model o_nested_set_0 { init = State::init; next = State::step_o_nested_set_0; invariants = [State::inv_o_nested_set_0]; deadlock = false; }
+model o_nested_set_1 { init = State::init; next = State::step_o_nested_set_1; invariants = [State::inv_o_nested_set_1]; deadlock = false; }
+model o_nested_set_2 { init = State::init; next = State::step_o_nested_set_2; invariants = [State::inv_o_nested_set_2]; deadlock = false; }
+model o_nested_set_3 { init = State::init; next = State::step_o_nested_set_3; invariants = [State::inv_o_nested_set_3]; deadlock = false; }
+model o_option_0 { init = State::init; next = State::step_o_option_0; invariants = [State::inv_o_option_0]; deadlock = false; }
+model o_option_1 { init = State::init; next = State::step_o_option_1; invariants = [State::inv_o_option_1]; deadlock = false; }
+model o_option_2 { init = State::init; next = State::step_o_option_2; invariants = [State::inv_o_option_2]; deadlock = false; }
+model o_powerset_0 { init = State::init; next = State::step_o_powerset_0; invariants = [State::inv_o_powerset_0]; deadlock = false; }
+model o_powerset_1 { init = State::init; next = State::step_o_powerset_1; invariants = [State::inv_o_powerset_1]; deadlock = false; }
+model o_powerset_2 { init = State::init; next = State::step_o_powerset_2; invariants = [State::inv_o_powerset_2]; deadlock = false; }
+model o_powerset_3 { init = State::init; next = State::step_o_powerset_3; invariants = [State::inv_o_powerset_3]; deadlock = false; }
+model o_seq_0 { init = State::init; next = State::step_o_seq_0; invariants = [State::inv_o_seq_0]; deadlock = false; }
+model o_seq_1 { init = State::init; next = State::step_o_seq_1; invariants = [State::inv_o_seq_1]; deadlock = false; }
+model o_seq_2 { init = State::init; next = State::step_o_seq_2; invariants = [State::inv_o_seq_2]; deadlock = false; }
+model o_seq_3 { init = State::init; next = State::step_o_seq_3; invariants = [State::inv_o_seq_3]; deadlock = false; }
+model o_struct_0 { init = State::init; next = State::step_o_struct_0; invariants = [State::inv_o_struct_0]; deadlock = false; }
+model o_struct_1 { init = State::init; next = State::step_o_struct_1; invariants = [State::inv_o_struct_1]; deadlock = false; }
+model o_struct_2 { init = State::init; next = State::step_o_struct_2; invariants = [State::inv_o_struct_2]; deadlock = false; }
+model o_struct_3 { init = State::init; next = State::step_o_struct_3; invariants = [State::inv_o_struct_3]; deadlock = false; }
+model o_tuple_0 { init = State::init; next = State::step_o_tuple_0; invariants = [State::inv_o_tuple_0]; deadlock = false; }
+model o_tuple_1 { init = State::init; next = State::step_o_tuple_1; invariants = [State::inv_o_tuple_1]; deadlock = false; }
+model o_tuple_2 { init = State::init; next = State::step_o_tuple_2; invariants = [State::inv_o_tuple_2]; deadlock = false; }
+model o_variant_0 { init = State::init; next = State::step_o_variant_0; invariants = [State::inv_o_variant_0]; deadlock = false; }
+model o_variant_1 { init = State::init; next = State::step_o_variant_1; invariants = [State::inv_o_variant_1]; deadlock = false; }
+model o_variant_2 { init = State::init; next = State::step_o_variant_2; invariants = [State::inv_o_variant_2]; deadlock = false; }

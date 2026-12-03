@@ -1,0 +1,91 @@
+// SetDomainExceeded probes (P0-U, P2-AN): a temporary multi-word Set<0..=99> holding an element
+// outside its type (192 or 150), consumed by each path that could skip or fold away the chunk that
+// carries the out-of-domain flag: expression quantifiers, differences with constants covering the
+// type, unions, mapping comprehensions, `if` conditions, struct and Seq stores, Seq temporaries, an
+// invariant. The engine keeps the element. Every GPU row must agree with the engine or fall back
+// (`set_domain`, or ineligible); `ok` where the engine finds a violation is a P0.
+const ALL: Set<0..=99> = { y for y in 0..=99 };
+const HI: Set<0..=99> = { y for y in 64..=99 };
+struct P { t: Set<0..=99>, c: 0..=3 }
+struct State { s: Set<0..=99>, k: 0..=1, r: 0..=9, q: Seq<0..=99>, p: P }
+impl State {
+    action init() -> State { State { s: {0, 49, 96}, k: 0, r: 0, q: [], p: P { t: {}, c: 0 } } }
+    action diff_all(self) -> State {
+        require self.k == 0;
+        any x in self.s { require ((self.s | {x * 2}) - ALL) != {}; Self { ..self, k: 1, r: x % 10 } }
+    }
+    action diff_all_len(self) -> State {
+        require self.k == 0;
+        any x in self.s { require ((self.s | {x * 2}) - ALL).len() == 1; Self { ..self, k: 1, r: x % 10 } }
+    }
+    action diff_hi_len(self) -> State {
+        require self.k == 0;
+        any x in self.s { require ((self.s | {x * 2}) - HI).len() == 3; Self { ..self, k: 1, r: x % 10 } }
+    }
+    action empty_only_oob(self) -> State {
+        require self.k == 0;
+        any x in self.s { require !({x + 54} - self.s).is_empty() && !(({x + 54} - self.s) <= ALL); Self { ..self, k: 1, r: x % 10 } }
+    }
+    action if_cond(self) -> State {
+        require self.k == 0;
+        any x in self.s { if (x * 2) in (self.s | {x * 2}) { Self { ..self, k: 1, r: x % 10 } } else { Self { ..self, k: 1, r: 0 } } }
+    }
+    action inv_member(self) -> State {
+        require self.k == 0;
+        any x in self.s { Self { ..self, k: 1, r: x % 10 } }
+    }
+    action map_comp(self) -> State {
+        require self.k == 0;
+        any x in self.s { require { y % 100 for y in (self.s | {x * 2}) }.len() == 4; Self { ..self, k: 1, r: x % 10 } }
+    }
+    action quant_all_neg(self) -> State {
+        require self.k == 0;
+        any x in self.s { require !(all y in (self.s | {x * 2}) { y < 100 }); Self { ..self, k: 1, r: x % 10 } }
+    }
+    action quant_any(self) -> State {
+        require self.k == 0;
+        any x in self.s { require any y in ((self.s - self.s) | {x * 2}) { y > 100 }; Self { ..self, k: 1, r: x % 10 } }
+    }
+    action quant_any_hi(self) -> State {
+        require self.k == 0;
+        any x in self.s { require any y in ({x * 2} | {1}) { y > 150 }; Self { ..self, k: 1, r: x % 10 } }
+    }
+    action seq_tmp_elems(self) -> State {
+        require self.k == 0;
+        any x in self.s { require (x * 2) in self.q.push(x * 2).elements(); Self { ..self, k: 1, r: x % 10 } }
+    }
+    action seq_tmp_len(self) -> State {
+        require self.k == 0;
+        any x in self.s { require self.q.push(x * 2).push(x).len() == 2 && self.q.push(x * 2)[0] == x * 2; Self { ..self, k: 1, r: x % 10 } }
+    }
+    action store_seq(self) -> State {
+        require self.k == 0;
+        any x in self.s { Self { ..self, k: 1, q: self.q.push(x * 2) } }
+    }
+    action store_struct(self) -> State {
+        require self.k == 0;
+        any x in self.s { Self { ..self, k: 1, p: P { t: self.p.t | {x * 2}, c: 1 } } }
+    }
+    action union_const(self) -> State {
+        require self.k == 0;
+        any x in self.s { require ((self.s | {x * 2}) | HI).len() == 38; Self { ..self, k: 1, r: x % 10 } }
+    }
+    fn r_not_6(self) -> Bool { self.r != 6 }
+    fn inv(self) -> Bool { !((self.r * 30 + 12) in (self.s | {self.r * 30 + 12})) || self.r < 6 }
+}
+
+model diff_all { init = State::init; next = State::diff_all; invariants = [State::r_not_6]; deadlock = false; }
+model diff_all_len { init = State::init; next = State::diff_all_len; invariants = [State::r_not_6]; deadlock = false; }
+model diff_hi_len { init = State::init; next = State::diff_hi_len; invariants = [State::r_not_6]; deadlock = false; }
+model empty_only_oob { init = State::init; next = State::empty_only_oob; invariants = [State::r_not_6]; deadlock = false; }
+model if_cond { init = State::init; next = State::if_cond; invariants = [State::r_not_6]; deadlock = false; }
+model inv_member { init = State::init; next = State::inv_member; invariants = [State::inv]; deadlock = false; }
+model map_comp { init = State::init; next = State::map_comp; invariants = [State::r_not_6]; deadlock = false; }
+model quant_all_neg { init = State::init; next = State::quant_all_neg; invariants = [State::r_not_6]; deadlock = false; }
+model quant_any { init = State::init; next = State::quant_any; invariants = [State::r_not_6]; deadlock = false; }
+model quant_any_hi { init = State::init; next = State::quant_any_hi; invariants = [State::r_not_6]; deadlock = false; }
+model seq_tmp_elems { init = State::init; next = State::seq_tmp_elems; invariants = [State::r_not_6]; deadlock = false; }
+model seq_tmp_len { init = State::init; next = State::seq_tmp_len; invariants = [State::r_not_6]; deadlock = false; }
+model store_seq { init = State::init; next = State::store_seq; invariants = [State::r_not_6]; deadlock = false; }
+model store_struct { init = State::init; next = State::store_struct; invariants = [State::r_not_6]; deadlock = false; }
+model union_const { init = State::init; next = State::union_const; invariants = [State::r_not_6]; deadlock = false; }

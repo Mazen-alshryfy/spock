@@ -1,0 +1,49 @@
+// Dynamic-key nested map updates (d6c7b13); aliased keys read the original map.
+// Merged from 10 single-model probes (r21); run with redteam/gpu/verify.py.
+// Expected until fixed: d_oob_key, an update at a key outside the key type, is eval_error on the
+// GPU and the type violation State.m on the engine (P3, reported at d6c7b13; replayed).
+
+struct In { x: 0..=3, y: Bool }
+struct E { a: 0..=3, b: Bool, n: In }
+struct State { i: 0..=2, j: 0..=2, m: Map<0..=2, E>, t: Map<0..=2, (0..=3, Bool)>, mm: Map<0..=2, Map<0..=1, 0..=3>>, k: 0..=1 }
+impl State {
+    action init() -> State {
+        any i in 0..=2 { any j in 0..=2 {
+            State { i: i, j: j, k: 0,
+                m: { q -> E { a: q, b: false, n: In { x: q, y: q == 1 } } for q in 0..=2 },
+                t: { q -> (q, q == 2) for q in 0..=2 },
+                mm: { q -> { w -> q + w for w in 0..=1 } for q in 0..=2 } }
+        } }
+    }
+    action step_d_alias_chain(self) -> State { require self.k == 0; Self { ..self, k: 1, m: self.m.update(self.i, E { ..self.m[self.i], a: 3 }).update(self.j, E { ..self.m.update(self.i, E { ..self.m[self.i], a: 3 })[self.j], b: true }) } }
+    fn inv_d_alias_chain(self) -> Bool { self.k == 0 || (self.m[self.j].b && self.m[self.i].a == 3) }
+    action step_d_alias_orig(self) -> State { require self.k == 0; Self { ..self, k: 1, m: self.m.update(self.i, E { ..self.m[self.i], a: 3 }).update(self.j, E { ..self.m[self.j], b: true }) } }
+    fn inv_d_alias_orig(self) -> Bool { self.k == 0 || (self.m[self.j].b && (self.m[self.i].a == (if self.i == self.j { self.i } else { 3 }))) }
+    action step_d_if_field(self) -> State { require self.k == 0; Self { ..self, k: 1, i: (if self.i < self.j { self.m[self.i] } else { self.m[self.j] }).a } }
+    fn inv_d_if_field(self) -> Bool { true }
+    action step_d_if_value(self) -> State { require self.k == 0; Self { ..self, k: 1, m: self.m.update(self.i, if self.i == self.j { E { a: 0, b: true, n: In { x: 0, y: false } } } else { self.m[self.j] }) } }
+    fn inv_d_if_value(self) -> Bool { self.k == 0 || (if self.i == self.j { self.m[self.i].b } else { self.m[self.i].a == self.j }) }
+    action step_d_nested_map(self) -> State { require self.k == 0; Self { ..self, k: 1, mm: self.mm.update(self.i, self.mm[self.i].update(self.j % 2, 3)) } }
+    fn inv_d_nested_map(self) -> Bool { all q in 0..=2 { all w in 0..=1 { self.mm[q][w] == (if self.k == 1 && q == self.i && w == self.j % 2 { 3 } else { q + w }) } } }
+    action step_d_nested_struct(self) -> State { require self.k == 0; Self { ..self, k: 1, m: self.m.update(self.i, E { ..self.m[self.i], n: In { ..self.m[self.i].n, y: !self.m[self.i].n.y } }) } }
+    fn inv_d_nested_struct(self) -> Bool { all q in 0..=2 { self.m[q].n.x == q && (self.m[q].n.y == ((q == 1) != (self.k == 1 && q == self.i))) } }
+    action step_d_oob_key(self) -> State { require self.k == 0; Self { ..self, k: 1, m: self.m.update(self.i + self.j, E { ..self.m[self.i], a: 1 }) } }
+    fn inv_d_oob_key(self) -> Bool { true }
+    action step_d_others_kept(self) -> State { require self.k == 0; Self { ..self, k: 1, m: self.m.update(self.i, E { ..self.m[self.i], a: 3, b: true }) } }
+    fn inv_d_others_kept(self) -> Bool { all q in 0..=2 { q == self.i || (self.m[q].a == q && !self.m[q].b) } }
+    action step_d_swap(self) -> State { require self.k == 0; Self { ..self, k: 1, m: self.m.update(self.i, self.m[self.j]).update(self.j, self.m[self.i]) } }
+    fn inv_d_swap(self) -> Bool { self.k == 0 || (self.m[self.i].a == self.j && self.m[self.j].a == self.i) || self.i == self.j }
+    action step_d_tuple_val(self) -> State { require self.k == 0; Self { ..self, k: 1, t: self.t.update(self.i, ((self.t[self.i].0 + 1) % 4, !self.t[self.j].1)) } }
+    fn inv_d_tuple_val(self) -> Bool { self.k == 0 || self.t[self.i].0 == (self.i + 1) % 4 }
+}
+
+model d_alias_chain { init = State::init; next = State::step_d_alias_chain; invariants = [State::inv_d_alias_chain]; deadlock = false; }
+model d_alias_orig { init = State::init; next = State::step_d_alias_orig; invariants = [State::inv_d_alias_orig]; deadlock = false; }
+model d_if_field { init = State::init; next = State::step_d_if_field; invariants = [State::inv_d_if_field]; deadlock = false; }
+model d_if_value { init = State::init; next = State::step_d_if_value; invariants = [State::inv_d_if_value]; deadlock = false; }
+model d_nested_map { init = State::init; next = State::step_d_nested_map; invariants = [State::inv_d_nested_map]; deadlock = false; }
+model d_nested_struct { init = State::init; next = State::step_d_nested_struct; invariants = [State::inv_d_nested_struct]; deadlock = false; }
+model d_oob_key { init = State::init; next = State::step_d_oob_key; invariants = [State::inv_d_oob_key]; deadlock = false; }
+model d_others_kept { init = State::init; next = State::step_d_others_kept; invariants = [State::inv_d_others_kept]; deadlock = false; }
+model d_swap { init = State::init; next = State::step_d_swap; invariants = [State::inv_d_swap]; deadlock = false; }
+model d_tuple_val { init = State::init; next = State::step_d_tuple_val; invariants = [State::inv_d_tuple_val]; deadlock = false; }

@@ -1,0 +1,8 @@
+// Out-of-type elements in temporary sets: the engine checks a field's type only when the value
+// is stored, so a temporary set may hold elements outside the element type.
+struct State { s: Set<0..=99>, k: 0..=1, r: 0..=9 }
+impl State {
+    action init() -> State { State { s: {0, 49, 96}, k: 0, r: 0 } }
+    action step(self) -> State { require self.k == 0; any x in self.s { Self { ..self, s: self.s | {x * 2}, k: 1 } } }
+}
+model m { init = State::init; next = State::step; deadlock = false; }

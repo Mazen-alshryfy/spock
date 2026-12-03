@@ -1,0 +1,22 @@
+// Growth through every capacity: 3, 7, 15, 31, and one past 31 (model big: must not truncate).
+const L: Int;
+struct State { s: Seq<Bool>, n: 0..=40 }
+
+impl State {
+    action init() -> State { State { s: [], n: 0 } }
+    action grow(self) -> State {
+        require self.n < L;
+        any b in {false, true} {
+            require b == (self.n % 3 == 0) || self.n < 2;
+            Self { s: self.s.push(b), n: self.n + 1 }
+        }
+    }
+    fn full(self) -> Bool { self.s.len() < L || !self.s[L - 1] || self.s[0] }
+}
+
+model l4 { const L = 4; init = State::init; next = State::grow; invariants = [State::full]; deadlock = false; }
+model l8 { const L = 8; init = State::init; next = State::grow; invariants = [State::full]; deadlock = false; }
+model l16 { const L = 16; init = State::init; next = State::grow; invariants = [State::full]; deadlock = false; }
+model l31 { const L = 31; init = State::init; next = State::grow; invariants = [State::full]; deadlock = false; }
+model l32 { const L = 32; init = State::init; next = State::grow; invariants = [State::full]; deadlock = false; }
+model l40 { const L = 40; init = State::init; next = State::grow; deadlock = false; }

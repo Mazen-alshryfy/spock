@@ -1,0 +1,13 @@
+
+struct State { i: 0..=2, x: Map<0..=1, 0..=2>, y: Map<0..=1, 0..=2> }
+
+impl State {
+    action init() -> State { State { i: 0, x: { k -> 0 for k: 0..=1 }, y: { k -> 0 for k: 0..=1 } } }
+    action next(self) -> State { Self { ..self, x: self.y } }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}

@@ -1,0 +1,25 @@
+// P0-T (payload variant, 21 values): `any x in self.s { match x { Val(v) => v == 19, .. } }` over
+// a Set<V>: spock_engine finds the violation at depth 9 (532 states); the GPU says ok. Older than
+// the struct/tuple cases: payload variants were eligible before RawBits structs.
+type V = | Nil | Val(0..=19)
+struct State { i: 0..=4, k: 0..=4, s: Set<V> }
+
+impl State {
+    action init() -> State { State { i: 0, k: 0, s: {} } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 5 },
+            Self { ..self, k: (self.k + 1) % 5 },
+            Self { ..self, s: if self.s.len() < 2 { self.s | {Val(if self.i * 4 + self.k > 19 { 19 } else { self.i * 4 + self.k })} } else { self.s } },
+        }
+    }
+    // The engine finds a reachable state whose set holds the largest element.
+    fn never_max(self) -> Bool { !(any x in self.s { (match x { Val(v) => v == 19, Nil => false }) }) }
+}
+
+model never {
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_max];
+    deadlock = false;
+}

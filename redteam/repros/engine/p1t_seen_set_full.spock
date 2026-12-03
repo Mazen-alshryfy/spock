@@ -1,0 +1,26 @@
+// P1-T: spock_engine panics with "the seen set is full" (seen.rs:135) when the states of one
+// level arrive faster than the seen set grows. The set starts at 2^20 slots and grows only
+// while every worker waits: between frontier states, and only when one of every 16 states it
+// expands finds it half full (search.rs expand_level). So one state with 2^20 new successors
+// (one), or 16 states with 65,536 each between two checks (fan), fill it; the check ends as
+// "the engine failed" (exit 150) on models of 1 and 2 million states. Present at 7cdb564.
+// The value store had the same shape (P1-Q) until Store::grow_live.
+//
+// Expected: one ok, 1,048,577 distinct states, depth 2; fan ok, 2,097,185 distinct, depth 3.
+struct State { phase: 0..=2, k: 0..=31, a: 0..=255, b: 0..=255 }
+impl State {
+    action init() -> State { State { phase: 0, k: 0, a: 0, b: 0 } }
+    // 16 x 256 x 256 = 2^20 successors of the initial state.
+    action burst(self) -> State {
+        require self.phase == 0;
+        any k in 0..=15, a in 0..=255, b in 0..=255 { State { phase: 1, k, a, b } }
+    }
+    action split(self) -> State { require self.phase == 0; any k in 0..=31 { State { phase: 1, k, a: 0, b: 0 } } }
+    action fan(self) -> State {
+        require self.phase == 1;
+        any a in 0..=255, b in 0..=255 { Self { ..self, phase: 2, a, b } }
+    }
+    action fan_next(self) -> State { any { self.split(), self.fan() } }
+}
+model one { init = State::init; next = State::burst; deadlock = false; }
+model fan { init = State::init; next = State::fan_next; deadlock = false; }

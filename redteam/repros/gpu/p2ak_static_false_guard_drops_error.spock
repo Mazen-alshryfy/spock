@@ -1,0 +1,30 @@
+// P2-AK: a statically false `require` drops the whole flat action, with the guards before it, so
+// an evaluation error in an earlier guard is never raised. RFD0001 evaluates guards in order: the
+// engine stops with the error. Every model: engine error at depth 2; packed and Metal (gpu4): ok.
+// The later guard is false by the field's type (`self.n > 5`, n: 0..=3), a literal `false`, or
+// both branches of an `if` end that way.
+// Root cause (gpu4 lower.rs): Step::If folds a constant-false cond to lower_step(otherwise) (599-605),
+// which for `require` is Step::Stop, and `Step::Stop => Ok(())` (593) emits no FlatAction: the
+// guards pushed for that path, which may fail (index, division, missing key), are discarded.
+// Fix: at Stop (or a folded-false cond) with a pending guard that isn't pexpr_is_total, emit a
+// never-enabled FlatAction whose pre evaluates those guards (then `false`), or don't fold.
+// Found by gpu_fuzz.py seed 22309 (gfz10): `require self.f2[1] > 1; ...; require 0 > self.f3;`.
+struct State { s: Seq<0..=3>, z: 0..=0, m: Map<0..=2, 0..=3>, n: 0..=3 }
+
+impl State {
+    action init() -> State { State { s: [], z: 0, m: {0 -> 1}, n: 0 } }
+    action tick(self) -> State { require self.n < 3; Self { ..self, n: self.n + 1 } }
+    action bad_index(self) -> State { require self.s[1] > 0; require self.n > 5; Self { ..self, n: 0 } }
+    action bad_div(self) -> State { require 6 / self.z > 0; require self.n > 5; Self { ..self, n: 0 } }
+    action bad_key(self) -> State { require self.m[2] > 0; require false; Self { ..self, n: 0 } }
+    action bad_if(self) -> State { if self.s[1] > 0 { require false; self } else { require self.n > 5; self } }
+    action next_index(self) -> State { any { self.tick(), self.bad_index() } }
+    action next_div(self) -> State { any { self.tick(), self.bad_div() } }
+    action next_key(self) -> State { any { self.tick(), self.bad_key() } }
+    action next_if(self) -> State { any { self.tick(), self.bad_if() } }
+}
+
+model index { init = State::init; next = State::next_index; deadlock = false; }
+model div { init = State::init; next = State::next_div; deadlock = false; }
+model key { init = State::init; next = State::next_key; deadlock = false; }
+model if_stop { init = State::init; next = State::next_if; deadlock = false; }

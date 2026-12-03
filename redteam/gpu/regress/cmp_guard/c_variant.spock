@@ -1,0 +1,9 @@
+type V = | Nil | Val(0..=2)
+struct State { v: V, b: Bool }
+
+impl State {
+    action init() -> State { State { v: Val(2), b: false } }
+    action next(self) -> State { Self { ..self, b: self.v == Val(2 + 1) } }
+}
+
+model m { init = State::init; next = State::next; deadlock = false; }

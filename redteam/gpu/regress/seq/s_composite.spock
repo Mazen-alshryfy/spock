@@ -1,0 +1,22 @@
+// Seq of Options, structs and enums; equality and elements().
+type Opt = Option<0..=2>;
+type Ph = | A | B | C
+struct P { a: 0..=1, ph: Ph }
+struct State { o: Seq<Opt>, p: Seq<P>, n: 0..=3 }
+
+impl State {
+    action init() -> State { State { o: [], p: [], n: 0 } }
+    action next(self) -> State {
+        require self.n < 3;
+        any x: Opt, a in 0..=1 {
+            require x != Some(1);
+            Self { o: self.o.push(x), p: self.p.push(P { a: a, ph: if a == 0 { A } else { C } }), n: self.n + 1 }
+        }
+    }
+    fn eq(self) -> Bool { self.o != [Some(2), None, Some(2)] || self.p[1].ph != C }
+    fn elems(self) -> Bool { !(None in self.o.elements()) || self.o.elements().len() < 2 || self.n < 3 }
+}
+
+model eq { init = State::init; next = State::next; invariants = [State::eq]; deadlock = false; }
+model elems { init = State::init; next = State::next; invariants = [State::elems]; deadlock = false; }
+model sweep { init = State::init; next = State::next; deadlock = false; }

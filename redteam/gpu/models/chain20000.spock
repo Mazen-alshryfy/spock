@@ -1,0 +1,15 @@
+// Deep, narrow model: two states per level, 20,001 levels: 40,001 distinct, 79,999 generated,
+// depth 20,001. Level-synchronous BFS pays a round trip per level on both engines (gpu4: Metal
+// 0.154 ms/level; the CPU engine 6 us/level at 1 worker, ~0.1 ms at 12).
+struct State { c: 0..=20000, b: Bool }
+
+impl State {
+    action init() -> State { State { c: 0, b: false } }
+    action next(self) -> State {
+        require self.c < 20000;
+        any { Self { c: self.c + 1, b: self.b }, Self { c: self.c + 1, b: !self.b } }
+    }
+    fn ok(self) -> Bool { self.c <= 20000 }
+}
+
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }

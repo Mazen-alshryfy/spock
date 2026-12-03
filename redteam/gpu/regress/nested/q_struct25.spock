@@ -1,0 +1,45 @@
+struct Q { a: 0..=4, c: 0..=4 }
+struct State { i: 0..=4, k: 0..=4, s: Set<Q> }
+
+impl State {
+    action init() -> State { State { i: 0, k: 0, s: {} } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 5 },
+            Self { ..self, k: (self.k + 1) % 5 },
+            Self { ..self, s: if self.s.len() < 2 { self.s | {Q { a: self.i, c: self.k }} } else { self.s } },
+        }
+    }
+    fn const_in(self) -> Bool { !(Q { a: 1, c: 2 } in self.s) }
+    fn any_eq(self) -> Bool { !(any x in self.s { x == Q { a: 1, c: 2 } }) }
+    fn any_field(self) -> Bool { !(any x in self.s { x.a == 1 && x.c == 2 }) }
+    fn all_ne(self) -> Bool { all x in self.s { x != Q { a: 1, c: 2 } } }
+}
+
+model const_in {
+    init = State::init;
+    next = State::next;
+    invariants = [State::const_in];
+    deadlock = false;
+}
+
+model any_eq {
+    init = State::init;
+    next = State::next;
+    invariants = [State::any_eq];
+    deadlock = false;
+}
+
+model any_field {
+    init = State::init;
+    next = State::next;
+    invariants = [State::any_field];
+    deadlock = false;
+}
+
+model all_ne {
+    init = State::init;
+    next = State::next;
+    invariants = [State::all_ne];
+    deadlock = false;
+}

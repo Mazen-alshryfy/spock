@@ -1,0 +1,37 @@
+type Phase = | A | B | C
+type Opt = | No | Yes(0..=2)
+type Node;
+struct Pair { a: 0..=3, b: Bool }
+
+struct State {
+    f0: Phase,
+    f1: 0..=2,
+}
+
+impl State {
+    action init() -> State { State { f0: B, f1: 1 } }
+    action a0(self, n: Node) -> State {
+        require true;
+        require (2147483647 >= 2147483647);
+        Self { ..self, f0: if !false { B } else { C } }
+    }
+    action a1(self, n: Node) -> State {
+        Self { ..self, f0: C }
+    }
+    action next(self) -> State { any { any n: Node { self.a0(n) }, any n: Node { self.a1(n) } } }
+    fn inv0(self) -> Bool { !((all n: Node { true }) && (all n: Node { true }) && false) }
+    fn inv1(self) -> Bool { !(!(any n: Node { true }) && ((self.f1 <= self.f1) || (all n: Node { true })) && true) }
+    fn inv2(self) -> Bool { (((self.f1 + -1) != (if false { self.f1 } else { self.f1 })) ==> (any n: Node { (self.f1 <= 1) })) }
+    fn sp0(self, next: State) -> Bool { (next == self) || (((next.f0 != if false { next.f0 } else { self.f0 }) && (any n: Node { (next.f0 != A) }))) }
+    fn term(self) -> Bool { (!false || (true && false)) }
+}
+
+model m {
+    type Node = {n1, n2};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv0, State::inv1, State::inv2];
+    step_properties = [State::sp0];
+    deadlock = true;
+    terminal = State::term;
+}

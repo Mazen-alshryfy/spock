@@ -1,0 +1,10 @@
+struct State { x: 0..=3, b: Bool, z: 0..=2, m: Map<0..=2, 0..=3>, k: 0..=2, s: Set<0..=5> }
+
+impl State {
+    action init() -> State { State { x: 3, b: false, z: 1, m: { 0 -> 1 }, k: 0, s: {1, 4} } }
+    action toggle(self) -> State { Self { ..self, b: !self.b, z: if self.b { 1 } else { 0 }, k: if self.b { 0 } else { 1 } } }
+    action never(self) -> State { require self.x == 0 && self.b; self }
+    fn inv(self) -> Bool { !enabled(self.never()) }
+}
+
+model m { init = State::init; next = State::toggle; invariants = [State::inv]; deadlock = false; }

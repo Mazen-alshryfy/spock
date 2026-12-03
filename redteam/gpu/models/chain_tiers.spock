@@ -1,0 +1,31 @@
+// P2-AT: deep, narrow models on every GPU tier. chain20000's graph (two states per level,
+// 20,001 levels) at 16 bits (q: QUOT32), 56 bits (i: INLINE62 on Metal, INLINE63 on CUDA) and
+// 72 bits (s: SLAB; Metal's flat SLAB). Level-synchronous BFS pays a host round trip per level;
+// only Metal's QUOT32 batches narrow levels (16-256 per command buffer, by indirect dispatch).
+// At 7b6d966, raw BFS (load 12-17 on the M4 Pro):
+//   Metal  q 0.16-0.27 s (84 command buffers), i 5.1-5.5 s, s 5.4 s (255-274 us a level)
+//   CUDA   q 0.87-0.90 s, i 0.88-0.93 s, s 1.11-1.13 s (44-56 us a level; RTX 2080 Ti)
+//   CPU    0.02-0.08 s for the whole `spock check` (the engine's inline coordinator)
+// so `spock check --gpu` is 4-275x slower than without it here. Exact for every model: 40,001
+// distinct, 79,999 generated, depth 20,001. Open at 7b6d966 (perf).
+struct Q { c: 0..=20000, b: Bool }
+struct I { c: 0..=20000, b: Bool, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255 }
+struct S { c: 0..=20000, b: Bool, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255, p7: 0..=255 }
+impl Q {
+    action init() -> Q { Q { c: 0, b: false } }
+    action next(self) -> Q { require self.c < 20000; any { Self { ..self, c: self.c + 1 }, Self { c: self.c + 1, b: !self.b } } }
+    fn ok(self) -> Bool { self.c <= 20000 }
+}
+impl I {
+    action init() -> I { I { c: 0, b: false, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5 } }
+    action next(self) -> I { require self.c < 20000; any { Self { ..self, c: self.c + 1 }, Self { ..self, c: self.c + 1, b: !self.b } } }
+    fn ok(self) -> Bool { self.c <= 20000 }
+}
+impl S {
+    action init() -> S { S { c: 0, b: false, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 } }
+    action next(self) -> S { require self.c < 20000; any { Self { ..self, c: self.c + 1 }, Self { ..self, c: self.c + 1, b: !self.b } } }
+    fn ok(self) -> Bool { self.c <= 20000 }
+}
+model q { init = Q::init; next = Q::next; invariants = [Q::ok]; deadlock = false; }
+model i { init = I::init; next = I::next; invariants = [I::ok]; deadlock = false; }
+model s { init = S::init; next = S::next; invariants = [S::ok]; deadlock = false; }

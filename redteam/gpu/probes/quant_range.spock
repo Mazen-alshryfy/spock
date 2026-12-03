@@ -1,0 +1,74 @@
+// PExpr::QuantRange (bc94ff5): all/any over constant ranges of 65..=65536 elements as an MSL loop; ascending order, short-circuit against errors, boundaries, 32-bit wrap.
+// Merged from 22 single-model probes (r21); run with redteam/gpu/verify.py.
+
+struct State { x: 0..=3, k: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0, k: 0 } }
+    action step_q_add_wrap(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_add_wrap(self) -> Bool { !(any i in 0..=65535 { i + 2147483600 == -2147418113 }) }
+    action step_q_all_err_first(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_all_err_first(self) -> Bool { self.x < 2 || (all i in 0..=99 { i != 70 && 10 / (i - 30) >= -10 }) }
+    action step_q_all_state_false(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_all_state_false(self) -> Bool { self.x < 2 || (all i in 0..=99 { i != 77 }) }
+    action step_q_any_err_first(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_any_err_first(self) -> Bool { self.x < 2 || (any i in 0..=99 { 10 / (i - 30) == 5 }) }
+    action step_q_any_err_state(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_any_err_state(self) -> Bool { self.x < 2 || (any i in 0..=99 { 10 / (i - 30 - self.x) == 5 || i == 95 }) }
+    action step_q_any_state(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_any_state(self) -> Bool { any i in 0..=99 { i == self.x + 60 || 10 / (i - 90) > 100 } }
+    action step_q_any_stop_before_err(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_any_stop_before_err(self) -> Bool { any i in 0..=99 { i == 70 || 10 / (i - 80) > 100 } }
+    action step_q_b64(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_b64(self) -> Bool { self.x < 2 || (all i in 0..=63 { i != 63 }) }
+    action step_q_b65(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_b65(self) -> Bool { self.x < 2 || (all i in 0..=64 { i != 64 }) }
+    action step_q_b65536(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_b65536(self) -> Bool { self.x < 2 || (all i in 0..=65535 { i != 65535 }) }
+    action step_q_b65537(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_b65537(self) -> Bool { self.x < 2 || (all i in 0..=65536 { i != 65536 }) }
+    action step_q_empty(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_empty(self) -> Bool { all i in 100..=0 { false } }
+    action step_q_empty_any(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_empty_any(self) -> Bool { self.x < 2 || (any i in 200..100 { true }) }
+    action step_q_excl(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_excl(self) -> Bool { self.x < 2 || !(any i in 0..100 { i == 100 }) && (any i in 0..100 { i == 99 }) && false }
+    action step_q_i32max(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_i32max(self) -> Bool { all i in 2147483547..=2147483647 { i > 0 } }
+    action step_q_i32max_any(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_i32max_any(self) -> Bool { self.x < 2 || !(any i in 2147483547..=2147483647 { i == 2147483647 }) }
+    action step_q_mul_i64(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_mul_i64(self) -> Bool { self.x < 2 || !(any i in 0..=65535 { i * i == 4294836225 }) }
+    action step_q_mul_neg_wrap(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_mul_neg_wrap(self) -> Bool { !(any i in -65535..=-100 { i * i == -131071 }) }
+    action step_q_mul_wrap(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_mul_wrap(self) -> Bool { !(any i in 0..=65535 { i * i == -131071 }) }
+    action step_q_neg(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_neg(self) -> Bool { self.x < 2 || (all i in -100..=-1 { i != -1 }) }
+    action step_q_nested(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_nested(self) -> Bool { self.x < 2 || !(all i in 0..=299 { all j in 0..=299 { i + j <= 597 } }) }
+    action step_q_with_x(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+    fn inv_q_with_x(self) -> Bool { any i in 0..=99 { i * self.x == 98 } || self.x != 2 }
+}
+
+model q_add_wrap { init = State::init; next = State::step_q_add_wrap; invariants = [State::inv_q_add_wrap]; deadlock = false; }
+model q_all_err_first { init = State::init; next = State::step_q_all_err_first; invariants = [State::inv_q_all_err_first]; deadlock = false; }
+model q_all_state_false { init = State::init; next = State::step_q_all_state_false; invariants = [State::inv_q_all_state_false]; deadlock = false; }
+model q_any_err_first { init = State::init; next = State::step_q_any_err_first; invariants = [State::inv_q_any_err_first]; deadlock = false; }
+model q_any_err_state { init = State::init; next = State::step_q_any_err_state; invariants = [State::inv_q_any_err_state]; deadlock = false; }
+model q_any_state { init = State::init; next = State::step_q_any_state; invariants = [State::inv_q_any_state]; deadlock = false; }
+model q_any_stop_before_err { init = State::init; next = State::step_q_any_stop_before_err; invariants = [State::inv_q_any_stop_before_err]; deadlock = false; }
+model q_b64 { init = State::init; next = State::step_q_b64; invariants = [State::inv_q_b64]; deadlock = false; }
+model q_b65 { init = State::init; next = State::step_q_b65; invariants = [State::inv_q_b65]; deadlock = false; }
+model q_b65536 { init = State::init; next = State::step_q_b65536; invariants = [State::inv_q_b65536]; deadlock = false; }
+model q_b65537 { init = State::init; next = State::step_q_b65537; invariants = [State::inv_q_b65537]; deadlock = false; }
+model q_empty { init = State::init; next = State::step_q_empty; invariants = [State::inv_q_empty]; deadlock = false; }
+model q_empty_any { init = State::init; next = State::step_q_empty_any; invariants = [State::inv_q_empty_any]; deadlock = false; }
+model q_excl { init = State::init; next = State::step_q_excl; invariants = [State::inv_q_excl]; deadlock = false; }
+model q_i32max { init = State::init; next = State::step_q_i32max; invariants = [State::inv_q_i32max]; deadlock = false; }
+model q_i32max_any { init = State::init; next = State::step_q_i32max_any; invariants = [State::inv_q_i32max_any]; deadlock = false; }
+model q_mul_i64 { init = State::init; next = State::step_q_mul_i64; invariants = [State::inv_q_mul_i64]; deadlock = false; }
+model q_mul_neg_wrap { init = State::init; next = State::step_q_mul_neg_wrap; invariants = [State::inv_q_mul_neg_wrap]; deadlock = false; }
+model q_mul_wrap { init = State::init; next = State::step_q_mul_wrap; invariants = [State::inv_q_mul_wrap]; deadlock = false; }
+model q_neg { init = State::init; next = State::step_q_neg; invariants = [State::inv_q_neg]; deadlock = false; }
+model q_nested { init = State::init; next = State::step_q_nested; invariants = [State::inv_q_nested]; deadlock = false; }
+model q_with_x { init = State::init; next = State::step_q_with_x; invariants = [State::inv_q_with_x]; deadlock = false; }

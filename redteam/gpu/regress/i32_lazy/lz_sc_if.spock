@@ -1,0 +1,18 @@
+struct P { v: 0..=3 }
+
+struct State { x: 0..=3, t: 0..=1 }
+
+impl State {
+    action init() -> State { State { x: 0, t: 0 } }
+    action next(self) -> State {
+        Self { ..self, x: (self.x + 1) % 4 }
+    }
+    fn inv(self) -> Bool { if self.x == 0 { true } else { 10 / self.x >= 1 } }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}

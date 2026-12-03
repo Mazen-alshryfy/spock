@@ -1,0 +1,24 @@
+struct State {
+    f0: -2..=2,
+    f1: -1000000000..=1000000000,
+    f2: 0..=3,
+    c: Bool,
+    pad0: 0..=1073741823,
+    pad1: 0..=1073741823,
+}
+
+impl State {
+    action init() -> State { State { f0: -2, f1: -1000000000, f2: 3, c: false, pad0: 7, pad1: 9 } }
+    action a0(self) -> State {
+        require self.f2 % self.f1 <= 1000000;
+        any { Self { ..self, c: true }, Self { ..self, f1: self.f1 - self.f1 + 2147483647 + 1000001 } }
+    }
+    action a1(self) -> State {
+        require !enabled(self.a0());
+        if self.f2 == 2 { Self { ..self, f0: 0 } } else { Self { ..self, f0: self.f0 + (self.f0 + self.f0) * 3, c: false } }
+    }
+    action next(self) -> State { any { self.a0(), self.a1() } }
+    fn sp(self, next: State) -> Bool { next == self || steps_to(self.a1(), next) }
+}
+
+model m { init = State::init; next = State::next; step_properties = [State::sp]; deadlock = false; }

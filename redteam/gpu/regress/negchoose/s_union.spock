@@ -1,0 +1,9 @@
+// Scope of P0-V: `choose` over constant sets built by the GPU lowering's folding.
+type Phase = | A | B | C
+struct State { a: 0..=7, p: Phase, k: 0..=1 }
+impl State {
+    action init() -> State { State { a: 0, p: A, k: 0 } }
+    action step(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    fn inv(self) -> Bool { self.k == 0 || (choose q in ({3} | {1}) { true }) != 1 }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

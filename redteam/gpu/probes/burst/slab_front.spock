@@ -1,0 +1,24 @@
+// CUDA SLAB keeps one capacity, front_cap, for both frontier buffers (cuda_rt.rs:1704-1708), grows
+// only frontier_b (1861-1869), then swaps the buffers but not their capacities (1964). After a
+// level that grows frontier_b, the next level's claim writes into the old, smaller buffer up to
+// the new capacity.
+// Level 3 has 102,400 new states, so frontier_b grows from 65,536 to 131,072 entries. Level 4 has
+// 122,880, written into the 65,536-entry buffer: 57,344 entries past its end.
+// Exact: 1 + 64 + 4,096 + 102,400 + 122,880 = 229,441 states, depth 5. Six padding fields make
+// it 69 bits: the SLAB table on CUDA and Metal.
+struct State { lvl: 0..=4, a: 0..=63, b: 0..=63, c: 0..=24, e: 0..=1, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255 }
+impl State {
+    action init() -> State { State { lvl: 0, a: 0, b: 0, c: 0, e: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0 } }
+    action fan_a(self) -> State { require self.lvl == 0; any a in 0..=63 { Self { ..self, lvl: 1, a } } }
+    action fan_b(self) -> State { require self.lvl == 1; any b in 0..=63 { Self { ..self, lvl: 2, b } } }
+    action fan_c(self) -> State { require self.lvl == 2; any c in 0..=24 { Self { ..self, lvl: 3, c } } }
+    action step_d(self) -> State { require self.lvl == 3; Self { ..self, lvl: 4 } }
+    action step_e(self) -> State { require self.lvl == 3 && self.c < 5; Self { ..self, lvl: 4, e: 1 } }
+    action next(self) -> State { any { self.fan_a(), self.fan_b(), self.fan_c(), self.step_d(), self.step_e() } }
+    fn inv(self) -> Bool { true }
+    fn one(self) -> Bool { !(self.lvl == 4 && self.a == 63 && self.b == 63 && self.c == 4 && self.e == 1) }
+    fn many(self) -> Bool { !(self.lvl == 4 && self.e == 1) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }
+model many_viol { init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }

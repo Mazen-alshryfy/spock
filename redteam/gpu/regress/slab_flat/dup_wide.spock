@@ -1,0 +1,19 @@
+// Metal's flat SLAB hands a level to the partitioned SLAB when seen + cand_count passes 4M
+// (5bbd6e4, the P2-AR fix); before, when seen + est_new did. Its candidates are every successor of
+// a chunk (up to 8M), so a level of 4M+ successors hands off even when nearly all are duplicates.
+// Phases 0-3: 4,096 states, 64 successors each, 1/64 new (the novelty ratio falls); phase 3 -> 4
+// spreads to 65,536 states; phases 4-7: 65,536 states x 64 successors = 4,194,304 candidates a
+// level, 65,536 new. Exact: 4 x 4,096 + 4 x 65,536 = 278,528 distinct; generated 4,096 +
+// 3 x 262,144 + 262,144 + 3 x 4,194,304 = 13,635,584; depth 8. 67 bits (SLAB).
+// Warm Metal (M4 Pro, load ~20): c765f59 stays flat (table 4M), BFS 48-53 ms, 83-90 ms in all;
+// 7b6d966 hands off and restarts in the partitioned SLAB (table 16M), BFS 93-118 ms, 156-178 ms.
+// Exact at both (P3, perf).
+struct State { ph: 0..=7, x: 0..=65535, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255 }
+impl State {
+    action init() -> State { any x in 0..=4095 { State { ph: 0, x: x, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0 } } }
+    action narrow(self) -> State { require self.ph < 3; any k in 0..=63 { Self { ..self, ph: self.ph + 1, x: (self.x + k) % 4096 } } }
+    action spread(self) -> State { require self.ph == 3; any k in 0..=63 { Self { ..self, ph: 4, x: (self.x * 16 + k) % 65536 } } }
+    action wide(self) -> State { require self.ph >= 4 && self.ph < 7; any k in 0..=63 { Self { ..self, ph: self.ph + 1, x: (self.x + k) % 65536 } } }
+    action next(self) -> State { any { self.narrow(), self.spread(), self.wide() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }

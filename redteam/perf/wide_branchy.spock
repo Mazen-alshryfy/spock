@@ -1,0 +1,10 @@
+// The same 40M successors as narrow_branchy, on a wide frontier: 2,000 states per level, 200
+// successors per state (all but one duplicates), 100 levels. Above the engine's inline-coordinator
+// gate (frontiers of 128 states or fewer), so every level runs on the workers.
+// Exact: 202,000 distinct, 40,002,000 generated, depth 101.
+struct State { t: 0..=100, x: 0..=1999 }
+impl State {
+    action init() -> State { any x in 0..=1999 { State { t: 0, x: x } } }
+    action step(self) -> State { require self.t < 100; any y in 0..=199 { Self { t: self.t + 1, x: (self.x + y * 0) % 2000 } } }
+}
+model m { init = State::init; next = State::step; deadlock = false; }

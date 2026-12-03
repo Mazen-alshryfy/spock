@@ -1,0 +1,15 @@
+// Composite elements outside their type inside temporary sets: the engine keeps them (types are
+// checked on stores only), so for x = 6 the guard holds and the successor (r = 6) violates r_not_6.
+// The GPU must agree or fall back (set_domain / a replayed eval_error), never drop the element.
+struct P { a: 0..=7, b: 0..=15 }
+struct Q { a: 0..=7, b: Bool }
+struct State { w: Set<P>, n: Set<Q>, o: Set<Option<0..=99>>, t: Set<(0..=9, 0..=9)>, k: 0..=1, r: 0..=9 }
+impl State {
+    action init() -> State { State { w: {P { a: 1, b: 2 }}, n: {Q { a: 1, b: true }}, o: {None, Some(48)}, t: {(1, 2)}, k: 0, r: 0 } }
+    action step(self) -> State {
+        require self.k == 0;
+        any x in 0..=7 { require { p for p in (self.w | {P { a: x + 2, b: 3 }}) if p.b == 3 }.len() == 1 && x == 6; Self { ..self, k: 1, r: x } }
+    }
+    fn r_not_6(self) -> Bool { self.r != 6 }
+}
+model m { init = State::init; next = State::step; invariants = [State::r_not_6]; deadlock = false; }

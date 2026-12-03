@@ -1,0 +1,22 @@
+// P2 probe: a step property is TLA+'s [][P]_vars, so a step that changes nothing satisfies it.
+// The GPU checks it on stuttering steps too: a spurious violation, which spock_gpu::check then
+// replays on the CPU from scratch, discarding the GPU run.
+struct State { x: 0..=3 }
+
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State {
+        any {
+            Self { x: (self.x + 1) % 4 },
+            self,
+        }
+    }
+    fn moves(self, next: State) -> Bool { next.x != self.x }
+}
+
+model stutter {
+    init = State::init;
+    next = State::next;
+    step_properties = [State::moves];
+    deadlock = false;
+}

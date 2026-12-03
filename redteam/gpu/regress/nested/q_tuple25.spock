@@ -1,0 +1,44 @@
+struct State { i: 0..=4, k: 0..=4, s: Set<(0..=4, 0..=4)> }
+
+impl State {
+    action init() -> State { State { i: 0, k: 0, s: {} } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 5 },
+            Self { ..self, k: (self.k + 1) % 5 },
+            Self { ..self, s: if self.s.len() < 2 { self.s | {(self.i, self.k)} } else { self.s } },
+        }
+    }
+    fn const_in(self) -> Bool { !((1, 2) in self.s) }
+    fn any_eq(self) -> Bool { !(any x in self.s { x == (1, 2) }) }
+    fn any_field(self) -> Bool { !(any x in self.s { x.0 == 1 && x.1 == 2 }) }
+    fn all_ne(self) -> Bool { all x in self.s { x != (1, 2) } }
+}
+
+model const_in {
+    init = State::init;
+    next = State::next;
+    invariants = [State::const_in];
+    deadlock = false;
+}
+
+model any_eq {
+    init = State::init;
+    next = State::next;
+    invariants = [State::any_eq];
+    deadlock = false;
+}
+
+model any_field {
+    init = State::init;
+    next = State::next;
+    invariants = [State::any_field];
+    deadlock = false;
+}
+
+model all_ne {
+    init = State::init;
+    next = State::next;
+    invariants = [State::all_ne];
+    deadlock = false;
+}

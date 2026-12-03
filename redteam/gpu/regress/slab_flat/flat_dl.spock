@@ -1,0 +1,16 @@
+// Deadlock on Metal's flat SLAB (08618aa) and the CUDA SLAB: a 16 x 16 grid walked by two
+// counters, padded to 72 bits; no action is enabled at (9, 4), so `dl` deadlocks at depth 14.
+// `full` has no deadlock (a self-loop at the corner keeps every state live).
+struct State { a: 0..=15, b: 0..=15, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255, p7: 0..=255 }
+impl State {
+    action init() -> State { State { a: 0, b: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 } }
+    action inc_a(self) -> State { require self.a < 15 && !(self.a == 9 && self.b == 4); Self { ..self, a: self.a + 1 } }
+    action inc_b(self) -> State { require self.b < 15 && !(self.a == 9 && self.b == 4); Self { ..self, b: self.b + 1 } }
+    action stay(self) -> State { require self.a == 15 && self.b == 15; self }
+    action next(self) -> State { any { self.inc_a(), self.inc_b(), self.stay() } }
+    action next_full(self) -> State { any { self.inc_a(), self.inc_b(), self.stay(), self.unstick() } }
+    action unstick(self) -> State { require self.a == 9 && self.b == 4; Self { ..self, a: 10 } }
+    fn inv(self) -> Bool { self.a <= 15 }
+}
+model dl { init = State::init; next = State::next; invariants = [State::inv]; }
+model full { init = State::init; next = State::next_full; invariants = [State::inv]; }

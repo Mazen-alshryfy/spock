@@ -1,0 +1,18 @@
+type R2 = 0..=2;
+struct P { v: 0..=7 }
+const K: Int = 1000000000;
+
+struct State { o: Option<R2> }
+
+impl State {
+    action init() -> State { State { o: None } }
+    action next(self) -> State { Self { ..self, o: Some((match self.o { Some(v) => (v + 1) % 3, None => 0 })) } }
+    fn big(self) -> Bool { (match self.o { Some(v) => v * 1073741824, None => 0 }) < 2147483647 }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::big];
+    deadlock = false;
+}

@@ -1,0 +1,31 @@
+struct State { i: 0..=2, j: Bool, s: Set<Option<0..=2>> }
+
+impl State {
+    action init() -> State { State { i: 0, j: false, s: {} } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 3 },
+            Self { ..self, j: !self.j },
+            Self { ..self, s: self.s | {Some(self.i)} },
+        }
+    }
+    // Once a value is in the set, a constant equal to it must be a member, and vice versa.
+    fn one_found(self) -> Bool { (Some(1) in self.s) == (any x in self.s { x == Some(1) }) }
+    fn two_found(self) -> Bool { (Some(2) in self.s) == (any x in self.s { x == Some(2) }) }
+    fn runtime_member(self) -> Bool { !(Some(self.i) in self.s) || (any x in self.s { x == Some(self.i) }) }
+    fn not_two(self) -> Bool { !(Some(2) in self.s) }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::one_found, State::two_found, State::runtime_member];
+    deadlock = false;
+}
+
+model reach {
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_two];
+    deadlock = false;
+}

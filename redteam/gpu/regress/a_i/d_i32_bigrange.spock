@@ -1,0 +1,19 @@
+// P0 probe: a range field with hi >= 2^31 can't be read in the int32 kernel at all.
+struct State { x: 3000000000..=3000000001, y: 0..=1, flag: Bool }
+
+impl State {
+    action init() -> State { State { x: 3000000000, y: 0, flag: false } }
+    action go(self) -> State {
+        require !self.flag;
+        Self { ..self, flag: true }
+    }
+    action next(self) -> State { any { self.go(), self } }
+    fn inv(self) -> Bool { !self.flag || self.x < self.y }
+}
+
+model big {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}

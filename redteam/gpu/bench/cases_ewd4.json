@@ -1,0 +1,11 @@
+[
+ {
+  "file": "specs/ewd998.spock",
+  "model": "four",
+  "flags": [
+   "--safety-only",
+   "--drop-step-properties"
+  ],
+  "cpu_warmup": false
+ }
+]

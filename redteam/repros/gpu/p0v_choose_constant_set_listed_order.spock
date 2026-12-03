@@ -1,0 +1,30 @@
+// P0-V: spock_gpu folds a set literal whose elements are all constant into `Value::Set` in
+// listed order (dedup only, never sorted: lower.rs:1933-1942 at bc94ff5), and the constant
+// folding of `|`, `&` and `-` keeps its operands' order (lower.rs:6838-6852). The engine's sets
+// are sorted, so `choose` takes the least satisfying element, while `Choose` over a
+// `Sym::Const(Value::Set)` (lower.rs:2730) takes the first listed one. `spock check --gpu` says ok
+// (exit 0, not replayed) on every model but any_err, where the engine finds a violation (exit 12).
+// enum_lit fails at gpu4 (5b564b6) already; the Int forms became eligible in d6c7b13.
+// any_err is the same order bug in a quantifier: the engine evaluates -1 first and divides by
+// zero, the GPU stops at 4 and says ok (P2).
+type Phase = | A | B | C
+struct State { a: 0..=7, k: 0..=1 }
+impl State {
+    action init() -> State { State { a: 0, k: 0 } }
+    action step(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    action step_choose(self) -> State { require self.k == 0; Self { ..self, k: 1, a: choose q in {3, 1, 2} { true } } }
+    fn enum_lit(self) -> Bool { self.k == 0 || (choose q in {C, A, B} { true }) != A }
+    fn int_lit(self) -> Bool { self.k == 0 || (choose q in {4, 1, 0} { true }) != 0 }
+    fn pred(self) -> Bool { self.k == 0 || (choose q in {6, 2, 5, 3} { q > 2 }) != 3 }
+    fn union(self) -> Bool { self.k == 0 || (choose q in ({3} | {1}) { true }) != 1 }
+    fn diff(self) -> Bool { self.k == 0 || (choose q in ({3, 2, 1} - {2}) { true }) != 1 }
+    fn not_one(self) -> Bool { self.a != 1 }
+    fn any_err(self) -> Bool { self.k == 0 || (any q in {4, 1, -1} { 10 / (q + 1) >= 0 }) }
+}
+model enum_lit { init = State::init; next = State::step; invariants = [State::enum_lit]; deadlock = false; }
+model int_lit { init = State::init; next = State::step; invariants = [State::int_lit]; deadlock = false; }
+model pred { init = State::init; next = State::step; invariants = [State::pred]; deadlock = false; }
+model union { init = State::init; next = State::step; invariants = [State::union]; deadlock = false; }
+model diff { init = State::init; next = State::step; invariants = [State::diff]; deadlock = false; }
+model succ { init = State::init; next = State::step_choose; invariants = [State::not_one]; deadlock = false; }
+model any_err { init = State::init; next = State::step; invariants = [State::any_err]; deadlock = false; }

@@ -1,0 +1,18 @@
+type R3 = 0..=3;
+struct P { v: 0..=7 }
+
+struct State { p: (0..=3, Bool), t: 0..=1 }
+
+impl State {
+    action init() -> State { State { p: (0, false), t: 0 } }
+    action next(self) -> State {
+        require self.t == 0;
+        Self { ..self, p: (9, true), t: 1 }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}

@@ -1,0 +1,20 @@
+// A temporary longer than the capacity, in an invariant, a guard and a not-taken branch.
+struct State { s: Seq<Bool>, n: 0..=3 }
+
+impl State {
+    action init() -> State { State { s: [], n: 0 } }
+    action grow(self) -> State {
+        require self.n < 3;
+        require self.s.push(true).push(true).push(true).push(false).len() == self.s.len() + 4;
+        Self { s: self.s.push(self.n == 1), n: self.n + 1 }
+    }
+    action maybe(self) -> State {
+        if self.n > 5 { Self { ..self, s: self.s.push(true).push(true).push(true).push(true).tail().tail().tail() } }
+        else { Self { ..self, n: if self.n < 3 { self.n + 1 } else { 3 } } }
+    }
+    action next(self) -> State { any { self.grow(), self.maybe() } }
+    fn long(self) -> Bool { self.s.push(false).push(false).push(false).push(false).len() == self.s.len() + 4 }
+    fn last(self) -> Bool { self.s.len() < 2 || self.s.push(false).push(true).push(false)[self.s.len() + 1] }
+}
+
+model long { init = State::init; next = State::next; invariants = [State::long, State::last]; deadlock = false; }

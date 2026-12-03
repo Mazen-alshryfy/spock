@@ -1,0 +1,12 @@
+// Appended to specs/lamport_mutex.spock by scale.py --flagships: warpspec's LamportMutex N=4,
+// MAX_CLOCK=5. TLC: 561,679,480 distinct (per praveenperera.com's post). Metal at gpu4:
+// 561,679,480 distinct, 4,003,020,830 generated, depth 65 in 16.97 s (needs ~25 GB).
+model four_procs {
+    const N = 4;
+    const MAX_CLOCK = 5;
+    init = State::init;
+    next = State::next;
+    assumptions = [n_type, max_clock_type];
+    invariants = [State::bounded_network, State::mutex];
+    constraints = [State::bounded_clocks];
+}

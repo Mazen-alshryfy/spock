@@ -1,0 +1,24 @@
+// P2-AP: `spock check --gpu` drops the report's `unchecked` list when spock_engine::seed decides
+// the check at the initial states (a violation or error there, or --max-distinct): seed's
+// Done report has `unchecked: Vec::new()` (spock_engine/src/search.rs:414) and
+// spock_gpu::check_with_options returns it as Checked (spock_gpu/src/lib.rs:98), where the CPU
+// path sets `report.unchecked = lowered.unchecked` when liveness didn't run (search.rs:386).
+// The CPU prints "warning: the check stopped before liveness, so it didn't check all of
+// State::reach3" and lists it in --json's `unchecked`; --gpu prints neither, and says
+// "spock: checked on Metal GPU (0 words, 0b ints, jit 0.0 ms, bfs 0.0 ms)" for a check that
+// never reached the GPU. specs/ewd998 four with --max-distinct 1000 shows it too.
+//
+// Expected (CPU, and --gpu once fixed): viol and err exit 12, limit (--max-distinct 2) exits
+// 150; `unchecked: ["State::reach3"]` in all three.
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { any v in 0..=2 { State { x: v } } }
+    action step(self) -> State { require self.x < 3; Self { x: self.x + 1 } }
+    fn inv(self) -> Bool { self.x != 2 }
+    fn inv_err(self) -> Bool { 10 / (self.x - 1) >= 0 }
+    fn ok_inv(self) -> Bool { self.x <= 3 }
+    fn reach3() -> Temporal { eventually(|s: State| s.x == 3) }
+}
+model viol { init = State::init; next = State::step; invariants = [State::inv]; properties = [State::reach3]; fairness = [weakly_fair(State::step)]; deadlock = false; }
+model err { init = State::init; next = State::step; invariants = [State::inv_err]; properties = [State::reach3]; fairness = [weakly_fair(State::step)]; deadlock = false; }
+model limit { init = State::init; next = State::step; invariants = [State::ok_inv]; properties = [State::reach3]; fairness = [weakly_fair(State::step)]; deadlock = false; }

@@ -1,0 +1,27 @@
+// Seqs inside a map and a struct, and the update of one element.
+struct Q { items: Seq<0..=3>, open: Bool }
+struct State { m: Map<0..=1, Seq<0..=3>>, q: Q, n: 0..=4 }
+
+impl State {
+    action init() -> State { State { m: { 0 -> [], 1 -> [2] }, q: Q { items: [], open: true }, n: 0 } }
+    action put(self) -> State {
+        require self.n < 4;
+        any k in 0..=1, v in 0..=3 {
+            require self.m[k].len() < 2;
+            Self { ..self, m: self.m.update(k, self.m[k].push(v)), n: self.n + 1 }
+        }
+    }
+    action enq(self) -> State {
+        require self.n < 4 && self.q.open && self.q.items.len() < 2;
+        Self { ..self, q: Q { ..self.q, items: self.q.items.push(self.n % 4) }, n: self.n + 1 }
+    }
+    action bump(self) -> State {
+        require self.q.items.len() > 0 && self.q.items[0] < 3;
+        Self { ..self, q: Q { ..self.q, items: self.q.items.update(0, self.q.items[0] + 1) } }
+    }
+    action next(self) -> State { any { self.put(), self.enq(), self.bump() } }
+    fn inv(self) -> Bool { self.m[1] != [2, 3] || self.q.items != [3] }
+}
+
+model inv { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model sweep { init = State::init; next = State::next; deadlock = false; }

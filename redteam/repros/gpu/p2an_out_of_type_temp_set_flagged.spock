@@ -1,0 +1,30 @@
+// P2-AN: a temporary set holding an element outside its element type. The engine checks a
+// field's type only when a value is stored, so every model below is ok. spock_gpu flags the
+// out-of-domain insert (the P0-S fix's RANGE_VIOL) when the temporary is built, and reports the
+// written field's type invariant, another field's, or eval_error. The CPU replay hides it from
+// spock_gpu::check, as with P2-AH. Present since gpu4 for sets of any width; for multi-word sets
+// `in` drops the flag instead (P0-U).
+//
+// expected (spock check): ok in every model
+// gpu5 raw gpucheck: inter invariant:s@2, minus invariant:s@2, len_val invariant:r@2,
+//   len_guard / member / all_tmp / eq_tmp: packed eval_error, metal invariant:s@2
+struct State { s: Set<0..=20>, k: 0..=1, r: 0..=9 }
+
+impl State {
+    action init() -> State { State { s: {0, 7, 15}, k: 0, r: 0 } }
+    action inter(self) -> State { require self.k == 0; any x in self.s { Self { ..self, s: {x} & (self.s | {x * 2}), k: 1 } } }
+    action minus(self) -> State { require self.k == 0; any x in self.s { Self { ..self, s: (self.s | {x * 2}) - {x * 2}, k: 1 } } }
+    action len_val(self) -> State { require self.k == 0; any x in self.s { Self { ..self, k: 1, r: (self.s | {x * 2}).len() } } }
+    action len_guard(self) -> State { require self.k == 0; any x in self.s { require (self.s | {x * 2}).len() == 4; Self { ..self, k: 1, r: x % 10 } } }
+    action member(self) -> State { require self.k == 0; any x in self.s { require (x * 2) in (self.s | {x * 2}); Self { ..self, k: 1, r: x % 10 } } }
+    action all_tmp(self) -> State { require self.k == 0; any x in self.s { require all y in (self.s | {x * 2}) { y < 150 }; Self { ..self, k: 1, r: x % 10 } } }
+    action eq_tmp(self) -> State { require self.k == 0; any x in self.s { require (self.s | {x * 2}) == (self.s | {x * 2}); Self { ..self, k: 1, r: x % 10 } } }
+}
+
+model inter { init = State::init; next = State::inter; deadlock = false; }
+model minus { init = State::init; next = State::minus; deadlock = false; }
+model len_val { init = State::init; next = State::len_val; deadlock = false; }
+model len_guard { init = State::init; next = State::len_guard; deadlock = false; }
+model member { init = State::init; next = State::member; deadlock = false; }
+model all_tmp { init = State::init; next = State::all_tmp; deadlock = false; }
+model eq_tmp { init = State::init; next = State::eq_tmp; deadlock = false; }

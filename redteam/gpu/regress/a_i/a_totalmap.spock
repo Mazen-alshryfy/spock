@@ -1,0 +1,21 @@
+// P0 probe: a map field whose initial value has every key is laid out as a TotalMap (no
+// presence bits) unless the program calls remove(). Assigning a smaller map literal keeps the
+// missing keys' old values on the GPU instead of dropping them.
+struct State { m: Map<0..=1, 0..=3>, done: Bool }
+
+impl State {
+    action init() -> State { State { m: {0 -> 0, 1 -> 0}, done: false } }
+    action shrink(self) -> State {
+        require !self.done;
+        Self { ..self, m: {0 -> 1}, done: true }
+    }
+    action next(self) -> State { self.shrink() }
+    fn full(self) -> Bool { self.m.len() == 2 }
+}
+
+model literal {
+    init = State::init;
+    next = State::next;
+    invariants = [State::full];
+    deadlock = false;
+}

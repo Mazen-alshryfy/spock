@@ -1,0 +1,31 @@
+// The flat-to-partitioned SLAB handoff on Metal (08618aa): comm8's levels have
+// 3,378,849 states up to counter sum 22 and 4,146,393 up to sum 23, so the flat SLAB
+// (at most 4,194,304 states) hands off to the partitioned SLAB while it makes the sum-23
+// level (its estimate passes 4M) and the partitioned SLAB starts over. vL is violated by
+// every state of counter sum L (depth L + 1): v22 in the flat run, v23 at the handoff level
+// (never claimed by the flat run), v24 after it. Exact (CPU): see the oracle rows.
+// Padding makes it 72 bits: SLAB on CUDA and Metal; past 4M states, Metal's partitioned SLAB.
+struct State { c0: 0..=7, c1: 0..=7, c2: 0..=7, c3: 0..=7, c4: 0..=7, c5: 0..=7, c6: 0..=7, c7: 0..=7, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255 }
+impl State {
+    action init() -> State { State { c0: 0, c1: 0, c2: 0, c3: 0, c4: 0, c5: 0, c6: 0, c7: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6 } }
+    action i0(self) -> State { require self.c0 < 7; Self { ..self, c0: self.c0 + 1 } }
+    action i1(self) -> State { require self.c1 < 7; Self { ..self, c1: self.c1 + 1 } }
+    action i2(self) -> State { require self.c2 < 7; Self { ..self, c2: self.c2 + 1 } }
+    action i3(self) -> State { require self.c3 < 7; Self { ..self, c3: self.c3 + 1 } }
+    action i4(self) -> State { require self.c4 < 7; Self { ..self, c4: self.c4 + 1 } }
+    action i5(self) -> State { require self.c5 < 7; Self { ..self, c5: self.c5 + 1 } }
+    action i6(self) -> State { require self.c6 < 7; Self { ..self, c6: self.c6 + 1 } }
+    action i7(self) -> State { require self.c7 < 7; Self { ..self, c7: self.c7 + 1 } }
+    action next(self) -> State { any { self.i0(), self.i1(), self.i2(), self.i3(), self.i4(), self.i5(), self.i6(), self.i7() } }
+    fn sum(self) -> Int { self.c0 + self.c1 + self.c2 + self.c3 + self.c4 + self.c5 + self.c6 + self.c7 }
+    fn v22(self) -> Bool { self.sum() != 22 }
+    fn v23(self) -> Bool { self.sum() != 23 }
+    fn v24(self) -> Bool { self.sum() != 24 }
+    fn inv(self) -> Bool { self.c0 + self.c1 <= 14 }
+    fn one(self) -> Bool { !(self.c0 == 7 && self.c1 == 7 && self.c2 == 7 && self.c3 == 7 && self.c4 == 7 && self.c5 == 7 && self.c6 == 7 && self.c7 == 6) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }
+model v22 { init = State::init; next = State::next; invariants = [State::v22]; deadlock = false; }
+model v23 { init = State::init; next = State::next; invariants = [State::v23]; deadlock = false; }
+model v24 { init = State::init; next = State::next; invariants = [State::v24]; deadlock = false; }

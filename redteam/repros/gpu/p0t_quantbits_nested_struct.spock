@@ -1,0 +1,67 @@
+// P0-T (nested struct, 18 values): `any x in self.s { x == R { .. } }` and field reads on x say
+// nothing is found on the GPU while spock_engine finds it at depth 3; `R { .. } in self.s` agrees.
+// lower.rs lower_quant: past 16 domain values the quantifier becomes QuantBits and binds x to the
+// bit position, which the body then reads as packed bits.
+struct P { a: 0..=2, b: Bool }
+struct R { p: P, d: 0..=2 }
+
+struct State { i: 0..=2, j: Bool, s: Set<R> }
+
+impl State {
+    action init() -> State { State { i: 0, j: false, s: {} } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 3 },
+            Self { ..self, j: !self.j },
+            Self { ..self, s: self.s | {R { p: P { a: self.i, b: self.j }, d: self.i }} },
+        }
+    }
+    fn const_in(self) -> Bool { !(R { p: P { a: 1, b: false }, d: 1 } in self.s) }
+    fn any_eq(self) -> Bool { !(any x in self.s { x == R { p: P { a: 1, b: false }, d: 1 } }) }
+    fn any_field(self) -> Bool { !(any x in self.s { x.p.a == 1 && !x.p.b && x.d == 1 }) }
+    fn runtime_in(self) -> Bool { !(R { p: P { a: self.i, b: self.j }, d: self.i } in self.s) || self.s.len() > 0 }
+    fn size(self) -> Bool { self.s.len() < 2 }
+    fn other(self) -> Bool { !(R { p: P { a: 2, b: true }, d: 0 } in self.s) }
+}
+
+model const_in {
+    init = State::init;
+    next = State::next;
+    invariants = [State::const_in];
+    deadlock = false;
+}
+
+model any_eq {
+    init = State::init;
+    next = State::next;
+    invariants = [State::any_eq];
+    deadlock = false;
+}
+
+model any_field {
+    init = State::init;
+    next = State::next;
+    invariants = [State::any_field];
+    deadlock = false;
+}
+
+model runtime_in {
+    init = State::init;
+    next = State::next;
+    invariants = [State::runtime_in];
+    deadlock = false;
+}
+
+model size {
+    init = State::init;
+    next = State::next;
+    invariants = [State::size];
+    deadlock = false;
+}
+
+model other {
+    init = State::init;
+    next = State::next;
+    invariants = [State::other];
+    deadlock = false;
+}

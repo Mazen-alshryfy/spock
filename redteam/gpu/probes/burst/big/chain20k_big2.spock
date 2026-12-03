@@ -1,0 +1,16 @@
+// P2-AQ's shape with a 20,000-level chain: QUOT32 runs the chain, overflows on big2's burst
+// (2^19 states with 64 successors each) and cascades, which starts over from the initial state:
+// exact on Metal (10.1 s at c765f59, of which the INLINE62 tier's unbatched chain is most) and
+// on CUDA. Exact: 20,000 + (2^20 - 1) + 2^25 = 34,623,007 states (= generated), depth 20,021.
+struct State { c: 0..=20000, lvl: 0..=20, path: 0..=524287, d: 0..=63 }
+impl State {
+    action init() -> State { State { c: 0, lvl: 0, path: 0, d: 0 } }
+    action walk(self) -> State { require self.c < 20000; Self { ..self, c: self.c + 1 } }
+    action grow(self) -> State { require self.c == 20000 && self.lvl < 19; any v in 0..=1 { Self { ..self, lvl: self.lvl + 1, path: self.path * 2 + v } } }
+    action burst(self) -> State { require self.c == 20000 && self.lvl == 19; any d in 0..=63 { Self { ..self, lvl: 20, d } } }
+    action next(self) -> State { any { self.walk(), self.grow(), self.burst() } }
+    fn inv(self) -> Bool { self.lvl <= 20 }
+    fn one(self) -> Bool { !(self.lvl == 20 && self.path == 524287 && self.d == 63) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }

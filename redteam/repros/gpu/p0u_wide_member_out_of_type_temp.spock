@@ -1,0 +1,69 @@
+// P0-U: membership in a multi-word (65..=512 element) temporary set that holds an element outside
+// its element type. The engine checks types only on stores, so `self.s | {x * 2}` keeps 192 and the
+// guard holds for x = 96; the successor (r = 6) violates `r_not_6`. spock_gpu's lower_in, for a
+// multi-chunk set, selects the chunk by the element's index and never evaluates chunk 0, where
+// or_singleton_into_chunks put the RANGE_VIOL flag for the out-of-domain insert; a constant
+// out-of-domain element returns `false` outright. The guard is silently false, the successor is
+// lost, and the GPU answers ok. Single-chunk sets evaluate the chunk and fail loudly (P2-AN).
+// The SetOf identity-filter fast path (`{ y for y in S if static_pred(y) }` -> `S & mask`) drops the
+// flag too: a chunk whose mask is 0 folds to `Bits(0)` (pexpr_bitand), so `.len()`, `any`,
+// `is_empty` and `!=` over the filtered temporary miss 192 (filter_len, filter_any, filter_empty,
+// filter_ne).
+//
+// expected (spock check), every model: error: invariant State::r_not_6 is violated (depth 2)
+// gpu5 raw gpucheck (packed and metal), and spock_gpu::check (api, replayed: false): ok
+struct State { s: Set<0..=99>, k: 0..=1, r: 0..=9 }
+
+impl State {
+    action init() -> State { State { s: {0, 49, 96}, k: 0, r: 0 } }
+    action runtime_elem(self) -> State {
+        require self.k == 0;
+        any x in self.s {
+            require (x * 2) in (self.s | {x * 2});
+            Self { ..self, k: 1, r: x % 10 }
+        }
+    }
+    action const_elem(self) -> State {
+        require self.k == 0;
+        any x in self.s {
+            require 150 in (self.s | {x + 54});
+            Self { ..self, k: 1, r: x % 10 }
+        }
+    }
+    action filter_len(self) -> State {
+        require self.k == 0;
+        any x in self.s {
+            require { y for y in (self.s | {x * 2}) if y >= 64 }.len() == 2;
+            Self { ..self, k: 1, r: x % 10 }
+        }
+    }
+    action filter_any(self) -> State {
+        require self.k == 0;
+        any x in self.s {
+            require any y in { y for y in (self.s | {x * 2}) if y >= 100 } { true };
+            Self { ..self, k: 1, r: x % 10 }
+        }
+    }
+    action filter_empty(self) -> State {
+        require self.k == 0;
+        any x in self.s {
+            require !({ y for y in (self.s | {x * 2}) if y >= 100 }.is_empty());
+            Self { ..self, k: 1, r: x % 10 }
+        }
+    }
+    action filter_ne(self) -> State {
+        require self.k == 0;
+        any x in self.s {
+            require { y for y in (self.s | {x * 2}) if y >= 100 } != {};
+            Self { ..self, k: 1, r: x % 10 }
+        }
+    }
+    fn r_not_6(self) -> Bool { self.r != 6 }
+}
+
+model runtime_elem { init = State::init; next = State::runtime_elem; invariants = [State::r_not_6]; deadlock = false; }
+model const_elem { init = State::init; next = State::const_elem; invariants = [State::r_not_6]; deadlock = false; }
+model filter_len { init = State::init; next = State::filter_len; invariants = [State::r_not_6]; deadlock = false; }
+model filter_any { init = State::init; next = State::filter_any; invariants = [State::r_not_6]; deadlock = false; }
+model filter_empty { init = State::init; next = State::filter_empty; invariants = [State::r_not_6]; deadlock = false; }
+model filter_ne { init = State::init; next = State::filter_ne; invariants = [State::r_not_6]; deadlock = false; }

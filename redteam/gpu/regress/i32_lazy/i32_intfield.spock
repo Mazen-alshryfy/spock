@@ -1,0 +1,20 @@
+type R2 = 0..=2;
+struct P { v: 0..=7 }
+const K: Int = 1000000000;
+
+struct State { n: Int }
+
+impl State {
+    action init() -> State { State { n: 0 } }
+    action next(self) -> State { Self { ..self, n: if self.n < 30000 { self.n + 2500 } else { self.n } } }
+    fn big(self) -> Bool { self.n * self.n * 3 < 2147483647 }
+    fn bound(self) -> Bool { self.n <= 32000 && self.n >= 0 }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::big];
+    constraints = [State::bound];
+    deadlock = false;
+}

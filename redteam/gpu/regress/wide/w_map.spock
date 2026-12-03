@@ -1,0 +1,15 @@
+// Wide (multi-word) BitSet probes: s mirrors the shadow bitmask m over 8 values at word
+// boundaries (0, 31, 32, 63, 64, 95, 96, 99). Invariants cross-check every set operation against m.
+// wide sets inside a map and an Option set.
+struct State { m: Map<0..=1, Set<0..=99>>, o: Set<Option<0..=99>>, n: 0..=3 }
+impl State {
+    action init() -> State { State { m: {0 -> {}, 1 -> {99}}, o: {None}, n: 0 } }
+    action next(self) -> State {
+        require self.n < 3;
+        any k in 0..=1 { Self { m: self.m.update(k, self.m[k] | {32 * self.n + 31}), o: self.o | {Some(33 * self.n)}, n: self.n + 1 } }
+    }
+    fn ok(self) -> Bool { all k in 0..=1 { all x in self.m[k] { x % 32 == 31 || x == 99 } } && None in self.o }
+    fn never_95(self) -> Bool { !(95 in self.m[0]) }
+}
+model ok { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+model v95 { init = State::init; next = State::next; invariants = [State::never_95]; deadlock = false; }

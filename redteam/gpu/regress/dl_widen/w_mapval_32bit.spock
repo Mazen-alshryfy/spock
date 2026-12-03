@@ -1,0 +1,19 @@
+struct State { m: Map<0..=1, Int>, n: 0..=1000 }
+
+impl State {
+    action init() -> State { State { m: { k -> 0 for k in 0..=1 }, n: 0 } }
+    action next(self) -> State {
+        require self.m[1] < 40000;
+        Self { ..self, m: self.m.update(1, self.m[1] + 997), n: self.n + 1 }
+    }
+    // The value is exactly n * 997 (n steps), so only a wrapped slot breaks this.
+    fn exact(self) -> Bool { self.m[1] == self.n * 997 }
+    fn below(self) -> Bool { self.m[1] < 40000 + 997 }
+}
+
+model w {
+    init = State::init;
+    next = State::next;
+    invariants = [State::exact, State::below];
+    deadlock = false;
+}

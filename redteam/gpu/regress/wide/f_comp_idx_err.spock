@@ -1,0 +1,11 @@
+// WideSet folding probes: a predicate that fails (division by zero at x = 5, an index past the
+// end at x >= 3) over a wide set. The engine evaluates elements in ascending order and
+// short-circuits quantifiers, so whether the error is raised depends on the elements present.
+const SQ: Seq<0..=9> = [1, 2, 3];
+struct State { s: Set<0..=99>, k: 0..=1 }
+impl State {
+    action init() -> State { State { s: {1, 70}, k: 0 } }
+    action next(self) -> State { require self.k == 0; Self { s: self.s | {98}, k: 1 } }
+    fn inv(self) -> Bool { self.k == 0 || { x for x in self.s if SQ[x] > 1 }.len() >= 0 }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }

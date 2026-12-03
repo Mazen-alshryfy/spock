@@ -1,0 +1,22 @@
+// Equality between a canonical field and temporaries that may carry stale slots.
+struct State { a: Seq<0..=3>, b: Seq<0..=3>, n: 0..=3 }
+
+impl State {
+    action init() -> State { State { a: [1, 2], b: [0, 1, 2], n: 0 } }
+    action next(self) -> State { require self.n < 3; Self { ..self, n: self.n + 1 } }
+    fn tail_eq(self) -> Bool { self.a == self.b.tail() }
+    fn slice_eq(self) -> Bool { self.a == self.b.slice(1, 3) && self.a.slice(0, 1) == self.b.slice(1, 2) }
+    fn short_eq(self) -> Bool { self.a.slice(0, 1) != self.b.slice(0, 1) }
+    fn push_eq(self) -> Bool { self.a.slice(0, 1).push(2) == self.a && self.b.tail().tail().push(3) != self.a }
+    fn upd_eq(self) -> Bool { self.b.update(0, 3).tail() == self.a }
+    fn elems_eq(self) -> Bool { self.b.tail().elements() == {1, 2} && !(0 in self.b.tail().elements()) }
+    fn len_eq(self) -> Bool { self.b.tail().len() == 2 && self.b.slice(3, 3).len() == 0 }
+}
+
+model tail_eq { init = State::init; next = State::next; invariants = [State::tail_eq]; deadlock = false; }
+model slice_eq { init = State::init; next = State::next; invariants = [State::slice_eq]; deadlock = false; }
+model short_eq { init = State::init; next = State::next; invariants = [State::short_eq]; deadlock = false; }
+model push_eq { init = State::init; next = State::next; invariants = [State::push_eq]; deadlock = false; }
+model upd_eq { init = State::init; next = State::next; invariants = [State::upd_eq]; deadlock = false; }
+model elems_eq { init = State::init; next = State::next; invariants = [State::elems_eq]; deadlock = false; }
+model len_eq { init = State::init; next = State::next; invariants = [State::len_eq]; deadlock = false; }

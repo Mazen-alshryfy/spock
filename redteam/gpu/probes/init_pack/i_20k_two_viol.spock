@@ -1,0 +1,10 @@
+// Parallel init packing (bc94ff5): two invariants violated at depth 2 from different initial
+// states; the engine reports the one TLC's order meets first.
+struct State { x: 0..=19999, t: 0..=3 }
+impl State {
+    action init() -> State { any x in 0..=19999 { State { x: x, t: 0 } } }
+    action step(self) -> State { require self.t < 3; Self { ..self, t: self.t + 1 } }
+    fn inv(self) -> Bool { !(self.x == 19000 && self.t == 1) }
+    fn inv2(self) -> Bool { !(self.x == 3 && self.t == 1) }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv, State::inv2]; deadlock = false; }

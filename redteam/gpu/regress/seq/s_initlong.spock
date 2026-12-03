@@ -1,0 +1,15 @@
+// Initial sequences longer than the first capacity (packing must widen, not truncate).
+struct State { s: Seq<0..=1>, n: 0..=2 }
+
+impl State {
+    action init() -> State {
+        any a in 0..=1 { State { s: [a, 1, 0, 1, a, 0, 1, 1, a], n: 0 } }
+    }
+    action next(self) -> State {
+        require self.n < 2;
+        Self { s: self.s.tail(), n: self.n + 1 }
+    }
+    fn inv(self) -> Bool { self.s.len() != 8 || self.s[7] != 0 }
+}
+
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }

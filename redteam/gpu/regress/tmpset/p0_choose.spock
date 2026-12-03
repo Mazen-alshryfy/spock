@@ -1,0 +1,16 @@
+// A wide temporary set holding an element outside its element type: the engine keeps 192 in
+// `self.s | {x * 2}` (types are checked on stores only), so the guard holds for x = 96 and the
+// successor with r = 6 violates `r_not_6`.
+struct State { s: Set<0..=99>, k: 0..=1, r: 0..=9 }
+impl State {
+    action init() -> State { State { s: {0, 49, 96}, k: 0, r: 0 } }
+    action step(self) -> State {
+        require self.k == 0;
+        any x in self.s {
+            require (choose y in (self.s | {x * 2}) { y > 150 }) > 0;
+            Self { ..self, k: 1, r: x % 10 }
+        }
+    }
+    fn r_not_6(self) -> Bool { self.r != 6 }
+}
+model m { init = State::init; next = State::step; invariants = [State::r_not_6]; deadlock = false; }

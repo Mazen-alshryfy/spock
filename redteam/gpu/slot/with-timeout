@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""with-timeout SECONDS cmd args...: run cmd in its own process group; kill the group after
+SECONDS (exit 124). Prints `with-timeout: wall_ms=<ms>` to stderr when cmd ends, so a caller
+inside gpu-run can time the command without the time spent waiting for the slot."""
+import os, signal, subprocess, sys, time
+secs = float(sys.argv[1])
+t0 = time.perf_counter()
+l0 = os.getloadavg()
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    rc = p.wait(timeout=secs)
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+    rc = 124
+sys.stderr.write(f"with-timeout: load_start={l0[0]:.2f},{l0[1]:.2f},{l0[2]:.2f}\n")
+sys.stderr.write(f"with-timeout: wall_ms={(time.perf_counter() - t0) * 1000.0:.1f}\n")
+sys.exit(rc)

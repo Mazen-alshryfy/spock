@@ -1,0 +1,29 @@
+type Phase = | A | B | C
+type Opt = | No | Yes(0..=2)
+type Node;
+struct Pair { a: 0..=3, b: Bool }
+
+struct State {
+    f0: Map<Phase, Bool>,
+    f1: 1..=4,
+}
+
+impl State {
+    action init() -> State { State { f0: { k -> false for k: Phase }, f1: 2 } }
+    action a0(self, n: Node) -> State {
+        require (self.f0.len() >= self.f1);
+        Self { ..self, f0: { k -> (self.f0 != { k -> false for k: Phase }) for k in {C, A} } }
+    }
+    action next(self) -> State { any { any n: Node { self.a0(n) } } }
+    fn inv0(self) -> Bool { ((self.f0.len() > self.f0.len()) ==> ((self.f1 == self.f1) && (self.f0 == self.f0))) }
+    fn inv1(self) -> Bool { !(true && (all n: Node { (false && true) }) && true) }
+    fn inv2(self) -> Bool { !(self.f0.contains_key(A) && (40000 <= (0 % self.f1)) && (all n: Node { (true ==> false) })) }
+}
+
+model m {
+    type Node = {n1, n2};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv0, State::inv1, State::inv2];
+    deadlock = false;
+}

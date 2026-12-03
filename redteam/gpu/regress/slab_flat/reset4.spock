@@ -1,0 +1,25 @@
+// P2-AS's shape under 4M states: four counters of 16 values and a reset to the initial state,
+// which every state but the first makes. Metal's partitioned SLAB gave up on it at cde0a43
+// ("slab scatter slice overflow at minimum chunk"); 08618aa's flat SLAB takes it. Exact:
+// 65,536 states, generated 311,296, depth 61 (one_viol: 65,532 at depth 60). 68 bits.
+struct State { c0: 0..=15, c1: 0..=15, c2: 0..=15, c3: 0..=15, c4: 0..=0, c5: 0..=0, c6: 0..=0, c7: 0..=0, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255 }
+impl State {
+    action init() -> State { State { c0: 0, c1: 0, c2: 0, c3: 0, c4: 0, c5: 0, c6: 0, c7: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6 } }
+    action i0(self) -> State { require self.c0 < 15; Self { ..self, c0: self.c0 + 1 } }
+    action i1(self) -> State { require self.c1 < 15; Self { ..self, c1: self.c1 + 1 } }
+    action i2(self) -> State { require self.c2 < 15; Self { ..self, c2: self.c2 + 1 } }
+    action i3(self) -> State { require self.c3 < 15; Self { ..self, c3: self.c3 + 1 } }
+    action i4(self) -> State { require self.c4 < 0; Self { ..self, c4: self.c4 + 1 } }
+    action i5(self) -> State { require self.c5 < 0; Self { ..self, c5: self.c5 + 1 } }
+    action i6(self) -> State { require self.c6 < 0; Self { ..self, c6: self.c6 + 1 } }
+    action i7(self) -> State { require self.c7 < 0; Self { ..self, c7: self.c7 + 1 } }
+    action reset(self) -> State {
+        require self.c0 + self.c1 + self.c2 + self.c3 + self.c4 + self.c5 + self.c6 + self.c7 > 0;
+        State { c0: 0, c1: 0, c2: 0, c3: 0, c4: 0, c5: 0, c6: 0, c7: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6 }
+    }
+    action next(self) -> State { any { self.i0(), self.i1(), self.i2(), self.i3(), self.i4(), self.i5(), self.i6(), self.i7(), self.reset() } }
+    fn inv(self) -> Bool { self.c0 + self.c1 <= 30 }
+    fn one(self) -> Bool { !(self.c0 == 15 && self.c1 == 15 && self.c2 == 15 && self.c3 == 14) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }

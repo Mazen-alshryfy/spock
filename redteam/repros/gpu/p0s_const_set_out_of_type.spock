@@ -1,0 +1,22 @@
+// P0-S (constant sets): `self.s | {7}` written into Set<0..=3>. spock_engine reports the type
+// invariant State.s at depth 2; the GPU builds a constant set's bits from the elements it finds
+// in the element domain (lower.rs sym_to_expr_typed), drops 7, and says ok. The runtime
+// singleton case was fixed with BitSingleton; constant sets, folded constants and model
+// constants still truncate. `self.s == {7}` must stay legal (it's false).
+const BIG: Int = 9;
+
+struct State { s: Set<0..=3>, t: 0..=1 }
+
+impl State {
+    action init() -> State { State { s: {}, t: 0 } }
+    action next(self) -> State {
+        require self.t == 0;
+        Self { ..self, s: self.s | {7}, t: 1 }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}

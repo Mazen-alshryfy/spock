@@ -1,0 +1,9 @@
+// P0 candidate: `choose` over a constant Int-set literal (d6c7b13). The engine's sets are
+// sorted, so `choose q in {4, 1, 0} { true }` is 0, the least element.
+struct State { a: 0..=7, k: 0..=1 }
+impl State {
+    action init() -> State { State { a: 0, k: 0 } }
+    action step(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    fn inv(self) -> Bool { self.k == 0 || (choose q in {4, 1, 0} { true }) == 4 }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

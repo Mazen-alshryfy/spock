@@ -1,0 +1,42 @@
+// P2-AL residual: maps keyed by composite types (tuple, Option, struct) and nested maps. Each step
+// stores an entry whose key (or inner key) is outside the key type; `spock check` reports the type
+// invariant at depth 2 in every model. At 9600c4f, prove's CTI post-state decodes the map as empty
+// (mt = [], mo = [], mp = [], mn = {0 -> {}, 1 -> {}}) and --symbolic's last state omits the entry,
+// so `spock trace` says the trace diverges. Sets decode correctly (set_tup: st = [[2, false]]).
+// decode_map's completeness check (`(= arr recon)` + enumerate_int_keys) covers Int keys only
+// (Range keys in the working tree after 9600c4f).
+//
+// expected: each counterexample shows the out-of-type entry and replays with `spock trace`.
+struct P { a: 0..=1, b: Bool }
+struct State {
+    mt: Map<(0..=1, Bool), 0..=3>,
+    mo: Map<Option<0..=1>, 0..=3>,
+    mp: Map<P, 0..=3>,
+    mn: Map<0..=1, Map<0..=1, 0..=3>>,
+    st: Set<(0..=1, Bool)>,
+    t: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            mt: { k -> 0 for k: (0..=1, Bool) },
+            mo: { k -> 0 for k: Option<0..=1> },
+            mp: { k -> 0 for k: P },
+            mn: { k -> { j -> 0 for j in 0..=1 } for k in 0..=1 },
+            st: {},
+            t: 0,
+        }
+    }
+    action tup(self) -> State { require self.t == 0; Self { ..self, mt: self.mt.update((2, true), 1), t: 1 } }
+    action opt(self) -> State { require self.t == 0; Self { ..self, mo: self.mo.update(Some(2), 1), t: 1 } }
+    action strct(self) -> State { require self.t == 0; Self { ..self, mp: self.mp.update(P { a: 2, b: false }, 1), t: 1 } }
+    action nested(self) -> State { require self.t == 0; Self { ..self, mn: self.mn.update(1, self.mn[1].update(2, 3)), t: 1 } }
+    action set_tup(self) -> State { require self.t == 0; Self { ..self, st: self.st | {(2, false)}, t: 1 } }
+}
+
+model tup { init = State::init; next = State::tup; deadlock = false; }
+model opt { init = State::init; next = State::opt; deadlock = false; }
+model strct { init = State::init; next = State::strct; deadlock = false; }
+model nested { init = State::init; next = State::nested; deadlock = false; }
+model set_tup { init = State::init; next = State::set_tup; deadlock = false; }

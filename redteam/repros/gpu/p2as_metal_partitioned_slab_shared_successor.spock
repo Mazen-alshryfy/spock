@@ -1,0 +1,38 @@
+// P2-AS: Metal's partitioned SLAB gives up when one of its 2,048 scatter slices overflows at its
+// smallest chunk. On fault 6 in expand_frontier it halves the chunk down to 512 frontier
+// states, then returns Err("slab scatter slice overflow at minimum chunk") (metal_rt.rs:
+// 2339-2342 at c765f59). A slice holds 256 states until the level estimate passes 2,048 x 256
+// (2288-2295), and it never grows on the fault. A state that many frontier states share as a
+// successor (a reset, abort or crash action) sends all its copies to one slice, so a level of
+// a few hundred states ends the GPU run. Here `reset` returns every state to the initial one.
+// Metal falls back to the CPU at cde0a43 and at c765f59. Metal's QUOT32 and INLINE62 run the
+// same graph at 24 and 56 bits (gpu/probes/burst/big/comm8r_q, comm8r_i), and CUDA's SLAB
+// runs it in 130 ms of BFS (c765f59). Since 08618aa the flat SLAB takes SLAB models of up to
+// 4M states (gpu/regress/slab_flat/reset4 failed at cde0a43 and passes), so this hits above
+// 4M states, and at the end of the QUOT32/INLINE62 cascade, which also lands in the
+// partitioned SLAB. Exists since e8c8096. No wrong answer: the error falls back.
+// Exact: 8^8 = 16,777,216 states, generated 134,217,728, depth 57 (one_viol: 16,777,208).
+// 72 bits. Fixed in 5bbd6e4: on fault 6 the slice doubles (up to max_slice_cap) before the
+// chunk halves (down to 128). Verified at 7b6d966: m and one_viol exact on Metal, m in 967 ms
+// of BFS.
+struct State { c0: 0..=7, c1: 0..=7, c2: 0..=7, c3: 0..=7, c4: 0..=7, c5: 0..=7, c6: 0..=7, c7: 0..=7, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255 }
+impl State {
+    action init() -> State { State { c0: 0, c1: 0, c2: 0, c3: 0, c4: 0, c5: 0, c6: 0, c7: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6 } }
+    action i0(self) -> State { require self.c0 < 7; Self { ..self, c0: self.c0 + 1 } }
+    action i1(self) -> State { require self.c1 < 7; Self { ..self, c1: self.c1 + 1 } }
+    action i2(self) -> State { require self.c2 < 7; Self { ..self, c2: self.c2 + 1 } }
+    action i3(self) -> State { require self.c3 < 7; Self { ..self, c3: self.c3 + 1 } }
+    action i4(self) -> State { require self.c4 < 7; Self { ..self, c4: self.c4 + 1 } }
+    action i5(self) -> State { require self.c5 < 7; Self { ..self, c5: self.c5 + 1 } }
+    action i6(self) -> State { require self.c6 < 7; Self { ..self, c6: self.c6 + 1 } }
+    action i7(self) -> State { require self.c7 < 7; Self { ..self, c7: self.c7 + 1 } }
+    action reset(self) -> State {
+        require self.c0 + self.c1 + self.c2 + self.c3 + self.c4 + self.c5 + self.c6 + self.c7 > 0;
+        State { c0: 0, c1: 0, c2: 0, c3: 0, c4: 0, c5: 0, c6: 0, c7: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6 }
+    }
+    action next(self) -> State { any { self.i0(), self.i1(), self.i2(), self.i3(), self.i4(), self.i5(), self.i6(), self.i7(), self.reset() } }
+    fn inv(self) -> Bool { self.c0 + self.c1 <= 14 }
+    fn one(self) -> Bool { !(self.c0 == 7 && self.c1 == 7 && self.c2 == 7 && self.c3 == 7 && self.c4 == 7 && self.c5 == 7 && self.c6 == 7 && self.c7 == 6) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }

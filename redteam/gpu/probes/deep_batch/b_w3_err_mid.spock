@@ -1,0 +1,8 @@
+// Deep narrow BFS batching (bc94ff5): W = 3 states per level for up to 3000 levels.
+struct State { x: 0..=2, t: 0..=3000 }
+impl State {
+    action init() -> State { any x in 0..=2 { State { x: x, t: 0 } } }
+    action step(self) -> State { require self.t < 3000; Self { ..self, t: self.t + 1 } }
+    fn inv(self) -> Bool { 10 / (self.t - 999 - self.x) != 1000 }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

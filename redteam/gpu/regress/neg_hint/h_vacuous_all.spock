@@ -1,0 +1,19 @@
+// all v in self.s { self.x <= 3 && self.x >= 0 } is vacuous when s is empty, but scan() takes it
+// as a bound on x. x climbs to 20 while s is empty; the invariant only bites once s is non-empty.
+struct State { x: Int, s: Set<0..=1> }
+
+impl State {
+    action init() -> State { State { x: 0, s: {} } }
+    action grow(self) -> State {
+        require self.x < 20 && self.s.len() == 0;
+        Self { ..self, x: self.x + 1 }
+    }
+    action add(self) -> State {
+        require self.x == 20 && self.s.len() == 0;
+        Self { ..self, s: {1} }
+    }
+    action next(self) -> State { any { self.grow(), self.add() } }
+    fn inv(self) -> Bool { all v in self.s { self.x <= 3 && self.x >= 0 } }
+}
+
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }

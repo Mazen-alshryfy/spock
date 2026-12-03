@@ -1,0 +1,22 @@
+// Map<-2..=2, -3..=3> with negative keys and values.
+struct State { m: Map<-2..=2, -3..=3>, k: -2..=2 }
+
+impl State {
+    action init() -> State { State { m: {}, k: -2 } }
+    action put(self) -> State {
+        require self.k < 2;
+        any v in -3..=3 {
+            require v * self.k <= 0;
+            Self { m: self.m.update(self.k, v), k: self.k + 1 }
+        }
+    }
+    action drop(self) -> State {
+        require self.m.contains_key(self.k - 1) && self.k > -1;
+        Self { ..self, m: self.m.remove(self.k - 1) }
+    }
+    action next(self) -> State { any { self.put(), self.drop() } }
+    fn neg(self) -> Bool { !self.m.contains_key(-2) || self.m[-2] > -3 || self.m.len() < 3 }
+}
+
+model neg { init = State::init; next = State::next; invariants = [State::neg]; deadlock = false; }
+model sweep { init = State::init; next = State::next; deadlock = false; }

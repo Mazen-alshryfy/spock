@@ -1,0 +1,19 @@
+struct State { x: 0..=3, y: 0..=3 }
+
+impl State {
+    action init() -> State { State { x: 0, y: 0 } }
+    action next(self) -> State {
+        require self.x < 3;
+        Self { ..self, x: self.x + 1 }
+    }
+    fn small(self) -> Bool { self.x <= 1 }
+    fn calm(self, next: State) -> Bool { next.y == self.y }
+    fn done(self) -> Bool { self.x == 3 }
+}
+
+model d {
+    init = State::init;
+    next = State::next;
+    terminal = State::done;
+    deadlock = true;
+}

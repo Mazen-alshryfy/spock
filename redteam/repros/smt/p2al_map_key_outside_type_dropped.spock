@@ -1,0 +1,22 @@
+// P2-AL: prove's counterexamples to induction and --symbolic's counterexamples drop the entries of a
+// map whose keys are outside the declared key type, so the state they show for a type-invariant
+// failure is in-type: it violates nothing, and spock trace can't replay it. check reports the
+// type invariant State.m at depth 2 in every model. Sets keep their out-of-type elements.
+// Cause, spock_smt decode.rs decode_map (536 at 9600c4f): a finite key type (a range) is probed at
+// its own domain only (probe_domain_values -> finite_domain_values), and the completeness check
+// `(= arr recon)` with enumerate_int_keys runs only for `Type::Int` keys, though a range key is an
+// SMT Int too. Fix: run the completeness check and the Int key enumeration for range keys as well.
+struct State { m: Map<0..=1, 0..=3>, t: 0..=1 }
+
+impl State {
+    action init() -> State { State { m: {0 -> 0, 1 -> 0}, t: 0 } }
+    action comp(self) -> State { require self.t == 0; Self { m: { k -> 1 for k in 0..=2 }, t: 1 } }
+    action upd(self) -> State { require self.t == 0; Self { m: self.m.update(2, 1), t: 1 } }
+    action lit(self) -> State { require self.t == 0; Self { m: {0 -> 1, 1 -> 2, 5 -> 3}, t: 1 } }
+    action computed(self) -> State { require self.t == 0; Self { m: self.m.update(self.t + 3, 2), t: 1 } }
+}
+
+model comp { init = State::init; next = State::comp; deadlock = false; }
+model upd { init = State::init; next = State::upd; deadlock = false; }
+model lit { init = State::init; next = State::lit; deadlock = false; }
+model computed { init = State::init; next = State::computed; deadlock = false; }

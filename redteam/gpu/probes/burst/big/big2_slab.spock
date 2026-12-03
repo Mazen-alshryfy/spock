@@ -1,0 +1,20 @@
+// P0-W's fix (e685b54, 64586e4) sizes CUDA's tables for a burst only when the frontier has at
+// most 2^18 states; past that it relies on the overflow fault and the fallbacks QUOT32 ->
+// INLINE63 -> SLAB -> CPU. A binary tree of 19 levels doubles the frontier to 2^19 = 524,288
+// states, so the growth estimate is about 2x; the last level then has 64 successors each:
+// 33,554,432 new states, 32x the estimate.
+// Exact: 2^20 - 1 + 2^25 = 34,603,007 states, depth 21.
+// Five padding fields make it 70 bits: the SLAB table on Metal and CUDA.
+struct State { lvl: 0..=20, path: 0..=524287, d: 0..=63, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255 }
+impl State {
+    action init() -> State { State { lvl: 0, path: 0, d: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0 } }
+    action grow(self) -> State { require self.lvl < 19; any v in 0..=1 { Self { ..self, lvl: self.lvl + 1, path: self.path * 2 + v } } }
+    action burst(self) -> State { require self.lvl == 19; any d in 0..=63 { Self { ..self, lvl: 20, d } } }
+    action next(self) -> State { any { self.grow(), self.burst() } }
+    fn inv(self) -> Bool { true }
+    fn one(self) -> Bool { !(self.lvl == 20 && self.path == 300000 && self.d == 63) }
+    fn many(self) -> Bool { !(self.lvl == 20 && self.d == 63) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }
+model many_viol { init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }

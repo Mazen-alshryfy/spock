@@ -5,11 +5,13 @@ everyday development:
 - the differential oracle;
 - eight fuzzers;
 - the z3 tap, cross-check and query reducers;
+- the spock_gpu (RFD0010) driver, strict regression, fuzzer, corpus runner, scale checks and benchmark, for Metal and CUDA (`gpu/`, see `gpu/README.md`);
 - one repro spec per bug found.
 
 **Requirements:**
 - Python 3 and its standard library;
 - `z3` on `PATH`, for the SMT tools.
+- for the GPU rows of the GPU tools: macOS with Metal, or Linux with an NVIDIA GPU, its driver and `clang++`; and the `gpucheck` driver built from `gpu/gpucheck.rs`.
 
 **Conventions shared by every tool:**
 - **`--spock BIN`** chooses the binary. The default is `$SPOCK`, else `target/release/spock`.
@@ -30,7 +32,14 @@ python3 redteam/smt/solver_diff.py specs --jobs 2         # z3 against cvc5 (nee
 python3 redteam/smt/triage_fuzz.py --seeds 0:100 --jobs 2 # prove's CTI triage at a known depth
 python3 redteam/engine/expr_fuzz.py 0 500 --jobs 4        # evaluator against a reference
 node redteam/trace/vitest_serialize_fuzz.mjs --seeds 0:600 # vitest-spock writes values faithfully or throws
+GPUCHECK=target/release/examples/gpucheck python3 redteam/gpu/verify.py redteam/repros/gpu/*.spock
+GPUCHECK=… python3 redteam/gpu/regress.py [--big]         # the strict GPU regression: every repro and probe, ~10 min
+GPUCHECK=… EXTRA=--safety-only python3 redteam/gpu/corpus.py specs target/redteam/gpu_corpus  # then corpus_report.py
+python3 redteam/gpu/fuzz_chunks.py 0 1000 50 target/redteam/gpu_fuzz --gpucheck …       # gpu_fuzz.py in slot-sized chunks
+python3 redteam/gpu/scale.py --gpucheck …                  # every Metal table against closed-form counts
 ```
+
+The GPU tools run every GPU job inside a shared slot (`gpu/slot.py`), so sessions on one Mac don't compete for the GPU.
 
 ## Tools
 
@@ -44,6 +53,8 @@ node redteam/trace/vitest_serialize_fuzz.mjs --seeds 0:600 # vitest-spock writes
 | `engine/workers_diff.py SPEC_OR_DIR..` | `check --json` is identical at 1, 3 and 8 workers. | (clean on 184 models) |
 | `engine/trace_roundtrip.py SPEC_OR_DIR.. [--open]` | Every counterexample replayed through `spock trace` gives the same outcome. With `--open`, every model also gets a one-line trace that observes nothing, which must match: P1 TRACE-ENGINE-FAILED ("the engine failed" or a panic), P2 TRACE-NO-INITIAL. | P1-Q (specs/bakery.spock two_procs: the value store fills up) |
 | `trace/vitest_serialize_fuzz.mjs [--vitest-spock DIR] [--seeds A:B]` | vitest-spock's serializers (`createTrace().toNdjson()`, the Cloudflare `emitSpock` and `createTraceSink`, with a fake binding) on random state and argument values, faithful and not (NaN, undefined, functions, BigInt, holes, Map, Set, Date, RegExp, Error, typed arrays, class instances with private fields or getters, toJSON, symbol keys): each value must reach the trace as JSON that reads back as the same value, or the serializer must throw. P2 SERIALIZE-WILDCARD (an unfaithful value comes out as `{}` or a missing key, which spock trace reads as unknown), P2 SERIALIZE-DIFFERS, P3 SERIALIZE-LOSSY, P3 SERIALIZE-REJECTS-FAITHFUL. Needs node and a built package (`npm run build`, or the npm tarball's package/) | P0-O (NaN, undefined), P2-AC (Map, Set, private state as `{}`): 0.10.0 gives 336 WILDCARD and 114 LOSSY of 1,800 serializations (seeds 0:600); 0 of 6,000 at 608a0ec |
+| `gpu/*` (see `gpu/README.md`) | spock_gpu's RAW answers (cpu vs packed vs Metal or CUDA, before `spock_gpu::check`'s CPU replay) must equal spock_engine's: verdict, property, depth and counts. `verify.py`, `regress.py`, `corpus.py` + `corpus_report.py`, `gpu_fuzz.py` + `fuzz_chunks.py`, `scale.py`, `bench/gpu_bench.py`, `mslcompile.rs`. | P0-P…P0-X, P1-S, P1-U; P2-AD…AT (`repros/gpu/`) |
+| `perf/engine_ab.py BIN_A BIN_B [--rounds 4]` | The answers must agree across binaries; reports wall-time medians with the load. | narrow_branchy 0.60 -> 1.75 s at 3753385 (the inline coordinator on heavy branching; fixed 64586e4) |
 | `engine/tableau_blowup.py` | Timing of k `weakly_fair` conjuncts inside a property versus in `fairness`. | k=6 38 s, k=7 >10 min (P2) |
 | `frontend/parser_mutate.py SEED COUNT` | Token-level mutants of `specs/`: `spock test` must exit 0/1 cleanly, with no panic or hang. | (clean on ~4,850 mutants) |
 | `smt/abstract_fuzz.py FROM TO [--max-size 4]` | Random `type Node;` specs: `prove every` / `--symbolic` against `check` at sizes 1..4, with `--symbolic` at the shortest violation's depth. Actions bind nodes (`any v: Node`) and pairs (`any v in self.r`), so the cross-check's atom bound is exercised. Predicates compare `.len()` with 0, 1 or 2, either way round. Finds are tagged `Z3-LIE` by crosscheck. | the z3 push/pop unsat (97f2e92); the z3 non-incremental unsat (P0-J) |
@@ -118,11 +129,13 @@ python3 redteam/smt/crosscheck.py /tmp/tap/*.smt2    # "LIE" = z3 bug, else an e
   - `chained_stores.smt2`: the same chain without the record, answered sat.
   - `three_stores.smt2`: the P0-K query, reduced; unsat, sat at sizes 1–3.
   - `flat_stores.smt2`: a lie with no datatypes at all. `flat_stores_euf.smt2` is the variant where only `sat.euf=true` lies.
-- `perf/` holds the slow cases, kept out of `differential.py`.
+- `perf/` holds the slow cases, kept out of `differential.py`, and `engine_ab.py BIN_A BIN_B`, the engine's wall-time A/B (rotated rounds, medians, answers compared) on the inline-coordinator cases (`narrow_branchy`, `wide_branchy`, chain20000, inner_serial).
+- `gpu/` holds the spock_gpu tools, their synthetic models (`gpu/models/`) and the benchmark cases (`gpu/bench/`). `repros/gpu/` is checked with `gpu/verify.py` and `gpu/regress.py`, not `differential.py`.
 
 ## Suggested use
 
 - **Before an SMT or engine commit:** run `differential.py redteam/repros`. It is the same oracle as the regression suite.
+- **Before a spock_gpu commit:** run `gpu/regress.py` on Metal and on CUDA; before a release, add `--big` (Metal only at 39cc560 or later, see `gpu/README.md`).
 - **Nightly:**
   - `differential.py specs`, `workers_diff.py specs` and `trace_roundtrip.py specs`;
   - 400 seeds each of `expr_fuzz`, `action_fuzz`, `liveness_fuzz`, `symmetry_fuzz` and `abstract_fuzz`;

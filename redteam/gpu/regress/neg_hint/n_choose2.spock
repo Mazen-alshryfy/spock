@@ -1,0 +1,20 @@
+// choose over a whole type with a predicate: `choose v: T { p(v) }` for negative ranges, Options
+// and structs.
+type Opt = Option<-2..=2>;
+struct P { a: -1..=1, b: Bool }
+struct State { c: -3..=3, oc: Opt, pc: P, n: 0..=3 }
+
+impl State {
+    action init() -> State { State { c: 3, oc: Some(2), pc: P { a: 1, b: true }, n: 0 } }
+    action next(self) -> State {
+        require self.n < 3;
+        let c = choose v: -3..=3 { v != self.c };
+        let oc = choose o: Opt { o != self.oc };
+        let pc = choose p: P { p != self.pc };
+        Self { c: c, oc: oc, pc: pc, n: self.n + 1 }
+    }
+    fn first(self) -> Bool { self.n != 1 || (self.c == -3 && self.oc == None && self.pc.a == -1 && !self.pc.b) }
+}
+
+model first { init = State::init; next = State::next; invariants = [State::first]; deadlock = false; }
+model sweep { init = State::init; next = State::next; deadlock = false; }

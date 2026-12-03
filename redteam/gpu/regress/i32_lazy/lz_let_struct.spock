@@ -1,0 +1,20 @@
+struct P { v: 0..=3 }
+
+struct State { pm: Map<0..=1, P>, t: 0..=1 }
+
+impl State {
+    action init() -> State { State { pm: { 0 -> P { v: 1 } }, t: 0 } }
+    action next(self) -> State {
+        let p = self.pm[1];
+        require self.t == 5;
+        Self { ..self, t: p.v % 2 }
+    }
+    fn inv(self) -> Bool { true }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}

@@ -1,0 +1,21 @@
+const PART: Map<0..=1, 0..=3>;
+
+struct State { m: Map<0..=1, 0..=3>, t: 0..=1 }
+
+impl State {
+    action init() -> State { State { m: { k -> 0 for k in 0..=1 }, t: 0 } }
+    action next(self) -> State {
+        require self.t == 0;
+        Self { ..self, m: PART, t: 1 }
+    }
+    fn full(self) -> Bool { self.m.len() == 2 }
+    fn has1(self) -> Bool { self.m.contains_key(1) }
+}
+
+model m {
+    const PART = { 0 -> 1 };
+    init = State::init;
+    next = State::next;
+    invariants = [State::full, State::has1];
+    deadlock = false;
+}

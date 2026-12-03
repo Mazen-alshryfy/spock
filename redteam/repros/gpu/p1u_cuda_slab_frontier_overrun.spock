@@ -1,0 +1,35 @@
+// P1-U: CUDA SLAB wrote past the end of a frontier buffer. It kept one capacity, front_cap, for
+// both frontier buffers (cuda_rt.rs:1704-1708 at 64586e4), grew only frontier_b (1861-1869), then
+// swapped the buffers but not their capacities (1964). After a level that grew frontier_b, the
+// next level's claim_candidates wrote into the old, smaller buffer up to the new capacity
+// (`frontier_out[params.front_out_base + wi] = sid`, unchecked on the device).
+// Level 3 has 602,112 new states, so frontier_b grows from 65,536 to 1,048,576 entries. Level 4
+// has 864,256, written into the 65,536-entry buffer: 798,720 entries (3.2 MB) past its end.
+//
+// Raw CUDA at 64586e4, RTX 2080 Ti: CUDA_ERROR_ILLEGAL_ADDRESS (700) at cuCtxSynchronize in 12
+// of 12 runs of the deeper variant, and once eval_error; the CUDA context stays poisoned for
+// the rest of the process. spock_gpu::check and `spock check --gpu` fell back to the CPU, so no
+// wrong verdict was seen, but the writes land in other allocations. The paper's "OOM" for
+// LamportMutex N=4 on CUDA was this crash.
+// Exact: 1 + 64 + 4,096 + 602,112 + 864,256 = 1,470,529 states, depth 5. Six padding fields make
+// it 72 bits: the SLAB table on CUDA and Metal.
+// Fixed in cde0a43 (the capacities swap with the buffers; device-side bounds on frontier_out,
+// winner_slots, winner_sids and seen_slab raise fault 6). Exact on CUDA and Metal at cde0a43.
+struct State { lvl: 0..=4, a: 0..=63, b: 0..=63, c: 0..=146, e: 0..=1, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255 }
+impl State {
+    action init() -> State { State { lvl: 0, a: 0, b: 0, c: 0, e: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0 } }
+    action fan_a(self) -> State { require self.lvl == 0; any a in 0..=63 { Self { ..self, lvl: 1, a } } }
+    action fan_b(self) -> State { require self.lvl == 1; any b in 0..=63 { Self { ..self, lvl: 2, b } } }
+    action fan_c1(self) -> State { require self.lvl == 2; any c in 0..=63 { Self { ..self, lvl: 3, c } } }
+    action fan_c2(self) -> State { require self.lvl == 2; any c in 64..=127 { Self { ..self, lvl: 3, c } } }
+    action fan_c3(self) -> State { require self.lvl == 2; any c in 128..=146 { Self { ..self, lvl: 3, c } } }
+    action step_d(self) -> State { require self.lvl == 3; Self { ..self, lvl: 4 } }
+    action step_e(self) -> State { require self.lvl == 3 && self.c < 64; Self { ..self, lvl: 4, e: 1 } }
+    action next(self) -> State { any { self.fan_a(), self.fan_b(), self.fan_c1(), self.fan_c2(), self.fan_c3(), self.step_d(), self.step_e() } }
+    fn inv(self) -> Bool { true }
+    fn one(self) -> Bool { !(self.lvl == 4 && self.a == 63 && self.b == 63 && self.c == 63 && self.e == 1) }
+    fn many(self) -> Bool { !(self.lvl == 4 && self.e == 1) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }
+model many_viol { init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }

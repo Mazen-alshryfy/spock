@@ -1,0 +1,13 @@
+
+struct State { i: 0..=2, x: Option<Int>, y: Option<Int> }
+
+impl State {
+    action init() -> State { State { i: 0, x: None, y: None } }
+    action next(self) -> State { Self { ..self, x: self.y } }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}

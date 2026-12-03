@@ -1,0 +1,18 @@
+type R2 = 0..=2;
+struct P { v: 0..=7 }
+const K: Int = 1000000000;
+
+struct State { m: Map<0..=1, 0..=7> }
+
+impl State {
+    action init() -> State { State { m: { k -> 0 for k in 0..=1 } } }
+    action next(self) -> State { Self { ..self, m: self.m.update(1, (self.m[1] + 1) % 8) } }
+    fn big(self) -> Bool { self.m[1] * 536870912 < 2147483647 }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::big];
+    deadlock = false;
+}

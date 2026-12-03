@@ -1,0 +1,22 @@
+struct Q { a: 0..=2, c: 0..=4 }
+struct State { i: 0..=2, j: Bool, m: Map<Q, 0..=3> }
+
+impl State {
+    action init() -> State { State { i: 0, j: false, m: { k -> 0 for k: Q } } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 3 },
+            Self { ..self, j: !self.j },
+            Self { ..self, m: self.m.update(Q { a: self.i, c: self.i + 2 }, (self.m[Q { a: self.i, c: self.i + 2 }] + 1) % 4) },
+        }
+    }
+    fn two_zero(self) -> Bool { self.m[Q { a: 2, c: 4 }] == 0 }
+    fn sum_ok(self) -> Bool { self.m[Q { a: 1, c: 3 }] <= 3 }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::two_zero];
+    deadlock = false;
+}

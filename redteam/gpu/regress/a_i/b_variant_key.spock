@@ -1,0 +1,20 @@
+// P0 probe: a runtime payload-variant value used as a set element or map key is indexed by its
+// packed raw bits (tag | payload << tag_bits) instead of its position in the domain order.
+struct State { s: Set<Option<0..=2>>, x: Option<0..=2>, done: Bool }
+
+impl State {
+    action init() -> State { State { s: {}, x: Some(1), done: false } }
+    action add(self) -> State {
+        require !self.done;
+        Self { ..self, s: self.s | {self.x}, done: true }
+    }
+    action next(self) -> State { self.add() }
+    fn no_some1(self) -> Bool { !(Some(1) in self.s) }
+}
+
+model union {
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_some1];
+    deadlock = false;
+}

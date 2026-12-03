@@ -1,0 +1,8 @@
+// Parallel init packing (bc94ff5: >= 16,384 initial states over up to 12 threads).
+struct State { x: 0..=49999, t: 0..=2, b: Bool }
+impl State {
+    action init() -> State { any x in 0..=49999 { State { x: x, t: 0, b: false } } }
+    action step(self) -> State { require self.t < 2; any b in {true, false} { Self { ..self, t: self.t + 1, b: b } } }
+    fn inv(self) -> Bool { true }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

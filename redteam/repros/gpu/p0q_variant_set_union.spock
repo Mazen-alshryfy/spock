@@ -1,0 +1,22 @@
+// P0 probe: a runtime payload-variant value used as a set element is indexed by its packed raw
+// bits (tag | payload << tag_bits) instead of its position in the domain order.
+type Opt = | No | Yes(0..=2)
+
+struct State { s: Set<Opt>, x: Opt, done: Bool }
+
+impl State {
+    action init() -> State { State { s: {}, x: Yes(1), done: false } }
+    action add(self) -> State {
+        require !self.done;
+        Self { ..self, s: self.s | {self.x}, done: true }
+    }
+    action next(self) -> State { self.add() }
+    fn no_yes1(self) -> Bool { !(Yes(1) in self.s) }
+}
+
+model union {
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_yes1];
+    deadlock = false;
+}

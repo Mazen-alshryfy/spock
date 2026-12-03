@@ -1,0 +1,21 @@
+// P0 probe: membership of a runtime payload-variant value in a set built from constants.
+type Opt = | No | Yes(0..=2)
+
+struct State { s: Set<Opt>, x: Opt, done: Bool }
+
+impl State {
+    action init() -> State { State { s: {Yes(1)}, x: Yes(1), done: false } }
+    action go(self) -> State {
+        require !self.done;
+        Self { ..self, done: true }
+    }
+    action next(self) -> State { self.go() }
+    fn not_member(self) -> Bool { !self.done || !(self.x in self.s) }
+}
+
+model member {
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_member];
+    deadlock = false;
+}

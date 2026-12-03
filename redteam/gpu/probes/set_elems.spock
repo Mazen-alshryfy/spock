@@ -1,0 +1,53 @@
+// Sym::SetElems (d6c7b13): runtime sets of Int; the engine's sets are sorted and deduplicated.
+// Merged from 14 single-model probes (r21); run with redteam/gpu/verify.py.
+// Expected: e_any_order_err's metal row may name the invariant: depth 2 holds both a violation
+// (a = 1, b = 2) and division-by-zero states, the engine reports the first in TLC order and the
+// GPU whichever its threads meet; spock_gpu::check replays, so not a finding.
+
+struct State { a: 0..=9, b: 0..=9, r: 0..=9, k: 0..=3 }
+impl State {
+    action init() -> State { any a in 0..=9 { any b in 0..=9 { State { a: a, b: b, r: 0, k: 0 } } } }
+    action step_e_all_order_err(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    fn inv_e_all_order_err(self) -> Bool { self.k == 0 || (all x in {self.b, self.a} { 10 / x > 0 }) }
+    action step_e_any_order_err(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    fn inv_e_any_order_err(self) -> Bool { self.k == 0 || (any x in {self.b, self.a} { 10 / x == 1 }) }
+    action step_e_choose_min(self) -> State { require self.k == 0; Self { ..self, k: 1, r: choose x in {self.b, self.a} { true } } }
+    fn inv_e_choose_min(self) -> Bool { self.k == 0 || self.r == (if self.a < self.b { self.a } else { self.b }) }
+    action step_e_choose_pred(self) -> State { require self.k == 0; Self { ..self, k: 1, r: choose x in {self.b, self.a, 5} { x >= 3 } } }
+    fn inv_e_choose_pred(self) -> Bool { true }
+    action step_e_elem_err(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    fn inv_e_elem_err(self) -> Bool { self.k == 0 || (any x in {self.b, 10 / self.a} { x >= 0 }) }
+    action step_e_eq_order(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    fn inv_e_eq_order(self) -> Bool { {self.a, self.b} == {self.b, self.a} && {self.a, self.a} == {self.a} }
+    action step_e_len_dedup(self) -> State { require self.k == 0; Self { ..self, k: 1, r: {self.a, self.b, self.a}.len() } }
+    fn inv_e_len_dedup(self) -> Bool { self.k == 0 || self.r == (if self.a == self.b { 1 } else { 2 }) }
+    action step_e_member(self) -> State { require self.k == 0; Self { ..self, k: 1, r: if self.a in {self.b, 3} { 1 } else { 0 } } }
+    fn inv_e_member(self) -> Bool { true }
+    action step_e_minmax(self) -> State { require self.k == 0; Self { ..self, k: 1, r: {self.b, self.a}.min() } }
+    fn inv_e_minmax(self) -> Bool { self.k == 0 || self.r <= self.a && self.r <= self.b }
+    action step_e_oneof_dedup(self) -> State { require self.k == 0; any x in {self.a, self.b} { Self { ..self, k: 1, r: x } } }
+    fn inv_e_oneof_dedup(self) -> Bool { true }
+    action step_e_oneof_dedup3(self) -> State { require self.k == 0; any x in {self.a, self.b, self.a, 4} { Self { ..self, k: 1, r: x } } }
+    fn inv_e_oneof_dedup3(self) -> Bool { true }
+    action step_e_range_minus(self) -> State { require self.k == 0; any j in (0..=3) - {self.a % 4} { Self { ..self, k: 1, r: j } } }
+    fn inv_e_range_minus(self) -> Bool { self.k == 0 || self.r != self.a % 4 }
+    action step_e_range_minus_len(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((0..=9) - {self.a, self.b}).len() } }
+    fn inv_e_range_minus_len(self) -> Bool { true }
+    action step_e_subset(self) -> State { require self.k == 0; Self { ..self, k: 1, r: if {self.a} <= {self.b, self.a} && !({self.a, 7} <= {self.a}) { 1 } else { 0 } } }
+    fn inv_e_subset(self) -> Bool { self.k == 0 || self.r == 1 || self.a == 7 }
+}
+
+model e_all_order_err { init = State::init; next = State::step_e_all_order_err; invariants = [State::inv_e_all_order_err]; deadlock = false; }
+model e_any_order_err { init = State::init; next = State::step_e_any_order_err; invariants = [State::inv_e_any_order_err]; deadlock = false; }
+model e_choose_min { init = State::init; next = State::step_e_choose_min; invariants = [State::inv_e_choose_min]; deadlock = false; }
+model e_choose_pred { init = State::init; next = State::step_e_choose_pred; invariants = [State::inv_e_choose_pred]; deadlock = false; }
+model e_elem_err { init = State::init; next = State::step_e_elem_err; invariants = [State::inv_e_elem_err]; deadlock = false; }
+model e_eq_order { init = State::init; next = State::step_e_eq_order; invariants = [State::inv_e_eq_order]; deadlock = false; }
+model e_len_dedup { init = State::init; next = State::step_e_len_dedup; invariants = [State::inv_e_len_dedup]; deadlock = false; }
+model e_member { init = State::init; next = State::step_e_member; invariants = [State::inv_e_member]; deadlock = false; }
+model e_minmax { init = State::init; next = State::step_e_minmax; invariants = [State::inv_e_minmax]; deadlock = false; }
+model e_oneof_dedup { init = State::init; next = State::step_e_oneof_dedup; invariants = [State::inv_e_oneof_dedup]; deadlock = false; }
+model e_oneof_dedup3 { init = State::init; next = State::step_e_oneof_dedup3; invariants = [State::inv_e_oneof_dedup3]; deadlock = false; }
+model e_range_minus { init = State::init; next = State::step_e_range_minus; invariants = [State::inv_e_range_minus]; deadlock = false; }
+model e_range_minus_len { init = State::init; next = State::step_e_range_minus_len; invariants = [State::inv_e_range_minus_len]; deadlock = false; }
+model e_subset { init = State::init; next = State::step_e_subset; invariants = [State::inv_e_subset]; deadlock = false; }

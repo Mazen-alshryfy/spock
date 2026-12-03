@@ -1,0 +1,28 @@
+// P2-AH: a tuple or struct built at run time with a component outside its declared type, used
+// only in `==`, `!=` or `in`, faults on the GPU. spock_engine evaluates the comparison to false
+// (the value is just a tuple of Ints) and every model here is ok. The GPU packs the value with
+// PExpr::PackBits, which range-checks each component as if storing it (spock_gpu lower.rs
+// sym_to_expr_typed's Sym::Struct arm; eval.rs PackBits; msl.rs PackBits): in a successor it
+// reports a type violation on the field being written (`b`, a Bool); in a guard or an
+// invariant, an evaluation error. spock_gpu::check replays on the CPU, so answers stay right,
+// but the GPU run is discarded.
+struct P { a: 0..=2, c: Bool }
+struct State { p: (0..=2, Bool), q: P, s: Set<(0..=2, Bool)>, b: Bool }
+
+impl State {
+    action init() -> State { State { p: (2, true), q: P { a: 2, c: true }, s: {(2, true)}, b: false } }
+    action eq_tuple(self) -> State { Self { ..self, b: self.p == (2 + 1, self.b) } }
+    action eq_struct(self) -> State { Self { ..self, b: self.q == P { a: 2 + 1, c: self.b } } }
+    action member(self) -> State { Self { ..self, b: (2 + 1, self.b) in self.s } }
+    action negative(self) -> State { Self { ..self, b: self.p == (0 - 1, self.b) } }
+    action guard(self) -> State { require self.p != (2 + 1, self.b); Self { ..self, b: !self.b } }
+    action flip(self) -> State { Self { ..self, b: !self.b } }
+    fn inv(self) -> Bool { self.p != (2 + 1, self.b) }
+}
+
+model eq_tuple { init = State::init; next = State::eq_tuple; deadlock = false; }
+model eq_struct { init = State::init; next = State::eq_struct; deadlock = false; }
+model member { init = State::init; next = State::member; deadlock = false; }
+model negative { init = State::init; next = State::negative; deadlock = false; }
+model guard { init = State::init; next = State::guard; deadlock = false; }
+model invariant { init = State::init; next = State::flip; invariants = [State::inv]; deadlock = false; }

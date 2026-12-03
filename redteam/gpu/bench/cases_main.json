@@ -1,0 +1,82 @@
+[
+ {
+  "file": "specs/hour_clock.spock",
+  "model": "hc",
+  "flags": [
+   "--safety-only"
+  ]
+ },
+ {
+  "file": "specs/bcast_byz.spock",
+  "model": "four",
+  "flags": [
+   "--safety-only"
+  ]
+ },
+ {
+  "file": "specs/acp_sb.spock",
+  "model": "three_participants",
+  "flags": [
+   "--safety-only"
+  ]
+ },
+ {
+  "file": "specs/cf1s_folklore.spock",
+  "model": "four_procs",
+  "flags": [
+   "--safety-only"
+  ]
+ },
+ {
+  "file": "specs/ewd998.spock",
+  "model": "small",
+  "flags": [
+   "--safety-only"
+  ]
+ },
+ {
+  "file": "specs/key_value_store.spock",
+  "model": "small",
+  "flags": [
+   "--safety-only"
+  ]
+ },
+ {
+  "file": "specs/coffee_can.spock",
+  "model": "three_thousand_beans",
+  "flags": [
+   "--safety-only"
+  ]
+ },
+ {
+  "file": "specs/dijkstra_mutex.spock",
+  "model": "four",
+  "flags": [
+   "--safety-only"
+  ]
+ },
+ {
+  "file": "redteam/gpu/models/conv52.spock",
+  "model": "conv",
+  "flags": []
+ },
+ {
+  "file": "redteam/gpu/models/dbl70.spock",
+  "model": "q",
+  "flags": []
+ },
+ {
+  "file": "specs/lamport_mutex.spock",
+  "model": "three_procs",
+  "flags": [
+   "--safety-only"
+  ]
+ },
+ {
+  "file": "specs/vote_proof.spock",
+  "model": "three_acceptors",
+  "flags": [
+   "--safety-only"
+  ]
+ }
+]

@@ -1,0 +1,34 @@
+// P0-X: spock_gpu's Metal backend had no bound and no fault on its partitioned claim loops. At
+// the burst level here QUOT32 faults (disp_bits 12) and INLINE62 takes over with a 4M-slot
+// table, so it partitions: metal_rt.rs run_inline62 sized the partitions from avg_fanout 2.0 before
+// expand_scatter and never rechecked them after, then scattered 33.55M states into partitions
+// 8x too small. claim_partitions (msl.rs) looped `probe <= pmask` without a fault on exhaustion:
+// about 7.7 trillion probes in one dispatch. The GPU stopped answering, and WindowServer's
+// watchdog rebooted the Mac about 40 s later (M4 Pro, 64586e4, 2026-12-03 11:34-11:40). A
+// smaller overflow would finish, and a state that finds no slot is never claimed: dropped
+// without a fault, so a silent ok.
+// claim_candidates and the SLAB claim had the same unbounded, fault-free loops.
+//
+// WARNING: do not run this on Metal before 39cc560. A hung Metal dispatch can't be stopped from
+// the host (with-timeout and rsscap don't help) and takes the whole machine down.
+//
+// Fixed in 39cc560: every probe loop capped (512, 1,024 for a rehash) with fault 7, a
+// post-scatter capacity check (chunk_gen and max_bucket) that grows, rehashes and re-scatters,
+// and the tier cascade QUOT32 -> INLINE62 -> SLAB -> CPU. Exact on Metal and CUDA at 39cc560 and
+// cde0a43 (m, one_viol, many_viol); big2_i63 and big2_slab in gpu/probes/burst/ take the other
+// two tiers.
+// Exact: 2^20 - 1 + 2^25 = 34,603,007 states, depth 21.
+// 30 bits: QUOT32 on Metal and CUDA.
+struct State { lvl: 0..=20, path: 0..=524287, d: 0..=63 }
+impl State {
+    action init() -> State { State { lvl: 0, path: 0, d: 0 } }
+    action grow(self) -> State { require self.lvl < 19; any v in 0..=1 { Self { ..self, lvl: self.lvl + 1, path: self.path * 2 + v } } }
+    action burst(self) -> State { require self.lvl == 19; any d in 0..=63 { Self { ..self, lvl: 20, d } } }
+    action next(self) -> State { any { self.grow(), self.burst() } }
+    fn inv(self) -> Bool { true }
+    fn one(self) -> Bool { !(self.lvl == 20 && self.path == 300000 && self.d == 63) }
+    fn many(self) -> Bool { !(self.lvl == 20 && self.d == 63) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }
+model many_viol { init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }

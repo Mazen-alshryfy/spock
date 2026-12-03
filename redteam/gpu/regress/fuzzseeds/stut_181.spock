@@ -1,0 +1,43 @@
+type Phase = | A | B | C
+type Opt = | No | Yes(0..=2)
+type Node;
+struct Pair { a: 0..=3, b: Bool }
+
+struct State {
+    f0: Bool,
+    f1: Bool,
+}
+
+impl State {
+    action init() -> State { State { f0: false, f1: true } }
+    action a0(self, n: Node) -> State {
+        require ((-1 + -1) >= 1000001);
+        require (any n: Node { (all n: Node { self.f1 }) });
+        let v = (all n: Node { (any n: Node { true }) });
+        Self { ..self, f1: (all n: Node { (all n: Node { !self.f0 }) }) }
+    }
+    action a1(self, n: Node) -> State {
+        require ((any n: Node { false }) && (any n: Node { true }));
+        require (all n: Node { (false ==> true) });
+        Self { ..self, f0: self.f1 }
+    }
+    action a2(self) -> State {
+        require (all n: Node { (all n: Node { true }) });
+        let v = self.f1;
+        Self { ..self, f1: (any n: Node { (any n: Node { (any n: Node { false }) }) }) }
+    }
+    action next(self) -> State { any { any n: Node { self.a0(n) }, any n: Node { self.a1(n) }, self.a2() } }
+    fn inv0(self) -> Bool { ((any n: Node { (1 < 0) }) ==> ((2 % 0) != (2 * 2))) }
+    fn sp0(self, next: State) -> Bool { (next == self) || (self.f1) }
+    fn c0(self) -> Bool { ((0 - -1) <= 1) }
+}
+
+model m {
+    type Node = {n1, n2};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv0];
+    step_properties = [State::sp0];
+    constraints = [State::c0];
+    deadlock = false;
+}

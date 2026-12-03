@@ -1,0 +1,15 @@
+// control: a false guard first, then the error (no error: the action is disabled first)
+struct State { s: Seq<0..=3>, n: 0..=3 }
+
+impl State {
+    action init() -> State { State { s: [], n: 0 } }
+    action tick(self) -> State { require self.n < 3; Self { ..self, n: self.n + 1 } }
+    action bad(self) -> State {
+        require self.n > 5;
+        require self.s[1] > 0;
+        Self { ..self, n: 0 }
+    }
+    action next(self) -> State { any { self.tick(), self.bad() } }
+}
+
+model m { init = State::init; next = State::next; deadlock = false; }

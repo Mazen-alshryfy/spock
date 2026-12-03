@@ -1,0 +1,19 @@
+// Truncating division and remainder on negative operands, in the next state.
+struct State { x: -9..=9, q: -9..=9, r: -9..=9 }
+
+impl State {
+    action init() -> State { State { x: -9, q: 0, r: 0 } }
+    action next(self) -> State {
+        require self.x < 9;
+        any d in -3..=3 {
+            require d != 0;
+            Self { x: self.x + 1, q: (self.x + 1) / d, r: (self.x + 1) % d }
+        }
+    }
+    // Trunc: -7 / 2 == -3, -7 % 2 == -1; floor would give -4 and 1.
+    fn trunc(self) -> Bool { !(self.x == -7 && self.r == 1) && !(self.x == -7 && self.q == -4) }
+    fn hit(self) -> Bool { !(self.x == -7 && self.q == -3 && self.r == -1) }
+}
+
+model trunc { init = State::init; next = State::next; invariants = [State::trunc]; deadlock = false; }
+model hit { init = State::init; next = State::next; invariants = [State::hit]; deadlock = false; }

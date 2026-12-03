@@ -1,0 +1,22 @@
+// A level whose new states far exceed the GPU's estimate: a chain of 11 states, then fanouts
+// of 64, 64 and 128. A table sized from the previous levels' growth (clamped at 16x) must
+// grow, or the run must fall back, before it fills. Exact: 11 + 64 + 4,096 + 524,288 =
+// 528,459 states, depth 14.
+// Four padding fields make it 55 bits: INLINE62 on Metal, INLINE63 on CUDA.
+struct State { phase: 0..=15, a: 0..=63, b: 0..=63, c: 0..=63, g: 0..=1, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255 }
+impl State {
+    action init() -> State { State { phase: 0, a: 0, b: 0, c: 0, g: 0, p1: 0, p2: 0, p3: 0, p4: 0 } }
+    action walk(self) -> State { require self.phase < 10; Self { ..self, phase: self.phase + 1 } }
+    action fan_a(self) -> State { require self.phase == 10; any a in 0..=63 { Self { ..self, phase: 11, a } } }
+    action fan_b(self) -> State { require self.phase == 11; any b in 0..=63 { Self { ..self, phase: 12, b } } }
+    action fan_c(self) -> State { require self.phase == 12; any c in 0..=63, g in 0..=1 { Self { ..self, phase: 13, c, g } } }
+    action next(self) -> State { any { self.walk(), self.fan_a(), self.fan_b(), self.fan_c() } }
+    fn inv(self) -> Bool { true }
+    fn one(self) -> Bool { !(self.phase == 13 && self.a == 41 && self.b == 23 && self.c == 57 && self.g == 1) }
+    fn many(self) -> Bool { !(self.phase == 13 && self.c == 57 && self.g == 1) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+// One violating state among the last level's 524,288.
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }
+// 4,096 violating states among them.
+model many_viol { init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }

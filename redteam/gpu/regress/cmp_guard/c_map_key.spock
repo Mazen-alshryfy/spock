@@ -1,0 +1,8 @@
+struct State { m: Map<0..=2, Bool>, b: Bool }
+
+impl State {
+    action init() -> State { State { m: { 2 -> true }, b: false } }
+    action next(self) -> State { Self { ..self, b: self.m.contains_key(2 + 1) } }
+}
+
+model m { init = State::init; next = State::next; deadlock = false; }

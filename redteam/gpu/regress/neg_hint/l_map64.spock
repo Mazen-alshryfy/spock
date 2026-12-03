@@ -1,0 +1,24 @@
+// A map with 64 keys (MAX_MAP_KEYS): writes and reads at keys 0, 31, 32 and 63, contains_key,
+// remove, len.
+struct State { m: Map<0..=63, 0..=3>, k: 0..=63 }
+
+impl State {
+    action init() -> State { State { m: {}, k: 0 } }
+    action step(self) -> State {
+        any d in 0..=2 {
+            require self.k + 5 + d * 13 <= 63;
+            Self { m: self.m.update(self.k + 5 + d * 13, (self.k + 5 + d * 13) % 4), k: self.k + 5 + d * 13 }
+        }
+    }
+    action drop(self) -> State {
+        require self.m.contains_key(self.k) && self.k > 31;
+        Self { ..self, m: self.m.remove(self.k) }
+    }
+    action next(self) -> State { any { self.step(), self.drop() } }
+    fn no63(self) -> Bool { !self.m.contains_key(63) || self.m.len() < 3 }
+    fn val(self) -> Bool { !self.m.contains_key(32) || self.m[32] == 0 && self.m.len() < 2 }
+}
+
+model no63 { init = State::init; next = State::next; invariants = [State::no63]; deadlock = false; }
+model val { init = State::init; next = State::next; invariants = [State::val]; deadlock = false; }
+model sweep { init = State::init; next = State::next; deadlock = false; }

@@ -1,0 +1,20 @@
+// P0-W's fix sizes CUDA's tables for a burst up to 2^23 new states when the frontier has at most
+// 2^18 states (64586e4), and otherwise relies on the overflow fault and the fallbacks QUOT32 ->
+// INLINE63 -> SLAB -> CPU. Here a frontier of exactly 2^18 states has 64 successors each:
+// 16,777,216 new states, past the burst cap. Exact: 1 + 64 + 4,096 + 262,144 + 16,777,216 =
+// 17,043,521 states, depth 5. 27 bits: QUOT32 first.
+struct State { phase: 0..=4, a: 0..=63, b: 0..=63, c: 0..=63, d: 0..=63 }
+impl State {
+    action init() -> State { State { phase: 0, a: 0, b: 0, c: 0, d: 0 } }
+    action fan_a(self) -> State { require self.phase == 0; any a in 0..=63 { Self { ..self, phase: 1, a } } }
+    action fan_b(self) -> State { require self.phase == 1; any b in 0..=63 { Self { ..self, phase: 2, b } } }
+    action fan_c(self) -> State { require self.phase == 2; any c in 0..=63 { Self { ..self, phase: 3, c } } }
+    action fan_d(self) -> State { require self.phase == 3; any d in 0..=63 { Self { ..self, phase: 4, d } } }
+    action next(self) -> State { any { self.fan_a(), self.fan_b(), self.fan_c(), self.fan_d() } }
+    fn inv(self) -> Bool { true }
+    fn one(self) -> Bool { !(self.phase == 4 && self.a == 7 && self.b == 50 && self.c == 61 && self.d == 63) }
+    fn many(self) -> Bool { !(self.phase == 4 && self.d == 63) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }
+model many_viol { init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }

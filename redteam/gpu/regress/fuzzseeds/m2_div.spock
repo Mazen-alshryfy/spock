@@ -1,0 +1,17 @@
+struct State { x: -1000000000..=1000000000, y: 0..=3 }
+
+impl State {
+    action init() -> State { State { x: (-1000000000), y: 0 } }
+    action a0(self) -> State {
+        require (3 % self.x) <= 1000000;
+        Self { ..self, x: self.x }
+    }
+    action a1(self) -> State {
+        require !enabled(self.a0());
+        Self { ..self, y: (self.y + 1) % 4 }
+    }
+    action next(self) -> State { any { self.a0(), self.a1() } }
+    fn sp(self, next: State) -> Bool { (next == self) || steps_to(self.a1(), next) }
+}
+
+model m { init = State::init; next = State::next; step_properties = [State::sp]; deadlock = false; }

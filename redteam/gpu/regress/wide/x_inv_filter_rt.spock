@@ -1,0 +1,9 @@
+const BIG: Set<0..=99> = {0, 1, 2, 3, 60, 61, 62, 63};
+const ALL: Set<0..=99> = { x for x in 0..=99 };
+struct State { s: Set<0..=99>, t: Set<0..=99>, m: Map<0..=1, 0..=99>, d: 0..=36, k: 0..=3 }
+impl State {
+    action init() -> State { State { s: {5, 70}, t: {}, m: {0 -> 0, 1 -> 99}, d: 0, k: 0 } }
+    action a(self) -> State { require self.k < 3; Self { ..self, k: self.k + 1, d: self.d + 12, s: self.s } }
+    fn inv(self) -> Bool { { x for x in self.s if x > self.d }.len() + { x for x in self.s if x <= self.d }.len() == self.s.len() }
+}
+model m { init = State::init; next = State::a; invariants = [State::inv]; deadlock = false; }

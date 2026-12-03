@@ -1,0 +1,11 @@
+// A narrow chain that bursts to 3000 states at t = 500, then narrows back (exits batch mode).
+struct State { t: 0..=1200, y: 0..=2999 }
+impl State {
+    action init() -> State { State { t: 0, y: 0 } }
+    action step(self) -> State {
+        require self.t < 1200;
+        if self.t == 500 { any y in 0..=2999 { Self { t: self.t + 1, y: y } } } else { Self { ..self, t: self.t + 1, y: if self.t > 700 { 0 } else { self.y } } }
+    }
+    fn inv(self) -> Bool { true }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

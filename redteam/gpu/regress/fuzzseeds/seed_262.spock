@@ -1,0 +1,38 @@
+type Phase = | A | B | C
+type Opt = | No | Yes(0..=2)
+type Node;
+struct Pair { a: 0..=3, b: Bool }
+
+struct State {
+    f0: Bool,
+    f1: Map<Phase, -2..=1>,
+    f2: Int,
+}
+
+impl State {
+    action init() -> State { State { f0: false, f1: { k -> (-1) for k: Phase }, f2: 1 } }
+    action a0(self, n: Node) -> State {
+        require self.f1.contains_key(if false { B } else { A });
+        require (!self.f0 && (all n: Node { self.f0 }));
+        Self { ..self, f0: self.f0 }
+    }
+    action a1(self, n: Node) -> State {
+        let v = (-1 + 40000);
+        Self { ..self, f0: (((v - v) + (self.f2 - self.f2)) != ((self.f2 + v) / 3)), f1: { k -> (-2) for k in {B} } }
+    }
+    action a2(self, n: Node) -> State {
+        Self { ..self, f0: ((self.f1[B] >= (if self.f0 { self.f2 } else { self.f2 })) && (999999 != (1 + self.f2))) }
+    }
+    action next(self) -> State { any { any n: Node { self.a0(n) }, any n: Node { self.a1(n) }, any n: Node { self.a2(n) } } }
+    fn inv0(self) -> Bool { !((self.f1 != self.f1.update(A, (-1))) && (self.f1.len() >= (if self.f0 { self.f2 } else { -1 })) && !(any n: Node { self.f0 })) }
+    fn bound_f2(self) -> Bool { self.f2 <= 5 && self.f2 >= -5 }
+}
+
+model m {
+    type Node = {n1, n2};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv0];
+    constraints = [State::bound_f2];
+    deadlock = false;
+}

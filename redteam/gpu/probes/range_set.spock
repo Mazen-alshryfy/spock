@@ -1,0 +1,47 @@
+// Runtime RangeSet (d6c7b13): WideSet BitRange when int_bounds proves a span <= 64.
+// Merged from 13 single-model probes (r21); run with redteam/gpu/verify.py.
+
+struct State { lo: -8..=40, hi: -8..=40, k: 0..=3, r: -8..=63 }
+impl State {
+    action init() -> State { any lo in -8..=40 { any hi in -8..=40 { State { lo: lo, hi: hi, k: 0, r: 0 } } } }
+    action step_r_any_bind(self) -> State { require self.k == 0; any i in self.lo..=self.hi { Self { ..self, k: 1, r: i } } }
+    fn inv_r_any_bind(self) -> Bool { self.k == 0 || (self.r >= self.lo && self.r <= self.hi) }
+    action step_r_choose_r(self) -> State { require self.k == 0; require self.lo <= self.hi; Self { ..self, k: 1, r: choose i in self.lo..=self.hi { i % 3 == 0 || i == self.hi } } }
+    fn inv_r_choose_r(self) -> Bool { self.k == 0 || self.r >= self.lo }
+    action step_r_diff_len(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((self.lo..=self.hi) - (self.lo..=self.lo + 2)).len() } }
+    fn inv_r_diff_len(self) -> Bool { true }
+    action step_r_div_bounds(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((self.lo / 3)..=(self.hi / 2)).len() } }
+    fn inv_r_div_bounds(self) -> Bool { true }
+    action step_r_len_excl(self) -> State { require self.k == 0; Self { ..self, k: 1, r: (self.lo..self.hi).len() } }
+    fn inv_r_len_excl(self) -> Bool { self.k == 0 || self.r == (if self.hi > self.lo { self.hi - self.lo } else { 0 }) }
+    action step_r_len_incl(self) -> State { require self.k == 0; Self { ..self, k: 1, r: (self.lo..=self.hi).len() } }
+    fn inv_r_len_incl(self) -> Bool { self.k == 0 || self.r == (if self.hi >= self.lo { self.hi - self.lo + 1 } else { 0 }) }
+    action step_r_member_edges(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    fn inv_r_member_edges(self) -> Bool { (self.lo in self.lo..=self.hi) == (self.lo <= self.hi) && (self.hi in self.lo..self.hi) == false && ((self.hi - 1) in self.lo..self.hi) == (self.hi - 1 >= self.lo) }
+    action step_r_mod_bounds(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((self.lo % 7)..=(self.hi % 7 + 20)).len() } }
+    fn inv_r_mod_bounds(self) -> Bool { true }
+    action step_r_neg_span(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((0 - self.hi)..=(0 - self.lo)).len() } }
+    fn inv_r_neg_span(self) -> Bool { true }
+    action step_r_set_ops(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((self.lo..=self.hi) & (0..=10)).len() } }
+    fn inv_r_set_ops(self) -> Bool { true }
+    action step_r_sum_all(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    fn inv_r_sum_all(self) -> Bool { all i in self.lo..=self.hi { i >= self.lo && i <= self.hi } && !(any i in self.lo..self.hi { i == self.hi }) }
+    action step_r_union_len(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((self.lo..=self.hi) | (self.hi..=self.hi + 5)).len() % 60 } }
+    fn inv_r_union_len(self) -> Bool { true }
+    action step_r_wide_span(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((self.lo - 8)..=(self.hi + 15)).len() } }
+    fn inv_r_wide_span(self) -> Bool { true }
+}
+
+model r_any_bind { init = State::init; next = State::step_r_any_bind; invariants = [State::inv_r_any_bind]; deadlock = false; }
+model r_choose_r { init = State::init; next = State::step_r_choose_r; invariants = [State::inv_r_choose_r]; deadlock = false; }
+model r_diff_len { init = State::init; next = State::step_r_diff_len; invariants = [State::inv_r_diff_len]; deadlock = false; }
+model r_div_bounds { init = State::init; next = State::step_r_div_bounds; invariants = [State::inv_r_div_bounds]; deadlock = false; }
+model r_len_excl { init = State::init; next = State::step_r_len_excl; invariants = [State::inv_r_len_excl]; deadlock = false; }
+model r_len_incl { init = State::init; next = State::step_r_len_incl; invariants = [State::inv_r_len_incl]; deadlock = false; }
+model r_member_edges { init = State::init; next = State::step_r_member_edges; invariants = [State::inv_r_member_edges]; deadlock = false; }
+model r_mod_bounds { init = State::init; next = State::step_r_mod_bounds; invariants = [State::inv_r_mod_bounds]; deadlock = false; }
+model r_neg_span { init = State::init; next = State::step_r_neg_span; invariants = [State::inv_r_neg_span]; deadlock = false; }
+model r_set_ops { init = State::init; next = State::step_r_set_ops; invariants = [State::inv_r_set_ops]; deadlock = false; }
+model r_sum_all { init = State::init; next = State::step_r_sum_all; invariants = [State::inv_r_sum_all]; deadlock = false; }
+model r_union_len { init = State::init; next = State::step_r_union_len; invariants = [State::inv_r_union_len]; deadlock = false; }
+model r_wide_span { init = State::init; next = State::step_r_wide_span; invariants = [State::inv_r_wide_span]; deadlock = false; }

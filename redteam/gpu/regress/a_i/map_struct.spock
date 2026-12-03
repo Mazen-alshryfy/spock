@@ -1,0 +1,22 @@
+struct P { a: 0..=2, b: Bool }
+struct State { i: 0..=2, j: Bool, m: Map<P, 0..=3> }
+
+impl State {
+    action init() -> State { State { i: 0, j: false, m: { k -> 0 for k: P } } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 3 },
+            Self { ..self, j: !self.j },
+            Self { ..self, m: self.m.update(P { a: self.i, b: self.j }, (self.m[P { a: self.i, b: self.j }] + 1) % 4) },
+        }
+    }
+    fn two_zero(self) -> Bool { self.m[P { a: 2, b: true }] == 0 }
+    fn sum_ok(self) -> Bool { self.m[P { a: 1, b: false }] <= 3 }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::two_zero];
+    deadlock = false;
+}

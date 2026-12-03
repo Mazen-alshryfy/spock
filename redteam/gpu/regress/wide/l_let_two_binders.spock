@@ -1,0 +1,12 @@
+// PreStep::Let CSE probes: a partial expression bound after a guard (or shared by two writes
+// after a guard) must not be evaluated when the guard is false. The engine binds a `let` where it
+// appears (eagerly) and stops at the first false `require`.
+const SQ: Seq<0..=9> = [1, 2, 3];
+struct State { k: 0..=3, x: 0..=99, y: 0..=99, m: Map<0..=3, 0..=9> }
+impl State {
+    action init() -> State { State { k: 3, x: 0, y: 0, m: { i -> i for i in 0..=3 } } }
+    action down(self) -> State { require self.k > 0; Self { ..self, k: self.k - 1 } }
+    action act(self) -> State { any i in 0..=3 { let v = self.m[i]; require v > 0; Self { ..self, m: self.m.update(i, v - 1), x: v } } }
+    action next(self) -> State { any { self.down(), self.act() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }

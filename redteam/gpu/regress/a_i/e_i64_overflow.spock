@@ -1,0 +1,19 @@
+// Probe: GPU add/sub/mul/neg are unchecked; the CPU engine reports integer overflow.
+struct State { x: Int, flag: Bool }
+
+impl State {
+    action init() -> State { State { x: 3, flag: false } }
+    action go(self) -> State {
+        require !self.flag;
+        Self { ..self, flag: true }
+    }
+    action next(self) -> State { any { self.go(), self } }
+    fn inv(self) -> Bool { !self.flag || self.x * 3074457345618258603 != 5 }
+}
+
+model ovf {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}

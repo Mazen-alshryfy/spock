@@ -1,0 +1,12 @@
+// Quantifier error order: the engine evaluates elements in ascending order and stops at the
+// first element that decides the result, so an error at an earlier element wins.
+const SQ: Seq<0..=9> = [1, 2, 3];
+struct State { s: Set<0..=20>, k: 0..=1 }
+impl State {
+    action init() -> State { State { s: {5, 17}, k: 0 } }
+    action next(self) -> State { require self.k == 0; Self { s: self.s | {19}, k: 1 } }
+    action again(self) -> State { require self.k == 1; Self { s: self.s, k: 1 } }
+    action step(self) -> State { any { self.next(), self.again() } }
+    fn inv(self) -> Bool { self.k == 0 || (all x in self.s { 10 / (x - 5) > 0 }) }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

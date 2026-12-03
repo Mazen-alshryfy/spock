@@ -1,0 +1,9 @@
+// choose / min / quantifier order over Int sets with negative elements (d6c7b13 SetElems).
+// The engine's sets are sorted ascending, so `choose` takes the least satisfying element.
+struct State { a: 0..=3, k: 0..=1 }
+impl State {
+    action init() -> State { State { a: 0, k: 0 } }
+    action step(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    fn inv(self) -> Bool { {self.a + 1, self.a - 1}.min() == -1 }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

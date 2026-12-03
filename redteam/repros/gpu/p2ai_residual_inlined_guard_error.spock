@@ -1,0 +1,40 @@
+// P2-AI residual: Apple's AGX compiler crashes (SIGSEGV in
+// llvm::DominatorTreeBase<BasicBlock>::findNearestCommonDominator, MTLCompilerService) compiling the
+// QUOT32 `expand_and_insert` pipeline when `bad`'s failing Seq access (lowered as
+// `safe_div(1, 0)` in an `else`) and its write are inlined into run_actions with everything else.
+// The error reads "pipeline expand_and_insert: Compilation failed due to an interrupted connection:
+// XPC_ERROR_CONNECTION_INTERRUPTED". Marking any one function `noinline` (`try_action_1`,
+// `post_action_check`, even `check_constraints`) avoids it: ~160 ms cold. spock_gpu::check falls
+// back to the CPU on the pipeline error, so the answer is right; the GPU run is lost. All three
+// compiled at gpu5 (06:02); the crash came with e8c8096's P2-AK dead-end lowering.
+//
+// expected (spock check), every model: error: computing the successors of a state (the Seq is empty)
+// e8c8096 raw gpucheck: packed agrees; metal run_error (the crash above)
+struct State { s: Seq<0..=3>, n: 0..=3 }
+
+impl State {
+    action init() -> State { State { s: [], n: 0 } }
+    action tick(self) -> State { require self.n < 3; Self { ..self, n: self.n + 1 } }
+    action bad_idx(self) -> State {
+        require self.s[1] > 0 || self.n == 2;
+        Self { ..self, n: 0 }
+    }
+    action bad_idx0(self) -> State {
+        require self.s[0] > 0 || self.n == 2;
+        Self { ..self, n: 0 }
+    }
+    action bad_head(self) -> State {
+        require self.s.head() > 0 || self.n == 2;
+        Self { ..self, n: 0 }
+    }
+    action next_idx(self) -> State { any { self.tick(), self.bad_idx() } }
+    action next_idx0(self) -> State { any { self.tick(), self.bad_idx0() } }
+    action next_head(self) -> State { any { self.tick(), self.bad_head() } }
+    fn inv(self) -> Bool { true }
+    fn sp(self, next: State) -> Bool { true }
+    fn con(self) -> Bool { true }
+}
+
+model idx { init = State::init; next = State::next_idx; invariants = [State::inv]; step_properties = [State::sp]; constraints = [State::con]; deadlock = false; }
+model idx0 { init = State::init; next = State::next_idx0; invariants = [State::inv]; step_properties = [State::sp]; constraints = [State::con]; deadlock = false; }
+model head { init = State::init; next = State::next_head; invariants = [State::inv]; step_properties = [State::sp]; constraints = [State::con]; deadlock = false; }

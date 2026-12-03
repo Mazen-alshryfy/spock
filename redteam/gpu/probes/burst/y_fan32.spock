@@ -1,0 +1,11 @@
+// spock_engine: a level of 32 states, each with 65,536 new successors. The seen set (2^20 slots
+// at first) is checked for growth every 16 frontier states, so 16 states' successors land
+// between two checks. Exact: 1 + 32 + 32 * 65,536 = 2,097,185 states, depth 3.
+struct State { phase: 0..=2, k: 0..=31, a: 0..=255, b: 0..=255 }
+impl State {
+    action init() -> State { State { phase: 0, k: 0, a: 0, b: 0 } }
+    action split(self) -> State { require self.phase == 0; any k in 0..=31 { State { phase: 1, k, a: 0, b: 0 } } }
+    action fan(self) -> State { require self.phase == 1; any a in 0..=255, b in 0..=255 { Self { ..self, phase: 2, a, b } } }
+    action next(self) -> State { any { self.split(), self.fan() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }

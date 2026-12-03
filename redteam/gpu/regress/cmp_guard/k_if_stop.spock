@@ -1,0 +1,9 @@
+// error in an if condition whose branches both produce nothing
+struct State { s: Seq<0..=3>, n: 0..=3 }
+impl State {
+    action init() -> State { State { s: [], n: 0 } }
+    action tick(self) -> State { require self.n < 3; Self { ..self, n: self.n + 1 } }
+    action bad(self) -> State { if self.s[1] > 0 { require false; self } else { require self.n > 5; self } }
+    action next(self) -> State { any { self.tick(), self.bad() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }

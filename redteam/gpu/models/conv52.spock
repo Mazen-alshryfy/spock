@@ -1,0 +1,18 @@
+// Scale model for spock_gpu's hash tables: 52 state bits (QUOT32 <= 52, INLINE62 53..=62, SLAB above).
+// 131,072 initial states, each a chain of 256: exactly 33,554,432 distinct = generated, depth 256.
+// Every state is new when generated, so the table only grows (rehashes, paged slab).
+struct State { c: 0..=255, w: 0..=131071, pad: 0..=134217727 }
+
+impl State {
+    action init() -> State { any v in 0..=131071 { State { c: 0, w: v, pad: 0 } } }
+    action next(self) -> State {
+        require self.c < 255;
+        Self { ..self, c: self.c + 1 }
+    }
+}
+
+model conv {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}

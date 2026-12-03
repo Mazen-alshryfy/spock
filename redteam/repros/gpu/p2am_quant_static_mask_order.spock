@@ -1,0 +1,46 @@
+// P2-AM: spock_gpu's lower_quant collapses statically decided elements of a quantified set into
+// one mask test per chunk (`static_mask`), and evaluates that test before the elements whose body
+// is only known at run time. The engine evaluates `all`/`any` in ascending element order and stops
+// at the first deciding element, so an evaluation error at a lower element must win over a later
+// statically false (`all`) or true (`any`) element. In every model below the engine reports
+// "division by zero" (x = 5, the lowest element); gpu5 reports a violation or ok. The collapse runs
+// for sets of <= 16 elements, composite elements and multi-word sets (65..=512 elements). A
+// statically present deciding element in a constant chunk also returns early (`const_chunk`),
+// dropping the bodies before it.
+//
+// expected (spock check, per model): error: ... division by zero, at depth 2
+// gpu5 (raw gpucheck, packed and metal): wide_all invariant@2, wide_any ok, wide_guard ok,
+//   small_all invariant@2, small_any ok, struct_all invariant@2, struct_any ok, const_chunk ok
+struct P { a: 0..=9, b: Bool }
+struct State { w: Set<0..=99>, n: Set<0..=15>, p: Set<P>, k: 0..=1 }
+
+impl State {
+    action init() -> State {
+        State { w: {5, 70}, n: {5, 13}, p: {P { a: 5, b: false }, P { a: 8, b: true }}, k: 0 }
+    }
+    // Errors at an initial state are found while seeding, on the CPU; one step moves them to the GPU.
+    action step(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
+    action guarded(self) -> State {
+        require self.k == 1 && (all x in self.w { 10 / (x - 5) > 0 });
+        Self { ..self }
+    }
+    action next_guard(self) -> State { any { self.step(), self.guarded() } }
+
+    // 10 / (70 - 5) = 0: false for `> 0`, true for `== 0`. 10 / (13 - 5) = 1 and 10 / (8 - 5) = 3.
+    fn wide_all(self) -> Bool { self.k == 0 || (all x in self.w { 10 / (x - 5) > 0 }) }
+    fn wide_any(self) -> Bool { self.k == 0 || (any x in self.w { 10 / (x - 5) == 0 }) }
+    fn small_all(self) -> Bool { self.k == 0 || (all x in self.n { 10 / (x - 5) > 3 }) }
+    fn small_any(self) -> Bool { self.k == 0 || (any x in self.n { 10 / (x - 5) == 1 }) }
+    fn struct_all(self) -> Bool { self.k == 0 || (all x in self.p { 10 / (x.a - 5) > 3 }) }
+    fn struct_any(self) -> Bool { self.k == 0 || (any x in self.p { 10 / (x.a - 5) == 3 }) }
+    fn const_chunk(self) -> Bool { self.k == 0 || (any x in ({ y for y in self.w if y < 64 } | {70}) { 10 / (x - 5) == 0 }) }
+}
+
+model wide_all { init = State::init; next = State::step; invariants = [State::wide_all]; deadlock = false; }
+model wide_any { init = State::init; next = State::step; invariants = [State::wide_any]; deadlock = false; }
+model wide_guard { init = State::init; next = State::next_guard; deadlock = false; }
+model small_all { init = State::init; next = State::step; invariants = [State::small_all]; deadlock = false; }
+model small_any { init = State::init; next = State::step; invariants = [State::small_any]; deadlock = false; }
+model struct_all { init = State::init; next = State::step; invariants = [State::struct_all]; deadlock = false; }
+model struct_any { init = State::init; next = State::step; invariants = [State::struct_any]; deadlock = false; }
+model const_chunk { init = State::init; next = State::step; invariants = [State::const_chunk]; deadlock = false; }

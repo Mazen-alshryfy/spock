@@ -1,0 +1,22 @@
+type R20 = 0..=20;
+struct State { i: 0..=4, k: 0..=4, s: Set<Option<R20>> }
+
+impl State {
+    action init() -> State { State { i: 0, k: 0, s: {} } }
+    action next(self) -> State {
+        any {
+            Self { ..self, i: (self.i + 1) % 5 },
+            Self { ..self, k: (self.k + 1) % 5 },
+            Self { ..self, s: if self.s.len() < 2 { self.s | {Some(self.i * 5 + self.k)} } else { self.s } },
+        }
+    }
+    // The engine finds a reachable state whose set holds the largest element.
+    fn never_max(self) -> Bool { !(any x in self.s { (match x { Some(v) => v == 20, None => false }) }) }
+}
+
+model never {
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_max];
+    deadlock = false;
+}

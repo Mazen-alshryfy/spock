@@ -1,0 +1,24 @@
+// P2-AR at scale: bbe00c5's novelty-sized CUDA SLAB growth. Six levels of heavy duplication
+// (each of 65,536 states makes 64 successors, all but 1/64 of them duplicates: the observed
+// novelty falls to its 0.05 floor), then a level where all 16,777,216 successors are new. The
+// slab is grown for est_new = cand_count * novelty * 3 (at least cand_count / 3) new states, the
+// burst writes past it, the claim records fault 6, and run_slab returns Err("CUDA SLAB claim
+// overflow (fault 6)"): the check falls back to the CPU. At cde0a43 (slab sized for
+// seen + cand_count) it ran on the GPU.
+// Exact: 7 x 65,536 + 65,536 x 256 = 17,235,968 states, depth 8.
+// 67 bits: SLAB on CUDA and Metal.
+struct State { ph: 0..=7, w: 0..=65535, b: 0..=255, p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255 }
+impl State {
+    action init() -> State { any w in 0..=65535 { State { ph: 0, w, b: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5 } } }
+    action dup(self) -> State { require self.ph < 6; any d in 0..=63 { Self { ..self, ph: self.ph + 1, w: (self.w + d) % 65536 } } }
+    // Four actions of 64 (spock_gpu's OneOf span limit is 64).
+    action burst0(self) -> State { require self.ph == 6; any b in 0..=63 { Self { ..self, ph: 7, b } } }
+    action burst1(self) -> State { require self.ph == 6; any b in 64..=127 { Self { ..self, ph: 7, b } } }
+    action burst2(self) -> State { require self.ph == 6; any b in 128..=191 { Self { ..self, ph: 7, b } } }
+    action burst3(self) -> State { require self.ph == 6; any b in 192..=255 { Self { ..self, ph: 7, b } } }
+    action next(self) -> State { any { self.dup(), self.burst0(), self.burst1(), self.burst2(), self.burst3() } }
+    fn inv(self) -> Bool { self.ph <= 7 }
+    fn one(self) -> Bool { !(self.ph == 7 && self.w == 65000 && self.b == 200) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model one_viol { init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }

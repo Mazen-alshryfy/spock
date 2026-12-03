@@ -1,0 +1,44 @@
+type R1 = 0..=1;
+type R3 = 0..=3;
+type R20 = 0..=20;
+type V = | Nil | Val(0..=19)
+struct Q { a: 0..=4, c: 0..=4 }
+type Phase = | A | B | C
+type Opt = | No | Yes(0..=2)
+type Node;
+struct Pair { a: 0..=3, b: Bool }
+const SUCC: Map<0..=3, Set<0..=3>> = { 0 -> {1, 2}, 1 -> {3}, 2 -> {}, 3 -> {0, 3} };
+
+struct State {
+    f0: -2..=2,
+    f1: -1000000000..=1000000000,
+    f2: 0..=3,
+    f3: Phase,
+    pad0: 0..=1073741823,
+    pad1: 0..=1073741823,
+}
+
+impl State {
+    action init() -> State { State { f0: (-2), f1: (-1000000000), f2: 3, f3: A, pad0: 1056316856, pad1: 550157733 } }
+    action a0(self) -> State {
+        require ((self.f2 % self.f1) <= 1000000);
+        any { Self { ..self, f3: C }, Self { ..self, f1: (((self.f1 - self.f1) + 2147483647) + 1000001) } }
+    }
+    action a1(self) -> State {
+        require !enabled(self.a0());
+        if (self.f2 == 2) { Self { ..self, f0: 0 } } else { Self { ..self, f0: (self.f0 + ((self.f0 + self.f0) * 3)), f3: A } }
+    }
+    action next(self) -> State { any { self.a0(), self.a1() } }
+    fn inv0(self) -> Bool { !((all n: Node { (0 in self.f0..self.f1) }) && (1000001 == 40000) && (any n: Node { (self.f2 < 1) })) }
+    fn sp1(self, next: State) -> Bool { (next == self) || steps_to(self.a1(), next) }
+    fn c0(self) -> Bool { !(false && true) }
+    fn sc0(self, next: State) -> Bool { (-1 <= 1000001) }
+}
+
+model m {
+    type Node = {n1, n2, n3};
+    init = State::init;
+    next = State::next;
+    step_properties = [State::sp1];
+    deadlock = false;
+}

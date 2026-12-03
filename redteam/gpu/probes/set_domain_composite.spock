@@ -1,0 +1,48 @@
+// SetDomainExceeded probes for composite elements outside their type in temporary sets: structs in
+// a 128-element Set<P> and a 16-element Set<Q>, Options in a 101-element Set<Option<0..=99>>, tuples
+// in a 100-element Set<(0..=9, 0..=9)>. The engine keeps them (types are checked on stores only),
+// so for x = 6 the guard holds and the successor violates r_not_6. Every GPU row must agree with
+// the engine or fall back (`set_domain`); `ok` is a P0.
+struct P { a: 0..=7, b: 0..=15 }
+struct Q { a: 0..=7, b: Bool }
+struct State { w: Set<P>, n: Set<Q>, o: Set<Option<0..=99>>, t: Set<(0..=9, 0..=9)>, k: 0..=1, r: 0..=9 }
+impl State {
+    action init() -> State { State { w: {P { a: 1, b: 2 }}, n: {Q { a: 1, b: true }}, o: {None, Some(48)}, t: {(1, 2)}, k: 0, r: 0 } }
+    action narrow_struct_in(self) -> State {
+        require self.k == 0;
+        any x in 0..=7 { require Q { a: x + 2, b: false } in (self.n | {Q { a: x + 2, b: false }}); Self { ..self, k: 1, r: x } }
+    }
+    action wide_option_in(self) -> State {
+        require self.k == 0;
+        any x in 0..=7 { require Some(x * 16 + 4) in (self.o | {Some(x * 16 + 4)}); Self { ..self, k: 1, r: x } }
+    }
+    action wide_struct_filter(self) -> State {
+        require self.k == 0;
+        any x in 0..=7 { require { p for p in (self.w | {P { a: x + 2, b: 3 }}) if p.b == 3 }.len() == 1 && x == 6; Self { ..self, k: 1, r: x } }
+    }
+    action wide_struct_in(self) -> State {
+        require self.k == 0;
+        any x in 0..=7 { require P { a: x + 2, b: 3 } in (self.w | {P { a: x + 2, b: 3 }}); Self { ..self, k: 1, r: x } }
+    }
+    action wide_struct_len(self) -> State {
+        require self.k == 0;
+        any x in 0..=7 { require (self.w | {P { a: x + 2, b: 3 }}).len() == 2 && x == 6; Self { ..self, k: 1, r: x } }
+    }
+    action wide_tuple_any(self) -> State {
+        require self.k == 0;
+        any x in 0..=7 { require any e in (self.t | {(x + 4, 1)}) { e.0 >= 10 }; Self { ..self, k: 1, r: x } }
+    }
+    action wide_tuple_in(self) -> State {
+        require self.k == 0;
+        any x in 0..=7 { require (x + 4, 1) in (self.t | {(x + 4, 1)}); Self { ..self, k: 1, r: x } }
+    }
+    fn r_not_6(self) -> Bool { self.r != 6 }
+}
+
+model narrow_struct_in { init = State::init; next = State::narrow_struct_in; invariants = [State::r_not_6]; deadlock = false; }
+model wide_option_in { init = State::init; next = State::wide_option_in; invariants = [State::r_not_6]; deadlock = false; }
+model wide_struct_filter { init = State::init; next = State::wide_struct_filter; invariants = [State::r_not_6]; deadlock = false; }
+model wide_struct_in { init = State::init; next = State::wide_struct_in; invariants = [State::r_not_6]; deadlock = false; }
+model wide_struct_len { init = State::init; next = State::wide_struct_len; invariants = [State::r_not_6]; deadlock = false; }
+model wide_tuple_any { init = State::init; next = State::wide_tuple_any; invariants = [State::r_not_6]; deadlock = false; }
+model wide_tuple_in { init = State::init; next = State::wide_tuple_in; invariants = [State::r_not_6]; deadlock = false; }

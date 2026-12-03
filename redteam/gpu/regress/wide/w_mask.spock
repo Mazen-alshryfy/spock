@@ -1,0 +1,30 @@
+// Wide-set upper-bound masks: elements that only exist at run time (from another wide set's choose,
+// a map value, a shifted constant set, a runtime filter) must survive. Each invariant computes the
+// same set two ways; `never_*` force a violation at a known depth.
+const BIG: Set<0..=99> = {0, 1, 2, 3, 60, 61, 62, 63};
+struct State { s: Set<0..=99>, t: Set<0..=99>, m: Map<0..=1, 0..=99>, d: 0..=36, k: 0..=3 }
+
+impl State {
+    action init() -> State { State { s: {5, 70}, t: {}, m: {0 -> 0, 1 -> 99}, d: 0, k: 0 } }
+    action shift(self) -> State {
+        require self.k < 3;
+        Self { ..self, d: self.d + 12, k: self.k + 1, t: { x + self.d for x in BIG if x + self.d <= 99 } }
+    }
+    action pick(self) -> State {
+        require self.k < 3;
+        Self { ..self, k: self.k + 1, s: self.s | {choose x in self.t | self.s { x > 60 }}, m: self.m.update(0, self.m[0] + 33) }
+    }
+    action lookup(self) -> State { require self.k < 3; Self { ..self, k: self.k + 1, s: self.s | {self.m[0], self.m[1] - self.d} } }
+    action next(self) -> State { any { self.shift(), self.pick(), self.lookup() } }
+    fn shifted(self) -> Bool { self.k == 0 || self.d == 0 || self.t == { x + self.d - 12 for x in BIG if x + self.d - 12 <= 99 } || self.d != 12 }
+    fn t_members(self) -> Bool { all x in self.t { x >= self.d - 12 || self.d == 0 } }
+    fn filter_rt(self) -> Bool { { x for x in self.s if x > self.d }.len() + { x for x in self.s if x <= self.d }.len() == self.s.len() }
+    fn diff_rt(self) -> Bool { (self.s - self.t) | (self.s & self.t) == self.s }
+    fn eq_built(self) -> Bool { { x for x in self.s | self.t if x % 2 == 0 } == ({ x for x in self.s if x % 2 == 0 } | { x for x in self.t if x % 2 == 0 }) }
+    fn never_99(self) -> Bool { !(99 in self.s) }
+    fn never_big_t(self) -> Bool { !(97 in self.t) }
+}
+
+model ok { init = State::init; next = State::next; invariants = [State::shifted, State::t_members, State::filter_rt, State::diff_rt, State::eq_built]; deadlock = false; }
+model v99 { init = State::init; next = State::next; invariants = [State::never_99]; deadlock = false; }
+model v97 { init = State::init; next = State::next; invariants = [State::never_big_t]; deadlock = false; }

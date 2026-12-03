@@ -1,0 +1,15 @@
+// error in a let, then a type-false guard
+struct State { s: Seq<0..=3>, n: 0..=3 }
+
+impl State {
+    action init() -> State { State { s: [], n: 0 } }
+    action tick(self) -> State { require self.n < 3; Self { ..self, n: self.n + 1 } }
+    action bad(self) -> State {
+        let v = self.s[1];
+        require self.n > 5 && v > 0;
+        Self { ..self, n: 0 }
+    }
+    action next(self) -> State { any { self.tick(), self.bad() } }
+}
+
+model m { init = State::init; next = State::next; deadlock = false; }

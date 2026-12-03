@@ -1,0 +1,22 @@
+// spock_gpu's batched narrow levels (3753385): a chain of 11 states starts a batch, then 1 -> 32
+// -> 1,024 states (still narrow), and each of those has 64 successors inside the batch: 65,536
+// new states in one batched level, 64 per frontier state against the batch's budget of 8.
+// Exact: 11 + 32 + 1,024 + 65,536 = 66,603 states, depth 14.
+struct State { phase: 0..=20, a: 0..=31, b: 0..=31, c: 0..=63 }
+impl State {
+    action init() -> State { State { phase: 0, a: 0, b: 0, c: 0 } }
+    action walk(self) -> State { require self.phase < 10; Self { ..self, phase: self.phase + 1 } }
+    action split_a(self) -> State { require self.phase == 10; any a in 0..=31 { Self { ..self, phase: 11, a } } }
+    action split_b(self) -> State { require self.phase == 11; any b in 0..=31 { Self { ..self, phase: 12, b } } }
+    action burst(self) -> State { require self.phase == 12; any c in 0..=63 { Self { ..self, phase: 13, c } } }
+    action next(self) -> State { any { self.walk(), self.split_a(), self.split_b(), self.burst() } }
+    fn inv(self) -> Bool { true }
+    fn no_corner(self) -> Bool { !(self.a == 20 && self.b == 9 && self.c == 17) }
+    fn no_mid(self) -> Bool { !(self.phase == 12 && self.a == 31 && self.b == 0) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+// A violation among the burst's states, and one a level earlier.
+model viol { init = State::init; next = State::next; invariants = [State::no_corner]; deadlock = false; }
+model viol_mid { init = State::init; next = State::next; invariants = [State::no_mid]; deadlock = false; }
+// The burst's states deadlock.
+model dead { init = State::init; next = State::next; invariants = [State::inv]; }

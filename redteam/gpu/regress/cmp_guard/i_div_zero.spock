@@ -1,0 +1,9 @@
+// error first (division by zero), then a guard false by the field's type range
+struct State { z: 0..=0, n: 0..=3 }
+impl State {
+    action init() -> State { State { z: 0, n: 0 } }
+    action tick(self) -> State { require self.n < 3; Self { ..self, n: self.n + 1 } }
+    action bad(self) -> State { require 6 / self.z > 0; require self.n > 5; Self { ..self, n: 0 } }
+    action next(self) -> State { any { self.tick(), self.bad() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }

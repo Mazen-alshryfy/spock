@@ -1,0 +1,20 @@
+type V = | Nil | Val(Int)
+struct State { o: V, n: 0..=1000 }
+
+impl State {
+    action init() -> State { State { o: Val(0), n: 0 } }
+    action next(self) -> State {
+        require (match self.o { Val(v) => v, Nil => 0 }) < 40;
+        Self { ..self, o: Val((match self.o { Val(v) => v, Nil => 0 }) + 1), n: self.n + 1 }
+    }
+    // The value is exactly n * 1 (n steps), so only a wrapped slot breaks this.
+    fn exact(self) -> Bool { (match self.o { Val(v) => v, Nil => 0 }) == self.n * 1 }
+    fn below(self) -> Bool { (match self.o { Val(v) => v, Nil => 0 }) < 40 + 1 }
+}
+
+model w {
+    init = State::init;
+    next = State::next;
+    invariants = [State::exact, State::below];
+    deadlock = false;
+}

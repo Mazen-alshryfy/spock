@@ -1,0 +1,16 @@
+// slice with runtime bounds: s.slice(i, j) for every valid i <= j, and the vacated slots.
+struct State { s: Seq<0..=2>, k: 0..=3 }
+
+impl State {
+    action init() -> State { any a in 0..=2, b in 0..=2, c in 0..=2 { State { s: [a, b, c], k: 0 } } }
+    action cut(self) -> State {
+        any i in 0..=3, j in 0..=3 {
+            require i <= j && j <= self.s.len();
+            Self { s: self.s.slice(i, j), k: (i + j) % 4 }
+        }
+    }
+    fn short(self) -> Bool { self.s.len() != 2 || self.s[0] != 2 || self.s[1] != 1 || self.k != 3 }
+}
+
+model m { init = State::init; next = State::cut; deadlock = false; }
+model short { init = State::init; next = State::cut; invariants = [State::short]; deadlock = false; }

@@ -1,0 +1,20 @@
+struct P { v: 0..=3 }
+
+struct State { x: 0..=3, t: 0..=1 }
+
+impl State {
+    action init() -> State { State { x: 3, t: 0 } }
+    action next(self) -> State {
+        let v = self.x * 4611686018427387904;
+        require self.t == 5;
+        Self { ..self, t: v % 2 }
+    }
+    fn inv(self) -> Bool { true }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
