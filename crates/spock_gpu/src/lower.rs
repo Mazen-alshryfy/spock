@@ -494,7 +494,7 @@ pub fn lower(
         &field_int_bits,
     )?;
 
-    let mut ctx = LowerCtx { program, consts, layout: &layout, next_var: 0 };
+    let mut ctx = LowerCtx { program, consts, layout: &layout, next_var: 0, quant_trip_budget: 1 };
 
     // Lower `next` into flat ground actions.
     let next_action = &program.actions[program.model.next.index()];
@@ -622,6 +622,8 @@ struct LowerCtx<'a> {
     consts: &'a [Value],
     layout: &'a StateLayout,
     next_var: u32,
+    /// Product of enclosing `QuantRange` trip counts (prevents nested 65536 × 65536 GPU stalls).
+    quant_trip_budget: i64,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -3695,7 +3697,7 @@ impl<'a> LowerCtx<'a> {
                     let excl = matches!(b, Builtin::RangeSetExcl);
                     let lo_s = self.lower_expr(&args[0], env, depth)?;
                     let hi_s = self.lower_expr(&args[1], env, depth)?;
-                    let (lo_e, hi_e) = if let (
+                    let (lo_e, hi_e, next_budget) = if let (
                         Sym::Const(Value::Int(a)),
                         Sym::Const(Value::Int(c)),
                     ) = (&lo_s, &hi_s)
@@ -3712,26 +3714,41 @@ impl<'a> LowerCtx<'a> {
                                 "quantifier range exceeds GPU per-thread loop budget",
                             ));
                         };
+                        let prod = self.quant_trip_budget.saturating_mul(span.max(1));
+                        if prod > MAX_QUANT_RANGE_SPAN {
+                            return Err(Ineligible::new(format!(
+                                "quantifier range product {prod} exceeds GPU loop budget {MAX_QUANT_RANGE_SPAN}"
+                            )));
+                        }
                         if span <= 64 {
                             let op = if exists { PBinOp::Or } else { PBinOp::And };
                             let mut items = Vec::with_capacity(span as usize);
+                            let prev_budget = self.quant_trip_budget;
+                            self.quant_trip_budget = prod;
                             for v in *a..=hi_incl {
                                 let mut env2 = env.to_vec();
                                 env2[local.index()] = Some(Sym::Const(Value::Int(v)));
-                                items.push(lower_rest(self, &env2)?);
+                                match lower_rest(self, &env2) {
+                                    Ok(e) => items.push(e),
+                                    Err(err) => {
+                                        self.quant_trip_budget = prev_budget;
+                                        return Err(err);
+                                    }
+                                }
                             }
+                            self.quant_trip_budget = prev_budget;
                             return Ok(Sym::Expr(
                                 fold_balanced_bin(op, items, PExpr::Bool(!exists)),
                                 ret_ty,
                             ));
                         }
-                        if span > MAX_QUANT_RANGE_SPAN {
-                            return Err(Ineligible::new(format!(
-                                "quantifier range of {span} elements exceeds GPU loop budget {MAX_QUANT_RANGE_SPAN}"
-                            )));
-                        }
-                        (PExpr::Int(*a), PExpr::Int(hi_incl))
+                        (PExpr::Int(*a), PExpr::Int(hi_incl), prod)
                     } else {
+                        if self.quant_trip_budget > 1 {
+                            return Err(Ineligible::new(
+                                "nested runtime quantifier range exceeds GPU loop budget",
+                            ));
+                        }
                         let lo_e = self.sym_to_expr(&lo_s)?;
                         let mut hi_e = self.sym_to_expr(&hi_s)?;
                         if excl {
@@ -3741,13 +3758,17 @@ impl<'a> LowerCtx<'a> {
                                 rhs: Box::new(PExpr::Int(1)),
                             };
                         }
-                        (lo_e, hi_e)
+                        (lo_e, hi_e, MAX_QUANT_RANGE_SPAN)
                     };
                     let var = self.alloc_var();
                     let mut env2 = env.to_vec();
                     let int_ty = args[0].ty;
                     env2[local.index()] = Some(Sym::Expr(PExpr::Var(var), int_ty));
-                    let body_e = lower_rest(self, &env2)?;
+                    let prev_budget = self.quant_trip_budget;
+                    self.quant_trip_budget = next_budget;
+                    let body_res = lower_rest(self, &env2);
+                    self.quant_trip_budget = prev_budget;
+                    let body_e = body_res?;
                     return Ok(Sym::Expr(
                         PExpr::QuantRange {
                             exists,

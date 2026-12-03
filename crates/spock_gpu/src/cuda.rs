@@ -197,6 +197,14 @@ pub fn emit_cuda_inline63_scatter(prog: &PackedProgram) -> String {
     s
 }
 
+/// Emits two-phase exact SLAB kernels explicitly (rare fallback if QUOT32 & INLINE63 overflow).
+pub fn emit_cuda_slab(prog: &PackedProgram) -> String {
+    let loop_switch = prog.actions.len() > 24;
+    let mut s = emit_body(prog, CodegenTarget::Cuda, loop_switch);
+    s.push_str(CUDA_SLAB_KERNELS);
+    s
+}
+
 const CUDA_QUOT32_COMMON: &str = r#"__device__ inline uint64_t biject_b(uint2 s) {
     uint64_t x = (uint64_t(s.x) | (uint64_t(s.y) << 32u)) & STATE_MASK;
     x = (x ^ (x >> BIJ_S1)) & STATE_MASK;
@@ -594,7 +602,8 @@ __device__ inline bool inline63_finish_probe(
     uint home,
     uint64_t key,
     uint pmask,
-    uint64_t e0)
+    uint64_t e0,
+    bool& ovf)
 {
     if (e0 == key) return false;
     if (e0 == 0ULL) {
@@ -614,6 +623,8 @@ __device__ inline bool inline63_finish_probe(
             if (prev == key) return false;
         }
     }
+    // P0-W: NEVER silently report "seen" when a partition exhausts all slots!
+    ovf = true;
     return false;
 }
 "#;
@@ -643,7 +654,14 @@ const CUDA_INLINE63_DIRECT: &str = r#"struct Inline63DirectSink {
         if (pn > 3u) es[3] = atomic_load64(&seen_table[p_home[3]]);
 
         for (uint i = 0u; i < pn; ++i) {
-            if (inline63_finish_probe(seen_table, p_home[i], p_key[i], pmask, es[i])) {
+            bool ovf = false;
+            bool is_new = inline63_finish_probe(seen_table, p_home[i], p_key[i], pmask, es[i], ovf);
+            if (ovf) {
+                record_fault(status, 7u, 0u);
+                aborted = true;
+                break;
+            }
+            if (is_new) {
                 int inv = check_invariants_u2(p_nv[i], flags);
                 if (flags != 0u) {
                     record_fault(status, fault_code_for(flags), 0u);
@@ -819,7 +837,13 @@ extern "C" __global__ void insert_partitions_i63(
         uint home = hash_u2(nv) & tmask;
         uint64_t key = pack_i63(nv);
         uint64_t e0 = atomic_load64(&seen_table[home]);
-        if (inline63_finish_probe(seen_table, home, key, pmask, e0)) {
+        bool ovf = false;
+        bool is_new = inline63_finish_probe(seen_table, home, key, pmask, e0, ovf);
+        if (ovf) {
+            record_fault(status, 7u, 0u);
+            break;
+        }
+        if (is_new) {
             int inv = check_invariants_u2(nv, flags);
             if (flags != 0u) {
                 record_fault(status, fault_code_for(flags), 0u);
@@ -867,6 +891,7 @@ extern "C" __global__ void insert_partitions_i63(
 const CUDA_INLINE63_AUX: &str = r#"extern "C" __global__ void rehash_table_i63(
     const uint64_t* old_table,
     uint64_t*       new_table,
+    Status*         status,
     Params          params)
 {
     uint gid = block_id_x() * block_dim_x() + thread_id_x();
@@ -882,6 +907,7 @@ const CUDA_INLINE63_AUX: &str = r#"extern "C" __global__ void rehash_table_i63(
         uint slot = pbase | ((lhome + d) & pmask);
         if (cas64(&new_table[slot], 0ULL, key) == 0ULL) return;
     }
+    record_fault(status, 7u, 0u);
 }
 "#;
 
@@ -962,6 +988,7 @@ extern "C" __global__ void claim_candidates(
     uint slot = hash_state(c) & mask;
     uint claim_tag = 0x80000000u | gid;
     bool won = false;
+    bool found_dup = false;
     uint win_slot = 0u;
 
     for (uint probe = 0u; probe <= mask; ++probe) {
@@ -981,16 +1008,19 @@ extern "C" __global__ void claim_candidates(
             for (uint w = 0u; w < STATE_WORDS; ++w) {
                 if (candidates[ooff + w] != c[w]) { eq = false; break; }
             }
-            if (eq) break;
+            if (eq) { found_dup = true; break; }
         } else {
             size_t ooff = size_t(entry - 1u) * size_t(STATE_WORDS);
             bool eq = true;
             for (uint w = 0u; w < STATE_WORDS; ++w) {
                 if (seen_slab[ooff + w] != c[w]) { eq = false; break; }
             }
-            if (eq) break;
+            if (eq) { found_dup = true; break; }
         }
         slot = (slot + 1u) & mask;
+    }
+    if (!won && !found_dup) {
+        record_fault(status, 7u, 0u);
     }
 
     if (won) {
@@ -1040,6 +1070,7 @@ extern "C" __global__ void rehash_table(
     const uint* old_table,
     const uint* seen_slab,
     uint*       new_table,
+    Status*     status,
     Params      params)
 {
     uint gid = block_id_x() * block_dim_x() + thread_id_x();
@@ -1057,5 +1088,6 @@ extern "C" __global__ void rehash_table(
         if (cas_empty(&new_table[slot], entry, obs)) return;
         slot = (slot + 1u) & mask;
     }
+    record_fault(status, 7u, 0u);
 }
 "#;

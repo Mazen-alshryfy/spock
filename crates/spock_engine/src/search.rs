@@ -771,10 +771,12 @@ impl Search<'_, '_> {
 
     fn levels(&mut self) -> (Outcome, u32) {
         const INLINE_FRONTIER_MAX: usize = 128;
+        const INLINE_GEN_MAX: u64 = 4096;
         let shared = self.shared;
         let mut depth = u32::from(!self.frontiers[0].is_empty());
-        // Coordinator-owned writer & scratch for small frontiers: avoids waking worker barriers
-        // on deep narrow graphs (arena `shared.workers` is unused by worker threads `0..workers`).
+        let mut prev_generated: u64 = 0;
+        // Coordinator-owned writer & scratch for small, low-fanout frontiers: avoids waking
+        // worker barriers on deep narrow graphs while keeping narrow high-fanout levels parallel.
         let mut inline_writer = shared.seen.writer(shared.workers);
         let mut inline_checks = Vm::new(&shared.compiled.code, shared.compiled.vars);
         let mut inline_keys = Keys::default();
@@ -791,28 +793,29 @@ impl Search<'_, '_> {
                 counts: (0..frontier.len()).map(|_| AtomicU64::new(0)).collect(),
                 frontier: frontier.clone(),
             });
-            let mut found = if frontier.len() <= INLINE_FRONTIER_MAX {
-                *shared.grow.state.lock().expect("the grow lock") = (1, 0, 0);
-                let mut one = Found::default();
-                expand_level(
-                    shared,
-                    &level,
-                    &mut self.heap,
-                    &mut inline_writer,
-                    &mut self.walk,
-                    &mut inline_checks,
-                    &mut inline_keys,
-                    &mut one,
-                );
-                shared.leave();
-                vec![one]
-            } else {
-                *shared.task.lock().expect("the task") = Task::Level(level.clone());
-                *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
-                shared.start.wait();
-                shared.end.wait();
-                std::mem::take(&mut *shared.found.lock().expect("found"))
-            };
+            let mut found =
+                if frontier.len() <= INLINE_FRONTIER_MAX && prev_generated <= INLINE_GEN_MAX {
+                    *shared.grow.state.lock().expect("the grow lock") = (1, 0, 0);
+                    let mut one = Found::default();
+                    expand_level(
+                        shared,
+                        &level,
+                        &mut self.heap,
+                        &mut inline_writer,
+                        &mut self.walk,
+                        &mut inline_checks,
+                        &mut inline_keys,
+                        &mut one,
+                    );
+                    shared.leave();
+                    vec![one]
+                } else {
+                    *shared.task.lock().expect("the task") = Task::Level(level.clone());
+                    *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
+                    shared.start.wait();
+                    shared.end.wait();
+                    std::mem::take(&mut *shared.found.lock().expect("found"))
+                };
             if shared.needs_growth() {
                 // SAFETY: all workers wait at the start barrier.
                 unsafe { shared.grow_tables() };
@@ -830,7 +833,10 @@ impl Search<'_, '_> {
                 .flat_map(|f| f.new.iter().map(|id| (shared.seen.mark(*id), *id)))
                 .collect();
             new.sort_unstable();
-            self.generated += level.counts.iter().map(|c| c.load(Ordering::Relaxed)).sum::<u64>();
+            let level_gen: u64 =
+                level.counts.iter().map(|c| c.load(Ordering::Relaxed)).sum::<u64>();
+            prev_generated = level_gen;
+            self.generated += level_gen;
             self.distinct += new.len();
             if !new.is_empty() {
                 depth += 1;

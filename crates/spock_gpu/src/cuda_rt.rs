@@ -21,7 +21,10 @@ use std::{
 
 use crate::{
     GpuStats,
-    cuda::{emit_cuda, emit_cuda_inline63, emit_cuda_inline63_scatter, emit_cuda_quot32_scatter},
+    cuda::{
+        emit_cuda, emit_cuda_inline63, emit_cuda_inline63_scatter, emit_cuda_quot32_scatter,
+        emit_cuda_slab,
+    },
     eval::PackedOutcome,
     lower::PackedProgram,
 };
@@ -502,7 +505,12 @@ fn find_clang() -> Option<&'static str> {
     })
 }
 
-fn compile_cuda_to_ptx(src: String, sm_major: i32, sm_minor: i32) -> Result<String, String> {
+fn compile_cuda_to_ptx(
+    src: String,
+    sm_major: i32,
+    sm_minor: i32,
+    deadline: Instant,
+) -> Result<String, String> {
     if src.len() > MAX_CUDA_BYTES {
         return Err(format!(
             "generated CUDA ({} bytes) exceeds GPU compile cap of {} bytes",
@@ -510,55 +518,82 @@ fn compile_cuda_to_ptx(src: String, sm_major: i32, sm_minor: i32) -> Result<Stri
             MAX_CUDA_BYTES
         ));
     }
+    let Some(clang) = find_clang() else {
+        return Err("clang++ not found for CUDA->PTX compilation".to_owned());
+    };
     let arch = format!("sm_{sm_major}{sm_minor}");
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let res = (|| -> Result<String, String> {
-            let Some(clang) = find_clang() else {
-                return Err("clang++ not found for CUDA->PTX compilation".to_owned());
-            };
-            let opt_flag = std::env::var("SPOCK_CUDA_OPT").unwrap_or_else(|_| "-O2".to_owned());
-            let mut child = Command::new(clang)
-                .args([
-                    "-x",
-                    "cuda",
-                    "--cuda-device-only",
-                    "-nocudainc",
-                    "-nocudalib",
-                    &format!("--cuda-gpu-arch={arch}"),
-                    &opt_flag,
-                    "-S",
-                    "-",
-                    "-o",
-                    "-",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("failed to spawn {clang}: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(src.as_bytes())
-                    .map_err(|e| format!("failed writing CUDA source to {clang}: {e}"))?;
-            }
-            let out =
-                child.wait_with_output().map_err(|e| format!("failed waiting on {clang}: {e}"))?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                return Err(format!(
-                    "CUDA->PTX compile failed ({arch}): {}",
-                    err.chars().take(600).collect::<String>()
-                ));
-            }
-            String::from_utf8(out.stdout).map_err(|e| format!("non-UTF8 PTX: {e}"))
-        })();
-        let _ = tx.send(res);
-    });
-    match rx.recv_timeout(std::time::Duration::from_secs(COMPILE_DEADLINE_SECS)) {
-        Ok(res) => res,
-        Err(_) => Err(format!("CUDA->PTX compile exceeded {COMPILE_DEADLINE_SECS}s deadline")),
+    let opt_flag = std::env::var("SPOCK_CUDA_OPT").unwrap_or_else(|_| "-O2".to_owned());
+    let mut child = Command::new(clang)
+        .args([
+            "-x",
+            "cuda",
+            "--cuda-device-only",
+            "-nocudainc",
+            "-nocudalib",
+            &format!("--cuda-gpu-arch={arch}"),
+            &opt_flag,
+            "-S",
+            "-",
+            "-o",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {clang}: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(src.as_bytes());
+        });
     }
+    let mut stdout = child.stdout.take().ok_or("missing clang++ stdout")?;
+    let mut stderr = child.stderr.take().ok_or("missing clang++ stderr")?;
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut buf);
+        buf
+    });
+
+    // Poll until exit or deadline; on timeout, kill & reap `clang++` so no orphan keeps running.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "CUDA->PTX compile exceeded {COMPILE_DEADLINE_SECS}s deadline"
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting on {clang}: {e}"));
+            }
+        }
+    };
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&err_bytes);
+        return Err(format!(
+            "CUDA->PTX compile failed ({arch}): {}",
+            err.chars().take(600).collect::<String>()
+        ));
+    }
+    String::from_utf8(out_bytes).map_err(|e| format!("non-UTF8 PTX: {e}"))
 }
 
 #[inline]
@@ -663,10 +698,14 @@ pub fn run_cuda(
 ) -> Result<(PackedOutcome, GpuStats), String> {
     let ctx = CudaCtx::new()?;
     let t_compile = Instant::now();
+    let deadline = t_compile + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
     let src = emit_cuda(prog);
     let t_clang = Instant::now();
-    let ptx = compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor)?;
+    let ptx = compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline)?;
     let clang_ms = t_clang.elapsed().as_secs_f64() * 1000.0;
+    if Instant::now() >= deadline {
+        return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s deadline before ptxas"));
+    }
     let t_ptxas = Instant::now();
     let module = ctx.load_ptx(&ptx)?;
     let ptxas_ms = t_ptxas.elapsed().as_secs_f64() * 1000.0;
@@ -690,14 +729,26 @@ pub fn run_cuda(
             return Ok(res);
         }
         let t2 = Instant::now();
+        let d2 = t2 + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
         let src2 = emit_cuda_inline63(prog);
-        let ptx2 = compile_cuda_to_ptx(src2, ctx.sm_major, ctx.sm_minor)?;
+        let ptx2 = compile_cuda_to_ptx(src2, ctx.sm_major, ctx.sm_minor, d2)?;
         let mod2 = ctx.load_ptx(&ptx2)?;
         let c2 = compile_ms + t2.elapsed().as_secs_f64() * 1000.0;
-        return run_inline63(&ctx, &mod2, prog, init_packed, init_generated, max_distinct, c2);
+        if let Some(res) =
+            run_inline63(&ctx, &mod2, prog, init_packed, init_generated, max_distinct, c2)?
+        {
+            return Ok(res);
+        }
+        let t3 = Instant::now();
+        let d3 = t3 + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
+        let src3 = emit_cuda_slab(prog);
+        let ptx3 = compile_cuda_to_ptx(src3, ctx.sm_major, ctx.sm_minor, d3)?;
+        let mod3 = ctx.load_ptx(&ptx3)?;
+        let c3 = c2 + t3.elapsed().as_secs_f64() * 1000.0;
+        return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
     }
     if prog.layout.total_bits <= 63 {
-        return run_inline63(
+        if let Some(res) = run_inline63(
             &ctx,
             &module,
             prog,
@@ -705,7 +756,16 @@ pub fn run_cuda(
             init_generated,
             max_distinct,
             compile_ms,
-        );
+        )? {
+            return Ok(res);
+        }
+        let t3 = Instant::now();
+        let d3 = t3 + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
+        let src3 = emit_cuda_slab(prog);
+        let ptx3 = compile_cuda_to_ptx(src3, ctx.sm_major, ctx.sm_minor, d3)?;
+        let mod3 = ctx.load_ptx(&ptx3)?;
+        let c3 = compile_ms + t3.elapsed().as_secs_f64() * 1000.0;
+        return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
     }
     run_slab(&ctx, &module, prog, init_packed, init_generated, max_distinct, compile_ms)
 }
@@ -819,21 +879,28 @@ fn run_quot32(
 
         let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
         let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
+        let free_cap_slots = (ctx.free_mem() / 3 / 8).max(1 << 20);
+        let burst_target = max_possible.min(free_cap_slots / 2);
         let desired_front = est_new
             .saturating_mul(2)
             .max(frontier_len.saturating_mul(4))
+            .max(burst_target)
             .min(max_possible)
+            .min(free_cap_slots)
             .max(1 << 20);
         let mut b_cap = frontier_b.len / 8;
         if desired_front > b_cap {
             let tg = Instant::now();
             b_cap = desired_front.next_power_of_two();
+            if b_cap * 8 > ctx.free_mem().saturating_sub(256 << 20) && b_cap > (1 << 21) {
+                b_cap /= 2;
+            }
             checked_u32(b_cap, "cuda quot32 frontier_b cap")?;
             frontier_b = ctx.alloc(b_cap * 8)?;
             stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
         }
 
-        let est_seen = seen_count.saturating_add(est_new.max(frontier_len * 2));
+        let est_seen = seen_count.saturating_add(est_new.max(frontier_len * 2).max(burst_target));
         if est_seen * 100 > table_cap * 58 || seen_count * 100 > table_cap * 50 {
             let grow_mul = if est_new * 4 >= table_cap { 4 } else { 2 };
             let mut new_cap = table_cap.saturating_mul(grow_mul);
@@ -957,8 +1024,9 @@ fn run_quot32(
         } else {
             if scatter_mod.is_none() {
                 let ts = Instant::now();
+                let d_sc = ts + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
                 let src_sc = emit_cuda_quot32_scatter(prog);
-                let ptx_sc = compile_cuda_to_ptx(src_sc, ctx.sm_major, ctx.sm_minor)?;
+                let ptx_sc = compile_cuda_to_ptx(src_sc, ctx.sm_major, ctx.sm_minor, d_sc)?;
                 let m = ctx.load_ptx(&ptx_sc)?;
                 let fs = m.func("expand_scatter")?;
                 let fi = m.func("insert_partitions")?;
@@ -1160,7 +1228,7 @@ fn run_inline63(
     init_generated: u64,
     max_distinct: Option<u64>,
     compile_ms: f64,
-) -> Result<(PackedOutcome, GpuStats), String> {
+) -> Result<Option<(PackedOutcome, GpuStats)>, String> {
     let (i63_part_k, tgs_per_part) = ctx.l2_part_params(8);
 
     let f_step = module.func("expand_and_insert_i63")?;
@@ -1188,18 +1256,24 @@ fn run_inline63(
         let home = (hash_u2_cpu(lo, hi) as usize) & (table_cap - 1);
         let pbase = home & !(part_mask as usize);
         let lhome = home & (part_mask as usize);
+        let mut placed = false;
         for d in 0..=part_mask {
             let slot = pbase | ((lhome + d as usize) & (part_mask as usize));
             let cur = host_table[slot];
             if cur == key {
+                placed = true;
                 break;
             }
             if cur == 0 {
                 host_table[slot] = key;
                 host_front.push(raw);
                 seen_count += 1;
+                placed = true;
                 break;
             }
+        }
+        if !placed {
+            return Ok(None);
         }
     }
 
@@ -1235,10 +1309,10 @@ fn run_inline63(
         && seen_count as u64 > max
     {
         stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
-        return Ok((
+        return Ok(Some((
             PackedOutcome::MaxDistinctExceeded { distinct: seen_count as u64, generated, depth },
             stats,
-        ));
+        )));
     }
 
     while frontier_len > 0 {
@@ -1247,9 +1321,12 @@ fn run_inline63(
         let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
         let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
         let free_cap_slots = (ctx.free_mem() / 3 / 8).max(1 << 20);
+        // P0-W: size buffers for sudden fanout bursts (up to max_possible when VRAM allows).
+        let burst_target = max_possible.min(free_cap_slots / 2);
         let desired_front = est_new
             .saturating_mul(2)
             .max(frontier_len.saturating_mul(4))
+            .max(burst_target)
             .min(max_possible)
             .min(free_cap_slots)
             .max(1 << 20);
@@ -1265,7 +1342,7 @@ fn run_inline63(
             stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
         }
 
-        let est_seen = seen_count.saturating_add(est_new.max(frontier_len * 2));
+        let est_seen = seen_count.saturating_add(est_new.max(frontier_len * 2).max(burst_target));
         if est_seen * 100 > table_cap * 60 || seen_count * 100 > table_cap * 52 {
             let mut new_cap = table_cap.saturating_mul(2);
             while est_seen * 100 > new_cap * 52 {
@@ -1290,6 +1367,7 @@ fn run_inline63(
                 let new_part_mask = (1u32 << new_part_k) - 1;
                 let new_table = ctx.alloc_zeroed(new_cap * 8)?;
                 let old_cap_u32 = checked_u32(table_cap, "cuda inline63 rehash old_cap")?;
+                status_buf.upload_pod(&StatusWords::default())?;
                 let mut params = ParamsWords {
                     seen_count: old_cap_u32,
                     new_mask: (new_cap - 1) as u32,
@@ -1298,9 +1376,11 @@ fn run_inline63(
                 };
                 let mut p0 = seen_table.ptr;
                 let mut p1 = new_table.ptr;
-                let mut args: [*mut c_void; 3] = [
+                let mut p2 = status_buf.ptr;
+                let mut args: [*mut c_void; 4] = [
                     (&mut p0 as *mut u64).cast(),
                     (&mut p1 as *mut u64).cast(),
+                    (&mut p2 as *mut u64).cast(),
                     (&mut params as *mut ParamsWords).cast(),
                 ];
                 ctx.launch(
@@ -1310,6 +1390,10 @@ fn run_inline63(
                     &mut args,
                 )?;
                 ctx.sync()?;
+                let rst: StatusWords = status_buf.download_pod()?;
+                if rst.fault_kind != 0 {
+                    return Ok(None);
+                }
                 seen_table = new_table;
                 table_cap = new_cap;
                 table_k = new_k;
@@ -1355,22 +1439,23 @@ fn run_inline63(
             stats.commit_ms += t1.elapsed().as_secs_f64() * 1000.0;
 
             let st: StatusWords = status_buf.download_pod()?;
-            if st.fault_kind == 6 {
-                return Err("CUDA inline63 frontier_b overflow".to_owned());
+            if st.fault_kind == 6 || st.fault_kind == 7 {
+                return Ok(None);
             }
             if let Some(out) = decode_fault(prog, st, depth) {
                 stats.compile_ms += lazy_compile_ms;
                 stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
                 stats.table_cap = table_cap;
-                return Ok((out, stats));
+                return Ok(Some((out, stats)));
             }
             let lg = (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
             (lg, st.next_count as usize)
         } else {
             if scatter_mod.is_none() {
                 let ts = Instant::now();
+                let d_sc = ts + std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
                 let src_sc = emit_cuda_inline63_scatter(prog);
-                let ptx_sc = compile_cuda_to_ptx(src_sc, ctx.sm_major, ctx.sm_minor)?;
+                let ptx_sc = compile_cuda_to_ptx(src_sc, ctx.sm_major, ctx.sm_minor, d_sc)?;
                 let m = ctx.load_ptx(&ptx_sc)?;
                 let fs = m.func("expand_scatter_i63")?;
                 let fi = m.func("insert_partitions_i63")?;
@@ -1436,7 +1521,7 @@ fn run_inline63(
                     let st: StatusWords = status_buf.download_pod()?;
                     if st.fault_kind == 6 {
                         if cur_chunk <= 256 {
-                            return Err("CUDA inline63 scatter slice overflow".to_owned());
+                            return Ok(None);
                         }
                         cur_chunk /= 2;
                         chunk_limit = cur_chunk;
@@ -1447,7 +1532,7 @@ fn run_inline63(
                         stats.bfs_ms =
                             (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
                         stats.table_cap = table_cap;
-                        return Ok((out, stats));
+                        return Ok(Some((out, stats)));
                     }
                     break (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
                 };
@@ -1507,15 +1592,15 @@ fn run_inline63(
                 stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
                 let st: StatusWords = status_buf.download_pod()?;
-                if st.fault_kind == 6 {
-                    return Err("CUDA inline63 partitioned frontier_b overflow".to_owned());
+                if st.fault_kind == 6 || st.fault_kind == 7 {
+                    return Ok(None);
                 }
                 if let Some(out) = decode_fault(prog, st, depth) {
                     stats.compile_ms += lazy_compile_ms;
                     stats.bfs_ms =
                         (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
                     stats.table_cap = table_cap;
-                    return Ok((out, stats));
+                    return Ok(Some((out, stats)));
                 }
                 level_gen_acc += chunk_gen;
                 next_acc += st.next_count as usize;
@@ -1542,14 +1627,14 @@ fn run_inline63(
             stats.compile_ms += lazy_compile_ms;
             stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
             stats.table_cap = table_cap;
-            return Ok((
+            return Ok(Some((
                 PackedOutcome::MaxDistinctExceeded {
                     distinct: seen_count as u64,
                     generated,
                     depth,
                 },
                 stats,
-            ));
+            )));
         }
         mem::swap(&mut frontier_a, &mut frontier_b);
         frontier_len = next_count;
@@ -1558,7 +1643,7 @@ fn run_inline63(
     stats.compile_ms += lazy_compile_ms;
     stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
     stats.table_cap = table_cap;
-    Ok((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats))
+    Ok(Some((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1736,6 +1821,7 @@ fn run_slab(
                     }
                     let new_table = ctx.alloc_zeroed(new_cap * 4)?;
                     let old_u32 = checked_u32(table_cap, "cuda slab rehash old_cap")?;
+                    status_buf.upload_pod(&StatusWords::default())?;
                     let mut params = ParamsWords {
                         seen_count: old_u32,
                         new_mask: (new_cap - 1) as u32,
@@ -1744,10 +1830,12 @@ fn run_slab(
                     let mut p0 = seen_table.ptr;
                     let mut p1 = seen_slab.ptr;
                     let mut p2 = new_table.ptr;
-                    let mut args: [*mut c_void; 4] = [
+                    let mut p3 = status_buf.ptr;
+                    let mut args: [*mut c_void; 5] = [
                         (&mut p0 as *mut u64).cast(),
                         (&mut p1 as *mut u64).cast(),
                         (&mut p2 as *mut u64).cast(),
+                        (&mut p3 as *mut u64).cast(),
                         (&mut params as *mut ParamsWords).cast(),
                     ];
                     ctx.launch(
@@ -1757,6 +1845,10 @@ fn run_slab(
                         &mut args,
                     )?;
                     ctx.sync()?;
+                    let rst: StatusWords = status_buf.download_pod()?;
+                    if rst.fault_kind != 0 {
+                        return Err("CUDA SLAB rehash table overflow".to_owned());
+                    }
                     seen_table = new_table;
                     table_cap = new_cap;
                     stats.rehashes += 1;
@@ -1807,6 +1899,9 @@ fn run_slab(
                 stats.claim_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
                 let st: StatusWords = status_buf.download_pod()?;
+                if st.fault_kind == 7 {
+                    return Err("CUDA SLAB claim table overflow".to_owned());
+                }
                 if let Some(out) = decode_fault(prog, st, depth) {
                     stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
                     stats.table_cap = table_cap;

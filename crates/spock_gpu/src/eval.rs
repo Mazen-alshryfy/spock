@@ -408,7 +408,7 @@ fn apply_writes(
             } => {
                 let idx = eval_expr(index, cur, None, vars).map_err(|f| (f, field_name.clone()))?;
                 if idx < 0 || idx >= i64::from(*count) {
-                    return Err((EvalFault::EvalError, field_name.clone()));
+                    return Err((EvalFault::RangeViolation(wi), field_name.clone()));
                 }
                 let v = eval_expr(value, cur, None, vars).map_err(|f| (f, field_name.clone()))?;
                 let off = base_offset + (idx as u32) * *stride_bits;

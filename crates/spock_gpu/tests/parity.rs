@@ -1944,3 +1944,152 @@ model limit { init = State::init; next = State::step; invariants = [State::ok_in
         );
     }
 }
+
+/// Regression test for P0-W (CUDA INLINE63/QUOT32/SLAB burst table overflow), nested QuantRange
+/// trip-count product budgeting, and out-of-domain map update key TypeOK reporting (d_oob_key).
+#[test]
+fn parity_p0w_burst_and_p3_fixes() {
+    use spock_gpu::{eval::PackedOutcome, lower::lower, run_native_gpu};
+
+    // 1. P0-W: 55-bit (INLINE63/INLINE62), 23-bit (QUOT32), and 71-bit (SLAB) fanout burst models.
+    //    Sudden 128x burst at depth 13 produces 528,459 distinct states; must NEVER drop states or
+    //    miss violations on either Metal or CUDA!
+    let mk_burst = |pad_fields: &str, pad_init: &str| {
+        format!(
+            r#"
+struct State {{ phase: 0..=15, a: 0..=63, b: 0..=63, c: 0..=63, g: 0..=1{pad_fields} }}
+impl State {{
+    action init() -> State {{ State {{ phase: 0, a: 0, b: 0, c: 0, g: 0{pad_init} }} }}
+    action walk(self) -> State {{ require self.phase < 10; Self {{ ..self, phase: self.phase + 1 }} }}
+    action fan_a(self) -> State {{ require self.phase == 10; any a in 0..=63 {{ Self {{ ..self, phase: 11, a }} }} }}
+    action fan_b(self) -> State {{ require self.phase == 11; any b in 0..=63 {{ Self {{ ..self, phase: 12, b }} }} }}
+    action fan_c(self) -> State {{ require self.phase == 12; any c in 0..=63, g in 0..=1 {{ Self {{ ..self, phase: 13, c, g }} }} }}
+    action next(self) -> State {{ any {{ self.walk(), self.fan_a(), self.fan_b(), self.fan_c() }} }}
+    fn inv(self) -> Bool {{ true }}
+    fn one(self) -> Bool {{ !(self.phase == 13 && self.a == 41 && self.b == 23 && self.c == 57 && self.g == 1) }}
+    fn many(self) -> Bool {{ !(self.phase == 13 && self.c == 57 && self.g == 1) }}
+}}
+model m {{ init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }}
+model one_viol {{ init = State::init; next = State::next; invariants = [State::one]; deadlock = false; }}
+model many_viol {{ init = State::init; next = State::next; invariants = [State::many]; deadlock = false; }}
+"#
+        )
+    };
+    let variants = [
+        ("q32_23b", mk_burst("", "")),
+        (
+            "i63_55b",
+            mk_burst(
+                ", p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255",
+                ", p1: 0, p2: 0, p3: 0, p4: 0",
+            ),
+        ),
+        (
+            "slab_71b",
+            mk_burst(
+                ", p1: 0..=255, p2: 0..=255, p3: 0..=255, p4: 0..=255, p5: 0..=255, p6: 0..=255",
+                ", p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0",
+            ),
+        ),
+    ];
+    for (tag, src) in &variants {
+        let opts = Options::default();
+        // Raw native GPU check on m, one_viol, many_viol
+        for (mname, expect_ok) in [("m", true), ("one_viol", false), ("many_viol", false)] {
+            let prog = load_src(src, mname);
+            let spock_engine::Seed::Ready { consts, init_states, init_generated } =
+                spock_engine::seed(&prog, &opts)
+            else {
+                panic!("P0-W {tag}/{mname}: unexpected Seed::Done");
+            };
+            let pp = lower(&prog, &consts, &init_states, 6, 3, false)
+                .unwrap_or_else(|e| panic!("P0-W {tag}/{mname}: ineligible: {e}"));
+            let init_packed: Vec<Vec<u32>> =
+                init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
+            let (raw_out, _) = run_native_gpu(&pp, &init_packed, init_generated, None)
+                .unwrap_or_else(|e| panic!("P0-W {tag}/{mname}: gpu err: {e}"));
+            if expect_ok {
+                assert_eq!(
+                    raw_out,
+                    PackedOutcome::Ok { distinct: 528_459, generated: 528_459, depth: 14 },
+                    "P0-W {tag}/{mname} raw GPU dropped states!"
+                );
+            } else {
+                assert!(
+                    matches!(raw_out, PackedOutcome::InvariantViolated { depth: 14, .. }),
+                    "P0-W {tag}/{mname} raw GPU missed violation: {raw_out:?}"
+                );
+            }
+        }
+        // High-level API check on one_viol
+        let prog = load_src(src, "one_viol");
+        match gpu_check(&prog, &opts, Backend::Auto).expect("gpu_check") {
+            GpuCheckResult::Checked { report, replayed_on_cpu, .. } => {
+                assert!(
+                    matches!(report.outcome, Outcome::InvariantViolated { .. }),
+                    "P0-W {tag}/one_viol api missed violation: {:?}",
+                    report.outcome
+                );
+                assert!(replayed_on_cpu, "P0-W {tag}/one_viol expected cpu replay");
+            }
+            GpuCheckResult::Ineligible(e) => panic!("P0-W {tag}/one_viol ineligible: {e}"),
+        }
+    }
+
+    // 2. P3 nested QuantRange trip-count budget: 1000 x 1000 = 1,000,000 > 65,536 -> Ineligible.
+    let nested_src = r#"
+struct State { x: 0..=1 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { Self { x: 1 - self.x } }
+    fn inv(self) -> Bool {
+        all i in 1..=1000 { all j in 1..=1000 { i + j >= self.x } }
+    }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }
+"#;
+    let prog = load_src(nested_src, "m");
+    let res = gpu_check(&prog, &Options::default(), Backend::Auto).expect("nested quant");
+    assert!(
+        matches!(res, GpuCheckResult::Ineligible(_)),
+        "nested 1000x1000 QuantRange must be Ineligible, got {res:?}"
+    );
+
+    // 3. P3 d_oob_key: out-of-domain map update key must report InvariantViolated (TypeOK), not EvalError.
+    let oob_src = r#"
+struct State { i: 0..=2, j: 0..=2, m: Map<0..=2, 0..=3>, k: 0..=1 }
+impl State {
+    action init() -> State {
+        any i in 0..=2 { any j in 0..=2 {
+            State { i, j, k: 0, m: { q -> q for q in 0..=2 } }
+        } }
+    }
+    action step(self) -> State {
+        require self.k == 0;
+        Self { ..self, k: 1, m: self.m.update(self.i + self.j, 1) }
+    }
+    fn inv(self) -> Bool { true }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }
+"#;
+    let prog = load_src(oob_src, "m");
+    let opts = Options::default();
+    let spock_engine::Seed::Ready { consts, init_states, init_generated } =
+        spock_engine::seed(&prog, &opts)
+    else {
+        panic!("d_oob_key: unexpected Seed::Done");
+    };
+    let pp = lower(&prog, &consts, &init_states, 6, 3, false).expect("d_oob_key lower");
+    let init_packed: Vec<Vec<u32>> =
+        init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
+    let packed = spock_gpu::eval::run_packed_cpu(&pp, &init_packed, init_generated, None);
+    let (gpu, _) = run_native_gpu(&pp, &init_packed, init_generated, None).expect("d_oob_key gpu");
+    assert!(
+        matches!(packed, PackedOutcome::InvariantViolated { .. }),
+        "d_oob_key PackedCpu expected InvariantViolated, got {packed:?}"
+    );
+    assert!(
+        matches!(gpu, PackedOutcome::InvariantViolated { .. }),
+        "d_oob_key GPU expected InvariantViolated, got {gpu:?}"
+    );
+}

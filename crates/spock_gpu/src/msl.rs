@@ -2144,7 +2144,7 @@ fn emit_writes_msl(
                 .unwrap();
                 writeln!(
                     s,
-                    "{ind}if ({iv} < Val(0) || {iv} >= Val({count})) {{ flags |= FLAG_EVAL_ERR; return false; }}"
+                    "{ind}if ({iv} < Val(0) || {iv} >= Val({count})) {{ flags |= FLAG_RANGE_VIOL; range_id = {field_idx}u; return false; }}"
                 )
                 .unwrap();
                 let vv = eg.emit(s, value, false, ind);
