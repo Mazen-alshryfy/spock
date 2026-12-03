@@ -1713,16 +1713,17 @@ fn run_slab_flat(
 
     let t_bfs = Instant::now();
     let w = prog.layout.words;
-    let state_bytes = w.checked_mul(4).ok_or_else(|| "slab_flat state_bytes overflow".to_owned())?;
-    let mut table_cap =
-        init_packed.len().saturating_mul(4).max(1 << 16).next_power_of_two();
+    let state_bytes =
+        w.checked_mul(4).ok_or_else(|| "slab_flat state_bytes overflow".to_owned())?;
+    let mut table_cap = init_packed.len().saturating_mul(4).max(1 << 16).next_power_of_two();
     if table_cap > SLAB_FLAT_MAX_TABLE {
         return Ok(None);
     }
     let mut slab_cap = init_packed.len().saturating_mul(4).max(1 << 16).next_power_of_two();
     let max_cand_cap =
         (128usize << 20).div_ceil(state_bytes).clamp(1 << 16, 1 << 23).next_power_of_two();
-    let mut cand_cap = init_packed.len().saturating_mul(8).max(1 << 16).next_power_of_two().min(max_cand_cap);
+    let mut cand_cap =
+        init_packed.len().saturating_mul(8).max(1 << 16).next_power_of_two().min(max_cand_cap);
     let mut front_a_cap = init_packed.len().max(1 << 16).next_power_of_two();
     let mut front_b_cap = front_a_cap;
     let mut win_cap = cand_cap;

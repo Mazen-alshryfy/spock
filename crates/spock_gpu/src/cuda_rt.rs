@@ -760,9 +760,7 @@ fn compile_and_load<'a>(
                 let _ = std::fs::remove_file(path);
             }
             if budget.is_zero() {
-                return Err(format!(
-                    "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"
-                ));
+                return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
             }
             let t_retry = Instant::now();
             let (fresh_ptx, _, _) =

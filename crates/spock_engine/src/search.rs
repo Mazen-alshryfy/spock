@@ -800,27 +800,27 @@ impl Search<'_, '_> {
                 && prev_generated <= INLINE_GEN_MAX
                 && prev_level_us <= INLINE_LEVEL_US_MAX
             {
-                    *shared.grow.state.lock().expect("the grow lock") = (1, 0, 0);
-                    let mut one = Found::default();
-                    expand_level(
-                        shared,
-                        &level,
-                        &mut self.heap,
-                        &mut inline_writer,
-                        &mut self.walk,
-                        &mut inline_checks,
-                        &mut inline_keys,
-                        &mut one,
-                    );
-                    shared.leave();
-                    vec![one]
-                } else {
-                    *shared.task.lock().expect("the task") = Task::Level(level.clone());
-                    *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
-                    shared.start.wait();
-                    shared.end.wait();
-                    std::mem::take(&mut *shared.found.lock().expect("found"))
-                };
+                *shared.grow.state.lock().expect("the grow lock") = (1, 0, 0);
+                let mut one = Found::default();
+                expand_level(
+                    shared,
+                    &level,
+                    &mut self.heap,
+                    &mut inline_writer,
+                    &mut self.walk,
+                    &mut inline_checks,
+                    &mut inline_keys,
+                    &mut one,
+                );
+                shared.leave();
+                vec![one]
+            } else {
+                *shared.task.lock().expect("the task") = Task::Level(level.clone());
+                *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
+                shared.start.wait();
+                shared.end.wait();
+                std::mem::take(&mut *shared.found.lock().expect("found"))
+            };
             if shared.needs_growth() {
                 // SAFETY: all workers wait at the start barrier.
                 unsafe { shared.grow_tables() };
