@@ -110,26 +110,26 @@ export const ch2: Chapter = {
       kind: 'qa',
       id: 'f1',
       q: [
-        'In Chapter 1 our lamp sat still in a single `State`.',
-        'Where do we write the rules for how `State` starts and moves?',
+        'In Chapter 1 our `DeskLamp` sat still in a single snapshot.',
+        'Where do we write the rules for how `DeskLamp` starts and moves?',
       ],
       a: [
-        'Inside an `impl State { ... }` block.',
-        'Everything defined inside `impl State` belongs to `State` — so `init` inside it is called `State::init`.',
+        'Inside an `impl DeskLamp { ... }` block.',
+        'Everything defined inside `impl DeskLamp` belongs to `DeskLamp` — so `init` inside it is called `DeskLamp::init`.',
       ],
     },
     {
       kind: 'qa',
       id: 'f2',
-      q: ['How do we say what state the world starts in?'],
+      q: ['How do we say what state our desk lamp starts in?'],
       a: [
         'With an `action` named `init` that takes no `self`:',
         'Because before the beginning, there is no previous state.',
       ],
       aCode: {
         look: 'editor',
-        text: `action init() -> State {
-    State { light: Off, presses: 0 }
+        text: `action init() -> DeskLamp {
+    DeskLamp { light: Off, presses: 0 }
 }`,
       },
     },
@@ -137,13 +137,13 @@ export const ch2: Chapter = {
       kind: 'qa',
       id: 'f3',
       q: [
-        'Now suppose we want an action that turns the light `On` and adds `1` to `presses`:',
+        'Now suppose we want an action that turns the lamp `On` and adds `1` to `presses`:',
         'What is `self`?',
       ],
       qCode: {
         look: 'editor',
-        text: `action turn_on(self) -> State {
-    State {
+        text: `action turn_on(self) -> DeskLamp {
+    DeskLamp {
         light: On,
         presses: self.presses + 1,
     }
@@ -151,7 +151,7 @@ export const ch2: Chapter = {
       },
       a: [
         '`self` is the **current state** before the step.',
-        'Starting from `State { light: Off, presses: 0 }`, `turn_on` produces `State { light: On, presses: 1 }`.',
+        'Starting from `DeskLamp { light: Off, presses: 0 }`, `turn_on` produces `DeskLamp { light: On, presses: 1 }`.',
       ],
     },
     {
@@ -159,20 +159,20 @@ export const ch2: Chapter = {
       id: 'f4',
       q: ['Did `turn_on` mutate `self`?'],
       a: [
-        'No!',
-        'There is no mutation in Typed TLA — no `let mut` anywhere. `self` is still `State { light: Off, presses: 0 }`; `turn_on` returned a new next state.',
+        'No,',
+        'there is no mutation in Typed TLA — no `let mut` anywhere. `self` is still `DeskLamp { light: Off, presses: 0 }`; `turn_on` returned a new next state.',
       ],
     },
     {
       kind: 'qa',
       id: 'f5',
       q: [
-        'What if `State` has ten fields and an action only changes `light`?',
+        'What if a struct has ten fields and an action only changes `light`?',
         'Do we have to copy the other nine fields by hand?',
       ],
       a: [
-        'No! Use `Self { ..self, light: On }`.',
-        '`Self` means `State` (the type of the `impl`), and `..self` copies every field you did not name. Nothing can accidentally change behind your back.',
+        'No — write `Self { ..self, light: On }`.',
+        '`Self` means `DeskLamp` (the type of the `impl`), and `..self` copies every field you did not name. Whatever you leave unmentioned stays untouched.',
       ],
     },
     {
@@ -203,7 +203,7 @@ export const ch2: Chapter = {
 Self { ..self, light, presses: self.presses + 1 }`,
       },
       a: [
-        'Shorthand!',
+        'Shorthand.',
         'When a local variable has the exact same name as a struct field, `light` is short for `light: light`.',
       ],
     },
@@ -217,20 +217,23 @@ Self { ..self, light, presses: self.presses + 1 }`,
       ],
       qCode: {
         look: 'editor',
-        text: `action press(self) -> State {
+        text: `action press(self) -> DeskLamp {
     require self.presses < 3;
     let light = match self.light { Off => On, On => Off };
     Self { ..self, light, presses: self.presses + 1 }
 }`,
       },
-      a: ['`State { light: On, presses: 3 }` (assuming `self.light` was `Off`).', 'Because `2 < 3` is `true`, so `require` lets the step proceed.'],
+      a: [
+        '`DeskLamp { light: On, presses: 3 }` (assuming `self.light` was `Off`).',
+        'Because `2 < 3` is `true`, so `require` lets the step proceed.',
+      ],
     },
     {
       kind: 'qa',
       id: 'f9',
       q: ['And when `self.presses` is `3`, what does `press` return?'],
       a: [
-        'Nothing — **zero** next states!',
+        'Nothing — **zero** next states.',
         'When a `require` condition is `false`, that action is **disabled**. It is not an error; it simply says *"this step cannot happen from here."*',
       ],
     },
@@ -257,7 +260,7 @@ Self { ..self, light, presses: self.presses + 1 }`,
         'Does `any` pick one at random?',
       ],
       a: [
-        'No!',
+        'No,',
         '`any` means **nondeterminism**: the road forks into *both* futures. Every enabled branch inside `any` produces its own next state.',
       ],
     },
@@ -269,20 +272,20 @@ Self { ..self, light, presses: self.presses + 1 }`,
       ],
       a: [
         'It forks across **every** process `p` in `Proc`: `self.step(p1)` *and* `self.step(p2)`.',
-        'That is how Typed TLA models concurrency! No threads, no `sleep`, no OS scheduler — just `any` letting every process take a step in every possible interleaving.',
+        'That is how Typed TLA models concurrency — no threads, no `sleep`, no OS scheduler, just `any` letting every process take a step in every possible interleaving.',
       ],
     },
     {
       kind: 'qa',
       id: 'f13',
       q: [
-        'Let’s trace a fork by hand! Suppose `p1` and `p2` share a lock (`locked: Bool`), and each process has a program counter (`Idle`, `Saw`, or `Critical`).',
+        'Let’s trace a fork by hand. Suppose `p1` and `p2` share a lock (`locked: Bool`), and each process has a program counter (`Idle`, `Saw`, or `Critical`).',
         'Suppose taking the lock takes **two** separate actions: first `look(p)` checks `!self.locked` and sets `p` to `Saw`; later `grab(p)` moves `p` from `Saw` to `Critical` and sets `locked = true`.',
         'Starting from `p1: Idle, p2: Idle, locked: false`, what happens after `look(p1)`?',
       ],
       a: [
         '`p1: Saw, p2: Idle, locked: false`.',
-        'Notice `locked` is *still* `false`!',
+        'Notice `locked` is *still* `false`.',
       ],
     },
     {
@@ -290,8 +293,8 @@ Self { ..self, light, presses: self.presses + 1 }`,
       id: 'f14',
       q: ['From `p1: Saw, p2: Idle, locked: false`, is `look(p2)` enabled?'],
       a: [
-        'Yes!',
-        'Because `p2` is `Idle` and `!self.locked` is still `true`! Taking `look(p2)` reaches `p1: Saw, p2: Saw, locked: false`.',
+        'Yes,',
+        'because `p2` is `Idle` and `!self.locked` is still `true`. Taking `look(p2)` reaches `p1: Saw, p2: Saw, locked: false`.',
       ],
     },
     {
@@ -300,7 +303,7 @@ Self { ..self, light, presses: self.presses + 1 }`,
       q: ['Now what happens if `grab(p1)` runs, and then `grab(p2)` runs?'],
       a: [
         '`grab(p1)` moves `p1` to `Critical` and sets `locked = true`.',
-        'Then `grab(p2)` only checks `self.pc[p2] == Saw` — so `p2` moves to `Critical` **too**! Both processes are inside `Critical` at the exact same time.',
+        'Then `grab(p2)` only checks `self.pc[p2] == Saw` — so `p2` moves to `Critical` **too**. Both processes are inside `Critical` at the exact same time.',
       ],
     },
     {
@@ -326,8 +329,8 @@ Self { ..self, light, presses: self.presses + 1 }`,
 }`,
       },
       a: [
-        'No!',
-        'Checking `!self.locked` and setting `locked: true` happen in one indivisible step. Whichever process enters first locks the door before anyone else can look.',
+        'No,',
+        'checking `!self.locked` and setting `locked: true` happen in one indivisible step. Whichever process enters first locks the door before anyone else can look.',
       ],
     },
     {

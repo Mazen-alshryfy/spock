@@ -110,8 +110,8 @@ export const ch3: Chapter = {
         'We counted **8** states that fit inside that type. Starting from `(Off, 0)` and pressing up to three times, is `(On, 0)` ever visited?',
       ],
       a: [
-        'No!',
-        'Only **4** states are ever **reachable**: `(Off, 0) → (On, 1) → (Off, 2) → (On, 3)`.',
+        'No,',
+        'only **4** states are ever **reachable**: `(Off, 0) → (On, 1) → (Off, 2) → (On, 3)`.',
         'Types draw the box of what is shaped legally; `init` and `next` carve out the smaller island of **reachable states**.',
       ],
     },
@@ -135,8 +135,8 @@ export const ch3: Chapter = {
       id: 'f3',
       q: ['Can a `fn` use `require` or `any` to fork into several next states?'],
       a: [
-        'No!',
-        'Forking belongs strictly to `action`. A `fn` always answers one definite value.',
+        'No,',
+        'forking belongs strictly to `action`. A `fn` always answers one definite value.',
       ],
     },
     {

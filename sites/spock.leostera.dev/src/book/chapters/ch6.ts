@@ -74,14 +74,14 @@ impl State {
     fn never_seven(self) -> Bool { self.x != 7 }
 }`,
       },
-      a: ['No!', 'It visits `0, 2, 4, 6, 8, ...` and skips right past `7` forever.'],
+      a: ['No,', 'it visits `0, 2, 4, 6, 8, ...` and skips right past `7` forever.'],
     },
     {
       kind: 'qa',
       id: 'f2',
       q: ['Can breadth-first search prove `self.x != 7` for **every** rung of that infinite ladder?'],
       a: [
-        'No!',
+        'No,',
         'BFS can check `x <= 20` (11 states) or `x <= 1,000,000`, and it is wonderful for finding bugs fast. But it can never finish counting to infinity — nor can it check every number of servers `N = 1, 2, 3, ...` one by one.',
       ],
     },
@@ -116,8 +116,8 @@ impl State {
         'Must `x + 2 != 7` also be true?',
       ],
       a: [
-        'NO!',
-        'What if `x = 5`?! `5 != 7` is true — yet one step of `next` gives `5 + 2 = 7`, which breaks `never_seven`!',
+        'No.',
+        'What if `x = 5`? `5 != 7` is true — yet one step of `next` gives `5 + 2 = 7`, which breaks `never_seven`.',
       ],
     },
     {

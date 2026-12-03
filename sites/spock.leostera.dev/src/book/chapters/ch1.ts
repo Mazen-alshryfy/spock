@@ -1,49 +1,49 @@
 import type { Chapter } from '../types.ts';
 
-const SWITCH_BUG = `// A light switch that remembers how often it was pressed.
+const SWITCH_BUG = `// A desk lamp that remembers how often its switch was pressed.
 
 type Light = | Off | On
 
-struct State {
+struct DeskLamp {
     light: Light,
     presses: 0..=3,
 }
 
-impl State {
-    action init() -> State {
-        State { light: Off, presses: 0 }
+impl DeskLamp {
+    action init() -> DeskLamp {
+        DeskLamp { light: Off, presses: 0 }
     }
 
-    action press(self) -> State {
+    action press(self) -> DeskLamp {
         let light = match self.light { Off => On, On => Off };
         Self { ..self, light, presses: self.presses + 1 }
     }
 
-    action next(self) -> State {
+    action next(self) -> DeskLamp {
         self.press()
     }
 }
 
 model switch {
-    init = State::init;
-    next = State::next;
+    init = DeskLamp::init;
+    next = DeskLamp::next;
 }`;
 
-const SWITCH_OK = `// The same switch, stopping neatly after its third press.
+const SWITCH_OK = `// The same desk lamp, stopping neatly after its third press.
 
 type Light = | Off | On
 
-struct State {
+struct DeskLamp {
     light: Light,
     presses: 0..=3,
 }
 
-impl State {
-    action init() -> State {
-        State { light: Off, presses: 0 }
+impl DeskLamp {
+    action init() -> DeskLamp {
+        DeskLamp { light: Off, presses: 0 }
     }
 
-    action press(self) -> State {
+    action press(self) -> DeskLamp {
         require self.presses < 3;
         let light = match self.light { Off => On, On => Off };
         Self { ..self, light, presses: self.presses + 1 }
@@ -53,15 +53,15 @@ impl State {
         self.presses == 3
     }
 
-    action next(self) -> State {
+    action next(self) -> DeskLamp {
         self.press()
     }
 }
 
 model switch {
-    init = State::init;
-    next = State::next;
-    terminal = State::worn_out;
+    init = DeskLamp::init;
+    next = DeskLamp::next;
+    terminal = DeskLamp::worn_out;
 }`;
 
 const LAMP_SPEC = `// A desk lamp with a three-level dimmer.
@@ -70,27 +70,27 @@ type Level = 1..=3;
 
 type Lamp = | Off | On(Level)
 
-struct State {
+struct Desk {
     lamp: Lamp,
     flips: 0..=4,
 }
 
-impl State {
-    action init() -> State {
-        State { lamp: Off, flips: 0 }
+impl Desk {
+    action init() -> Desk {
+        Desk { lamp: Off, flips: 0 }
     }
 
-    action switch_on(self, level: Level) -> State {
+    action switch_on(self, level: Level) -> Desk {
         require self.lamp == Off && self.flips < 4;
         Self { ..self, lamp: On(level), flips: self.flips + 1 }
     }
 
-    action switch_off(self) -> State {
+    action switch_off(self) -> Desk {
         require self.lamp != Off;
         Self { ..self, lamp: Off }
     }
 
-    action next(self) -> State {
+    action next(self) -> Desk {
         any {
             any level: Level { self.switch_on(level) },
             self.switch_off(),
@@ -103,23 +103,23 @@ impl State {
 }
 
 model lamp {
-    init = State::init;
-    next = State::next;
+    init = Desk::init;
+    next = Desk::next;
     deadlock = false;
 }
 
 model glare {
     ..lamp;
-    invariants = [State::not_too_bright];
+    invariants = [Desk::not_too_bright];
 }`;
 
 export const ch1: Chapter = {
   number: 1,
   slug: '1-lamps-and-boxes',
   title: 'Lamps, Boxes, and Biscuits',
-  subtitle: 'values, types, ranges, enums, atoms, structs, and states',
+  subtitle: 'values, types, ranges, enums, structs, atoms, and states',
   summary:
-    'Start from zero: meet values, Booleans, integers, bounded ranges, enums, atoms, and structs — one tiny frame at a time — until you know what a state is.',
+    'Start from zero: meet values, Booleans, integers, bounded ranges, enums, structs, atoms, and states — one tiny frame at a time.',
   blocks: [
     {
       kind: 'qa',
@@ -187,7 +187,7 @@ export const ch1: Chapter = {
         'Could we use strings like `"off"` and `"on"`?',
       ],
       a: [
-        'No!',
+        'No,',
         'Typed TLA has no string type at all. Strings let typos like `"of"` or `"ON"` sneak into a specification.',
         'Instead, we list the exact named cases with `|` — an **enum**:',
       ],
@@ -208,7 +208,7 @@ export const ch1: Chapter = {
       q: ['What if a dimmer lamp only has a brightness `Level` *when it is on*?'],
       a: [
         'Then the `On` case carries a `Level` inside parentheses:',
-        'Notice that `Off` carries nothing, while `On(2)` carries a `Level`. You cannot even express a brightness while the lamp is off.',
+        'Notice that `Off` carries nothing, while `On(2)` carries a `Level`. You cannot even write down a brightness while the lamp is off.',
       ],
       aCode: {
         look: 'editor',
@@ -225,13 +225,30 @@ export const ch1: Chapter = {
       kind: 'qa',
       id: 'f14',
       q: [
-        'Now look at the lamp on your desk. Right now it is off, and nobody has pressed the switch yet.',
-        'How do we bundle several named fields together into one value?',
+        'Now look at the lamp on your desk. Suppose we want to remember **two** things about it at once: whether it is `Off` or `On`, and how many times the switch has been pressed (`0..=3`).',
+        'Can a single `Light` remember both?',
       ],
-      a: ['With a `struct`:'],
+      a: ['No,', 'a `Light` only remembers `Off` or `On`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f15',
+      q: ['Can a single `0..=3` remember both?'],
+      a: ['No,', 'a `0..=3` only remembers a number from `0` to `3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f16',
+      q: [
+        'Then how do we glue two pieces of information together into one box, with a label on each compartment?',
+      ],
+      a: [
+        'With a `struct`:',
+        'Think of a `struct` as a box with labeled compartments. This box is called `DeskLamp`.',
+      ],
       aCode: {
         look: 'editor',
-        text: `struct State {
+        text: `struct DeskLamp {
     light: Light,
     presses: 0..=3,
 }`,
@@ -239,33 +256,61 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f15',
-      q: ['What do we call one value of `struct State`, such as `State { light: Off, presses: 0 }`?'],
-      a: [
-        'A **state**.',
-        'A state is a complete snapshot of everything the system remembers at one instant.',
-      ],
-    },
-    {
-      kind: 'qa',
-      id: 'f16',
-      q: ['Is `State { light: On, presses: 2 }` a valid `State`?'],
-      a: ['Yes,', 'because `On` is a `Light` and `2` is in `0..=3`.'],
-    },
-    {
-      kind: 'qa',
       id: 'f17',
-      q: ['Is `State { light: Off, presses: 4 }` a valid `State`?'],
+      q: ['What are `light` and `presses` inside `DeskLamp`?'],
       a: [
-        'No!',
-        'Because `presses` has type `0..=3`, and `4` falls outside `0..=3`.',
-        'In untyped TLA+, you write a separate `TypeOK` predicate by hand to check that every variable stays in bounds. In Typed TLA, the declared types *are* `TypeOK`.',
+        'They are the **fields** of `DeskLamp`.',
+        'Each field writes its label on the left of `:`, and the type of value allowed in that compartment on the right.',
       ],
     },
     {
       kind: 'qa',
       id: 'f18',
-      q: ['How many distinct values fit inside `struct State { light: Light, presses: 0..=3 }`?'],
+      q: ['How do we make one `DeskLamp` value — say, off with zero presses?'],
+      a: [
+        'Write the struct’s name followed by `{ ... }`, filling every compartment:',
+        '`DeskLamp { light: Off, presses: 0 }`',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f19',
+      q: ['Is `DeskLamp { light: On, presses: 2 }` a valid `DeskLamp`?'],
+      a: ['Yes,', 'because `On` is a `Light` and `2` is in `0..=3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f20',
+      q: ['Is `DeskLamp { light: Off }` a valid `DeskLamp`?'],
+      a: [
+        'No,',
+        'because it left out `presses`. Every field of a `struct` must be given a value.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f21',
+      q: ['Is `DeskLamp { light: Off, presses: 4 }` a valid `DeskLamp`?'],
+      a: [
+        'No,',
+        'because `presses` has type `0..=3`, and `4` falls outside `0..=3`. A value that breaks any field’s type or range is never allowed.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f22',
+      q: [
+        'Suppose `d` is `DeskLamp { light: On, presses: 2 }`.',
+        'How do we read just one compartment out of `d`?',
+      ],
+      a: [
+        'With a dot: `d.light` is `On`, and `d.presses` is `2`.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f23',
+      q: ['How many distinct values fit inside `DeskLamp`?'],
       a: [
         'Eight (`2 × 4`).',
         '`Off` with `0, 1, 2, 3`, and `On` with `0, 1, 2, 3`.',
@@ -273,22 +318,33 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f19',
+      id: 'f24',
       q: [
-        'One more kind of type! What if we want a set of workers — or servers, or biscuit tins — *without* hard-coding how many there are?',
+        'If `DeskLamp { light: Off, presses: 0 }` holds everything our little world remembers at one instant, what do we call that snapshot?',
+      ],
+      a: [
+        'A **state**.',
+        'Any `struct` can be the state of a system — whether you name it `DeskLamp`, `Kitchen`, or `State`.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f25',
+      q: [
+        'One more kind of type before we move! What if we want a set of workers — or servers, or biscuit tins — *without* hard-coding how many there are?',
       ],
       qCode: {
         look: 'editor',
         text: `type Worker;`,
       },
       a: [
-        'Notice the semicolon right after `Worker` — no `=`, no cases!',
+        'Notice the semicolon right after `Worker` — no `=`, no cases.',
         'That declares an abstract **atom sort**. Its values are just distinct names (like `w1`, `w2`, `w3`) chosen later.',
       ],
     },
     {
       kind: 'qa',
-      id: 'f20',
+      id: 'f26',
       q: ['What is the only question you can ask about two atoms `w1` and `w2`?'],
       a: [
         'Whether they are the same: `w1 == w2` or `w1 != w2`.',
@@ -315,7 +371,7 @@ export const ch1: Chapter = {
       specFile: 'switch_bug.spock',
       expectExit: 12,
       expectContains: [
-        'invariant State.presses: 0..=3 is violated',
+        'invariant DeskLamp.presses: 0..=3 is violated',
         '5 distinct states, depth 5 (5 generated',
       ],
     },
@@ -338,8 +394,8 @@ export const ch1: Chapter = {
       model: 'glare',
       expectExit: 12,
       expectContains: [
-        'invariant State::not_too_bright is violated',
-        'State::switch_on(3)',
+        'invariant Desk::not_too_bright is violated',
+        'Desk::switch_on(3)',
         '4 distinct states, depth 2 (4 generated',
       ],
     },

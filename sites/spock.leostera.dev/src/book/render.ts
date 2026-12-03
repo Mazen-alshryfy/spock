@@ -167,7 +167,7 @@ export function bookCover(): string {
     </blockquote>
     <p>The goal of this book is to teach you to think in <em>states, actions, invariants, and proofs</em> — starting from zero.</p>
     <p>This is a book for <strong>humans</strong> to read, so we can help our agents write better specifications. Coding agents can already read a syntax reference and produce a specification in seconds; what takes a human mind is knowing what a state ought to hold, which interleavings matter, why a promise is too weak, and whether a counterexample means a broken protocol or a missing idea.</p>
-    <p>To think clearly about concurrent and distributed systems, we need a language. We could use a natural language, like Swedish; we could write untyped blackboard math, and speak TLA+; or we could think in <em>Typed TLA</em> — where every value has a shape, nonsensical questions are forbidden, and a checker like <a href="/">Spock</a> can check our work for us.</p>
+    <p>To think clearly about concurrent and distributed systems, we need a language. We could use a natural language, like Swedish; we could sketch boxes and arrows on a whiteboard; or we could think in <em>Typed TLA</em> — where every value has a shape, nonsensical questions are forbidden, and a checker like <a href="/">Spock</a> can check our work for us.</p>
     <p>Read slowly. If you don’t fully understand one chapter, you will understand the next one even less. Read the question on the left, pause for a breath to form your own answer, and then look to the right.</p>
     <p class="ack">With gratitude to Daniel P. Friedman, Matthias Felleisen, David Thrane Christiansen (<em>The Little Schemer</em> &amp; <em>The Little Typer</em>), and Leslie Lamport.</p>
   </section>

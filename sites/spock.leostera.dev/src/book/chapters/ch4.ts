@@ -250,7 +250,7 @@ export const ch4: Chapter = {
       q: ['What is `10 / 0`?'],
       a: [
         'Also **no answer** — a `wd` error (`division by zero`).',
-        'In naive untyped logic, `x / 0` is often totalized to an arbitrary unknown number, which lets absurd formulas like `x / 0 == x / 0` "prove"! Typed TLA forbids that completely.',
+        'If a logic silently invents an arbitrary number for `x / 0`, absurd formulas like `x / 0 == x / 0` can sneak through as "true". Typed TLA forbids that completely.',
       ],
     },
     {

@@ -90,8 +90,8 @@ export const ch5: Chapter = {
         'Does that broken lock still obey `mutual_exclusion`?',
       ],
       a: [
-        'Yes!',
-        'Two hungry diners are never at the griddle at once if *nobody* ever gets to cook.',
+        'Yes,',
+        'two hungry diners are never at the griddle at once if *nobody* ever gets to cook.',
         '`mutual_exclusion` is a **safety** property: it says *"something bad never happens."* Doing nothing is always safe.',
       ],
     },
@@ -130,8 +130,8 @@ export const ch5: Chapter = {
         'Can a valid behavior simply stop taking steps right there and stay in that state forever?',
       ],
       a: [
-        'Yes!',
-        'In TLA, a step that leaves the state unchanged is called a **stuttering step**. Every specification allows stuttering forever — because in a larger system, the rest of the world might be busy doing other things while this lock sits idle.',
+        'Yes,',
+        'in Typed TLA, a step that leaves the state unchanged is called a **stuttering step**. Every specification allows stuttering forever — because in a larger system, the rest of the world might be busy doing other things while this lock sits idle.',
         'So without any fairness assumption, `served()` is **violated** in just 2 states:',
         '1. `init` → 2. `want(p1)` → *then stutters forever*.',
       ],

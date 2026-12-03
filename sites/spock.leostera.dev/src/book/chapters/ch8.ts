@@ -95,7 +95,7 @@ export const ch8: Chapter = {
         text: GOOD_TRACE,
       },
       a: [
-        'Yes! Partial observation is built in.',
+        'Yes, partial observation is built in.',
         'Omitted fields act as wildcards, and `spock trace` tracks the **frontier** of all spec states consistent with what was logged:',
       ],
       aCode: {
