@@ -1772,4 +1772,59 @@ model m { init = State::init; next = State::step; deadlock = false; }
 "#;
     assert_parity("inline/dyn_nested_map", &load_src(dyn_nested_spec, "m"));
     assert_parity("elevator::safety_small", &load_spec("elevator.spock", Some("safety_small")));
+
+    // 3. Deep narrow chains exercising QUOT32 indirect multi-level batching (both ok & mid-batch violation depth!).
+    let deep_spec = r#"
+struct State { x: 0..=400, flag: Bool }
+impl State {
+    action init() -> State { State { x: 0, flag: false } }
+    action next(self) -> State {
+        if self.x < 400 { Self { x: self.x + 1, flag: !self.flag } } else { self }
+    }
+    fn inv_ok(self) -> Bool { self.x <= 400 }
+    fn inv_fail(self) -> Bool { self.x < 173 }
+}
+model ok_m { init = State::init; next = State::next; invariants = [State::inv_ok]; deadlock = false; }
+model fail_m { init = State::init; next = State::next; invariants = [State::inv_fail]; deadlock = false; }
+"#;
+    assert_parity("inline/deep_batch_ok", &load_src(deep_spec, "ok_m"));
+    assert_parity("inline/deep_batch_mid_viol", &load_src(deep_spec, "fail_m"));
+}
+
+#[test]
+fn parity_p1s_large_constant_ranges() {
+    let src = r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { require self.x < 2; Self { x: self.x + 1 } }
+    action len_big(self) -> State { require self.x == 3; Self { x: (0..2147483647).len() % 4 } }
+    action choose_big(self) -> State { require self.x == 3; Self { x: choose i in 0..2147483647 { i == 1 } } }
+    action bind_big(self) -> State { require self.x == 3; any i in 0..2147483647 { Self { x: 0 } } }
+    action n_len(self) -> State { any { self.step(), self.len_big() } }
+    action n_choose(self) -> State { any { self.step(), self.choose_big() } }
+    action n_bind(self) -> State { any { self.step(), self.bind_big() } }
+    fn all_1e6(self) -> Bool { all i in 0..=1000000 { i >= 0 } }
+    fn any_30k(self) -> Bool { any i in 0..=30000 { i == self.x + 30000 } }
+}
+model all_1e6 { init = State::init; next = State::step; invariants = [State::all_1e6]; deadlock = false; }
+model any_30k { init = State::init; next = State::step; invariants = [State::any_30k]; deadlock = false; }
+model len_2e31 { init = State::init; next = State::n_len; deadlock = false; }
+model choose_2e31 { init = State::init; next = State::n_choose; deadlock = false; }
+model bind_2e31 { init = State::init; next = State::n_bind; deadlock = false; }
+"#;
+    // any_30k (QuantRange loop) and len_2e31 (folded range .len()) run directly on Metal GPU!
+    assert_parity("p1s/any_30k", &load_src(src, "any_30k"));
+    assert_parity("p1s/len_2e31", &load_src(src, "len_2e31"));
+
+    // all_1e6, choose_2e31, bind_2e31 must cleanly return Ineligible without OOM or stack overflow!
+    for m in ["all_1e6", "choose_2e31", "bind_2e31"] {
+        let prog = load_src(src, m);
+        let opts = Options::default();
+        let res = gpu_check(&prog, &opts, Backend::PackedCpu).expect("check must not error");
+        assert!(
+            matches!(res, GpuCheckResult::Ineligible(_)),
+            "expected clean Ineligible CPU fallback for {m}, got {res:?}"
+        );
+    }
 }

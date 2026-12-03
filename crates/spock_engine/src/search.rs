@@ -767,8 +767,14 @@ impl Search<'_, '_> {
     }
 
     fn levels(&mut self) -> (Outcome, u32) {
+        const INLINE_FRONTIER_MAX: usize = 128;
         let shared = self.shared;
         let mut depth = u32::from(!self.frontiers[0].is_empty());
+        // Coordinator-owned writer & scratch for small frontiers: avoids waking worker barriers
+        // on deep narrow graphs (arena `shared.workers` is unused by worker threads `0..workers`).
+        let mut inline_writer = shared.seen.writer(shared.workers);
+        let mut inline_checks = Vm::new(&shared.compiled.code, shared.compiled.vars);
+        let mut inline_keys = Keys::default();
         loop {
             let frontier = self.frontiers.last().expect("a frontier").clone();
             if frontier.is_empty() {
@@ -782,16 +788,33 @@ impl Search<'_, '_> {
                 counts: (0..frontier.len()).map(|_| AtomicU64::new(0)).collect(),
                 frontier: frontier.clone(),
             });
-            *shared.task.lock().expect("the task") = Task::Level(level.clone());
-            *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
-            shared.start.wait();
-            shared.end.wait();
+            let mut found = if frontier.len() <= INLINE_FRONTIER_MAX {
+                *shared.grow.state.lock().expect("the grow lock") = (1, 0, 0);
+                let mut one = Found::default();
+                expand_level(
+                    shared,
+                    &level,
+                    &mut self.heap,
+                    &mut inline_writer,
+                    &mut self.walk,
+                    &mut inline_checks,
+                    &mut inline_keys,
+                    &mut one,
+                );
+                shared.leave();
+                vec![one]
+            } else {
+                *shared.task.lock().expect("the task") = Task::Level(level.clone());
+                *shared.grow.state.lock().expect("the grow lock") = (shared.workers, 0, 0);
+                shared.start.wait();
+                shared.end.wait();
+                std::mem::take(&mut *shared.found.lock().expect("found"))
+            };
             if shared.needs_growth() {
-                // SAFETY: the workers wait at the start barrier.
+                // SAFETY: all workers wait at the start barrier.
                 unsafe { shared.grow_tables() };
             }
             shared.grow.requested.store(false, Ordering::Release);
-            let mut found = std::mem::take(&mut *shared.found.lock().expect("found"));
             self.keep(&mut found, Some(&level.frontier));
             if let Some((outcome, deeper)) = self.problem(&level, &found) {
                 return (outcome, depth + u32::from(deeper));

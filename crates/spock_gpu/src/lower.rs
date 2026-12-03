@@ -19,6 +19,33 @@ use crate::layout::{
 pub const MAX_FLAT_ACTIONS: usize = 512;
 /// Maximum inlining depth for recursive pure functions (e.g. `ewd998::sum`).
 const MAX_REC_DEPTH: usize = 16;
+/// Maximum constant integer range size materialized into a Value::Set on GPU.
+const MAX_CONST_RANGE_MATERIALIZE: i64 = 4096;
+/// Maximum constant integer range span lowered to an MSL QuantRange loop (avoids GPU watchdog).
+const MAX_QUANT_RANGE_SPAN: i64 = 65_536;
+/// Maximum constant set size unrolled into a quantifier PExpr tree.
+const MAX_CONST_QUANT_UNROLL: usize = 512;
+
+/// Combine associative short-circuiting PBinOp::And / PBinOp::Or terms into a balanced binary
+/// tree (O(log2 N) depth) while preserving exact left-to-right short-circuiting and error order.
+fn fold_balanced_bin(op: PBinOp, mut items: Vec<PExpr>, default: PExpr) -> PExpr {
+    if items.is_empty() {
+        return default;
+    }
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut it = items.into_iter();
+        while let Some(a) = it.next() {
+            if let Some(b) = it.next() {
+                next.push(PExpr::Bin { op, lhs: Box::new(a), rhs: Box::new(b) });
+            } else {
+                next.push(a);
+            }
+        }
+        items = next;
+    }
+    items.pop().unwrap()
+}
 
 /// Which state buffer a scalar read targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -748,40 +775,54 @@ impl<'a> LowerCtx<'a> {
                                 (int_bounds(&lo_e), int_bounds(&hi_e))
                         {
                             let excl = matches!(b, Builtin::RangeSetExcl);
-                            let upper = if excl { hi_max.saturating_sub(1) } else { hi_max };
+                            let Some(upper) =
+                                (if excl { hi_max.checked_sub(1) } else { Some(hi_max) })
+                            else {
+                                emit_dead_end_if_fallible(guards, action_name, out);
+                                return Ok(());
+                            };
                             if upper < lo_min {
+                                emit_dead_end_if_fallible(guards, action_name, out);
                                 return Ok(());
                             }
-                            if let Some(span) =
+                            let Some(span) =
                                 upper.checked_sub(lo_min).and_then(|d| d.checked_add(1))
-                                && span <= 64
-                            {
-                                let hi_op = if excl { PBinOp::Lt } else { PBinOp::Le };
-                                for v in lo_min..=upper {
-                                    let saved = guards.len();
-                                    if !matches!(lo_e, PExpr::Int(lv) if lv <= v) {
-                                        guards.push(PreStep::Guard(PExpr::Bin {
-                                            op: PBinOp::Le,
-                                            lhs: Box::new(lo_e.clone()),
-                                            rhs: Box::new(PExpr::Int(v)),
-                                        }));
-                                    }
-                                    if !matches!(hi_e, PExpr::Int(hv) if if excl { v < hv } else { v <= hv })
-                                    {
-                                        guards.push(PreStep::Guard(PExpr::Bin {
-                                            op: hi_op,
-                                            lhs: Box::new(PExpr::Int(v)),
-                                            rhs: Box::new(hi_e.clone()),
-                                        }));
-                                    }
-                                    let mut env2 = env.to_vec();
-                                    env2[local.index()] = Some(Sym::Const(Value::Int(v)));
-                                    self.lower_step(then, &env2, action_name, guards, out)?;
-                                    guards.truncate(saved);
-                                }
-                                return Ok(());
+                            else {
+                                return Err(Ineligible::new("OneOf range span overflow"));
+                            };
+                            if span > 64 {
+                                return Err(Ineligible::new(format!(
+                                    "OneOf range span {span} exceeds GPU limit 64"
+                                )));
                             }
+                            let hi_op = if excl { PBinOp::Lt } else { PBinOp::Le };
+                            for v in lo_min..=upper {
+                                let saved = guards.len();
+                                if !matches!(lo_e, PExpr::Int(lv) if lv <= v) {
+                                    guards.push(PreStep::Guard(PExpr::Bin {
+                                        op: PBinOp::Le,
+                                        lhs: Box::new(lo_e.clone()),
+                                        rhs: Box::new(PExpr::Int(v)),
+                                    }));
+                                }
+                                if !matches!(hi_e, PExpr::Int(hv) if if excl { v < hv } else { v <= hv })
+                                {
+                                    guards.push(PreStep::Guard(PExpr::Bin {
+                                        op: hi_op,
+                                        lhs: Box::new(PExpr::Int(v)),
+                                        rhs: Box::new(hi_e.clone()),
+                                    }));
+                                }
+                                let mut env2 = env.to_vec();
+                                env2[local.index()] = Some(Sym::Const(Value::Int(v)));
+                                self.lower_step(then, &env2, action_name, guards, out)?;
+                                guards.truncate(saved);
+                            }
+                            return Ok(());
                         }
+                        return Err(Ineligible::new(
+                            "OneOf over unbounded runtime range is not supported on GPU",
+                        ));
                     }
                     // Special case: `any x in {e0, e1, ...}` (runtime set literal, e.g. `Set<Int>`):
                     // expand one branch per element with exact deduplication guards `item_j != item_k`
@@ -876,6 +917,12 @@ impl<'a> LowerCtx<'a> {
                     let s = self.lower_expr(set_expr, env, 0)?;
                     match s {
                         Sym::Const(Value::Set(vals)) => {
+                            if vals.len() > MAX_FLAT_ACTIONS {
+                                return Err(Ineligible::new(format!(
+                                    "OneOf over {} elements exceeds GPU limit {MAX_FLAT_ACTIONS}",
+                                    vals.len()
+                                )));
+                            }
                             if vals.is_empty() {
                                 emit_dead_end_if_fallible(guards, action_name, out);
                             }
@@ -2982,6 +3029,65 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Sym, Ineligible> {
         match b {
             Builtin::Len => {
+                // Fold (lo..=hi).len() and (lo..hi).len() directly without materializing the range.
+                if let ExprKind::Builtin(rb @ (Builtin::RangeSet | Builtin::RangeSetExcl), rargs) =
+                    &args[0].kind
+                {
+                    let excl = matches!(rb, Builtin::RangeSetExcl);
+                    let lo = self.lower_expr(&rargs[0], env, depth)?;
+                    let hi = self.lower_expr(&rargs[1], env, depth)?;
+                    if let (Sym::Const(Value::Int(a)), Sym::Const(Value::Int(c))) = (&lo, &hi) {
+                        let len_i128 = if excl {
+                            (i128::from(*c) - i128::from(*a)).max(0)
+                        } else {
+                            (i128::from(*c) - i128::from(*a) + 1).max(0)
+                        };
+                        let Ok(len_i64) = i64::try_from(len_i128) else {
+                            return Err(Ineligible::new("range length exceeds i64"));
+                        };
+                        return Ok(Sym::Const(Value::Int(len_i64)));
+                    }
+                    let lo_e = self.sym_to_expr(&lo)?;
+                    let hi_e = self.sym_to_expr(&hi)?;
+                    let lv = self.alloc_var();
+                    let hv = self.alloc_var();
+                    let empty_cond = PExpr::Bin {
+                        op: if excl { PBinOp::Le } else { PBinOp::Lt },
+                        lhs: Box::new(PExpr::Var(hv)),
+                        rhs: Box::new(PExpr::Var(lv)),
+                    };
+                    let diff = PExpr::Bin {
+                        op: PBinOp::Sub,
+                        lhs: Box::new(PExpr::Var(hv)),
+                        rhs: Box::new(PExpr::Var(lv)),
+                    };
+                    let non_empty = if excl {
+                        diff
+                    } else {
+                        PExpr::Bin {
+                            op: PBinOp::Add,
+                            lhs: Box::new(diff),
+                            rhs: Box::new(PExpr::Int(1)),
+                        }
+                    };
+                    let body = PExpr::If {
+                        cond: Box::new(empty_cond),
+                        then: Box::new(PExpr::Int(0)),
+                        otherwise: Box::new(non_empty),
+                    };
+                    return Ok(Sym::Expr(
+                        PExpr::Let {
+                            var: lv,
+                            val: Box::new(lo_e),
+                            body: Box::new(PExpr::Let {
+                                var: hv,
+                                val: Box::new(hi_e),
+                                body: Box::new(body),
+                            }),
+                        },
+                        ret_ty,
+                    ));
+                }
                 let a = self.lower_expr(&args[0], env, depth)?;
                 match (&a, self.program.ty(args[0].ty)) {
                     (Sym::Const(Value::Set(vs)), _) => Ok(Sym::Const(Value::Int(vs.len() as i64))),
@@ -3473,11 +3579,24 @@ impl<'a> LowerCtx<'a> {
                 let lo = self.lower_expr(&args[0], env, depth)?;
                 let hi = self.lower_expr(&args[1], env, depth)?;
                 if let (Sym::Const(Value::Int(a)), Sym::Const(Value::Int(c))) = (&lo, &hi) {
-                    let vals: Vec<Value> = if matches!(b, Builtin::RangeSet) {
-                        (*a..=*c).map(Value::Int).collect()
-                    } else {
-                        (*a..*c).map(Value::Int).collect()
+                    let excl = matches!(b, Builtin::RangeSetExcl);
+                    let Some(hi_incl) = (if excl { c.checked_sub(1) } else { Some(*c) }) else {
+                        return Ok(Sym::Const(Value::Set(Vec::new())));
                     };
+                    if hi_incl < *a {
+                        return Ok(Sym::Const(Value::Set(Vec::new())));
+                    }
+                    let Some(span) = hi_incl.checked_sub(*a).and_then(|d| d.checked_add(1)) else {
+                        return Err(Ineligible::new(
+                            "constant range exceeds GPU materialization limit",
+                        ));
+                    };
+                    if span > MAX_CONST_RANGE_MATERIALIZE {
+                        return Err(Ineligible::new(format!(
+                            "constant range of {span} elements exceeds GPU limit {MAX_CONST_RANGE_MATERIALIZE}"
+                        )));
+                    }
+                    let vals: Vec<Value> = (*a..=hi_incl).map(Value::Int).collect();
                     return Ok(Sym::Const(Value::Set(vals)));
                 }
                 if let Type::Set(elem_ty) = self.program.ty(ret_ty)
@@ -3552,56 +3671,74 @@ impl<'a> LowerCtx<'a> {
         match dom {
             Domain::Type(ty) => {
                 let vals = finite_domain(self.program, self.consts, *ty, 64)?;
-                let mut acc: Option<PExpr> = None;
                 let op = if exists { PBinOp::Or } else { PBinOp::And };
+                let mut items = Vec::with_capacity(vals.len());
                 for v in vals {
                     let mut env2 = env.to_vec();
                     env2[local.index()] = Some(Sym::Const(v));
-                    let item = lower_rest(self, &env2)?;
-                    acc = Some(match acc {
-                        None => item,
-                        Some(prev) => PExpr::Bin { op, lhs: Box::new(prev), rhs: Box::new(item) },
-                    });
+                    items.push(lower_rest(self, &env2)?);
                 }
-                Ok(Sym::Expr(acc.unwrap_or(PExpr::Bool(!exists)), ret_ty))
+                Ok(Sym::Expr(fold_balanced_bin(op, items, PExpr::Bool(!exists)), ret_ty))
             }
             Domain::Set(set_expr) => {
-                // Fast path: `all i in lo..=hi { .. }` or `all i in lo..hi { .. }` with runtime bounds!
+                // Fast path: quantifiers over integer ranges. Small constant ranges (<= 64) unroll
+                // into a balanced tree; larger constant ranges (<= 65_536) lower to a single MSL
+                // QuantRange loop; huge constant ranges (> 65_536) fall back to CPU so a GPU thread
+                // cannot trip the OS watchdog.
                 if let ExprKind::Builtin(b @ (Builtin::RangeSet | Builtin::RangeSetExcl), args) =
                     &set_expr.kind
                 {
+                    let excl = matches!(b, Builtin::RangeSetExcl);
                     let lo_s = self.lower_expr(&args[0], env, depth)?;
                     let hi_s = self.lower_expr(&args[1], env, depth)?;
-                    if let (Sym::Const(Value::Int(a)), Sym::Const(Value::Int(c))) = (&lo_s, &hi_s) {
-                        let range: Vec<i64> = if matches!(b, Builtin::RangeSet) {
-                            (*a..=*c).collect()
-                        } else {
-                            (*a..*c).collect()
+                    let (lo_e, hi_e) = if let (
+                        Sym::Const(Value::Int(a)),
+                        Sym::Const(Value::Int(c)),
+                    ) = (&lo_s, &hi_s)
+                    {
+                        let Some(hi_incl) = (if excl { c.checked_sub(1) } else { Some(*c) }) else {
+                            return Ok(Sym::Expr(PExpr::Bool(!exists), ret_ty));
                         };
-                        let mut acc: Option<PExpr> = None;
-                        let op = if exists { PBinOp::Or } else { PBinOp::And };
-                        for v in range {
-                            let mut env2 = env.to_vec();
-                            env2[local.index()] = Some(Sym::Const(Value::Int(v)));
-                            let item = lower_rest(self, &env2)?;
-                            acc = Some(match acc {
-                                None => item,
-                                Some(prev) => {
-                                    PExpr::Bin { op, lhs: Box::new(prev), rhs: Box::new(item) }
-                                }
-                            });
+                        if hi_incl < *a {
+                            return Ok(Sym::Expr(PExpr::Bool(!exists), ret_ty));
                         }
-                        return Ok(Sym::Expr(acc.unwrap_or(PExpr::Bool(!exists)), ret_ty));
-                    }
-                    let lo_e = self.sym_to_expr(&lo_s)?;
-                    let mut hi_e = self.sym_to_expr(&hi_s)?;
-                    if matches!(b, Builtin::RangeSetExcl) {
-                        hi_e = PExpr::Bin {
-                            op: PBinOp::Sub,
-                            lhs: Box::new(hi_e),
-                            rhs: Box::new(PExpr::Int(1)),
+                        let Some(span) = hi_incl.checked_sub(*a).and_then(|d| d.checked_add(1))
+                        else {
+                            return Err(Ineligible::new(
+                                "quantifier range exceeds GPU per-thread loop budget",
+                            ));
                         };
-                    }
+                        if span <= 64 {
+                            let op = if exists { PBinOp::Or } else { PBinOp::And };
+                            let mut items = Vec::with_capacity(span as usize);
+                            for v in *a..=hi_incl {
+                                let mut env2 = env.to_vec();
+                                env2[local.index()] = Some(Sym::Const(Value::Int(v)));
+                                items.push(lower_rest(self, &env2)?);
+                            }
+                            return Ok(Sym::Expr(
+                                fold_balanced_bin(op, items, PExpr::Bool(!exists)),
+                                ret_ty,
+                            ));
+                        }
+                        if span > MAX_QUANT_RANGE_SPAN {
+                            return Err(Ineligible::new(format!(
+                                "quantifier range of {span} elements exceeds GPU loop budget {MAX_QUANT_RANGE_SPAN}"
+                            )));
+                        }
+                        (PExpr::Int(*a), PExpr::Int(hi_incl))
+                    } else {
+                        let lo_e = self.sym_to_expr(&lo_s)?;
+                        let mut hi_e = self.sym_to_expr(&hi_s)?;
+                        if excl {
+                            hi_e = PExpr::Bin {
+                                op: PBinOp::Sub,
+                                lhs: Box::new(hi_e),
+                                rhs: Box::new(PExpr::Int(1)),
+                            };
+                        }
+                        (lo_e, hi_e)
+                    };
                     let var = self.alloc_var();
                     let mut env2 = env.to_vec();
                     let int_ty = args[0].ty;
@@ -3620,20 +3757,23 @@ impl<'a> LowerCtx<'a> {
                 }
                 let s = self.lower_expr(set_expr, env, depth)?;
                 if let Sym::Const(Value::Set(vals)) = s {
-                    let mut acc: Option<PExpr> = None;
+                    if vals.len() > MAX_CONST_QUANT_UNROLL {
+                        return Err(Ineligible::new(format!(
+                            "quantifier over {} constant elements exceeds GPU unroll limit {MAX_CONST_QUANT_UNROLL}",
+                            vals.len()
+                        )));
+                    }
                     let op = if exists { PBinOp::Or } else { PBinOp::And };
+                    let mut items = Vec::with_capacity(vals.len());
                     for v in vals {
                         let mut env2 = env.to_vec();
                         env2[local.index()] = Some(Sym::Const(v));
-                        let item = lower_rest(self, &env2)?;
-                        acc = Some(match acc {
-                            None => item,
-                            Some(prev) => {
-                                PExpr::Bin { op, lhs: Box::new(prev), rhs: Box::new(item) }
-                            }
-                        });
+                        items.push(lower_rest(self, &env2)?);
                     }
-                    return Ok(Sym::Expr(acc.unwrap_or(PExpr::Bool(!exists)), ret_ty));
+                    return Ok(Sym::Expr(
+                        fold_balanced_bin(op, items, PExpr::Bool(!exists)),
+                        ret_ty,
+                    ));
                 }
                 let (elem_ty, dom, chunks, possible) =
                     self.sym_as_set_chunks(&s, set_expr.ty, false)?;

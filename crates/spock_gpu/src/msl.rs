@@ -725,7 +725,7 @@ kernel void expand_and_insert(
     device atomic_uint*      seen_table   [[buffer(1)]],
     device uint2*            frontier_out [[buffer(2)]],
     device Status*           status       [[buffer(3)]],
-    constant Params&         params       [[buffer(4)]],
+    device const Params&     params       [[buffer(4)]],
     uint                     gid          [[thread_position_in_grid]])
 {
     uint local_gen = 0u;
@@ -965,6 +965,68 @@ kernel void rehash_table(
         }
     }
     record_fault(status, 7u, 0u);
+}
+
+// GPU-side inter-level transition for multi-level indirect batching on narrow frontiers:
+// avoids per-level CPU round-trips on deep narrow models (e.g. chain20000).
+// batch_meta layout (8 u32s):
+//   [0] levels_done  [1] gen_lo  [2] gen_hi  [3] total_wins
+//   [4] live_len     [5] live_buf (0=a, 1=b) [6] stop_reason (0=cont,1=fault,2=empty,3=cap)
+//   [7] tg_size
+kernel void quot32_prep_next(
+    device Status* status     [[buffer(0)]],
+    device Params* params     [[buffer(1)]],
+    device uint*   indirect   [[buffer(2)]],
+    device uint*   batch_meta [[buffer(3)]],
+    uint           gid        [[thread_position_in_grid]])
+{
+    if (gid != 0u) return;
+    if (batch_meta[6] != 0u) {
+        indirect[0] = 0u; indirect[1] = 1u; indirect[2] = 1u;
+        return;
+    }
+    uint fk = atomic_load_explicit(&status->fault_kind, memory_order_relaxed);
+    uint nxt = atomic_load_explicit(&status->next_count, memory_order_relaxed);
+    uint gl = atomic_load_explicit(&status->gen_lo, memory_order_relaxed);
+    uint gh = atomic_load_explicit(&status->gen_hi, memory_order_relaxed);
+    uint old_gl = batch_meta[1];
+    uint new_gl = old_gl + gl;
+    batch_meta[1] = new_gl;
+    batch_meta[2] += gh + ((new_gl < old_gl) ? 1u : 0u);
+    batch_meta[3] += nxt;
+    if (fk != 0u) {
+        batch_meta[6] = 1u;
+        indirect[0] = 0u; indirect[1] = 1u; indirect[2] = 1u;
+        return;
+    }
+    if (nxt == 0u) {
+        batch_meta[4] = 0u;
+        batch_meta[6] = 2u;
+        indirect[0] = 0u; indirect[1] = 1u; indirect[2] = 1u;
+        return;
+    }
+    batch_meta[0] += 1u;
+    batch_meta[4] = nxt;
+    batch_meta[5] ^= 1u;
+    params->frontier_len = nxt;
+    params->seen_count += nxt;
+    atomic_store_explicit(&status->next_count, 0u, memory_order_relaxed);
+    atomic_store_explicit(&status->gen_lo, 0u, memory_order_relaxed);
+    atomic_store_explicit(&status->gen_hi, 0u, memory_order_relaxed);
+    uint half_plus_eighth = (params->table_mask >> 1u) + (params->table_mask >> 3u);
+    uint max_step_new = nxt * 8u;
+    if (nxt > 1024u
+        || max_step_new > params->cand_cap
+        || params->seen_count + max_step_new > half_plus_eighth)
+    {
+        batch_meta[6] = 3u;
+        indirect[0] = 0u; indirect[1] = 1u; indirect[2] = 1u;
+        return;
+    }
+    uint tg = batch_meta[7];
+    indirect[0] = (nxt + tg - 1u) / tg;
+    indirect[1] = 1u;
+    indirect[2] = 1u;
 }
 "#;
 
@@ -2420,15 +2482,16 @@ impl ExprGen {
                 let hit_cond = if *exists { "!= Val(0)" } else { "== Val(0)" };
                 let hit_val = if *exists { "Val(1)" } else { "Val(0)" };
                 writeln!(out, "{ind}Val {dst} = {init_val};").unwrap();
-                writeln!(
-                    out,
-                    "{ind}for (Val _v{var} = {lv}; _v{var} <= {hv} && flags == 0u; ++_v{var}) {{"
-                )
-                .unwrap();
-                let bv = self.emit(out, body, has_next, &format!("{ind}    "));
-                writeln!(out, "{ind}    if (flags != 0u) break;").unwrap();
-                writeln!(out, "{ind}    if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}")
+                writeln!(out, "{ind}if (flags == 0u && {lv} <= {hv}) {{").unwrap();
+                writeln!(out, "{ind}    Val _v{var} = {lv};").unwrap();
+                writeln!(out, "{ind}    for (;;) {{").unwrap();
+                let bv = self.emit(out, body, has_next, &format!("{ind}        "));
+                writeln!(out, "{ind}        if (flags != 0u) break;").unwrap();
+                writeln!(out, "{ind}        if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}")
                     .unwrap();
+                writeln!(out, "{ind}        if (_v{var} == {hv}) break;").unwrap();
+                writeln!(out, "{ind}        _v{var} += Val(1);").unwrap();
+                writeln!(out, "{ind}    }}").unwrap();
                 writeln!(out, "{ind}}}").unwrap();
                 dst
             }

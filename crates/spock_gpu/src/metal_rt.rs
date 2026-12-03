@@ -369,9 +369,17 @@ pub fn run_metal(
     if prog.layout.total_bits <= 52 {
         let pipes = compile_pipelines_with_deadline(
             msl,
-            &["expand_and_insert", "expand_scatter", "insert_partitions", "rehash_table"],
+            &[
+                "expand_and_insert",
+                "expand_scatter",
+                "insert_partitions",
+                "rehash_table",
+                "quot32_prep_next",
+            ],
         )?;
-        let [p_step, p_scatter, p_insert, p_rehash] = pipes.as_slice() else { unreachable!() };
+        let [p_step, p_scatter, p_insert, p_rehash, p_prep] = pipes.as_slice() else {
+            unreachable!()
+        };
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         if let Some(res) = run_quot32(
             &device,
@@ -385,6 +393,7 @@ pub fn run_metal(
             p_scatter,
             p_insert,
             p_rehash,
+            p_prep,
         )? {
             return Ok(res);
         }
@@ -491,6 +500,7 @@ fn run_quot32(
     p_scatter: &ComputePipelineState,
     p_insert: &ComputePipelineState,
     p_rehash: &ComputePipelineState,
+    p_prep: &ComputePipelineState,
 ) -> Result<Option<(PackedOutcome, GpuStats)>, String> {
     const QUOT_PART_K: u32 = 19; // 512K slots = 2 MiB/partition -> P=1024 at 2 GiB (5.4B/s scatter + 8.7B/s SLC CAS!)
     const SCATTER_TOTAL_SLOTS: usize = 1 << 27; // 128M uint2 slots = 1 GiB reusable scatter buf (0 chunking on EWD998!)
@@ -519,6 +529,8 @@ fn run_quot32(
     let mut bucket_counts_buf: Option<Buffer> = None;
     let status_buf = try_alloc_zeroed(device, mem::size_of::<StatusWords>())?;
     let params_buf = try_alloc_zeroed(device, mem::size_of::<ParamsWords>())?;
+    let indirect_buf = try_alloc_zeroed(device, 16)?;
+    let batch_meta_buf = try_alloc_zeroed(device, 32)?;
 
     // Seed initial states into seen_table & frontier_a (partition-local linear probing).
     let mut disp_bits = quot32_disp_bits(total_bits, table_k);
@@ -668,6 +680,100 @@ fn run_quot32(
         let est_gen = ((frontier_len as f64) * avg_fanout).ceil() as usize;
         // Only engage radix-partitioned scatter once the table exceeds SLC (num_parts >= 32 -> >= 64 MiB).
         let use_partitioned = num_parts >= 32 && est_gen >= (table_cap / 64).max(1 << 20);
+
+        // Multi-level indirect command-buffer batching for narrow frontiers: encodes up to 256
+        // back-to-back BFS levels inside one command buffer with zero host round-trips!
+        const INDIRECT_BATCH: usize = 256;
+        let a_cap = (frontier_a.length() as usize) / 8;
+        if !use_partitioned
+            && max_distinct.is_none()
+            && frontier_len <= 1024
+            && seen_count * 100 < table_cap * 50
+            && a_cap >= 16_384
+            && b_cap >= 16_384
+        {
+            let t1 = Instant::now();
+            let tg_size = p_step.max_total_threads_per_threadgroup().clamp(1, 256) as u32;
+            let fl_u32 = checked_u32(frontier_len, "quot32 batch frontier_len")?;
+            let sc_u32 = checked_u32(seen_count, "quot32 batch seen_count")?;
+            let cap_u32 = checked_u32(a_cap.min(b_cap), "quot32 batch cand_cap")?;
+            write_pod(&status_buf, StatusWords::default());
+            write_pod(
+                &params_buf,
+                ParamsWords {
+                    frontier_len: fl_u32,
+                    seen_count: sc_u32,
+                    table_mask: (table_cap - 1) as u32,
+                    cand_cap: cap_u32,
+                    table_k,
+                    disp_bits,
+                    part_k,
+                    part_mask,
+                    ..ParamsWords::default()
+                },
+            );
+            let init_tgs = fl_u32.div_ceil(tg_size);
+            write_pod(&indirect_buf, [init_tgs, 1u32, 1u32, 0u32]);
+            write_pod(&batch_meta_buf, [0u32, 0u32, 0u32, 0u32, fl_u32, 0u32, 0u32, tg_size]);
+
+            let cmd = queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            let tg_mtl = MTLSize::new(u64::from(tg_size), 1, 1);
+            let one_mtl = MTLSize::new(1, 1, 1);
+            for step in 0..INDIRECT_BATCH {
+                let (fin, fout) = if (step & 1) == 0 {
+                    (&frontier_a, &frontier_b)
+                } else {
+                    (&frontier_b, &frontier_a)
+                };
+                enc.set_compute_pipeline_state(p_step);
+                enc.set_buffer(0, Some(fin), 0);
+                enc.set_buffer(1, Some(&seen_table), 0);
+                enc.set_buffer(2, Some(fout), 0);
+                enc.set_buffer(3, Some(&status_buf), 0);
+                enc.set_buffer(4, Some(&params_buf), 0);
+                enc.dispatch_thread_groups_indirect(&indirect_buf, 0, tg_mtl);
+
+                enc.set_compute_pipeline_state(p_prep);
+                enc.set_buffer(0, Some(&status_buf), 0);
+                enc.set_buffer(1, Some(&params_buf), 0);
+                enc.set_buffer(2, Some(&indirect_buf), 0);
+                enc.set_buffer(3, Some(&batch_meta_buf), 0);
+                enc.dispatch_thread_groups(one_mtl, one_mtl);
+            }
+            enc.end_encoding();
+            wait_cmd(cmd)?;
+            stats.commit_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+            let meta: [u32; 8] = read_pod(&batch_meta_buf);
+            let levels_done = meta[0];
+            let batch_gen = (u64::from(meta[2]) << 32) | u64::from(meta[1]);
+            let batch_wins = meta[3] as usize;
+            let live_len = meta[4] as usize;
+            let live_buf = meta[5];
+            let stop_reason = meta[6];
+
+            generated += batch_gen;
+            seen_count += batch_wins;
+            depth += levels_done;
+
+            if stop_reason == 1 {
+                let st: StatusWords = read_pod(&status_buf);
+                if st.fault_kind == 6 || st.fault_kind == 7 {
+                    return Ok(None);
+                }
+                if let Some(out) = decode_fault(prog, st, depth) {
+                    stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+                    stats.table_cap = table_cap;
+                    return Ok(Some((out, stats)));
+                }
+            }
+            if live_buf == 1 {
+                mem::swap(&mut frontier_a, &mut frontier_b);
+            }
+            frontier_len = live_len;
+            continue;
+        }
 
         let (level_gen, next_count) = if !use_partitioned {
             // Direct single-kernel mode (entire table fits in SLC or frontier is small).

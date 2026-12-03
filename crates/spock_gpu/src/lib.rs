@@ -122,46 +122,109 @@ pub fn check_with_options(
     loop {
         let int_bits = int_widths[int_idx];
         let seq_cap = SEQ_CAPS[seq_idx];
-        let prog = match lower(
-            program,
-            &consts,
-            &init_states,
-            int_bits,
-            seq_cap,
-            gpu_options.skip_liveness,
-        ) {
+        // Defence in depth (P1-S): lower on a scoped thread with a 16 MiB stack so even
+        // pathological deeply-nested specs cannot overflow the main thread stack.
+        let lower_res = std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("spock-gpu-lower".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(s, || {
+                    lower(
+                        program,
+                        &consts,
+                        &init_states,
+                        int_bits,
+                        seq_cap,
+                        gpu_options.skip_liveness,
+                    )
+                })
+                .map_err(|e| Ineligible::new(format!("failed to spawn GPU lowering thread: {e}")))
+                .and_then(|h| {
+                    h.join().map_err(|_| Ineligible::new("GPU lowering panicked")).and_then(|r| r)
+                })
+        });
+        let prog = match lower_res {
             Ok(p) => p,
             Err(inel) => return Ok(GpuCheckResult::Ineligible(inel)),
         };
 
-        let mut init_packed = Vec::with_capacity(init_states.len());
         let mut widen_int = false;
         let mut widen_seq = false;
-        for st in &init_states {
-            match prog.layout.pack_state(st) {
-                Ok(words) => init_packed.push(words),
-                Err(PackError::IntOverflow { .. }) => {
-                    widen_int = true;
-                    break;
-                }
-                Err(PackError::SeqOverflow { .. }) => {
-                    widen_seq = true;
-                    break;
-                }
-                Err(PackError::RangeViolation { .. }) => {
-                    let report = spock_engine::check(program, options);
-                    return Ok(GpuCheckResult::Checked {
-                        report,
-                        stats: GpuStats::default(),
-                        int_bits,
-                        replayed_on_cpu: true,
-                    });
-                }
-                Err(PackError::Unsupported(msg)) => {
-                    return Ok(GpuCheckResult::Ineligible(Ineligible::new(msg)));
+        let pack_res: Result<Vec<Vec<u32>>, PackError> = if init_states.len() >= 16_384 {
+            let n_threads =
+                std::thread::available_parallelism().map(usize::from).unwrap_or(4).min(12);
+            let chunk_size = init_states.len().div_ceil(n_threads).max(1);
+            let layout = &prog.layout;
+            let chunks: Vec<Result<Vec<Vec<u32>>, PackError>> = std::thread::scope(|s| {
+                let handles: Vec<_> = init_states
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for st in chunk {
+                                out.push(layout.pack_state(st)?);
+                            }
+                            Ok(out)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("pack worker")).collect()
+            });
+            let mut merged = Vec::with_capacity(init_states.len());
+            let mut err: Option<PackError> = None;
+            for c in chunks {
+                match c {
+                    Ok(mut v) => merged.append(&mut v),
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
                 }
             }
-        }
+            match err {
+                Some(e) => Err(e),
+                None => Ok(merged),
+            }
+        } else {
+            let mut out = Vec::with_capacity(init_states.len());
+            let mut err: Option<PackError> = None;
+            for st in &init_states {
+                match prog.layout.pack_state(st) {
+                    Ok(words) => out.push(words),
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            match err {
+                Some(e) => Err(e),
+                None => Ok(out),
+            }
+        };
+        let init_packed = match pack_res {
+            Ok(v) => v,
+            Err(PackError::IntOverflow { .. }) => {
+                widen_int = true;
+                Vec::new()
+            }
+            Err(PackError::SeqOverflow { .. }) => {
+                widen_seq = true;
+                Vec::new()
+            }
+            Err(PackError::RangeViolation { .. }) => {
+                let report = spock_engine::check(program, options);
+                return Ok(GpuCheckResult::Checked {
+                    report,
+                    stats: GpuStats::default(),
+                    int_bits,
+                    replayed_on_cpu: true,
+                });
+            }
+            Err(PackError::Unsupported(msg)) => {
+                return Ok(GpuCheckResult::Ineligible(Ineligible::new(msg)));
+            }
+        };
         if widen_int {
             if int_idx + 1 < int_widths.len() {
                 int_idx += 1;
