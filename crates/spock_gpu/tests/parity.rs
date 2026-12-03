@@ -2690,11 +2690,36 @@ impl State {
     }
 }
 
-/// P1-AC: a `let` that destructures a nested tuple lowers to one `let` per level, and each
-/// copied the whole environment of symbolic values, so lowering took memory cubic in the depth
-/// (1.3 GB at 200 levels, past 4 GB at 300). The environment now shares its values.
+/// P1-AC: every `let` copied the whole environment of symbolic values, which stays alive down
+/// the recursion. A nested tuple pattern lowers to one `let` per level, so lowering took memory
+/// cubic in the depth (1.3 GB at 200 levels, past 4 GB at 300); a chain of `let`s that passes a
+/// record along took n² copies of it (6.0 GB for 1,900 lets of 32 fields, in a fn or an
+/// action). The environment now shares its values.
 #[test]
 fn p1ac_nested_tuple_pattern_lowers_in_linear_memory() {
+    fn chain(fields: usize, n: usize, in_action: bool) -> String {
+        let decl = (0..fields).map(|i| format!("f{i}: 0..=3")).collect::<Vec<_>>().join(", ");
+        let lit = (0..fields).map(|i| format!("f{i}: self.x")).collect::<Vec<_>>().join(", ");
+        let lets: String = (1..n).map(|i| format!("let a{i} = a{}; ", i - 1)).collect();
+        let lets = format!("let a0 = R {{ {lit} }}; {lets}");
+        let last = n - 1;
+        let (step, inv) = if in_action {
+            (format!("{lets}require a{last}.f0 <= 3; "), "true".to_owned())
+        } else {
+            (String::new(), format!("{lets}a{last}.f0 <= 3"))
+        };
+        format!(
+            "struct R {{ {decl} }}
+struct State {{ x: 0..=3 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0 }} }}
+    action step(self) -> State {{ {step}Self {{ x: (self.x + 1) % 4 }} }}
+    fn inv(self) -> Bool {{ {inv} }}
+}}
+model m {{ init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }}
+"
+        )
+    }
     fn spec(n: usize) -> String {
         let pat = format!("{}a{}", "(".repeat(n), ", _)".repeat(n));
         let val = format!("{}self.x{}", "(".repeat(n), ", 0)".repeat(n));
@@ -2717,6 +2742,13 @@ model m {{ init = State::init; next = State::step; invariants = [State::inv]; de
             assert_eq!(reason, None, "p1ac: 400 levels are ineligible");
             assert_gave_up_within("p1ac::400", elapsed, 30.0);
             assert_parity("p1ac::400", &load_src(&spec(400), "m"));
+            for (shape, in_action) in [("fn", false), ("action", true)] {
+                let src = chain(32, 1_900, in_action);
+                let (elapsed, reason) = lower_only(&src, "m");
+                assert_eq!(reason, None, "p1ac::{shape}_lets: 1,900 lets are ineligible");
+                assert_gave_up_within(&format!("p1ac::{shape}_lets"), elapsed, 30.0);
+                assert_parity(&format!("p1ac::{shape}_lets"), &load_src(&src, "m"));
+            }
         })
         .expect("spawn")
         .join()
