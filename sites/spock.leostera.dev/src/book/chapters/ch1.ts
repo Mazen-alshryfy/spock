@@ -117,11 +117,11 @@ export const ch1: Chapter = {
   number: 1,
   slug: '1-lamps-and-boxes',
   title: 'Lamps, Boxes, and Biscuits',
-  subtitle: 'values, types, shapes, sizes, enums, structs, atoms, and states',
+  subtitle: 'atoms, or-types, ranges, structs, type sizes, and states',
   summary:
-    'Start from zero: values and types, bounded ranges, OR-types (enums), AND-types (structs), how to count the size of a type, atoms, and states.',
+    'Start from zero: atomic values and atom sorts, bounded or-types (enums), bounded integer ranges, structs (and-types), how to count the size of any type, and states.',
   blocks: [
-    // --- Part 1: Values, Bool, Int, Ranges ---
+    // --- Part 1: Values & Atoms ---
     {
       kind: 'qa',
       id: 'f1',
@@ -178,72 +178,69 @@ export const ch1: Chapter = {
     {
       kind: 'qa',
       id: 'f8',
-      q: ['Is `0` in `0..=3`?'],
-      a: ['Yes,', 'because `0..=3` is a bounded range starting at `0`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f9',
-      q: ['Is `3` in `0..=3`?'],
-      a: ['Yes,', 'the `=` in `..=` includes the upper bound `3`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f10',
-      q: ['Is `4` in `0..=3`?'],
-      a: ['No,', 'because `4` is larger than `3`. It does not fit in `0..=3`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f11',
-      q: ['What is the size of `0..=3`?'],
-      a: ['`4`: `0`, `1`, `2`, and `3`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f12',
-      q: ['Is `3` in `0..3`?'],
-      a: ['No,', 'without `=`, `0..3` stops just before `3`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f13',
-      q: ['What is the size of `0..3`?'],
-      a: ['`3`: only `0`, `1`, and `2`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f14',
-      q: ['Can we give a type a name?'],
-      a: ['Yes,', 'using the keyword `type`:'],
+      q: ['Can we declare a type of pure names — like workers or servers — without listing how many there are yet?'],
+      a: [
+        'Yes,',
+        'write `type Worker;` with a semicolon and no `=`:',
+        'That declares an **atom sort**. Its values are distinct names, such as `w1`, `w2`, and `w3`, chosen later.',
+      ],
       aCode: {
         look: 'editor',
-        text: `type Level = 1..=3;`,
+        text: `type Worker;`,
       },
     },
     {
       kind: 'qa',
-      id: 'f15',
-      q: ['Is `2` a `Level`?'],
-      a: ['Yes,', 'because `2` is in `1..=3`.'],
+      id: 'f9',
+      q: ['If `w1` and `w2` are two distinct values of `Worker`, can we ask `w1 == w2`?'],
+      a: ['Yes,', 'and the answer is `false`.'],
     },
     {
       kind: 'qa',
-      id: 'f16',
-      q: ['Is `0` a `Level`?'],
-      a: ['No,', 'because `Level` starts at `1`.'],
+      id: 'f10',
+      q: ['Can we ask `w1 == w1`?'],
+      a: ['Yes,', 'and the answer is `true`.'],
     },
     {
       kind: 'qa',
-      id: 'f17',
-      q: ['What is the size of `Level`?'],
-      a: ['`3`: `1`, `2`, and `3`.'],
+      id: 'f11',
+      q: ['Can we ask `w1 != w2`?'],
+      a: ['Yes,', 'and the answer is `true`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f12',
+      q: ['Can we ask `w1 + w2`?'],
+      a: ['No,', 'because workers are not numbers — you cannot add two workers together.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f13',
+      q: ['Can we ask `w1 < w2`?'],
+      a: ['No,', 'because atoms have no order. One worker is not smaller than another.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f14',
+      q: ['Can we ask `w1 == 1`?'],
+      a: [
+        'No,',
+        'by the Law of Values: `w1` is a `Worker` and `1` is an `Int`, so they cannot be compared.',
+      ],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Atoms',
+      body: [
+        'An atom is a pure identity with no inner structure and no order.',
+        'Two atoms of the same sort can only be tested for equality (`==`) or difference (`!=`).',
+      ],
     },
 
-    // --- Part 2: Or-Types (Enums) and Addition ---
+    // --- Part 2: Bounded Or-Values (Enums) & First Rule of Type Sizes ---
     {
       kind: 'qa',
-      id: 'f18',
+      id: 'f15',
       q: ['Could we use strings like `"off"` and `"on"` for a lamp?'],
       a: [
         'No,',
@@ -252,8 +249,8 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f19',
-      q: ['Then how do we make a type whose values are just `Off` or `On`?'],
+      id: 'f16',
+      q: ['Then how do we make a bounded type whose values are just `Off` or `On`?'],
       a: ['With `|` to list the named cases — an **enum**:'],
       aCode: {
         look: 'editor',
@@ -262,60 +259,56 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f20',
+      id: 'f17',
       q: ['Is `Off` a `Light`?'],
       a: ['Yes,', 'and `On` is the only other `Light`.'],
     },
     {
       kind: 'qa',
-      id: 'f21',
+      id: 'f18',
       q: ['Can a `Light` be `Off` and `On` at the same time?'],
       a: ['No,', 'it is `Off` **or** `On` — never both. That is why we call an enum an **or-type**.'],
     },
     {
       kind: 'qa',
-      id: 'f22',
-      q: ['What is the size of `Light`?'],
-      a: ['`2`: `1` for `Off`, plus `1` for `On`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f23',
-      q: ['What is the size of `Biscuit`?'],
-      qCode: {
+      id: 'f19',
+      q: ['Can an enum list three cases — like the biscuits in a tin?'],
+      a: ['Yes:'],
+      aCode: {
         look: 'editor',
         text: `type Biscuit =
     | Digestive
     | Hobnob
     | Shortbread`,
       },
-      a: ['`3`: `Digestive`, `Hobnob`, or `Shortbread`.'],
     },
     {
       kind: 'qa',
-      id: 'f24',
-      q: ['Can one case of an enum carry another value inside it — like a brightness `Level` when a lamp is on?'],
+      id: 'f20',
+      q: ['Can one case of an enum carry another value inside it — like a plate that is either empty or holds a `Biscuit`?'],
       a: [
         'Yes,',
         'put the type in parentheses right after the case name:',
-        '`Off` carries nothing, while `On(2)` carries a `Level`.',
+        '`Empty` carries nothing, while `Serving(Hobnob)` carries a `Biscuit`.',
       ],
       aCode: {
         look: 'editor',
-        text: `type Lamp = | Off | On(Level)`,
+        text: `type Plate =
+    | Empty
+    | Serving(Biscuit)`,
       },
     },
     {
       kind: 'qa',
-      id: 'f25',
-      q: ['Is `On(2)` a `Lamp`?'],
-      a: ['Yes,', 'because `2` is a `Level`.'],
+      id: 'f21',
+      q: ['Is `Serving(Hobnob)` a `Plate`?'],
+      a: ['Yes,', 'because `Hobnob` is a `Biscuit`.'],
     },
     {
       kind: 'qa',
-      id: 'f26',
-      q: ['Is `On(0)` a `Lamp`?'],
-      a: ['No,', 'because `Level` is `1..=3`, and `0` is not in `1..=3`.'],
+      id: 'f22',
+      q: ['Is `Serving(Off)` a `Plate`?'],
+      a: ['No,', 'because `Off` is a `Light`, not a `Biscuit`.'],
     },
     {
       kind: 'law',
@@ -326,36 +319,48 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
+      id: 'f23',
+      q: ['What is the size of `Light`?'],
+      a: ['`2`: `1` for `Off`, plus `1` for `On`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f24',
+      q: ['What is the size of `Biscuit`?'],
+      a: ['`3`: `Digestive`, `Hobnob`, or `Shortbread`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f25',
+      q: ['How many `Plate` values are `Empty`?'],
+      a: ['`1`: just `Empty`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f26',
+      q: ['How many `Plate` values have the shape `Serving(Biscuit)`?'],
+      a: ['`3`: `Serving(Digestive)`, `Serving(Hobnob)`, and `Serving(Shortbread)`.'],
+    },
+    {
+      kind: 'qa',
       id: 'f27',
-      q: ['How many `Lamp` values are `Off`?'],
-      a: ['`1`: just `Off`.'],
+      q: ['So what is the size of `Plate`?'],
+      a: ['`1 + 3 = 4`.', 'Because a `Plate` is `Empty` **or** `Serving(Biscuit)`, we **add** the sizes of its cases.'],
     },
     {
       kind: 'qa',
       id: 'f28',
-      q: ['How many `Lamp` values have the shape `On(Level)`?'],
-      a: ['`3`: `On(1)`, `On(2)`, and `On(3)` — one for each value of `Level`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f29',
-      q: ['So what is the size of `Lamp`?'],
-      a: ['`1 + 3 = 4`.', 'Because a `Lamp` is `Off` **or** `On(Level)`, we **add** the sizes of its cases.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f30',
-      q: ['What is the size of `Snack`?'],
+      q: ['What is the size of `Parcel`?'],
       qCode: {
         look: 'editor',
-        text: `type Snack =
-    | Empty
+        text: `type Parcel =
+    | Nothing
     | Crumb(Biscuit)
-    | Tea(Level)`,
+    | Bulb(Light)`,
       },
       a: [
-        '`1 + 3 + 3 = 7`.',
-        '`1` for `Empty`, plus `3` for `Crumb(Biscuit)`, plus `3` for `Tea(Level)`.',
+        '`1 + 3 + 2 = 6`.',
+        '`1` for `Nothing`, plus `3` for `Crumb(Biscuit)`, plus `2` for `Bulb(Light)`.',
       ],
     },
     {
@@ -366,31 +371,132 @@ export const ch1: Chapter = {
       ],
     },
 
-    // --- Part 3: And-Types (Structs) and Multiplication ---
+    // --- Part 3: Bounded Range Values ---
+    {
+      kind: 'qa',
+      id: 'f29',
+      q: ['What if we want a bounded slice of integers — say, from `0` up to `3`?'],
+      a: ['Write `0..=3`.', 'That is a **bounded range** type holding `0`, `1`, `2`, and `3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f30',
+      q: ['Is `0` in `0..=3`?'],
+      a: ['Yes,', 'because `0..=3` begins at `0`.'],
+    },
     {
       kind: 'qa',
       id: 'f31',
+      q: ['Is `3` in `0..=3`?'],
+      a: ['Yes,', 'the `=` in `..=` includes the upper bound `3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f32',
+      q: ['Is `4` in `0..=3`?'],
+      a: ['No,', 'because `4` is larger than `3`. It does not fit in `0..=3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f33',
+      q: ['What is the size of `0..=3`?'],
+      a: ['`4`: `0`, `1`, `2`, and `3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f34',
+      q: ['Is `3` in `0..3`?'],
+      a: ['No,', 'without `=`, `0..3` stops just before `3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f35',
+      q: ['What is the size of `0..3`?'],
+      a: ['`3`: only `0`, `1`, and `2`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f36',
+      q: ['Can we give a range a name?'],
+      a: ['Yes,', 'using the keyword `type`:'],
+      aCode: {
+        look: 'editor',
+        text: `type Level = 1..=3;`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f37',
+      q: ['Is `2` a `Level`?'],
+      a: ['Yes,', 'because `2` is in `1..=3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f38',
+      q: ['Is `0` a `Level`?'],
+      a: ['No,', 'because `Level` starts at `1`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f39',
+      q: ['What is the size of `Level`?'],
+      a: ['`3`: `1`, `2`, and `3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f40',
+      q: ['Can a case of an enum carry a range like `Level` — for a dimmer lamp that has a brightness only when it is on?'],
+      a: ['Yes:'],
+      aCode: {
+        look: 'editor',
+        text: `type Lamp = | Off | On(Level)`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f41',
+      q: ['Is `On(0)` a `Lamp`?'],
+      a: ['No,', 'because `0` is not in `1..=3`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f42',
+      q: ['By the First Rule of Type Sizes, what is the size of `Lamp`?'],
+      a: ['`1 + 3 = 4`: `Off`, `On(1)`, `On(2)`, and `On(3)`.'],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Ranges',
+      body: [
+        'A bounded range `a..=b` or `a..b` is a finite slice of integers — every value outside its bounds is forbidden.',
+      ],
+    },
+
+    // --- Part 4: Structs (And-Types) & Second Rule of Type Sizes ---
+    {
+      kind: 'qa',
+      id: 'f43',
       q: ['Can a single `Light` remember both whether a lamp is on and how many times (`0..=3`) it was pressed?'],
       a: ['No,', 'a `Light` only remembers `Off` or `On`.'],
     },
     {
       kind: 'qa',
-      id: 'f32',
+      id: 'f44',
       q: ['Can a single `0..=3` remember both?'],
       a: ['No,', 'a `0..=3` only remembers a number from `0` to `3`.'],
     },
     {
       kind: 'qa',
-      id: 'f33',
+      id: 'f45',
       q: ['Can an enum hold both a `Light` and a `0..=3` at the same time?'],
       a: [
         'No,',
-        'an enum holds one case **or** the other, never both together.',
+        'by the Law of Or-Types, an enum holds one case **or** the other, never both together.',
       ],
     },
     {
       kind: 'qa',
-      id: 'f34',
+      id: 'f46',
       q: ['Can we make a box that holds a `Light` **and** a `0..=3` at the same time, each with its own label?'],
       a: [
         'Yes,',
@@ -407,7 +513,7 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f35',
+      id: 'f47',
       q: ['What are `light` and `presses` inside `struct DeskLamp`?'],
       a: [
         'They are the **fields** of `DeskLamp`.',
@@ -416,7 +522,7 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f36',
+      id: 'f48',
       q: ['How do we make one `DeskLamp` value — off, with zero presses?'],
       a: [
         'Write the struct’s name and give a value to every field inside `{ ... }`:',
@@ -425,19 +531,19 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f37',
+      id: 'f49',
       q: ['Is `DeskLamp { light: On, presses: 2 }` a valid `DeskLamp`?'],
       a: ['Yes,', 'because `On` is a `Light` and `2` is in `0..=3`.'],
     },
     {
       kind: 'qa',
-      id: 'f38',
+      id: 'f50',
       q: ['Is `DeskLamp { light: Off }` a valid `DeskLamp`?'],
       a: ['No,', 'because it left out `presses`. Every field of a `struct` must be filled.'],
     },
     {
       kind: 'qa',
-      id: 'f39',
+      id: 'f51',
       q: ['Is `DeskLamp { light: Off, presses: 4 }` a valid `DeskLamp`?'],
       a: [
         'No,',
@@ -446,10 +552,8 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f40',
-      q: [
-        'If `d` is `DeskLamp { light: On, presses: 2 }`, how do we read its `light` field?',
-      ],
+      id: 'f52',
+      q: ['If `d` is `DeskLamp { light: On, presses: 2 }`, how do we read its `light` field?'],
       a: ['Write `d.light`, which is `On`.', 'In the same way, `d.presses` is `2`. A dot reads one field out of a `struct`.'],
     },
     {
@@ -461,7 +565,7 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f41',
+      id: 'f53',
       q: ['How many `DeskLamp` values have `light: Off`?'],
       a: [
         '`4`:',
@@ -473,7 +577,7 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f42',
+      id: 'f54',
       q: ['How many `DeskLamp` values have `light: On`?'],
       a: [
         '`4` more:',
@@ -482,7 +586,7 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f43',
+      id: 'f55',
       q: ['So what is the size of `DeskLamp`?'],
       a: [
         '`4 + 4 = 2 × 4 = 8`.',
@@ -491,7 +595,7 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f44',
+      id: 'f56',
       q: ['How many `TeaTray` values have `biscuit: Digestive`?'],
       qCode: {
         look: 'editor',
@@ -504,13 +608,13 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f45',
+      id: 'f57',
       q: ['What is the size of `TeaTray`?'],
       a: ['`3 × 3 = 9`.', 'Three biscuits, times three tea levels.'],
     },
     {
       kind: 'qa',
-      id: 'f46',
+      id: 'f58',
       q: ['What is the size of `Desk`?'],
       qCode: {
         look: 'editor',
@@ -526,7 +630,7 @@ export const ch1: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f47',
+      id: 'f59',
       q: ['If we add `dusty: Bool` to `Desk`, what is the new size of `Desk`?'],
       a: [
         '`20 × 2 = 40`.',
@@ -541,73 +645,10 @@ export const ch1: Chapter = {
       ],
     },
 
-    // --- Part 4: Atoms ---
-    {
-      kind: 'qa',
-      id: 'f48',
-      q: ['Can we declare a type of distinct names — like workers or servers — without listing how many there are yet?'],
-      a: [
-        'Yes,',
-        'write `type Worker;` with a semicolon and no `=`:',
-        'That declares an **atom sort**. Its values are distinct names (such as `w1`, `w2`, `w3`) chosen later.',
-      ],
-      aCode: {
-        look: 'editor',
-        text: `type Worker;`,
-      },
-    },
-    {
-      kind: 'qa',
-      id: 'f49',
-      q: ['If `w1` and `w2` are two distinct values of `Worker`, can we ask `w1 == w2`?'],
-      a: ['Yes,', 'and the answer is `false`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f50',
-      q: ['Can we ask `w1 == w1`?'],
-      a: ['Yes,', 'and the answer is `true`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f51',
-      q: ['Can we ask `w1 != w2`?'],
-      a: ['Yes,', 'and the answer is `true`.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f52',
-      q: ['Can we ask `w1 + w2`?'],
-      a: ['No,', 'because workers are not numbers — you cannot add two workers together.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f53',
-      q: ['Can we ask `w1 < w2`?'],
-      a: ['No,', 'because atoms have no order. One worker is not smaller than another.'],
-    },
-    {
-      kind: 'qa',
-      id: 'f54',
-      q: ['Can we ask `w1 == 1`?'],
-      a: [
-        'No,',
-        'by the Law of Values: `w1` is a `Worker` and `1` is an `Int`, so they cannot be compared.',
-      ],
-    },
-    {
-      kind: 'law',
-      title: 'The Law of Atoms',
-      body: [
-        'An atom is a pure identity with no inner structure and no order.',
-        'Two atoms of the same sort can only be tested for equality (`==`) or difference (`!=`).',
-      ],
-    },
-
     // --- Part 5: States ---
     {
       kind: 'qa',
-      id: 'f55',
+      id: 'f60',
       q: [
         'When a `struct` value like `DeskLamp { light: Off, presses: 0 }` holds everything a system remembers at one instant, what do we call it?',
       ],
