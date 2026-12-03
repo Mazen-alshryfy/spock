@@ -29,7 +29,6 @@ use crate::{
     lower::PackedProgram,
 };
 
-const MAX_CUDA_BYTES: usize = 8 * 1024 * 1024;
 const COMPILE_DEADLINE_SECS: u64 = 20;
 const BLOCK_THREADS: u32 = 256;
 
@@ -598,11 +597,11 @@ fn compile_cuda_to_ptx(
     deadline: Instant,
     allow_cache: bool,
 ) -> Result<(String, Option<std::path::PathBuf>, bool), String> {
-    if src.len() > MAX_CUDA_BYTES {
+    if src.len() > crate::msl::MAX_SOURCE_BYTES {
         return Err(format!(
             "generated CUDA ({} bytes) exceeds GPU compile cap of {} bytes",
             src.len(),
-            MAX_CUDA_BYTES
+            crate::msl::MAX_SOURCE_BYTES
         ));
     }
     let Some(clang) = find_clang() else {
@@ -880,7 +879,7 @@ pub fn run_cuda(
     let t_compile = Instant::now();
     // Cumulative compile-only budget across tiers (never counts BFS wall time: P2-AQ).
     let mut compile_budget = std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
-    let src = emit_cuda(prog);
+    let src = emit_cuda(prog)?;
     let (module, clang_ms, ptxas_ms, ptx_len) = compile_and_load(&ctx, &src, &mut compile_budget)?;
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
     if std::env::var_os("SPOCK_CUDA_DEBUG").is_some() {
@@ -909,7 +908,7 @@ pub fn run_cuda(
             return Ok(res);
         }
         let t2 = Instant::now();
-        let src2 = emit_cuda_inline63(prog);
+        let src2 = emit_cuda_inline63(prog)?;
         let (mod2, _, _, _) = compile_and_load(&ctx, &src2, &mut compile_budget)?;
         let c2 = compile_ms + t2.elapsed().as_secs_f64() * 1000.0;
         if let Some(res) = run_inline63(
@@ -925,7 +924,7 @@ pub fn run_cuda(
             return Ok(res);
         }
         let t3 = Instant::now();
-        let src3 = emit_cuda_slab(prog);
+        let src3 = emit_cuda_slab(prog)?;
         let (mod3, _, _, _) = compile_and_load(&ctx, &src3, &mut compile_budget)?;
         let c3 = c2 + t3.elapsed().as_secs_f64() * 1000.0;
         return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
@@ -944,7 +943,7 @@ pub fn run_cuda(
             return Ok(res);
         }
         let t3 = Instant::now();
-        let src3 = emit_cuda_slab(prog);
+        let src3 = emit_cuda_slab(prog)?;
         let (mod3, _, _, _) = compile_and_load(&ctx, &src3, &mut compile_budget)?;
         let c3 = compile_ms + t3.elapsed().as_secs_f64() * 1000.0;
         return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
@@ -1209,7 +1208,7 @@ fn run_quot32(
         } else {
             if scatter_mod.is_none() {
                 let ts = Instant::now();
-                let src_sc = emit_cuda_quot32_scatter(prog);
+                let src_sc = emit_cuda_quot32_scatter(prog)?;
                 let (m, _, _, _) = compile_and_load(ctx, &src_sc, compile_budget)?;
                 let fs = m.func("expand_scatter")?;
                 let fi = m.func("insert_partitions")?;
@@ -1638,7 +1637,7 @@ fn run_inline63(
         } else {
             if scatter_mod.is_none() {
                 let ts = Instant::now();
-                let src_sc = emit_cuda_inline63_scatter(prog);
+                let src_sc = emit_cuda_inline63_scatter(prog)?;
                 let (m, _, _, _) = compile_and_load(ctx, &src_sc, compile_budget)?;
                 let fs = m.func("expand_scatter_i63")?;
                 let fi = m.func("insert_partitions_i63")?;

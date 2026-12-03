@@ -143,6 +143,14 @@ Compiler & codegen highlights:
   capacities (`3 -> 7 -> 15 -> 31`) with canonical zero-padding.
 - Multi-word `WideSet` (`65..=512` elements) with sound per-chunk `possible` bitmasks,
   `{ m for m in S if static_pred(m) } -> S & mask` folding, and bitmask-collapsed quantifiers.
+- Bounded lowering (P1-V). A quantifier over a multi-word set of a linear domain lowers to one
+  runtime loop over the words (`QuantBits` with `words`), in ascending order, under the same
+  per-thread trip budget as `QuantRange`; it used to unroll one body per element, so nesting cost
+  `|domain|^depth` lowerings with no bound. A body that ignores its binder is lowered once, as
+  `nonempty(S) && B` or `nonempty(S) => B`, with every runtime word evaluated first. Whatever still
+  unrolls is charged against a program-wide budget of 4M expression nodes, a lowered program may
+  hold at most 1M nodes (the corpus peaks at 929K and 124K), and MSL/CUDA emission stops as soon as
+  the source passes 8 MiB instead of building it whole first. All three fall back to the CPU.
 - `PreStep::Let` common subexpression elimination, straight-line per-action `run_actions`
   (eliminating `enabled_mask` + `switch(k)` warp divergence), constant-indexed `get_word`/`set_word`
   switches (`w <= 16`) for Apple GPU LLVM SROA register promotion, automatic per-action `noinline`

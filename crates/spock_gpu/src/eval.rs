@@ -349,23 +349,29 @@ fn eval_expr(
             let idx = if *is_max { 63 - bits.leading_zeros() } else { bits.trailing_zeros() };
             Ok(*domain_lo + i64::from(idx))
         }
-        PExpr::QuantBits { exists, var, set, domain_lo, domain_len, body } => {
-            let mut bits = eval_expr(set, cur, next, vars)? as u64;
-            while bits != 0 {
-                let idx = bits.trailing_zeros();
-                bits &= bits - 1;
-                if idx >= *domain_len {
-                    break;
-                }
-                vars.push((*var, *domain_lo + i64::from(idx)));
-                let res = eval_expr(body, cur, next, vars);
-                vars.pop();
-                let truth = res? != 0;
-                if *exists && truth {
-                    return Ok(1);
-                }
-                if !*exists && !truth {
-                    return Ok(0);
+        PExpr::QuantBits { exists, var, words, domain_lo, domain_len, body } => {
+            // Every word is evaluated before the first body, as the generated code does.
+            let mut sets = Vec::with_capacity(words.len());
+            for w in words {
+                sets.push(eval_expr(w, cur, next, vars)? as u64);
+            }
+            for (w, mut bits) in (0u32..).zip(sets) {
+                while bits != 0 {
+                    let idx = 64 * w + bits.trailing_zeros();
+                    bits &= bits - 1;
+                    if idx >= *domain_len {
+                        break;
+                    }
+                    vars.push((*var, *domain_lo + i64::from(idx)));
+                    let res = eval_expr(body, cur, next, vars);
+                    vars.pop();
+                    let truth = res? != 0;
+                    if *exists && truth {
+                        return Ok(1);
+                    }
+                    if !*exists && !truth {
+                        return Ok(0);
+                    }
                 }
             }
             Ok(i64::from(!*exists))

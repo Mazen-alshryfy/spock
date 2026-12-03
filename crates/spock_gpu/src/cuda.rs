@@ -13,7 +13,7 @@
 
 use crate::{
     lower::PackedProgram,
-    msl::{CodegenTarget, emit_body},
+    msl::{CodegenTarget, SourceTooLarge, emit_body, within_cap},
 };
 
 /// Header-free CUDA/PTX preamble compatible with `clang++ -nocudainc -nocudalib`, `libnvrtc`,
@@ -157,9 +157,9 @@ __device__ static inline uint warp_broadcast_first(uint v) {
 
 /// Emits complete primary CUDA C++ source for `prog` (direct + rehash kernels only;
 /// partitioned scatter/insert kernels are emitted lazily when the table exceeds L2).
-pub fn emit_cuda(prog: &PackedProgram) -> String {
+pub fn emit_cuda(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     let loop_switch = prog.layout.total_bits <= 63 || prog.actions.len() > 24;
-    let mut s = emit_body(prog, CodegenTarget::Cuda, loop_switch);
+    let mut s = emit_body(prog, CodegenTarget::Cuda, loop_switch)?;
     if prog.layout.total_bits <= 52 {
         s.push_str(CUDA_QUOT32_COMMON);
         s.push_str(CUDA_QUOT32_DIRECT);
@@ -171,38 +171,38 @@ pub fn emit_cuda(prog: &PackedProgram) -> String {
     } else {
         s.push_str(CUDA_SLAB_KERNELS);
     }
-    s
+    within_cap(s, CodegenTarget::Cuda)
 }
 
 /// Emits lazy L2-resident partitioned QUOT32 scatter + insert kernels.
-pub fn emit_cuda_quot32_scatter(prog: &PackedProgram) -> String {
-    let mut s = emit_body(prog, CodegenTarget::Cuda, false);
+pub fn emit_cuda_quot32_scatter(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
+    let mut s = emit_body(prog, CodegenTarget::Cuda, false)?;
     s.push_str(CUDA_QUOT32_COMMON);
     s.push_str(CUDA_QUOT32_SCATTER);
-    s
+    within_cap(s, CodegenTarget::Cuda)
 }
 
 /// Emits INLINE63 explicitly (rare fallback if QUOT32 overflows probe distance).
-pub fn emit_cuda_inline63(prog: &PackedProgram) -> String {
+pub fn emit_cuda_inline63(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     let mut tmp = prog.clone();
     tmp.layout.total_bits = 53;
     emit_cuda(&tmp)
 }
 
 /// Emits lazy L2-resident partitioned INLINE63 scatter + insert kernels (native 64-bit CAS).
-pub fn emit_cuda_inline63_scatter(prog: &PackedProgram) -> String {
-    let mut s = emit_body(prog, CodegenTarget::Cuda, false);
+pub fn emit_cuda_inline63_scatter(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
+    let mut s = emit_body(prog, CodegenTarget::Cuda, false)?;
     s.push_str(CUDA_INLINE63_COMMON);
     s.push_str(CUDA_INLINE63_SCATTER);
-    s
+    within_cap(s, CodegenTarget::Cuda)
 }
 
 /// Emits two-phase exact SLAB kernels explicitly (rare fallback if QUOT32 & INLINE63 overflow).
-pub fn emit_cuda_slab(prog: &PackedProgram) -> String {
+pub fn emit_cuda_slab(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     let loop_switch = prog.actions.len() > 24;
-    let mut s = emit_body(prog, CodegenTarget::Cuda, loop_switch);
+    let mut s = emit_body(prog, CodegenTarget::Cuda, loop_switch)?;
     s.push_str(CUDA_SLAB_KERNELS);
-    s
+    within_cap(s, CodegenTarget::Cuda)
 }
 
 const CUDA_QUOT32_COMMON: &str = r#"__device__ inline uint64_t biject_b(uint2 s) {

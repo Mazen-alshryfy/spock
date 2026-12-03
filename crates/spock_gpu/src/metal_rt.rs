@@ -315,18 +315,17 @@ fn decode_fault(prog: &PackedProgram, st: StatusWords, depth: u32) -> Option<Pac
 }
 
 /// Runs `prog` on the system's default Apple Silicon Metal GPU.
-const MAX_MSL_BYTES: usize = 8 * 1024 * 1024;
 const COMPILE_DEADLINE_SECS: u64 = 20;
 
 fn compile_library_with_deadline(
     msl: String,
     kernel_names: &'static [&'static str],
 ) -> Result<(metal::Library, Vec<ComputePipelineState>), String> {
-    if msl.len() > MAX_MSL_BYTES {
+    if msl.len() > crate::msl::MAX_SOURCE_BYTES {
         return Err(format!(
             "generated MSL ({} bytes) exceeds GPU compile cap of {} bytes",
             msl.len(),
-            MAX_MSL_BYTES
+            crate::msl::MAX_SOURCE_BYTES
         ));
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -395,7 +394,7 @@ pub fn run_metal(
     let queue = device.new_command_queue();
 
     let t_compile = Instant::now();
-    let msl = emit_msl(prog);
+    let msl = emit_msl(prog)?;
 
     if prog.layout.total_bits <= 52 {
         // Compile ONLY `expand_and_insert` upfront; lazily compile `rehash_table`,
@@ -418,7 +417,7 @@ pub fn run_metal(
             return Ok(res);
         }
         // Rare fallback if QUOT32 hit probe-distance or frontier-buffer overflow: try inline62, then SLAB.
-        let msl2 = emit_msl_inline62(prog);
+        let msl2 = emit_msl_inline62(prog)?;
         let (lib2, pipes2) = compile_library_with_deadline(
             msl2,
             &["expand_frontier", "claim_candidates", "commit_winners"],
@@ -440,7 +439,7 @@ pub fn run_metal(
         )? {
             return Ok(res);
         }
-        let msl3 = emit_msl_slab_partitioned(prog);
+        let msl3 = emit_msl_slab_partitioned(prog)?;
         let pipes3 = compile_pipelines_with_deadline(
             msl3,
             &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
@@ -484,7 +483,7 @@ pub fn run_metal(
         )? {
             return Ok(res);
         }
-        let msl3 = emit_msl_slab_partitioned(prog);
+        let msl3 = emit_msl_slab_partitioned(prog)?;
         let pipes3 = compile_pipelines_with_deadline(
             msl3,
             &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
@@ -528,7 +527,7 @@ pub fn run_metal(
         )? {
             return Ok(res);
         }
-        let msl_p = emit_msl_slab_partitioned(prog);
+        let msl_p = emit_msl_slab_partitioned(prog)?;
         let pipes_p = compile_pipelines_with_deadline(
             msl_p,
             &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
@@ -913,7 +912,7 @@ fn run_quot32(
             // insert in partition-ordered TG waves keeping 1-2 4 MiB partitions hot in SLC!
             if scatter_pipes.is_none() {
                 let ts = Instant::now();
-                let msl_sc = emit_msl_quot32_scatter(prog);
+                let msl_sc = emit_msl_quot32_scatter(prog)?;
                 let pipes = compile_pipelines_with_deadline(
                     msl_sc,
                     &["expand_scatter", "insert_partitions"],
@@ -1362,7 +1361,7 @@ fn run_inline62(
             // Radix-Partitioned SLC-resident INLINE62 mode!
             if scatter_pipes.is_none() {
                 let ts = Instant::now();
-                let msl_sc = emit_msl_inline62_scatter(prog);
+                let msl_sc = emit_msl_inline62_scatter(prog)?;
                 let pipes = compile_pipelines_with_deadline(
                     msl_sc,
                     &["expand_scatter", "claim_partitions"],

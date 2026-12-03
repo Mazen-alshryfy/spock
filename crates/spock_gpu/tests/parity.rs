@@ -2204,3 +2204,99 @@ model many_viol { init = State::init; next = State::next; invariants = [State::m
         GpuCheckResult::Ineligible(e) => panic!("P1-U many_viol ineligible: {e}"),
     }
 }
+
+/// P1-V: quantifiers over multi-word sets (65 to 512 elements) lower to one runtime loop over
+/// the words instead of one body per element, keep the CPU's ascending order across words
+/// (so a lower element's error still beats a later `false`, and vice versa), and nested or
+/// binder-free bodies stay small. Each model must match the CPU engine exactly.
+#[test]
+fn parity_p1v_wide_quantifiers() {
+    let src = r#"
+struct State { f: Set<0..=99>, k: 0..=4 }
+impl State {
+    action init() -> State { State { f: {5, 64}, k: 0 } }
+    action init1() -> State { State { f: {1}, k: 0 } }
+    action grow(self) -> State {
+        require self.k < 4;
+        Self { f: self.f | {(self.k * 31 + 7) % 100}, k: self.k + 1 }
+    }
+    action shrink(self) -> State {
+        require self.k < 4;
+        if self.k == 3 { Self { f: {}, k: 4 } } else { Self { f: self.f | {(self.k * 31 + 7) % 100}, k: self.k + 1 } }
+    }
+    action go(self) -> State { require self.k == 0; Self { f: {5, 64, 70}, k: 1 } }
+    fn below_69(self) -> Bool { all x in self.f { x != 69 } }
+    fn has_high(self) -> Bool { any x in self.f { x >= 64 } }
+    fn has_max(self) -> Bool { all x in self.f { any y in self.f { y >= x } } }
+    fn sums(self) -> Bool { all x in self.f { all y in self.f { x + y <= 198 } } }
+    fn unused_all(self) -> Bool { all x in self.f { self.k < 4 } }
+    fn unused_any(self) -> Bool { !(any x in self.f { self.k == 4 }) }
+    fn nested_unused(self) -> Bool { any x in self.f { all y in self.f { self.k <= 4 } } || self.f.is_empty() }
+    fn error_first(self) -> Bool { all x in self.f { x != 64 && 100 / (x - 5) > -1000 } }
+    fn false_first(self) -> Bool { all x in self.f { x != 5 && 100 / (x - 64) > -1000 } }
+}
+model viol { init = State::init; next = State::grow; invariants = [State::below_69]; deadlock = false; }
+model holds { init = State::init; next = State::grow; invariants = [State::has_high, State::has_max, State::sums, State::nested_unused]; deadlock = false; }
+model unused_viol { init = State::init; next = State::grow; invariants = [State::unused_all]; deadlock = false; }
+model unused_empty { init = State::init; next = State::shrink; invariants = [State::unused_all, State::unused_any, State::nested_unused]; deadlock = false; }
+model error_first { init = State::init1; next = State::go; invariants = [State::error_first]; deadlock = false; }
+model false_first { init = State::init1; next = State::go; invariants = [State::false_first]; deadlock = false; }
+"#;
+    for m in ["viol", "holds", "unused_viol", "unused_empty", "error_first", "false_first"] {
+        assert_parity(&format!("p1v::{m}"), &load_src(src, m));
+    }
+
+    // The bound-binder models must really take the multi-word loop, not an unrolled tree.
+    let opts = Options::default();
+    for m in ["viol", "holds", "error_first"] {
+        let prog = load_src(src, m);
+        let spock_engine::Seed::Ready { consts, init_states, .. } =
+            spock_engine::seed(&prog, &opts)
+        else {
+            panic!("p1v::{m}: unexpected Seed::Done");
+        };
+        let pp = spock_gpu::lower::lower(&prog, &consts, &init_states, 6, 3, false)
+            .unwrap_or_else(|e| panic!("p1v::{m}: ineligible: {e}"));
+        let msl = spock_gpu::msl::emit_msl(&pp).expect("p1v msl");
+        assert!(msl.contains("_w[2] = {"), "p1v::{m}: no multi-word quantifier loop");
+    }
+}
+
+/// P1-V: lowering is bounded. Nested quantifiers that would unroll into millions of bodies, or
+/// a program past the source cap, are rejected for the CPU in about a second instead of
+/// growing until memory runs out, and the CPU answer is unchanged.
+#[test]
+fn p1v_unbounded_unroll_is_ineligible() {
+    let src = r#"
+type R = 0..=63;
+struct State { f: Set<0..=99>, k: 0..=3 }
+impl State {
+    action init() -> State { State { f: {0, 49, 63, 95}, k: 0 } }
+    action b(self) -> State { require self.k < 3; Self { k: self.k + 1, f: (self.f - {49}) | {self.k + 10} } }
+    fn wide4(self) -> Bool { all a in self.f { all b in self.f { all c in self.f { all d in self.f { a + b + c + d >= 0 } } } } }
+    fn type4(self) -> Bool { all a: R { all b: R { all c: R { all d: R { a + b + c + d + self.k >= 0 } } } } }
+    fn type3(self) -> Bool { all a: R { all b: R { all c: R { a + b + c + self.k >= 0 } } } }
+}
+model wide4 { init = State::init; next = State::b; invariants = [State::wide4]; deadlock = false; }
+model type4 { init = State::init; next = State::b; invariants = [State::type4]; deadlock = false; }
+model type3 { init = State::init; next = State::b; invariants = [State::type3]; deadlock = false; }
+"#;
+    let opts = Options::default();
+    for (m, why) in
+        [("wide4", "trip product"), ("type4", "quantifier unrolling"), ("type3", "compile cap")]
+    {
+        let prog = load_src(src, m);
+        let t = std::time::Instant::now();
+        let res = gpu_check(&prog, &opts, Backend::Auto).expect("p1v gpu_check");
+        let elapsed = t.elapsed();
+        match res {
+            GpuCheckResult::Ineligible(e) => {
+                assert!(e.reason.contains(why), "p1v::{m}: wrong reason: {e}")
+            }
+            GpuCheckResult::Checked { .. } => panic!("p1v::{m}: unexpectedly ran on the GPU"),
+        }
+        assert!(elapsed.as_secs_f64() < 10.0, "p1v::{m}: took {elapsed:?} to give up");
+        let cpu = cpu_check(&prog, &opts);
+        assert!(matches!(cpu.outcome, Outcome::Ok), "p1v::{m}: cpu {:?}", cpu.outcome);
+    }
+}

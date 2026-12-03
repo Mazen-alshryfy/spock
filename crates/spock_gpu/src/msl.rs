@@ -10,8 +10,56 @@ use std::fmt::Write;
 
 use crate::{
     cuda::CUDA_PREAMBLE,
-    lower::{FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef},
+    lower::{
+        FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef, count_action_nodes,
+    },
 };
+
+/// Largest MSL or CUDA source handed to a GPU compiler. Compile time grows with the source, and a
+/// program past this runs on the CPU; emission stops as soon as the source passes it (P1-V).
+pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Emission stopped because the source passed [`MAX_SOURCE_BYTES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceTooLarge {
+    /// `"MSL"` or `"CUDA"`.
+    pub language: &'static str,
+    /// Bytes emitted when emission stopped.
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for SourceTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "generated {} passed the GPU compile cap of {MAX_SOURCE_BYTES} bytes (stopped at {} bytes)",
+            self.language, self.bytes
+        )
+    }
+}
+
+impl From<SourceTooLarge> for String {
+    fn from(e: SourceTooLarge) -> String {
+        e.to_string()
+    }
+}
+
+/// `s`, unless it has passed [`MAX_SOURCE_BYTES`].
+pub(crate) fn within_cap(s: String, target: CodegenTarget) -> Result<String, SourceTooLarge> {
+    check_cap(&s, target)?;
+    Ok(s)
+}
+
+fn check_cap(s: &str, target: CodegenTarget) -> Result<(), SourceTooLarge> {
+    if s.len() > MAX_SOURCE_BYTES {
+        let language = match target {
+            CodegenTarget::Msl => "MSL",
+            CodegenTarget::Cuda => "CUDA",
+        };
+        return Err(SourceTooLarge { language, bytes: s.len() });
+    }
+    Ok(())
+}
 
 /// Target GPU shading/compute language for shared `PackedProgram` body codegen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +73,11 @@ pub(crate) enum CodegenTarget {
 /// For QUOT32 (`total_bits <= 52`), emits ONLY the direct + rehash + prep kernels (a single
 /// instantiation of `run_actions`). Partitioned `expand_scatter` + `insert_partitions` are
 /// emitted lazily via [`emit_msl_quot32_scatter`] only when a model grows past 64 MiB.
-pub fn emit_msl(prog: &PackedProgram) -> String {
+pub fn emit_msl(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     let loop_switch = prog.layout.total_bits <= 62
         || prog.actions.len() > 48
         || (prog.actions.len() > 32 && prog.layout.words >= 8);
-    let mut s = emit_body(prog, CodegenTarget::Msl, loop_switch);
+    let mut s = emit_body(prog, CodegenTarget::Msl, loop_switch)?;
     if prog.layout.total_bits <= 52 {
         s.push_str(QUOT32_COMMON);
         s.push_str(QUOT32_DIRECT_KERNELS);
@@ -41,34 +89,40 @@ pub fn emit_msl(prog: &PackedProgram) -> String {
     } else {
         s.push_str(SLAB_FLAT_KERNELS);
     }
-    s
+    within_cap(s, CodegenTarget::Msl)
 }
 
 /// Emits the 2048-partition paged SLC-resident SLAB kernels lazily when a SLAB model exceeds 4M states.
-pub fn emit_msl_slab_partitioned(prog: &PackedProgram) -> String {
+pub fn emit_msl_slab_partitioned(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     let loop_switch = prog.actions.len() > 48;
-    let mut s = emit_body(prog, CodegenTarget::Msl, loop_switch);
+    let mut s = emit_body(prog, CodegenTarget::Msl, loop_switch)?;
     s.push_str(SLAB_KERNELS);
-    s
+    within_cap(s, CodegenTarget::Msl)
 }
 
 /// Emits the partitioned QUOT32 scatter+insert kernels lazily when `table_cap >= 64 MiB`.
-pub fn emit_msl_quot32_scatter(prog: &PackedProgram) -> String {
-    let mut s = emit_body(prog, CodegenTarget::Msl, false);
+pub fn emit_msl_quot32_scatter(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
+    let mut s = emit_body(prog, CodegenTarget::Msl, false)?;
     s.push_str(QUOT32_COMMON);
     s.push_str(QUOT32_SCATTER_KERNELS);
-    s
+    within_cap(s, CodegenTarget::Msl)
 }
 
 /// Emits the partitioned INLINE62 scatter+claim kernels lazily when `table_cap >= 64 MiB`.
-pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> String {
-    let mut s = emit_body(prog, CodegenTarget::Msl, false);
+pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
+    let mut s = emit_body(prog, CodegenTarget::Msl, false)?;
     s.push_str(INLINE62_COMMON);
     s.push_str(INLINE62_SCATTER_KERNELS);
-    s
+    within_cap(s, CodegenTarget::Msl)
 }
 
-pub(crate) fn emit_body(prog: &PackedProgram, target: CodegenTarget, loop_switch: bool) -> String {
+/// The shared body (helpers, predicates, actions, `run_actions`) of every MSL and CUDA source.
+/// Stops with [`SourceTooLarge`] as soon as the source passes [`MAX_SOURCE_BYTES`].
+pub(crate) fn emit_body(
+    prog: &PackedProgram,
+    target: CodegenTarget,
+    loop_switch: bool,
+) -> Result<String, SourceTooLarge> {
     let w = prog.layout.words;
     let num_actions = prog.actions.len();
     let mask_words = num_actions.div_ceil(32).max(1);
@@ -509,6 +563,7 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
 
     // Emit per-action fused guard + let + write functions `try_action_K`.
     // Eliminates `enabled_mask` + `mask[]` + `switch(k)` warp divergence AND enables `PreStep::Let`
+    check_cap(&s, target)?;
     // CSE across guards and writes! Outline (`noinline`) large action sets so compilers stay O(N).
     let total_action_nodes: usize = prog.actions.iter().map(count_action_nodes).sum();
     let outline_actions = total_action_nodes > 8000 || prog.actions.len() > 64;
@@ -553,6 +608,7 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
             emit_writes_msl(&mut s, &mut eg, prog, &act.writes, use_i32, "    ");
             writeln!(s, "    return true;\n}}\n").unwrap();
         }
+        check_cap(&s, target)?;
     }
 
     // Emit post-action step-property & constraint check helper.
@@ -687,11 +743,11 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
     writeln!(s, "    }}").unwrap();
     writeln!(s, "}}\n").unwrap();
 
-    s
+    within_cap(s, target)
 }
 
 /// Emits the inline62 MSL explicitly (used as the rare fallback if QUOT32 overflows probe/frontier).
-pub fn emit_msl_inline62(prog: &PackedProgram) -> String {
+pub fn emit_msl_inline62(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     let mut tmp = prog.clone();
     tmp.layout.total_bits = 53;
     emit_msl(&tmp)
@@ -2186,11 +2242,13 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                 res?;
                 1
             }
-            PExpr::QuantBits { var, set, domain_lo, domain_len, body, .. } => {
+            PExpr::QuantBits { var, words, domain_lo, domain_len, body, .. } => {
                 if *domain_len > 30 {
                     return None;
                 }
-                expr_bound(set, vars)?;
+                for w in words {
+                    expr_bound(w, vars)?;
+                }
                 let vb = domain_lo.checked_abs()?.checked_add(i64::from(*domain_len))?;
                 if vb > MAX_I32 {
                     return None;
@@ -2257,61 +2315,6 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
         && prog.terminal.as_ref().is_none_or(check_e)
 }
 
-fn count_pexpr_nodes(e: &PExpr) -> usize {
-    match e {
-        PExpr::Bool(_)
-        | PExpr::Int(_)
-        | PExpr::Bits(_)
-        | PExpr::Var(_)
-        | PExpr::Read { .. }
-        | PExpr::MapLen { .. } => 1,
-        PExpr::ReadIndexed { index, .. }
-        | PExpr::HasKey { index, .. }
-        | PExpr::BitSingleton { idx: index, .. }
-        | PExpr::Not(index)
-        | PExpr::Neg(index)
-        | PExpr::BitLen(index)
-        | PExpr::BitExtremum { set: index, .. }
-        | PExpr::CheckSeqCap { len: index, .. } => 1 + count_pexpr_nodes(index),
-        PExpr::Bin { lhs, rhs, .. }
-        | PExpr::BitIn { idx: lhs, set: rhs, .. }
-        | PExpr::BitRange { lo: lhs, hi: rhs, .. } => {
-            1 + count_pexpr_nodes(lhs) + count_pexpr_nodes(rhs)
-        }
-        PExpr::If { cond, then, otherwise } => {
-            1 + count_pexpr_nodes(cond) + count_pexpr_nodes(then) + count_pexpr_nodes(otherwise)
-        }
-        PExpr::Let { val, body, .. } => 1 + count_pexpr_nodes(val) + count_pexpr_nodes(body),
-        PExpr::QuantRange { lo, hi, body, .. } => {
-            2 + count_pexpr_nodes(lo) + count_pexpr_nodes(hi) + count_pexpr_nodes(body)
-        }
-        PExpr::QuantBits { set, body, .. } => 2 + count_pexpr_nodes(set) + count_pexpr_nodes(body),
-        PExpr::PackBits { parts } => {
-            1 + parts.iter().map(|(_, _, p)| count_pexpr_nodes(p)).sum::<usize>()
-        }
-        PExpr::ExtractBits { val, .. } => 1 + count_pexpr_nodes(val),
-    }
-}
-
-fn count_writes_nodes(writes: &[FieldWrite]) -> usize {
-    writes
-        .iter()
-        .map(|w| match w {
-            FieldWrite::Scalar { value, .. } => 1 + count_pexpr_nodes(value),
-            FieldWrite::Indexed { index, value, .. } => {
-                2 + count_pexpr_nodes(index) + count_pexpr_nodes(value)
-            }
-            FieldWrite::RemoveKey { index, .. } => 1 + count_pexpr_nodes(index),
-            FieldWrite::ZeroBits { .. } => 1,
-            FieldWrite::Cond { cond, then, otherwise } => {
-                1 + count_pexpr_nodes(cond)
-                    + count_writes_nodes(then)
-                    + count_writes_nodes(otherwise)
-            }
-        })
-        .sum()
-}
-
 fn pexpr_statically_false(e: &PExpr) -> bool {
     match e {
         PExpr::Bool(false) => true,
@@ -2326,18 +2329,6 @@ fn pexpr_statically_false(e: &PExpr) -> bool {
 
 fn action_is_dead_end(act: &crate::lower::FlatAction) -> bool {
     act.pre.iter().any(|s| matches!(s, PreStep::Guard(g) if pexpr_statically_false(g)))
-}
-
-fn count_action_nodes(a: &crate::lower::FlatAction) -> usize {
-    let pre_n: usize = a
-        .pre
-        .iter()
-        .map(|p| match p {
-            PreStep::Guard(g) => count_pexpr_nodes(g),
-            PreStep::Let { val, .. } => count_pexpr_nodes(val),
-        })
-        .sum();
-    pre_n + count_writes_nodes(&a.writes)
 }
 
 fn emit_writes_msl(
@@ -2510,8 +2501,8 @@ fn expr_is_pure(e: &PExpr, use_i32: bool) -> bool {
         PExpr::QuantRange { lo, hi, body, .. } => {
             expr_is_pure(lo, use_i32) && expr_is_pure(hi, use_i32) && expr_is_pure(body, use_i32)
         }
-        PExpr::QuantBits { set, body, .. } => {
-            expr_is_pure(set, use_i32) && expr_is_pure(body, use_i32)
+        PExpr::QuantBits { words, body, .. } => {
+            words.iter().all(|w| expr_is_pure(w, use_i32)) && expr_is_pure(body, use_i32)
         }
         PExpr::PackBits { parts } => {
             parts.iter().all(|(_, k, pe)| !write_can_fail(*k) && expr_is_pure(pe, use_i32))
@@ -2961,8 +2952,46 @@ impl ExprGen {
                 writeln!(out, "{ind}}}").unwrap();
                 dst
             }
-            PExpr::QuantBits { exists, var, set, domain_lo, domain_len, body } => {
-                let sv = self.emit(out, set, has_next, ind);
+            PExpr::QuantBits { exists, var, words, domain_lo, domain_len, body }
+                if words.len() > 1 =>
+            {
+                // Multi-word set (P1-V): one loop over the words around the one-word loop, so
+                // the body is emitted once. Words are evaluated up front, in order.
+                let wv: Vec<String> =
+                    words.iter().map(|w| self.emit(out, w, has_next, ind)).collect();
+                let dst = self.fresh("qb");
+                let n = wv.len();
+                let init_val = if *exists { "Val(0)" } else { "Val(1)" };
+                let hit_cond = if *exists { "!= Val(0)" } else { "== Val(0)" };
+                let hit_val = if *exists { "Val(1)" } else { "Val(0)" };
+                let ws = wv.iter().map(|v| format!("uint64_t({v})")).collect::<Vec<_>>().join(", ");
+                writeln!(out, "{ind}Val {dst} = {init_val};").unwrap();
+                writeln!(out, "{ind}uint64_t {dst}_w[{n}] = {{{ws}}};").unwrap();
+                writeln!(out, "{ind}for (uint {dst}_k = 0u; {dst}_k < {n}u && flags == 0u && {dst} == {init_val}; ++{dst}_k) {{").unwrap();
+                writeln!(out, "{ind}    uint64_t {dst}_s = {dst}_w[{dst}_k];").unwrap();
+                // The CUDA preamble is header-free (no `min`), so the last word's length is
+                // folded here.
+                let last = *domain_len as usize - 64 * (n - 1);
+                writeln!(out, "{ind}    uint {dst}_n = ({dst}_k + 1u < {n}u) ? 64u : {last}u;")
+                    .unwrap();
+                writeln!(out, "{ind}    for (uint {dst}_i = 0u; {dst}_i < {dst}_n && flags == 0u; ++{dst}_i) {{").unwrap();
+                writeln!(out, "{ind}        if ((({dst}_s >> {dst}_i) & 1ULL) == 0ULL) continue;")
+                    .unwrap();
+                writeln!(
+                    out,
+                    "{ind}        Val _v{var} = Val({domain_lo}) + Val(64u * {dst}_k + {dst}_i);"
+                )
+                .unwrap();
+                let bv = self.emit(out, body, has_next, &format!("{ind}        "));
+                writeln!(out, "{ind}        if (flags != 0u) break;").unwrap();
+                writeln!(out, "{ind}        if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}")
+                    .unwrap();
+                writeln!(out, "{ind}    }}").unwrap();
+                writeln!(out, "{ind}}}").unwrap();
+                dst
+            }
+            PExpr::QuantBits { exists, var, words, domain_lo, domain_len, body } => {
+                let sv = self.emit(out, &words[0], has_next, ind);
                 let dst = self.fresh("qb");
                 let init_val = if *exists { "Val(0)" } else { "Val(1)" };
                 let hit_cond = if *exists { "!= Val(0)" } else { "== Val(0)" };

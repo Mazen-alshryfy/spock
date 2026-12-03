@@ -25,6 +25,14 @@ const MAX_CONST_RANGE_MATERIALIZE: i64 = 4096;
 const MAX_QUANT_RANGE_SPAN: i64 = 65_536;
 /// Maximum constant set size unrolled into a quantifier PExpr tree.
 const MAX_CONST_QUANT_UNROLL: usize = 512;
+/// Most `PExpr` nodes that unrolling quantifiers may produce while lowering one program. Each
+/// unrolled body is charged its size, so a nested body is charged once per enclosing unroll and
+/// the cost of lowering itself stays bounded. Without it, nested unrolls lowered
+/// `|domain|^depth` bodies until memory ran out (P1-V).
+const MAX_UNROLL_NODES: usize = 1 << 22;
+/// Most `PExpr` nodes in one lowered program. Code size grows linearly with it, so this keeps
+/// a program that would blow past the MSL/CUDA source caps from being emitted at all (P1-V).
+const MAX_PROGRAM_NODES: usize = 1 << 20;
 
 /// Combine associative short-circuiting PBinOp::And / PBinOp::Or terms into a balanced binary
 /// tree (O(log2 N) depth) while preserving exact left-to-right short-circuiting and error order.
@@ -224,12 +232,14 @@ pub enum PExpr {
         set: Box<PExpr>,
         domain_lo: i64,
     },
-    /// Quantifier over members of a 64-bit bitset (`var` receives member index `0..domain_len`,
-    /// or `domain_lo + idx` when `is_int_domain` is true).
+    /// Quantifier over the members of a bitset of a linear domain, in ascending order: `var`
+    /// receives `domain_lo + idx` for each member index `idx`. `words` hold the set 64 members
+    /// at a time (`words[w]` bit `b` is member `64 * w + b`), so
+    /// `domain_len <= 64 * words.len()`; the body is emitted once whatever the width (P1-V).
     QuantBits {
         exists: bool,
         var: u32,
-        set: Box<PExpr>,
+        words: Vec<PExpr>,
         domain_lo: i64,
         domain_len: u32,
         body: Box<PExpr>,
@@ -494,7 +504,14 @@ pub fn lower(
         &field_int_bits,
     )?;
 
-    let mut ctx = LowerCtx { program, consts, layout: &layout, next_var: 0, quant_trip_budget: 1 };
+    let mut ctx = LowerCtx {
+        program,
+        consts,
+        layout: &layout,
+        next_var: 0,
+        quant_trip_budget: 1,
+        unroll_nodes: 0,
+    };
 
     // Lower `next` into flat ground actions.
     let next_action = &program.actions[program.model.next.index()];
@@ -530,7 +547,7 @@ pub fn lower(
         None => None,
     };
 
-    Ok(PackedProgram {
+    let prog = PackedProgram {
         layout,
         actions,
         invariants,
@@ -539,7 +556,110 @@ pub fn lower(
         step_constraints,
         deadlock: program.model.deadlock,
         terminal,
-    })
+    };
+    let nodes = count_program_nodes(&prog);
+    if nodes > MAX_PROGRAM_NODES {
+        return Err(Ineligible::new(format!(
+            "lowered GPU program has {nodes} expression nodes, over the limit of {MAX_PROGRAM_NODES}"
+        )));
+    }
+    Ok(prog)
+}
+
+/// Number of `PExpr` nodes in `e`.
+pub(crate) fn count_pexpr_nodes(e: &PExpr) -> usize {
+    match e {
+        PExpr::Bool(_)
+        | PExpr::Int(_)
+        | PExpr::Bits(_)
+        | PExpr::Var(_)
+        | PExpr::Read { .. }
+        | PExpr::MapLen { .. } => 1,
+        PExpr::ReadIndexed { index, .. }
+        | PExpr::HasKey { index, .. }
+        | PExpr::BitSingleton { idx: index, .. }
+        | PExpr::Not(index)
+        | PExpr::Neg(index)
+        | PExpr::BitLen(index)
+        | PExpr::BitExtremum { set: index, .. }
+        | PExpr::CheckSeqCap { len: index, .. } => 1 + count_pexpr_nodes(index),
+        PExpr::Bin { lhs, rhs, .. }
+        | PExpr::BitIn { idx: lhs, set: rhs, .. }
+        | PExpr::BitRange { lo: lhs, hi: rhs, .. } => {
+            1 + count_pexpr_nodes(lhs) + count_pexpr_nodes(rhs)
+        }
+        PExpr::If { cond, then, otherwise } => {
+            1 + count_pexpr_nodes(cond) + count_pexpr_nodes(then) + count_pexpr_nodes(otherwise)
+        }
+        PExpr::Let { val, body, .. } => 1 + count_pexpr_nodes(val) + count_pexpr_nodes(body),
+        PExpr::QuantRange { lo, hi, body, .. } => {
+            2 + count_pexpr_nodes(lo) + count_pexpr_nodes(hi) + count_pexpr_nodes(body)
+        }
+        PExpr::QuantBits { words, body, .. } => {
+            2 + words.iter().map(count_pexpr_nodes).sum::<usize>() + count_pexpr_nodes(body)
+        }
+        PExpr::PackBits { parts } => {
+            1 + parts.iter().map(|(_, _, p)| count_pexpr_nodes(p)).sum::<usize>()
+        }
+        PExpr::ExtractBits { val, .. } => 1 + count_pexpr_nodes(val),
+    }
+}
+
+/// Number of `PExpr` nodes in `writes`, plus one per write.
+pub(crate) fn count_writes_nodes(writes: &[FieldWrite]) -> usize {
+    writes
+        .iter()
+        .map(|w| match w {
+            FieldWrite::Scalar { value, .. } => 1 + count_pexpr_nodes(value),
+            FieldWrite::Indexed { index, value, .. } => {
+                2 + count_pexpr_nodes(index) + count_pexpr_nodes(value)
+            }
+            FieldWrite::RemoveKey { index, .. } => 1 + count_pexpr_nodes(index),
+            FieldWrite::ZeroBits { .. } => 1,
+            FieldWrite::Cond { cond, then, otherwise } => {
+                1 + count_pexpr_nodes(cond)
+                    + count_writes_nodes(then)
+                    + count_writes_nodes(otherwise)
+            }
+        })
+        .sum()
+}
+
+/// Number of `PExpr` nodes in a flat action's guards, lets and writes.
+pub(crate) fn count_action_nodes(a: &FlatAction) -> usize {
+    let pre_n: usize = a
+        .pre
+        .iter()
+        .map(|p| match p {
+            PreStep::Guard(g) => count_pexpr_nodes(g),
+            PreStep::Let { val, .. } => count_pexpr_nodes(val),
+        })
+        .sum();
+    pre_n + count_writes_nodes(&a.writes)
+}
+
+fn count_program_nodes(prog: &PackedProgram) -> usize {
+    let preds = prog
+        .invariants
+        .iter()
+        .chain(&prog.step_properties)
+        .map(|(_, e)| e)
+        .chain(&prog.constraints)
+        .chain(&prog.step_constraints)
+        .chain(&prog.terminal);
+    prog.actions.iter().map(count_action_nodes).sum::<usize>()
+        + preds.map(count_pexpr_nodes).sum::<usize>()
+}
+
+/// Whether `local` occurs in `e`.
+fn expr_mentions_local(e: &Expr, local: LocalId) -> bool {
+    let mut found = false;
+    e.visit(&mut |sub| {
+        if matches!(sub.kind, ExprKind::Local(l) if l == local) {
+            found = true;
+        }
+    });
+    found
 }
 
 /// Symbolic value during lowering (tracks static constants, state slices, and runtime `PExpr`s).
@@ -624,6 +744,8 @@ struct LowerCtx<'a> {
     next_var: u32,
     /// Product of enclosing `QuantRange` trip counts (prevents nested 65536 × 65536 GPU stalls).
     quant_trip_budget: i64,
+    /// `PExpr` nodes produced by quantifier unrolling so far, against `MAX_UNROLL_NODES`.
+    unroll_nodes: usize,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -631,6 +753,17 @@ impl<'a> LowerCtx<'a> {
         let id = self.next_var;
         self.next_var += 1;
         id
+    }
+
+    /// Charges one unrolled quantifier body against `MAX_UNROLL_NODES`.
+    fn charge_unroll(&mut self, body: &PExpr) -> Result<(), Ineligible> {
+        self.unroll_nodes = self.unroll_nodes.saturating_add(1 + count_pexpr_nodes(body));
+        if self.unroll_nodes > MAX_UNROLL_NODES {
+            return Err(Ineligible::new(format!(
+                "quantifier unrolling exceeds the GPU limit of {MAX_UNROLL_NODES} expression nodes"
+            )));
+        }
+        Ok(())
     }
 
     fn lower_state_pred(
@@ -3666,6 +3799,14 @@ impl<'a> LowerCtx<'a> {
         let Some(((local, dom), rest)) = binders.split_first() else {
             return self.lower_expr(body, env, depth);
         };
+        // A body that never reads the binder has the same value for every element, so the
+        // quantifier is that value over a non-empty domain and `!exists` over an empty one:
+        // lower it once instead of once per element (P1-V). Errors are the body's, as on the CPU.
+        let binder_unused = !expr_mentions_local(body, *local)
+            && !rest.iter().any(|(_, d)| match d {
+                Domain::Set(e) => expr_mentions_local(e, *local),
+                Domain::Type(_) => false,
+            });
         let lower_rest = |this: &mut Self, env2: &[Option<Sym>]| -> Result<PExpr, Ineligible> {
             let s = if rest.is_empty() {
                 this.lower_expr(body, env2, depth)?
@@ -3677,12 +3818,22 @@ impl<'a> LowerCtx<'a> {
         match dom {
             Domain::Type(ty) => {
                 let vals = finite_domain(self.program, self.consts, *ty, 64)?;
+                if binder_unused {
+                    let Some(v) = vals.into_iter().next() else {
+                        return Ok(Sym::Expr(PExpr::Bool(!exists), ret_ty));
+                    };
+                    let mut env2 = env.to_vec();
+                    env2[local.index()] = Some(Sym::Const(v));
+                    return Ok(Sym::Expr(lower_rest(self, &env2)?, ret_ty));
+                }
                 let op = if exists { PBinOp::Or } else { PBinOp::And };
                 let mut items = Vec::with_capacity(vals.len());
                 for v in vals {
                     let mut env2 = env.to_vec();
                     env2[local.index()] = Some(Sym::Const(v));
-                    items.push(lower_rest(self, &env2)?);
+                    let item = lower_rest(self, &env2)?;
+                    self.charge_unroll(&item)?;
+                    items.push(item);
                 }
                 Ok(Sym::Expr(fold_balanced_bin(op, items, PExpr::Bool(!exists)), ret_ty))
             }
@@ -3720,6 +3871,11 @@ impl<'a> LowerCtx<'a> {
                                 "quantifier range product {prod} exceeds GPU loop budget {MAX_QUANT_RANGE_SPAN}"
                             )));
                         }
+                        if binder_unused {
+                            let mut env2 = env.to_vec();
+                            env2[local.index()] = Some(Sym::Const(Value::Int(*a)));
+                            return Ok(Sym::Expr(lower_rest(self, &env2)?, ret_ty));
+                        }
                         if span <= 64 {
                             let op = if exists { PBinOp::Or } else { PBinOp::And };
                             let mut items = Vec::with_capacity(span as usize);
@@ -3728,7 +3884,9 @@ impl<'a> LowerCtx<'a> {
                             for v in *a..=hi_incl {
                                 let mut env2 = env.to_vec();
                                 env2[local.index()] = Some(Sym::Const(Value::Int(v)));
-                                match lower_rest(self, &env2) {
+                                let item = lower_rest(self, &env2)
+                                    .and_then(|e| self.charge_unroll(&e).map(|()| e));
+                                match item {
                                     Ok(e) => items.push(e),
                                     Err(err) => {
                                         self.quant_trip_budget = prev_budget;
@@ -3786,6 +3944,14 @@ impl<'a> LowerCtx<'a> {
                         is_canonical_set(&vals),
                         "quantifier constant set must be canonically sorted"
                     );
+                    if binder_unused {
+                        let Some(v) = vals.into_iter().next() else {
+                            return Ok(Sym::Expr(PExpr::Bool(!exists), ret_ty));
+                        };
+                        let mut env2 = env.to_vec();
+                        env2[local.index()] = Some(Sym::Const(v));
+                        return Ok(Sym::Expr(lower_rest(self, &env2)?, ret_ty));
+                    }
                     if vals.len() > MAX_CONST_QUANT_UNROLL {
                         return Err(Ineligible::new(format!(
                             "quantifier over {} constant elements exceeds GPU unroll limit {MAX_CONST_QUANT_UNROLL}",
@@ -3797,7 +3963,9 @@ impl<'a> LowerCtx<'a> {
                     for v in vals {
                         let mut env2 = env.to_vec();
                         env2[local.index()] = Some(Sym::Const(v));
-                        items.push(lower_rest(self, &env2)?);
+                        let item = lower_rest(self, &env2)?;
+                        self.charge_unroll(&item)?;
+                        items.push(item);
                     }
                     return Ok(Sym::Expr(
                         fold_balanced_bin(op, items, PExpr::Bool(!exists)),
@@ -3811,7 +3979,12 @@ impl<'a> LowerCtx<'a> {
                 // only matches linear scalar domains (`Bool`, `Range`, `Atoms`, unit `Variant`)
                 // within <= 64 bits. For composite domains, WideSet (> 64 bits), or small domains,
                 // unroll statically over `dom` with dead-bit pruning + bitmask collapsing!
-                let is_linear_domain = chunks.len() == 1
+                if binder_unused {
+                    return self.lower_quant_unused_binder(
+                        exists, *local, &dom, chunks, &possible, env, ret_ty, lower_rest,
+                    );
+                }
+                let is_linear_domain = dom_len <= 64 * chunks.len()
                     && match self.program.ty(elem_ty) {
                         Type::Bool | Type::Range { .. } => true,
                         Type::Def(id) => match &self.program.def(*id).kind {
@@ -3899,6 +4072,7 @@ impl<'a> LowerCtx<'a> {
                         let mut env2 = env.to_vec();
                         env2[local.index()] = Some(Sym::Const(v));
                         let body_e = lower_rest(self, &env2)?;
+                        self.charge_unroll(&body_e)?;
                         if matches!(body_e, PExpr::Bool(false)) && exists {
                             continue;
                         }
@@ -3961,28 +4135,107 @@ impl<'a> LowerCtx<'a> {
                     }
                     return Ok(Sym::Expr(inner, ret_ty));
                 }
-                let set_bits = chunks.into_iter().next().unwrap();
                 let domain_lo = match dom.first() {
                     Some(Value::Int(lo)) => *lo,
                     _ => 0,
                 };
+                debug_assert!(
+                    dom.iter()
+                        .zip(domain_lo..)
+                        .all(|(v, i)| !matches!(v, Value::Int(n) if *n != i)),
+                    "QuantBits needs a contiguous integer domain"
+                );
+                // Multi-word loops nest like `QuantRange`s, so they share its per-thread trip
+                // budget; one-word loops keep their old, unbudgeted behaviour.
+                let prev_budget = self.quant_trip_budget;
+                if chunks.len() > 1 {
+                    let prod = self.quant_trip_budget.saturating_mul(dom_len as i64);
+                    if prod > MAX_QUANT_RANGE_SPAN {
+                        return Err(Ineligible::new(format!(
+                            "quantifier trip product {prod} exceeds GPU loop budget {MAX_QUANT_RANGE_SPAN}"
+                        )));
+                    }
+                    self.quant_trip_budget = prod;
+                }
                 let var = self.alloc_var();
                 let mut env2 = env.to_vec();
                 env2[local.index()] = Some(Sym::Expr(PExpr::Var(var), elem_ty));
-                let body_e = lower_rest(self, &env2)?;
+                let body_res = lower_rest(self, &env2);
+                self.quant_trip_budget = prev_budget;
                 Ok(Sym::Expr(
                     PExpr::QuantBits {
                         exists,
                         var,
-                        set: Box::new(set_bits),
+                        words: chunks,
                         domain_lo,
-                        domain_len: dom.len() as u32,
-                        body: Box::new(body_e),
+                        domain_len: dom_len as u32,
+                        body: Box::new(body_res?),
                     },
                     ret_ty,
                 ))
             }
         }
+    }
+
+    /// Lowers a quantifier over a runtime set whose body ignores the binder: the body once,
+    /// guarded by whether any possible member is present. As in the unrolled form, every
+    /// runtime word is bound (and so evaluated) before the body.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_quant_unused_binder(
+        &mut self,
+        exists: bool,
+        local: LocalId,
+        dom: &[Value],
+        chunks: Vec<PExpr>,
+        possible: &[u64],
+        env: &[Option<Sym>],
+        ret_ty: Ty,
+        lower_rest: impl Fn(&mut Self, &[Option<Sym>]) -> Result<PExpr, Ineligible>,
+    ) -> Result<Sym, Ineligible> {
+        let mut static_nonempty = false;
+        let mut lets = Vec::new();
+        let mut tests = Vec::new();
+        for (c, &mask) in chunks.into_iter().zip(possible) {
+            if let PExpr::Bits(bits) = c {
+                static_nonempty |= bits & mask != 0;
+                continue;
+            }
+            let var = self.alloc_var();
+            lets.push((var, c));
+            if mask != 0 {
+                tests.push(PExpr::Bin {
+                    op: PBinOp::Ne,
+                    lhs: Box::new(PExpr::Bin {
+                        op: PBinOp::BitAnd,
+                        lhs: Box::new(PExpr::Var(var)),
+                        rhs: Box::new(PExpr::Bits(mask)),
+                    }),
+                    rhs: Box::new(PExpr::Bits(0)),
+                });
+            }
+        }
+        let mut inner = match dom.first() {
+            Some(first) if static_nonempty || !tests.is_empty() => {
+                let mut env2 = env.to_vec();
+                env2[local.index()] = Some(Sym::Const(first.clone()));
+                let body_e = lower_rest(self, &env2)?;
+                if static_nonempty {
+                    body_e
+                } else {
+                    let nonempty = fold_balanced_bin(PBinOp::Or, tests, PExpr::Bool(false));
+                    PExpr::Bin {
+                        op: if exists { PBinOp::And } else { PBinOp::Implies },
+                        lhs: Box::new(nonempty),
+                        rhs: Box::new(body_e),
+                    }
+                }
+            }
+            _ => PExpr::Bool(!exists),
+        };
+        for (var, val) in lets.into_iter().rev() {
+            inner = PExpr::Let { var, val: Box::new(val), body: Box::new(inner) };
+        }
+        Ok(Sym::Expr(inner, ret_ty))
     }
 
     fn apply_update(
@@ -6797,7 +7050,9 @@ fn pexpr_is_total(e: &PExpr) -> bool {
         PExpr::QuantRange { lo, hi, body, .. } => {
             pexpr_is_total(lo) && pexpr_is_total(hi) && pexpr_is_total(body)
         }
-        PExpr::QuantBits { set, body, .. } => pexpr_is_total(set) && pexpr_is_total(body),
+        PExpr::QuantBits { words, body, .. } => {
+            words.iter().all(pexpr_is_total) && pexpr_is_total(body)
+        }
     }
 }
 

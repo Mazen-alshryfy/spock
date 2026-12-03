@@ -217,18 +217,18 @@ fn main() {
                     };
                     let lower_ms = tl.elapsed().as_secs_f64() * 1e3;
                     if let Some(p) = &dump_msl {
-                        std::fs::write(format!("{p}.{int_bits}.metal"), spock_gpu::msl::emit_msl(&prog)).unwrap();
+                        std::fs::write(format!("{p}.{int_bits}.metal"), spock_gpu::msl::emit_msl(&prog).unwrap_or_else(|e| format!("// {e}\n"))).unwrap();
                         // 3753385: the partitioned scatter kernels are a second library, compiled
                         // only when the table passes 64 MiB.
                         let bits = prog.layout.total_bits;
                         if bits <= 52 {
-                            std::fs::write(format!("{p}.{int_bits}.scatter.metal"), spock_gpu::msl::emit_msl_quot32_scatter(&prog)).unwrap();
+                            std::fs::write(format!("{p}.{int_bits}.scatter.metal"), spock_gpu::msl::emit_msl_quot32_scatter(&prog).unwrap_or_else(|e| format!("// {e}\n"))).unwrap();
                         } else if bits <= 62 {
-                            std::fs::write(format!("{p}.{int_bits}.scatter.metal"), spock_gpu::msl::emit_msl_inline62_scatter(&prog)).unwrap();
+                            std::fs::write(format!("{p}.{int_bits}.scatter.metal"), spock_gpu::msl::emit_msl_inline62_scatter(&prog).unwrap_or_else(|e| format!("// {e}\n"))).unwrap();
                         }
                         // 08618aa: the 2,048-partition SLAB is a third library, the one every
                         // cascade ends in, and the flat SLAB's handoff above 4M states.
-                        std::fs::write(format!("{p}.{int_bits}.slabpart.metal"), spock_gpu::msl::emit_msl_slab_partitioned(&prog)).unwrap();
+                        std::fs::write(format!("{p}.{int_bits}.slabpart.metal"), spock_gpu::msl::emit_msl_slab_partitioned(&prog).unwrap_or_else(|e| format!("// {e}\n"))).unwrap();
                     }
                     let mut init_packed = Vec::new();
                     let mut overflow = false;
