@@ -880,7 +880,9 @@ fn run_quot32(
         let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
         let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
         let free_cap_slots = (ctx.free_mem() / 3 / 8).max(1 << 20);
-        let burst_target = max_possible.min(free_cap_slots / 2);
+        // Size proactively for sudden fanout bursts on small/medium frontiers without bloating
+        // giant 10M+ frontiers (any true overflow still faults 7 and falls back cleanly).
+        let burst_target = if frontier_len <= (1 << 18) { max_possible.min(1 << 23) } else { 0 };
         let desired_front = est_new
             .saturating_mul(2)
             .max(frontier_len.saturating_mul(4))
@@ -1321,8 +1323,9 @@ fn run_inline63(
         let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
         let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
         let free_cap_slots = (ctx.free_mem() / 3 / 8).max(1 << 20);
-        // P0-W: size buffers for sudden fanout bursts (up to max_possible when VRAM allows).
-        let burst_target = max_possible.min(free_cap_slots / 2);
+        // P0-W: size proactively for sudden fanout bursts on small/medium frontiers without
+        // bloating giant 10M+ frontiers (any true overflow still faults 7 and falls back to SLAB).
+        let burst_target = if frontier_len <= (1 << 18) { max_possible.min(1 << 23) } else { 0 };
         let desired_front = est_new
             .saturating_mul(2)
             .max(frontier_len.saturating_mul(4))
