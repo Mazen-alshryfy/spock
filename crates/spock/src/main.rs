@@ -121,6 +121,10 @@ struct CheckArgs {
     /// Keep the cache in DIR [default: $SPOCK_CACHE_DIR, else the user's cache directory].
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+    /// Run GPU-accelerated bit-packed exact-state model checking when eligible (RFD0010),
+    /// falling back to the CPU engine otherwise.
+    #[arg(long, conflicts_with = "symbolic")]
+    gpu: bool,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
     #[arg(long)]
     symbolic: bool,
@@ -243,11 +247,7 @@ fn check(args: CheckArgs) -> ExitCode {
         return prove::run_symbolic(spec, &source, &program, options, args.json);
     }
     let cache = cache.as_deref().and_then(Cache::open);
-    let checked = spock_check::check(&program, &options, cache.as_ref());
-    if let Some(note) = checked.source.note() {
-        eprintln!("spock: {note}");
-    }
-    let report = checked.report;
+    let report = run_check(&program, &options, cache.as_ref(), args.gpu);
     let color = in_color(&std::io::stdout());
     let sources = Sources { spec, source: &source, program: &program, color };
     if args.json {
@@ -260,6 +260,44 @@ fn check(args: CheckArgs) -> ExitCode {
         print!("{}", spock_report::check(&sources, &report));
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+fn run_check(
+    program: &Program,
+    options: &Options,
+    cache: Option<&Cache>,
+    gpu: bool,
+) -> spock_engine::Report {
+    if gpu {
+        match spock_gpu::check(program, options, spock_gpu::Backend::Metal) {
+            Ok(spock_gpu::GpuCheckResult::Checked { report, stats, int_bits, replayed_on_cpu }) => {
+                let words = if stats.state_words == 1 { "word" } else { "words" };
+                if replayed_on_cpu {
+                    eprintln!(
+                        "spock: checked on Metal GPU ({} {words}, {}b ints; replayed violation on CPU)",
+                        stats.state_words, int_bits
+                    );
+                } else {
+                    eprintln!(
+                        "spock: checked on Metal GPU ({} {words}, {}b ints, jit {:.1} ms, bfs {:.1} ms)",
+                        stats.state_words, int_bits, stats.compile_ms, stats.bfs_ms
+                    );
+                }
+                return report;
+            }
+            Ok(spock_gpu::GpuCheckResult::Ineligible(why)) => {
+                eprintln!("spock: GPU ineligible ({why}); falling back to CPU engine");
+            }
+            Err(err) => {
+                eprintln!("spock: GPU unavailable ({err}); falling back to CPU engine");
+            }
+        }
+    }
+    let checked = spock_check::check(program, options, cache);
+    if let Some(note) = checked.source.note() {
+        eprintln!("spock: {note}");
+    }
+    checked.report
 }
 
 /// Where `span` is in the spec or a file it uses, for a report.

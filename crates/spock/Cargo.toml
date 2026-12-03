@@ -18,6 +18,7 @@ path = "src/main.rs"
 clap = { workspace = true }
 spock_check = { workspace = true }
 spock_engine = { workspace = true }
+spock_gpu = { workspace = true }
 spock_ir = { workspace = true }
 spock_report = { workspace = true }
 spock_smt = { workspace = true }

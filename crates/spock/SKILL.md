@@ -354,6 +354,7 @@ A model picks the values to check with and what must hold. A file may have sever
 | `spock` | defaults to `spock test` across `.` (skips dotfiles, `target`, `node_modules`, `dist`) |
 | `spock check FILE` | checks the file's only model |
 | `spock check FILE --model NAME` | checks one model of several |
+| `spock check FILE --gpu` | GPU-accelerated exact-state check when eligible (falls back to CPU otherwise) |
 | `spock check FILE --symbolic --depth N` | bounded symbolic model checking via SMT up to N steps |
 | `spock prove FILE [--model NAME]` | automatic inductive proof (pure-Rust EPR + Z3/cvc5) |
 | `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect` |

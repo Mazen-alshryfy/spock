@@ -351,3 +351,31 @@ model m { init = State::init; next = State::next; invariants = [State::checks]; 
     let run = spock(&["check", spec.to_str().unwrap(), "--no-cache"]);
     assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
 }
+
+#[test]
+fn check_gpu_matches_cpu_and_falls_back_when_ineligible() {
+    // 1. Eligible model: exact parity on outcome, distinct, generated, depth with CPU.
+    let (cpu_code, cpu) = json(&["check", "specs/two_phase.spock", "--no-cache"]);
+    let (gpu_code, gpu) = json(&["check", "specs/two_phase.spock", "--gpu"]);
+    assert_eq!(cpu_code, 0);
+    assert_eq!(gpu_code, 0);
+    assert_eq!(gpu["outcome"], cpu["outcome"]);
+    assert_eq!(gpu["distinct"], cpu["distinct"]);
+    assert_eq!(gpu["generated"], cpu["generated"]);
+    assert_eq!(gpu["depth"], cpu["depth"]);
+
+    // 2. Violation on GPU replays on CPU to produce the exact shortest trace and exit 12.
+    let (cpu_code, cpu) =
+        json(&["check", "specs/hanoi.spock", "--model", "three_disks", "--no-cache"]);
+    let (gpu_code, gpu) = json(&["check", "specs/hanoi.spock", "--model", "three_disks", "--gpu"]);
+    assert_eq!(cpu_code, 12);
+    assert_eq!(gpu_code, 12);
+    assert_eq!(gpu["outcome"], cpu["outcome"]);
+    assert_eq!(gpu["trace"].as_array().unwrap().len(), cpu["trace"].as_array().unwrap().len());
+
+    // 3. Ineligible model (temporal liveness property): falls back cleanly to CPU engine.
+    let run =
+        spock(&["check", "specs/flash_with_mutex.spock", "--model", "live", "--gpu", "--no-cache"]);
+    assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("falling back to CPU engine"), "stderr:\n{}", run.stderr);
+}

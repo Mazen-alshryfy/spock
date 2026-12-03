@@ -1011,6 +1011,7 @@ dependencies = [
  "serde_json",
  "spock_check",
  "spock_engine",
+ "spock_gpu",
  "spock_ir",
  "spock_report",
  "spock_smt",
