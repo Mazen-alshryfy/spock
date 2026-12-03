@@ -11,12 +11,11 @@ describe('spock.leostera.dev worker', () => {
     expect(res!.headers.get('content-type')).toContain('text/html');
     expect(res!.headers.get('content-security-policy')).toContain("default-src 'none'");
     const html = await res!.text();
-    expect(html).toContain('<h1 id="title">Formal specification, end to end.</h1>');
+    expect(html).toContain('<h1 id="title">spock</h1>');
     expect(html).toContain('src="/spock.svg"');
     expect(html).toContain('176/176');
     expect(html).toContain('179/179');
     expect(html).toContain('href="/book"');
-    expect(html).toContain('spock.leostera.dev/install.sh');
     expect(html).toContain('spock.leostera.dev/llms.txt');
     expect(html).toContain('/paper.pdf');
     expect(html).toContain('/typed-tla.pdf');

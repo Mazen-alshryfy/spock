@@ -1,6 +1,6 @@
 /**
- * The agent loop on the landing page's right half. Every transcript is verbatim `spock 0.11.0`
- * output on `specs/tcommit.spock` (a port of TLA+'s TCommit): first with the abort guard's
+ * The landing page's walkthrough. Every transcript is verbatim `spock 0.11.0` output on
+ * `specs/tcommit.spock` (a port of TLA+'s TCommit): first with the abort guard's
  * `self.not_committed()` missing, then fixed, then against two recorded runs.
  */
 import { esc } from './html.ts';
@@ -8,9 +8,8 @@ import { esc } from './html.ts';
 export interface Step {
   id: string;
   name: string;
-  /** How the step ends, shown as a coloured mark on its tab. */
-  result: { kind: 'fault' | 'triage' | 'pass'; label: string };
-  caption: string;
+  /** What the step does, after its name on the step button. */
+  summary: string;
   text: string;
 }
 
@@ -18,9 +17,7 @@ export const STEPS: Step[] = [
   {
     id: 'check',
     name: 'Check',
-    result: { kind: 'fault', label: 'invariant violated' },
-    caption:
-      'A draft of two-phase commit in which a resource manager can abort after another one has committed. spock check explores every reachable state and returns a shortest counterexample.',
+    summary: 'explores every reachable state and returns a shortest counterexample.',
     text: `$ spock check specs/tcommit.spock
 error: invariant State::consistent is violated
   --> specs/tcommit.spock:47:8
@@ -46,9 +43,7 @@ three_rms: 32 distinct states, depth 6 (87 generated in 0.00 s)
   {
     id: 'prove',
     name: 'Prove',
-    result: { kind: 'triage', label: 'real bug, reachable in 5 steps' },
-    caption:
-      'spock prove checks that the invariant is inductive for any number of resource managers. When it is not, triage searches for a path from init to the counterexample to induction. Here there is one, so the bug is real.',
+    summary: 'checks the invariant for any number of resource managers, and triages the failure as a real bug.',
     text: `$ spock prove specs/tcommit.spock --triage-depth 6
 error: State::decide doesn't preserve State::consistent
   --> specs/tcommit.spock:47:8
@@ -78,9 +73,7 @@ three_rms: failed (17/18 proved, 1 failed in 0.04 s)`,
   {
     id: 'fix',
     name: 'Fix',
-    result: { kind: 'pass', label: 'proved for every N' },
-    caption:
-      'Restore the missing guard. The invariant is now inductive, and the finite model has no violations.',
+    summary: 'restores the missing guard: the proof goes through and the model has no violations.',
     text: `@@ -36,3 +36,3 @@ impl State {
              {
 -                require self.rm_state[rm] in {Working, Prepared};
@@ -96,9 +89,7 @@ three_rms: ok, 34 distinct states, depth 7 (94 generated in 0.00 s) 🖖`,
   {
     id: 'trace',
     name: 'Trace',
-    result: { kind: 'pass', label: 'run conforms, all actions covered' },
-    caption:
-      'spock trace checks recorded runs of the implementation against the spec. Coverage flags reject runs that never exercise an action or observe a field.',
+    summary: 'checks recorded runs of the implementation against the same spec, with coverage.',
     text: `$ spock trace specs/tcommit.spock short.ndjson --require-all-actions
 three_rms: ok, a behavior matches all 4 states of short.ndjson (at most 1 candidate state, 16 generated in 0.00 s) 🖖
 error: trace coverage failed:

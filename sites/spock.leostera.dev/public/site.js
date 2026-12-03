@@ -1,107 +1,62 @@
-// Copy buttons: the agent prompt and the install commands.
-async function copy(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const field = Object.assign(document.createElement('textarea'), { value: text });
-    field.style.cssText = 'position:fixed;left:-9999px;opacity:0';
-    document.body.append(field);
-    field.select();
-    const ok = document.execCommand('copy');
-    field.remove();
-    return ok;
-  }
-}
-
+// Copy button: the agent prompt.
 for (const button of document.querySelectorAll('[data-copy]')) {
-  const toast = button.closest('.copyable')?.querySelector('.toast');
+  const toast = button.parentElement?.querySelector('.copy-toast');
   let timer;
   button.addEventListener('click', async () => {
-    const ok = await copy(button.dataset.copy);
+    const text = button.dataset.copy;
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      const field = Object.assign(document.createElement('textarea'), { value: text });
+      field.style.cssText = 'position:fixed;left:-9999px;opacity:0';
+      document.body.append(field);
+      field.select();
+      copied = document.execCommand('copy');
+      field.remove();
+    }
     if (!toast) return;
-    toast.textContent = ok ? button.dataset.toast || 'Copied.' : 'Couldn’t copy. Select the text and copy it instead.';
+    toast.textContent = copied ? button.dataset.toast || 'Copied' : 'Couldn’t copy. Select the text and copy it instead.';
     toast.hidden = false;
     clearTimeout(timer);
-    timer = setTimeout(() => (toast.hidden = true), 2400);
+    timer = setTimeout(() => (toast.hidden = true), 2500);
   });
 }
 
-// Install: cargo, npm, or curl, per widget.
-for (const box of document.querySelectorAll('.install')) {
-  const cmd = box.querySelector('.install-cmd');
-  const copyButton = box.querySelector('.install-copy');
-  const vias = [...box.querySelectorAll('.via')];
-  for (const via of vias) {
-    via.addEventListener('click', () => {
-      for (const v of vias) v.setAttribute('aria-pressed', String(v === via));
-      cmd.textContent = via.dataset.installCmd;
-      copyButton.dataset.copy = via.dataset.installCmd;
+// Step lists beside a window (the walkthrough and the trace hooks). Arrow keys move between steps.
+for (const list of document.querySelectorAll('.steps[role="tablist"]')) {
+  const tabs = [...list.querySelectorAll('[role="tab"]')];
+  const show = (tab) => {
+    for (const t of tabs) {
+      const on = t === tab;
+      t.setAttribute('aria-selected', String(on));
+      t.tabIndex = on ? 0 : -1;
+      document.getElementById(t.getAttribute('aria-controls')).hidden = !on;
+    }
+  };
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => show(tab));
+    tab.addEventListener('keydown', (e) => {
+      const i = tabs.indexOf(tab);
+      const to = { ArrowDown: i + 1, ArrowRight: i + 1, ArrowUp: i - 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      const next = tabs[(to + tabs.length) % tabs.length];
+      show(next);
+      next.focus();
     });
   }
 }
 
-// Trace hooks: one language at a time.
-const langs = [...document.querySelectorAll('.lang-list [role="tab"]')];
-const hookPanels = langs.map((t) => document.getElementById(t.getAttribute('aria-controls')));
-
-function showLang(index, focus) {
-  langs.forEach((tab, i) => {
-    const on = i === index;
-    tab.setAttribute('aria-selected', String(on));
-    tab.tabIndex = on ? 0 : -1;
-    hookPanels[i].dataset.active = String(on);
+// The bar card's comparisons.
+const modeButtons = [...document.querySelectorAll('.mode-btn')];
+for (const btn of modeButtons) {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.mode;
+    for (const b of modeButtons) b.setAttribute('aria-pressed', String(b === btn));
+    for (const el of document.querySelectorAll('[data-mode-panel]')) el.hidden = el.dataset.modePanel !== mode;
+    for (const el of document.querySelectorAll('[data-mode-title]')) el.hidden = el.dataset.modeTitle !== mode;
+    for (const el of document.querySelectorAll('[data-mode-sub]')) el.hidden = el.dataset.modeSub !== mode;
   });
-  if (focus) langs[index].focus();
 }
-
-langs.forEach((tab, i) => {
-  tab.addEventListener('click', () => showLang(i, false));
-  tab.addEventListener('keydown', (e) => {
-    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
-    if (e.key === 'Home') { e.preventDefault(); showLang(0, true); }
-    else if (e.key === 'End') { e.preventDefault(); showLang(langs.length - 1, true); }
-    else if (step) { e.preventDefault(); showLang((i + step + langs.length) % langs.length, true); }
-  });
-});
-
-// The loop: tabs, arrow keys, and 1-4 anywhere on the page.
-const tabs = [...document.querySelectorAll('.tabs [role="tab"]')];
-const panels = tabs.map((t) => document.getElementById(t.getAttribute('aria-controls')));
-
-for (const panel of panels) {
-  panel.querySelectorAll('.l').forEach((line, i) => line.style.setProperty('--i', String(Math.min(i, 40))));
-}
-
-function show(index, focus) {
-  if (index < 0 || index >= tabs.length) return;
-  tabs.forEach((tab, i) => {
-    const on = i === index;
-    tab.setAttribute('aria-selected', String(on));
-    tab.tabIndex = on ? 0 : -1;
-    panels[i].dataset.active = String(on);
-    panels[i].classList.remove('printing');
-  });
-  const panel = panels[index];
-  void panel.offsetWidth;
-  panel.classList.add('printing');
-  if (focus) tabs[index].focus();
-}
-
-tabs.forEach((tab, i) => {
-  tab.addEventListener('click', () => show(i, false));
-  tab.addEventListener('keydown', (e) => {
-    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
-    if (e.key === 'Home') { e.preventDefault(); show(0, true); }
-    else if (e.key === 'End') { e.preventDefault(); show(tabs.length - 1, true); }
-    else if (step) { e.preventDefault(); show((i + step + tabs.length) % tabs.length, true); }
-  });
-});
-
-document.addEventListener('keydown', (e) => {
-  if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
-  const el = document.activeElement;
-  if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
-  const n = Number(e.key);
-  if (n >= 1 && n <= tabs.length) show(n - 1, false);
-});

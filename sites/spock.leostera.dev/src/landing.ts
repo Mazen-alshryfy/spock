@@ -1,29 +1,24 @@
 /**
- * The spock.leostera.dev landing page: a white half with the pitch and the two ways in, and a
- * spock-teal half that prints the agent's loop on a real spec. Measured numbers and the Rust and
- * TypeScript trace hooks, one language at a time, follow below the fold.
+ * The spock.leostera.dev landing page, one centered column in the family of datafox.leostera.dev:
+ * the mark, the name and what spock is, the agent button and the playground, then a walkthrough of verbatim output
+ * on a real spec, measured numbers, the trace hooks, and the tables behind the numbers.
  */
 import { esc } from './html.ts';
 import { onboardPrompt } from './onboarding.ts';
-import { cpuTable, gpuTable, proveTable } from './results.ts';
+import { benchCard, cpuTable, gpuTable, proveTable } from './results.ts';
 import { GPU_RUN, paintCode, paintTerminal, STEPS } from './sessions.ts';
 
 const VERSION = '0.11.0';
-const AGENTS = ['pi', 'claude', 'codex', 'opencode'];
-
-const INSTALLS = [
-  { label: 'cargo', cmd: 'cargo install spock-cli' },
-  { label: 'npm', cmd: 'npm install -D spock-cli' },
-  { label: 'curl', cmd: 'curl -fsSL https://spock.leostera.dev/install.sh | sh' },
-];
+const AGENTS = ['claude', 'codex', 'opencode', 'pi'];
 
 /** Trace hooks, one per language. Add a language by adding an entry. */
 const HOOKS = [
   {
     id: 'rust',
     name: 'Rust',
+    file: 'tests/coordinator.rs',
     lib: 'spock_trace',
-    from: 'tracing, log, OTel',
+    summary: 'reads tracing, log and OpenTelemetry events in cargo test.',
     code: `// Cargo.toml
 // [dev-dependencies]
 // spock_trace = { version = "0.11", features = ["tracing"] }
@@ -44,8 +39,9 @@ fn coordinator_follows_spec() {
   {
     id: 'ts',
     name: 'TypeScript',
+    file: 'coordinator.test.ts',
     lib: 'vitest-spock',
-    from: 'Vitest, Node, Workers',
+    summary: 'records runs in Vitest, on Node and in Cloudflare Workers.',
     code: `// npm install -D vitest-spock
 import { expect, test } from "vitest";
 import { createTrace } from "vitest-spock";
@@ -66,160 +62,133 @@ test("coordinator follows the spec", async () => {
   },
 ];
 
+
+interface Tab {
+  id: string;
+  name: string;
+  summary: string;
+}
+
+/** A vertical tablist of numbered steps; `prefix` keeps the ids of two lists apart. */
+function steps(prefix: string, label: string, items: Tab[], numbered: boolean): string {
+  const buttons = items
+    .map(
+      (t, i) =>
+        `<button type="button" role="tab" id="${prefix}-tab-${t.id}" aria-controls="${prefix}-${t.id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}">${numbered ? `<span class="n">${i + 1}</span>` : ''}<span><b>${esc(t.name)}</b> ${esc(t.summary)}</span></button>`,
+    )
+    .join('\n        ');
+  return `<div class="steps" role="tablist" aria-orientation="vertical" aria-label="${esc(label)}">
+        ${buttons}
+      </div>`;
+}
+
+function panel(prefix: string, id: string, look: 'terminal' | 'editor', title: string, html: string, first: boolean): string {
+  return `<figure class="panel ${look}" role="tabpanel" id="${prefix}-${id}" aria-labelledby="${prefix}-tab-${id}"${first ? '' : ' hidden'}>
+          <div class="chrome" aria-hidden="true"><i></i><i></i><i></i><span>${esc(title)}</span></div>
+          <pre tabindex="0">${html}</pre>
+        </figure>`;
+}
+
+function walkthrough(): string {
+  const panels = STEPS.map((s, i) => panel('loop', s.id, 'terminal', 'specs/tcommit.spock', paintTerminal(s.text), i === 0)).join('\n        ');
+  return `<div class="turn">
+      ${steps('loop', 'Walkthrough steps', STEPS, true)}
+      <div class="screen">
+        ${panels}
+      </div>
+    </div>`;
+}
+
 function hooks(): string {
-  const tabs = HOOKS.map(
-    (h, i) =>
-      `<button type="button" role="tab" id="lang-${h.id}" aria-controls="hook-${h.id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}"><span class="lang-name">${esc(h.name)}</span><span class="lang-meta"><code>${esc(h.lib)}</code> · ${esc(h.from)}</span></button>`,
-  ).join('');
-  const panels = HOOKS.map(
-    (h, i) =>
-      `<pre role="tabpanel" id="hook-${h.id}" aria-labelledby="lang-${h.id}" tabindex="0" data-active="${i === 0}">${paintCode(h.code)}</pre>`,
-  ).join('\n      ');
-  return `<div class="langs">
-      <div class="lang-list" role="tablist" aria-orientation="vertical" aria-label="Language">${tabs}</div>
-      <div class="hooks">
-      ${panels}
+  const tabs = HOOKS.map((h) => ({ id: h.id, name: h.name, summary: `${h.lib} ${h.summary}` }));
+  const panels = HOOKS.map((h, i) => panel('hook', h.id, 'editor', h.file, paintCode(h.code), i === 0)).join('\n        ');
+  return `<div class="turn">
+      ${steps('hook', 'Language', tabs, false)}
+      <div class="screen">
+        ${panels}
       </div>
     </div>`;
 }
 
 function onboardButton(): string {
-  const marks = AGENTS.map((a) => `<img src="/logos/${a}.svg" width="18" height="18" alt="">`).join('');
-  return `<div class="copyable">
-        <button class="onboard" type="button" data-copy="${esc(onboardPrompt)}" data-toast="Prompt copied. Paste it into your coding agent.">
-          <span>Set up with your coding agent</span>
-          <span class="marks" aria-hidden="true">${marks}</span>
-        </button>
-        <p class="toast" role="status" hidden></p>
-      </div>`;
-}
-
-function install(): string {
-  const tabs = INSTALLS.map(
-    (it, i) =>
-      `<button type="button" class="via" data-install-cmd="${esc(it.cmd)}" aria-pressed="${i === 0}">${esc(it.label)}</button>`,
-  ).join('');
-  return `<div class="install copyable">
-        <code class="install-cmd">${esc(INSTALLS[0]!.cmd)}</code>
-        <div class="install-via" role="group" aria-label="Install with">${tabs}</div>
-        <button type="button" class="install-copy" data-copy="${esc(INSTALLS[0]!.cmd)}" data-toast="Copied.">Copy</button>
-        <p class="toast" role="status" hidden></p>
-      </div>`;
+  const marks = AGENTS.map((a) => `<img src="/logos/${a}.svg" width="22" height="22" alt="">`).join('');
+  return `<div class="onboard-action">
+      <button class="onboard" type="button" data-copy="${esc(onboardPrompt)}" data-toast="Prompt copied: paste it into your agent">
+        <span>Onboard your agent</span><span class="marks" aria-hidden="true">${marks}</span>
+      </button>
+      <p class="copy-toast" role="status" hidden></p>
+    </div>`;
 }
 
 export function landing(): string {
-  const tabs = STEPS.map(
-    (s, i) =>
-      `<button type="button" role="tab" id="tab-${s.id}" aria-controls="step-${s.id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}"><kbd>${i + 1}</kbd>${esc(s.name)}<span class="mark ${s.result.kind}" title="${esc(s.result.label)}"><span class="sr">: ${esc(s.result.label)}</span></span></button>`,
-  ).join('');
-  const panels = STEPS.map(
-    (s, i) =>
-      `<section class="step" role="tabpanel" id="step-${s.id}" aria-labelledby="tab-${s.id}" data-active="${i === 0}">
-          <p class="caption">${esc(s.caption)}</p>
-          <pre tabindex="0">${paintTerminal(s.text)}</pre>
-        </section>`,
-  ).join('\n        ');
-
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#ffffff">
-<meta name="description" content="Spock is a modern formal specification language. Its typed temporal logic improves on TLA+, and one spec is model checked, proved, and used to check your implementation.">
-<meta property="og:title" content="spock: formal specification, end to end">
-<meta property="og:description" content="A modern formal specification language with a typed temporal logic: exact-state model checking on CPU and GPU, SMT proofs, and trace checking for implementations.">
+<meta name="theme-color" content="#f6f9fa" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0a171b" media="(prefers-color-scheme: dark)">
+<meta name="description" content="Spock is a modern formal specification language for humans and agents. Its typed temporal logic improves on TLA+, and one spec is model checked, proved, and used to check your implementation.">
+<meta property="og:title" content="spock: modern formal specification for humans &amp; agents">
+<meta property="og:description" content="A typed temporal logic that improves on TLA+: exact-state model checking on CPU and GPU, proofs for any N, and trace checking for Rust and TypeScript code.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://spock.leostera.dev/">
 <link rel="icon" type="image/svg+xml" href="/spock.svg">
 <link rel="preload" href="/fonts/bricolage.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/site.css">
 <script src="/site.js" defer></script>
-<title>spock: formal specification, end to end</title>
+<title>spock: modern formal specification for humans &amp; agents</title>
 </head>
 <body>
-<main>
-  <div class="split">
-    <section class="pitch" aria-labelledby="title">
-      <header class="bar">
-        <a class="brand" href="/" aria-label="spock home"><img src="/spock.svg" width="30" height="30" alt=""><span>spock</span></a>
-        <nav aria-label="Primary">
-          <a href="/book">Book</a>
-          <a href="/paper.pdf">Paper</a>
-          <a href="https://github.com/leostera/spock">GitHub</a>
-          <a class="ver" href="https://github.com/leostera/spock/releases/tag/v${VERSION}">v${VERSION}</a>
-        </nav>
-      </header>
-
-      <div class="thesis">
-        <h1 id="title">Formal specification, end to end.</h1>
-        <p class="lede">Spock’s typed temporal logic improves on TLA+: specs are type-checked before a single state is explored. The same spec is then model checked, proved, and used to check your implementation.</p>
-        <dl class="sheet">
-          <div><dt><code>spock check</code></dt><dd>Every reachable state, stored exactly. Native code through Cranelift, or the GPU with <code>--gpu</code>.</dd></div>
-          <div><dt><code>spock prove</code></dt><dd>Inductive invariants for any N, through EPR, Z3, or cvc5. Counterexamples are triaged as reachable or not.</dd></div>
-          <div><dt><code>spock trace</code></dt><dd>Recorded runs of Rust and TypeScript code, checked against the spec with action and field coverage.</dd></div>
-        </dl>
-        <div class="ways">
-          ${onboardButton()}
-          ${install()}
-        </div>
-      </div>
-
-      <p class="proof">Verdicts and distinct-state counts match TLC on 176/176 models. Learn the language with <a href="/book">The Little Checker</a>.</p>
-    </section>
-
-    <section class="loop" aria-label="The agent loop on a real spec">
-      <div class="tabs" role="tablist" aria-label="Loop steps">${tabs}</div>
-      <div class="steps">
-        ${panels}
-      </div>
-      <p class="source">Verbatim output from spock ${VERSION} on <code>specs/tcommit.spock</code>, a port of TLA+’s TCommit.</p>
-    </section>
+<a class="github-link" href="https://github.com/leostera/spock" aria-label="spock on GitHub" title="spock on GitHub"><img src="/github.svg" width="24" height="24" alt=""></a>
+<div class="page">
+<header class="hero">
+  <img class="mark" src="/spock.svg" width="84" height="84" alt="">
+  <h1 id="title">spock</h1>
+  <p class="tagline">modern formal specification for humans &amp; agents</p>
+  <p class="subline"><span>a typed temporal logic that improves on TLA+ ·</span> <span>exact states on CPU &amp; GPU ·</span> <span>proofs for any N</span></p>
+  <div class="actions">
+    ${onboardButton()}
+    <span class="actions-or">or <a class="try-link" href="/try">try it in browser</a></span>
   </div>
-
-  <section class="band" aria-labelledby="numbers">
-    <div class="band-head">
-      <h2 id="numbers">Exact-state model checking</h2>
-      <p>Models compile to native code with Cranelift. States are stored whole rather than as hashes, so there are no fingerprint collisions. <code>--gpu</code> runs the same search on Apple Silicon through Metal or on NVIDIA GPUs through CUDA, and falls back to the CPU for anything it cannot lower.</p>
-    </div>
-    <pre class="run">${paintTerminal(GPU_RUN)}</pre>
-    ${gpuTable()}
-    <p class="note">warpspec stores 64-bit fingerprints; spock stores exact states. spock’s M4 Pro times are the best of several runs on an idle machine, and warpspec’s come from separate runs on the same M4 Pro, so the two columns are not a head-to-head result. The RTX 2080 Ti is a separate Linux machine. *TLC’s configuration also checks two temporal properties; the GPU runs check safety only.</p>
-    <div class="pair">
-      ${cpuTable()}
-      ${proveTable()}
-    </div>
-    <p class="note">TLC parity: 176/176 models with the same verdict and distinct-state count. Every release also reruns 179/179 models against the previous baseline. Proofs use a built-in EPR prover first, then Z3 or cvc5, and cache each obligation by content.</p>
+</header>
+<main>
+  <section class="results" aria-labelledby="walkthrough">
+    <h2 id="walkthrough">From a draft spec to a proof</h2>
+    <p>TLA+’s two-phase commit, ported to spock with one guard missing. Every panel is verbatim output from spock ${VERSION}. New to formal specs? <a href="/book">The Little Checker</a> teaches spock from zero.</p>
+    ${walkthrough()}
   </section>
 
-  <section class="band code" aria-labelledby="traces">
-    <div class="band-head">
-      <h2 id="traces">Trace checking for implementations</h2>
-      <p>Your tests record each step the implementation takes, and spock checks the run against the spec, with optional action and field coverage. The recording libraries are dev dependencies.</p>
-    </div>
+  <section class="results" aria-labelledby="speed">
+    <h2 id="speed">Every state, exactly, fast</h2>
+    <p>Models compile to native code with Cranelift, and states are stored whole rather than as hashes, so two states never collide. <code>--gpu</code> runs the same search on Apple Silicon through Metal or on NVIDIA GPUs through CUDA, and falls back to the CPU for anything it cannot take.</p>
+    ${benchCard()}
+  </section>
+
+  <section class="results" aria-labelledby="traces">
+    <h2 id="traces">Hold your code to the spec</h2>
+    <p>Your tests record each step the implementation takes, and spock checks the run against the spec, with optional action and field coverage. The recording libraries are dev dependencies.</p>
     ${hooks()}
   </section>
 
-  <section class="close" aria-labelledby="start">
-    <h2 id="start">Get started</h2>
-    <div class="ways">
-      ${onboardButton()}
-      ${install()}
-    </div>
+  <section class="results" aria-labelledby="tables">
+    <h2 id="tables">Every engine, side by side</h2>
+    <p>Wall clock on an Apple M4 Pro with 12 workers each; every engine finds the same distinct states. Verdicts and distinct-state counts match TLC on 176/176 models, and every release reruns 179/179 models against the previous baseline.</p>
+    ${cpuTable()}
+    <p>On the GPU: breadth-first search time, with the same run’s end-to-end time in parentheses. The RTX 2080 Ti is a separate Linux machine.</p>
+    <pre class="run">${paintTerminal(GPU_RUN)}</pre>
+    ${gpuTable()}
+    <p class="note">warpspec stores 64-bit fingerprints, and spock stores exact states. spock’s M4 Pro times are the best of several runs on an idle machine, and warpspec’s come from separate runs on the same M4 Pro, so the two columns are not a head-to-head result. *TLC’s configuration also checks two temporal properties; the GPU runs check safety only.</p>
+    <p>Proofs: a built-in EPR prover first, then Z3 or cvc5, with every obligation cached by content.</p>
+    ${proveTable()}
   </section>
 </main>
 
-<footer class="foot">
-  <a class="brand" href="/"><img src="/spock.svg" width="22" height="22" alt=""><span>spock</span></a>
-  <nav aria-label="More">
-    <a href="/book">The Little Checker</a>
-    <a href="/paper.pdf">Systems paper</a>
-    <a href="/typed-tla.pdf">Typed TLA paper</a>
-    <a href="/llms.txt">llms.txt</a>
-    <a href="https://crates.io/crates/spock-cli">crates.io</a>
-    <a href="https://www.npmjs.com/package/spock-cli">npm</a>
-    <a href="https://github.com/leostera/spock">GitHub</a>
-  </nav>
-  <p>MIT · v${VERSION}</p>
+<footer>
+  <p>made with &lt;3 by <a href="https://github.com/leostera">@leostera</a> at <a href="https://cloudflare.com">@cloudflare</a> · v${VERSION}</p>
+  <p class="links"><a href="https://github.com/leostera/spock">GitHub</a> · <a href="https://crates.io/crates/spock-cli">crates.io</a> · <a href="https://www.npmjs.com/package/spock-cli">npm</a> · <a href="/book">The Little Checker</a> · <a href="/paper.pdf">Paper</a> · <a href="/typed-tla.pdf">Typed TLA</a> · <a href="/llms.txt">llms.txt</a></p>
 </footer>
+</div>
 </body>
 </html>
 `;
