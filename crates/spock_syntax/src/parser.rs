@@ -31,7 +31,7 @@ const COST_PREFIX: usize = 2;
 const COST_PREFIX: usize = 1;
 
 #[cfg(target_arch = "wasm32")]
-const COST_LIST: usize = 3;
+const COST_LIST: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 const COST_LIST: usize = 0;
 
@@ -58,45 +58,71 @@ const COST_PATTERN: usize = 1;
 /// Parses a whole file.
 pub fn parse(source: &str) -> Result<File> {
     let mut parser = Parser::new(lex(source)?);
-    let mut items = Vec::new();
-    while !parser.at_eof() {
-        items.push(parser.item()?);
-    }
-    Ok(File { items })
+    let res = (|| {
+        let mut items = Vec::new();
+        while !parser.at_eof() {
+            items.push(parser.item()?);
+        }
+        Ok(File { items })
+    })();
+    parser.finish(res)
 }
 
 /// Parses one expression, for tests and tools.
 pub fn parse_expr(source: &str) -> Result<Expr> {
     let mut parser = Parser::new(lex(source)?);
-    let expr = parser.expr()?;
-    if !parser.at_eof() {
-        return Err(parser.unexpected("the end of the expression"));
-    }
-    Ok(expr)
+    let res = (|| {
+        let expr = parser.expr()?;
+        if !parser.at_eof() {
+            return Err(parser.unexpected("the end of the expression"));
+        }
+        Ok(expr)
+    })();
+    parser.finish(res)
 }
 
 /// Parses a trace's changes of a state, `x = 1, pc[a] = Write`, as `spock check` prints
 /// them, one or more with a `,` between them (RFD0008).
 pub fn parse_changes(source: &str) -> Result<Vec<Change>> {
     let mut parser = Parser::new(lex(source)?);
-    let mut changes = vec![parser.change()?];
-    while parser.eat(Punct::Comma) && !parser.at_eof() {
-        changes.push(parser.change()?);
-    }
-    if !parser.at_eof() {
-        return Err(parser.unexpected("`,` and another change"));
-    }
-    Ok(changes)
+    let res = (|| {
+        let mut changes = vec![parser.change()?];
+        while parser.eat(Punct::Comma) && !parser.at_eof() {
+            changes.push(parser.change()?);
+        }
+        if !parser.at_eof() {
+            return Err(parser.unexpected("`,` and another change"));
+        }
+        Ok(changes)
+    })();
+    parser.finish(res)
 }
 
 /// Parses a path into a state, `x` or `pc[a].pc`, as a trace's JSON names a part of one.
 pub fn parse_path(source: &str) -> Result<Vec<PathStep>> {
     let mut parser = Parser::new(lex(source)?);
-    let path = parser.path_steps()?;
-    if !parser.at_eof() {
-        return Err(parser.unexpected("the end of the path"));
+    let res = (|| {
+        let path = parser.path_steps()?;
+        if !parser.at_eof() {
+            return Err(parser.unexpected("the end of the path"));
+        }
+        Ok(path)
+    })();
+    parser.finish(res)
+}
+
+fn too_deep_message(what: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        format!(
+            "{what} is nested deeper than {MAX_EXPR_DEPTH} levels \
+             (nested calls, blocks, and lists count as several)"
+        )
     }
-    Ok(path)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format!("{what} is nested deeper than {MAX_EXPR_DEPTH} levels")
+    }
 }
 
 struct Parser {
@@ -104,21 +130,34 @@ struct Parser {
     pos: usize,
     depth: usize,
     no_paren_range_before: usize,
+    too_deep: Option<(Span, &'static str)>,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Parser { tokens, pos: 0, depth: 0, no_paren_range_before: 0 }
+        Parser { tokens, pos: 0, depth: 0, no_paren_range_before: 0, too_deep: None }
     }
 
-    fn too_deep(&self, span: Span, what: &str) -> Diagnostic {
-        Diagnostic::new(span, format!("{what} is nested deeper than {MAX_EXPR_DEPTH} levels"))
+    /// Records a depth-limit error with zero allocation or formatting at the deepest frame;
+    /// `Parser::finish` formats the diagnostic once the call stack has unwound.
+    fn too_deep(&mut self, span: Span, what: &'static str) -> Diagnostic {
+        if self.too_deep.is_none() {
+            self.too_deep = Some((span, what));
+        }
+        Diagnostic::new(span, String::new())
+    }
+
+    fn finish<T>(&self, res: Result<T>) -> Result<T> {
+        res.map_err(|err| match self.too_deep {
+            Some((span, what)) => Diagnostic::new(span, too_deep_message(what)),
+            None => err,
+        })
     }
 
     fn with_depth<T>(
         &mut self,
         span: Span,
-        what: &str,
+        what: &'static str,
         cost: usize,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
@@ -711,6 +750,7 @@ impl Parser {
             return Err(self.too_deep(self.span(), "type"));
         }
         let save = self.pos;
+        let saved_too_deep = self.too_deep;
         let attempt = (|| {
             let lo = self.binary(SUM_LEVEL, NO_STRUCT).ok()?;
             let inclusive = match self.peek() {
@@ -728,6 +768,7 @@ impl Parser {
         })();
         if attempt.is_none() {
             self.pos = save;
+            self.too_deep = saved_too_deep;
         }
         Ok(attempt)
     }

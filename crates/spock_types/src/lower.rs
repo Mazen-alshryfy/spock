@@ -459,6 +459,20 @@ const COST_STEP_STMT: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
 const COST_STEP_STMT: usize = 1;
 
+fn too_deep_message() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        format!(
+            "expression is nested deeper than {MAX_EXPR_DEPTH} levels \
+             (nested calls, blocks, and lists count as several)"
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels")
+    }
+}
+
 /// What a body is: what it may contain and what `self` is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ctx {
@@ -1774,10 +1788,7 @@ impl<'a> Lowerer<'a> {
 
     fn expr_inner(&mut self, b: &mut Body, e: &Expr, want: Option<Ty>) -> R<ir::Expr> {
         if self.depth >= MAX_EXPR_DEPTH {
-            return err(
-                e.span,
-                format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
-            );
+            return err(e.span, too_deep_message());
         }
         self.depth += 1;
         let res = crate::grow_stack(|| self.expr_inner_body(b, e, want));
@@ -2634,10 +2645,7 @@ impl<'a> Lowerer<'a> {
             && *op2 == op
         {
             if self.depth + tail.len() >= MAX_EXPR_DEPTH {
-                return err(
-                    cur.span,
-                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
-                );
+                return err(cur.span, too_deep_message());
             }
             tail.push((r2, cur.span));
             cur = l2;
@@ -2672,10 +2680,7 @@ impl<'a> Lowerer<'a> {
             && *op2 == op
         {
             if self.depth + tail.len() >= MAX_EXPR_DEPTH {
-                return err(
-                    cur.span,
-                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
-                );
+                return err(cur.span, too_deep_message());
             }
             tail.push((r2, cur.span));
             cur = l2;
@@ -2698,10 +2703,7 @@ impl<'a> Lowerer<'a> {
                 break cur;
             };
             if self.depth + branches.len() >= MAX_EXPR_DEPTH {
-                return err(
-                    cur.span,
-                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
-                );
+                return err(cur.span, too_deep_message());
             }
             let Some(otherwise) = otherwise else {
                 return err(cur.span, "an `if` that has a value needs an `else`");
@@ -2948,10 +2950,7 @@ impl<'a> Lowerer<'a> {
         for stmt in stmts {
             let span = stmt_span(stmt);
             if self.depth + all_lets.len() >= MAX_EXPR_DEPTH {
-                return err(
-                    span,
-                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
-                );
+                return err(span, too_deep_message());
             }
             match stmt {
                 Stmt::Require { span, .. } | Stmt::RequireLet { span, .. } => {
@@ -3478,10 +3477,7 @@ impl<'a> Lowerer<'a> {
         for stmt in stmts {
             let span = stmt_span(stmt);
             if self.depth + prefixes.len() * COST_STEP_STMT >= MAX_EXPR_DEPTH {
-                return err(
-                    span,
-                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
-                );
+                return err(span, too_deep_message());
             }
             self.lower_step_stmt(b, stmt, &mut prefixes)?;
         }
@@ -3566,10 +3562,7 @@ impl<'a> Lowerer<'a> {
     /// The step `e` takes: a state, an action call, or a choice of steps.
     fn step(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {
         if self.depth >= MAX_EXPR_DEPTH {
-            return err(
-                e.span,
-                format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
-            );
+            return err(e.span, too_deep_message());
         }
         self.depth += 1;
         let res = crate::grow_stack(|| self.step_inner(b, e, state));
@@ -3588,10 +3581,7 @@ impl<'a> Lowerer<'a> {
                 break cur;
             };
             if self.depth + branches.len() >= MAX_EXPR_DEPTH {
-                return err(
-                    cur.span,
-                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
-                );
+                return err(cur.span, too_deep_message());
             }
             let cond = self.expr(b, cond, Some(bool_ty))?;
             let then = self.step_block(b, then, state)?;
