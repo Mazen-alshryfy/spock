@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { OUT, render } from '../scripts/examples.ts';
+import { EXAMPLES } from '../src/try/examples.ts';
 import { handle } from '../src/worker.ts';
 
 describe('spock.leostera.dev worker', () => {
@@ -35,6 +37,39 @@ describe('spock.leostera.dev worker', () => {
     expect(txt).toContain('install.sh | sh');
     expect(txt).toContain('spock-cli@latest');
     expect(txt).not.toMatch(/\(v0\.\d+\)/);
+  });
+
+  test('serves the playground at /try, which may compile wasm and start a worker', async () => {
+    const res = handle(new Request('https://spock.leostera.dev/try'));
+    expect(res!.status).toBe(200);
+    const csp = res!.headers.get('content-security-policy')!;
+    expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval'");
+    expect(csp).toContain("worker-src 'self'");
+    expect(csp).toContain("connect-src 'self'");
+    expect(csp).not.toContain('unsafe-inline');
+    const html = await res!.text();
+    expect(html).toContain('<script type="module" src="/try/play.js"></script>');
+    // The first example is in the editor before any script runs, escaped.
+    const first = EXAMPLES[0]!;
+    expect(html).toContain(first.source.slice(0, 60).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+    // The examples' JSON can't close its script element early.
+    const json = /<script type="application\/json" id="examples">([^]*?)<\/script>/.exec(html)![1]!;
+    expect(JSON.parse(json)).toEqual(EXAMPLES);
+    expect(handle(new Request('https://spock.leostera.dev/try/'))!.status).toBe(301);
+    expect(handle(new Request('https://spock.leostera.dev/try/play.js'))).toBeNull();
+    expect(handle(new Request('https://spock.leostera.dev/try', { method: 'POST' }))!.status).toBe(405);
+  });
+
+  test('the landing page links to the playground', async () => {
+    const html = await handle(new Request('https://spock.leostera.dev/'))!.text();
+    expect(html).toContain('href="/try"');
+  });
+
+  test("the playground's examples are specs/ as they are now", () => {
+    // If this fails, run `bun scripts/examples.ts`.
+    expect(readFileSync(OUT, 'utf8')).toBe(render());
+    expect(new Set(EXAMPLES.map((e) => e.id)).size).toBe(EXAMPLES.length);
+    expect(EXAMPLES[0]!.source).not.toContain('&& self.not_committed();');
   });
 
   test('rejects POST with 405 and delegates static assets to ASSETS', () => {

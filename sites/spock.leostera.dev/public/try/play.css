@@ -1,0 +1,187 @@
+/* The playground: a bar of controls, then the spec beside its report, filling the window.
+   Colours, fonts and the terminal's teal come from /site.css. */
+
+body.play {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+/* ── The bar ───────────────────────────────────────────────────────────── */
+
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--paper);
+}
+.home {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  text-decoration: none;
+  font: 800 21px/1 'Bricolage', ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: -0.7px;
+}
+.home img { display: block; border-radius: 7px; }
+.crumb {
+  margin: 1px 6px 0 -8px;
+  font: 600 13px/1 'SFMono-Regular', ui-monospace, Menlo, monospace;
+  color: var(--ink-3);
+}
+.field { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--ink-3); }
+.field select {
+  max-width: 320px;
+  padding: 5px 8px;
+  border: 1px solid var(--hair);
+  border-radius: 7px;
+  background: var(--card);
+  color: var(--ink);
+  font: 500 13px/1.3 ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+.field select:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+.grow { flex: 1; }
+
+.play button {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  border-radius: 8px;
+  font: 600 13.5px/1 ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.play button[hidden] { display: none; }
+.play button kbd { font: 500 11.5px/1 'SFMono-Regular', ui-monospace, Menlo, monospace; opacity: 0.75; }
+.play button:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.primary { padding: 8px 14px; border: 1px solid var(--teal); background: var(--teal); color: #fff; }
+.primary:hover { background: var(--teal-deep); border-color: var(--teal-deep); }
+.primary:disabled { opacity: 0.55; cursor: progress; }
+@media (prefers-color-scheme: dark) {
+  .primary { color: #04181d; }
+}
+.quiet { padding: 7px 12px; border: 1px solid var(--hair); background: transparent; color: var(--ink-2); }
+.quiet:hover { border-color: var(--ink-3); color: var(--ink); }
+
+/* ── The panes ─────────────────────────────────────────────────────────── */
+
+.panes { display: grid; grid-template-columns: minmax(0, 11fr) minmax(0, 9fr); min-height: 0; }
+.pane { display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); min-width: 0; min-height: 0; }
+.pane-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 38px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--hair);
+}
+.pane-head h1 { flex: none; margin: 0; font: 600 13px/1.3 'SFMono-Regular', ui-monospace, Menlo, monospace; letter-spacing: 0; }
+.pane-head p { min-width: 0; margin: 0; font-size: 13px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.spec .pane-head { background: var(--editor-chrome); }
+.spec .pane-head p { color: var(--ink-3); }
+
+/* The editor: a textarea over the same text painted, with line numbers beside both. */
+.code {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  min-height: 0;
+  background: var(--editor-bg);
+}
+.gutter, .paint, #source {
+  font: 13px/1.6 'SFMono-Regular', ui-monospace, Menlo, monospace;
+  font-variant-ligatures: none;
+  tab-size: 4;
+}
+.gutter {
+  overflow: hidden;
+  min-width: 46px;
+  padding: 14px 10px 64px 12px;
+  border-right: 1px solid var(--hair);
+  color: var(--ink-3);
+  text-align: right;
+  white-space: pre;
+  user-select: none;
+}
+.gutter b { color: var(--term-fault); font-weight: 700; }
+@media (prefers-color-scheme: light) {
+  .gutter b { color: #b4361f; }
+}
+.paint, #source {
+  grid-area: 1 / 2;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 14px 18px 64px;
+  border: 0;
+  white-space: pre;
+  overflow: auto;
+}
+.paint { overflow: hidden; color: var(--ink); pointer-events: none; }
+.paint .c { color: var(--editor-comment); font-style: italic; }
+.paint .k { color: var(--editor-kw); font-weight: 600; }
+.paint .hit { background: color-mix(in srgb, #e5533b 16%, transparent); border-radius: 3px; }
+#source {
+  resize: none;
+  outline: none;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--ink);
+  -webkit-text-fill-color: transparent;
+}
+#source::selection { background: color-mix(in srgb, var(--teal) 26%, transparent); }
+.code:focus-within { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--teal) 45%, transparent); }
+
+/* The report: the landing page's terminal. */
+.report { background: var(--term-bg); color: var(--term-ink); border-left: 1px solid var(--hair); }
+.report .pane-head { background: var(--term-chrome); border-bottom-color: color-mix(in srgb, var(--term-dim) 22%, transparent); }
+.report .pane-head p { flex: 1; color: var(--term-dim); font: 500 12.5px/1.3 'SFMono-Regular', ui-monospace, Menlo, monospace; }
+.report .pane-head p.ok { color: var(--term-pass); }
+.report .pane-head p.fault { color: var(--term-fault); }
+.report .quiet { border-color: color-mix(in srgb, var(--term-dim) 40%, transparent); color: var(--term-ink); padding: 5px 10px; font-size: 12.5px; }
+.report .quiet:hover { border-color: var(--term-dim); color: #fff; }
+#output {
+  min-height: 0;
+  margin: 0;
+  padding: 14px 18px 48px;
+  overflow: auto;
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#output:focus-visible { outline: 2px solid var(--term-prompt); outline-offset: -2px; }
+#output .e { color: var(--term-fault); font-weight: 600; }
+#output .w { color: var(--term-triage); font-weight: 600; }
+#output b { font-weight: 600; }
+#output .ok { color: var(--term-pass); }
+#output .q, #output .d { color: var(--term-dim); }
+#output .st { color: var(--term-prompt); }
+#output .loc { color: var(--term-prompt); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--term-prompt) 45%, transparent); }
+#output .loc:hover { text-decoration-color: var(--term-prompt); }
+
+/* ── Narrow windows: the report under the spec, and the page scrolls ───── */
+
+@media (max-width: 860px) {
+  body.play { display: block; height: auto; overflow: visible; }
+  .bar { gap: 8px 12px; }
+  .field select { max-width: 200px; }
+  .panes { grid-template-columns: minmax(0, 1fr); }
+  .code { height: 62vh; }
+  .report { border-left: 0; border-top: 1px solid var(--hair); scroll-margin-top: 8px; }
+  #output { min-height: 40vh; }
+}
+@media (max-width: 520px) {
+  .crumb, .field > span { display: none; }
+  .field select { max-width: 170px; }
+}
+/* Touch browsers zoom into a field whose text is under 16px when it gets focus. */
+@media (pointer: coarse) {
+  .gutter, .paint, #source, .field select { font-size: 16px; }
+}

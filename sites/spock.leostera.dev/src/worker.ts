@@ -1,10 +1,12 @@
 /**
- * The spock website at spock.leostera.dev: the page, /llms.txt for agents, and the mark,
- * logos, install script, and styles from static assets.
+ * The spock website at spock.leostera.dev: the page, the playground at /try, /llms.txt for
+ * agents, and the mark, logos, install script, styles and spock's wasm build from static
+ * assets.
  */
 import { resolveBook } from './book/index.ts';
 import { landing } from './landing.ts';
 import { onboarding } from './onboarding.ts';
+import { playground } from './try/page.ts';
 
 const HTML = {
   'content-type': 'text/html; charset=utf-8',
@@ -13,6 +15,16 @@ const HTML = {
     "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'strict-origin-when-cross-origin',
+};
+
+/**
+ * The playground's headers: as the other pages', and it may compile WebAssembly (spock) and
+ * start a Worker from this origin, which fetches the module from here too.
+ */
+const TRY = {
+  ...HTML,
+  'content-security-policy':
+    "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
 const TEXT = {
@@ -27,7 +39,9 @@ export function handle(request: Request): Response | null {
   const pages: Record<string, { body: () => string; headers: Record<string, string> }> = {
     '/': { body: landing, headers: HTML },
     '/llms.txt': { body: () => onboarding, headers: TEXT },
+    '/try': { body: playground, headers: TRY },
   };
+  if (pathname === '/try/') return Response.redirect(new URL('/try', request.url).toString(), 301);
   const page = pages[pathname];
   if (page) {
     if (request.method !== 'GET' && request.method !== 'HEAD')

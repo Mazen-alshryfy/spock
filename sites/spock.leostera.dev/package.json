@@ -3,11 +3,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "cf dev",
+    "dev": "sh scripts/wasm.sh && cf dev",
     "types": "cf workers types >/dev/null",
     "typecheck": "bun run types && tsc -p tsconfig.json",
     "test": "bun test",
-    "deploy": "cf deploy"
+    "deploy": "sh scripts/wasm.sh && cf deploy",
+    "wasm": "sh scripts/wasm.sh",
+    "examples": "bun scripts/examples.ts"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-beta.v.17",
