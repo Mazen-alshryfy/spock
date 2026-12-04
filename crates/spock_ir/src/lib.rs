@@ -24,6 +24,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub mod bitvec;
 mod trace;
 mod validate;
 mod value;
