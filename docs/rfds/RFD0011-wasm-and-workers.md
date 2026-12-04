@@ -23,7 +23,8 @@ that replaces the module's instance after a call that doesn't return (214acd4, 3
 that the module can check, it gives the native build's report (8a9a8ca), and with the
 option `text`, what the native build prints (7f7cd57). Its first tables
 are small, so a check of a few states takes about 10 MiB of a Worker's 128 MB (54ea5af).
-`TraceSession`'s bindings, the budgets and the tests in workerd are next.
+In workerd too, a Worker gives the native build's reports, and a Durable Object checks its
+own steps with `trace` (b3f14e6). `TraceSession`'s bindings and the budgets are next.
 
 ## Motivation
 
@@ -350,12 +351,23 @@ loop since 6d37b74, to the same code for every model in `specs/`. Then a fresh W
 out at 450 terms in the front end's `Expr::visit`, which since 946b992 walks an explicit
 stack, as its validator and `Program`'s drop do, so a link costs 1 level again: in WebKit,
 cold and warm, and in Chromium and Firefox, chains of 500 terms check, and of 511 give the
-error at the limit. `else if`, and a block's or a step's lets and `require`s, still cost 2
-levels, so about 250 of them check. The engine takes them in a loop too since 071d47d: its
-compiler, its hoisting, the drop of the copies it hoists in (`spock_ir::drop_step`,
-76e4e12), and the naming of a trace's steps, to the same code for every model in `specs/`.
-The error says that the limit is the wasm build's, and that the installed `spock` allows
-12,000 levels (946b992).
+error at the limit. The engine takes `else if`, and a block's or a step's lets and
+`require`s, in a loop too since 071d47d: its compiler, its hoisting, the drop of the copies
+it hoists in (`spock_ir::drop_step`, 76e4e12), and the naming of a trace's steps, to the
+same code for every model in `specs/`. Charged 1 level each, they then ran out of a fresh
+WebKit Worker's stack only at 450 and 500 `require`s in one action, in `spock_ir`'s
+`Step::visit`, which `Program::recursive_action` runs on each action's body. It walks an
+explicit stack since 12de3e8, and they cost 1 level: of 23 shapes, 200 to 510 levels deep,
+each gave a report or the error at the limit in WebKit, fresh and used, and in fresh
+Chromium and Firefox Workers, as did each of the sweep's 484 checks. The error says that
+the limit is the wasm build's, and that the installed `spock` allows 12,000 levels
+(946b992).
+
+workerd, as wrangler runs it, gives V8 its default stack, 984 KB, as node does. There each
+of the 23 shapes, at the deepest the module takes, checks in a fresh Worker, and all of
+them in one. With V8's stack at 200 KB, 8 of them, one for each way of nesting, still
+check, and at 120 KB a chain of 498 `+` runs out, so a Worker's calls have more than four
+times the stack the deepest specs need (b3f14e6).
 
 A `TraceSession` lives in its instance, so a replacement loses it. wasm-bindgen marks each
 object with the instance it came from, so a lost session's finalizer doesn't free memory in
@@ -395,7 +407,7 @@ on a big stack natively, as `validate`'s do, and where they are called in wasm. 
 are planned. A session keeps each event's line and the states the run could be in after
 it, so its memory grows with the trace (Unresolved).
 
-### Validation (in part: 8a9a8ca, 2bf2499, e198aa2)
+### Validation (in part: 8a9a8ca, 2bf2499, e198aa2, b3f14e6)
 
 - **Parity in wasm (implemented, 8a9a8ca).** `redteam/wasm/parity.py` runs every model in
   `specs/` with native `spock check --json`, and with the module under node through
@@ -407,9 +419,20 @@ it, so its memory grows with the trace (Unresolved).
   same text, and none differ. 34 models use another file, which parity tells by the
   module's error for them (e198aa2), and bcast_folklore's `four` stops with the module's
   error for running out of memory (Memory).
-- **workerd (planned).** Tests in `workers/` run on `@cloudflare/vitest-pool-workers`: a
-  Worker checks specs and compares the reports with native JSON, and a Durable Object
-  validates its own transitions and rejects one the spec doesn't allow.
+- **workerd (implemented, b3f14e6).** `crates/spock_wasm/workerd` runs the module in
+  workerd, through wrangler's `createTestHarness` and node's test runner. Its Worker
+  imports the module, as a deployed one does, and answers `check` and `trace`. On every
+  model in `specs/`, to 2,000 states, it gives native `spock check --json`'s report,
+  timings aside, and `spock trace --json`'s on each counterexample, as it is and reversed:
+  at 12de3e8, 150 models and 34 traces, and 34 models use another file. Its Durable Object
+  keeps an account, and checks each step, with the account's trace so far, against the
+  account's spec before it keeps it. It refuses a withdrawal the balance doesn't cover,
+  which the object's own code takes as emptying the account, and stays as it was, and the
+  native build reads the trace it kept as a behavior of the spec. Until `TraceSession` has
+  bindings, it checks the whole trace at each step. The most deeply nested specs check
+  there too (Calls that don't return). `@cloudflare/vitest-pool-workers`, first planned, is
+  now `@cloudflare/vitest-plugin`, which needs vitest 4 or 5; wrangler's harness needs
+  only wrangler.
 
 ## Drawbacks
 
@@ -530,15 +553,9 @@ Object couldn't validate its steps synchronously, inside its own transaction.
   tuples reaches 1.9 GB before its error. A budget in bytes, counted by the module's
   allocator and checked where `max_distinct` is and as the product grows, would end a check
   with an error that names it before the check outgrows a Worker.
-- **`else if`, and lets, in wasm.** They cost 2 levels of the front end's 512 there, so
-  about 250 check, where a flat chain's links cost 1 (Calls that don't return). Built with
-  them at 1, 120 checks of 15 shapes, 200 to 510 levels deep, ran out of a fresh WebKit
-  Worker's stack 10 times, in the engine's `Compiler::expr`, `Compiler::step` and
-  `Hoist::step` and in `spock_ir`'s `Step::visit`, and of a used one's 13 times. Since the
-  engine takes them in a loop (071d47d), they ran out twice, both fresh, at 450 and 500
-  `require`s in one action, in `Step::visit`, which `Program::recursive_action` runs on each
-  action's body; Chromium and Firefox never did. Taken in a loop too, it would let them
-  cost 1.
+- **A deployed Worker's stack.** workerd, as wrangler runs it, gives V8 984 KB, and the
+  deepest specs need less than 200 KB of it (Calls that don't return). A deployed Worker's
+  stack is to be measured, from an `exp/` worktree's deploy.
 - **A session's memory (for Leo).** A session keeps each event's line and states, so a
   Durable Object's session grows with its trace. Natively, `spock trace` on a counter's
   trace, which keeps the same and the trace too, peaks at 19.6 MiB at 10,000 events, 87.5

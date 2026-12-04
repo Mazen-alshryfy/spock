@@ -63,3 +63,9 @@ model in `specs/`.
 `wasm32-unknown-unknown` target and the wasm-bindgen CLI at the version in `Cargo.lock`.
 `node --test js` then runs the tests of `spock.js` and the bindings, each file in a process
 of its own.
+
+`workerd/` runs the module in workerd, the runtime of Workers, through wrangler's test
+harness. After `npm install` there, `npm test` checks every model in `specs/` in a Worker,
+and traces of their counterexamples, against the native build (`target/release/spock`, or
+`SPOCK`). It also tests a Durable Object that checks each of its steps against its spec
+before it keeps it, and the most deeply nested specs the module takes.
