@@ -1242,3 +1242,38 @@ model m { init = State::init; next = State::step; invariants = [State::inv]; dea
         }
     }
 }
+
+#[test]
+fn deep_nested_lets_sets_options_and_ifs_lower_linearly() {
+    // P1-AF(a): nested `let` blocks move bindings instead of cloning O(n^2).
+    let n = 4_000;
+    let nestlet = format!("{}{}{}", "{ let v = ".repeat(n), "self.x", "; v }".repeat(n));
+    // P1-AF(b): nested set literals reuse the first lowered item instead of lowering twice.
+    let sets = format!("{}{}{}", "{ ".repeat(n), "self.x", " }".repeat(n));
+    // P3: nested `Some(...)` walks each `Ty` once in `order` and `validate`.
+    let opts = format!("{}self.x{}", "Some(".repeat(n), ")".repeat(n));
+    // P3: native nested `if` charges 1 level per `if`, not 2 (7,000 passes cleanly).
+    let mut ifs = String::from("0");
+    for _ in 0..7_000 {
+        ifs = format!("if self.x == 0 {{ {ifs} }} else {{ 0 }}");
+    }
+    let spec = format!(
+        "struct State {{ x: 0..=1 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0 }} }}
+    action step(self) -> State {{ self }}
+    fn inv_let(self) -> Bool {{ {nestlet} >= 0 }}
+    fn inv_set(self) -> Bool {{ ({sets}).len() >= 0 }}
+    fn inv_opt(self) -> Bool {{ match {opts} {{ Some(_) => true, None => false }} }}
+    fn inv_if(self) -> Bool {{ ({ifs}) == 0 }}
+}}
+model m {{
+    init = State::init;
+    next = State::step;
+    invariants = [State::inv_let, State::inv_set, State::inv_opt, State::inv_if];
+    deadlock = false;
+}}"
+    );
+    let p = load("p1af.spock", &spec, None).expect("deep lets/sets/opts/ifs lower cleanly");
+    assert_eq!(p.validate(), Ok(()));
+}

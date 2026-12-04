@@ -1904,7 +1904,10 @@ impl<'a> Lowerer<'a> {
                     let filter = match filter {
                         Some(f) => {
                             let bool_ty = self.bool_ty();
-                            Some(Box::new(with_lets(&parts, self.expr(b, f, Some(bool_ty))?)))
+                            Some(Box::new(with_lets(
+                                parts.clone(),
+                                self.expr(b, f, Some(bool_ty))?,
+                            )))
                         }
                         None => None,
                     };
@@ -1912,7 +1915,7 @@ impl<'a> Lowerer<'a> {
                         Type::Set(t) => Some(*t),
                         _ => None,
                     });
-                    let value = with_lets(&parts, self.expr(b, value, elem)?);
+                    let value = with_lets(parts, self.expr(b, value, elem)?);
                     let ty = self.intern(Type::Set(value.ty));
                     Ok(self.mk(K::SetOf { binders, filter, value: Box::new(value) }, ty, span))
                 })();
@@ -2034,7 +2037,7 @@ impl<'a> Lowerer<'a> {
                 let result = (|| {
                     let Bound { binders: lowered, parts } = self.binders(b, binders)?;
                     let bool_ty = self.bool_ty();
-                    let body = with_lets(&parts, self.block(b, body, Some(bool_ty))?);
+                    let body = with_lets(parts, self.block(b, body, Some(bool_ty))?);
                     match quant {
                         Quant::Choose => {
                             let (local, domain) = lowered.into_iter().next().expect("one binder");
@@ -2081,14 +2084,22 @@ impl<'a> Lowerer<'a> {
         want: Option<Ty>,
     ) -> R<(Vec<ir::Expr>, Ty)> {
         let mut ty = want;
+        let mut pre = None;
         if ty.is_none()
-            && let Some(first) = items.iter().find(|i| !self.needs_context(b, i))
+            && let Some((idx, first)) =
+                items.iter().enumerate().find(|(_, i)| !self.needs_context(b, i))
         {
-            ty = Some(self.expr(b, first, None)?.ty);
+            let lowered = self.expr(b, first, None)?;
+            ty = Some(lowered.ty);
+            pre = Some((idx, lowered));
         }
-        let mut lowered = Vec::new();
-        for item in items {
-            let item = self.expr(b, item, ty)?;
+        let mut lowered = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let item = if pre.as_ref().is_some_and(|(i, _)| *i == idx) {
+                pre.take().expect("cached item").1
+            } else {
+                self.expr(b, item, ty)?
+            };
             ty = ty.or(Some(item.ty));
             lowered.push(item);
         }
@@ -2729,7 +2740,7 @@ impl<'a> Lowerer<'a> {
             let ExprKind::If { cond, then, otherwise } = &cur.kind else {
                 break cur;
             };
-            if self.depth + (branches.len() + 1) * COST_ELIF > MAX_EXPR_DEPTH {
+            if self.depth + branches.len() * COST_ELIF > MAX_EXPR_DEPTH {
                 return err(cur.span, too_deep_message());
             }
             let Some(otherwise) = otherwise else {
@@ -2761,12 +2772,12 @@ impl<'a> Lowerer<'a> {
         if ty.is_none() && self.needs_context(b, &branches[0].1.tail) {
             if let Some(i) = branches.iter().position(|(_, bl, _)| !self.needs_context(b, &bl.tail))
             {
-                self.depth = saved + (i + 1) * COST_ELIF;
+                self.depth = saved + i * COST_ELIF;
                 let e = self.block(b, branches[i].1, None)?;
                 ty = Some(e.ty);
                 lowered_then[i] = Some(e);
             } else if !self.needs_context(b, final_else) {
-                self.depth = saved + branches.len() * COST_ELIF;
+                self.depth = saved + (branches.len() - 1) * COST_ELIF;
                 let e = self.expr(b, final_else, None)?;
                 ty = Some(e.ty);
                 lowered_else = Some(e);
@@ -2774,7 +2785,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut conds = Vec::with_capacity(branches.len());
         for (i, (cond, bl, _)) in branches.iter().enumerate() {
-            self.depth = saved + (i + 1) * COST_ELIF;
+            self.depth = saved + i * COST_ELIF;
             conds.push(self.expr(b, cond, Some(bool_ty))?);
             if lowered_then[i].is_none() {
                 let e = self.block(b, bl, ty)?;
@@ -2782,7 +2793,7 @@ impl<'a> Lowerer<'a> {
                 lowered_then[i] = Some(e);
             }
         }
-        self.depth = saved + branches.len() * COST_ELIF;
+        self.depth = saved + (branches.len() - 1) * COST_ELIF;
         let mut acc = match lowered_else {
             Some(e) => e,
             None => self.expr(b, final_else, ty)?,
@@ -3024,7 +3035,7 @@ impl<'a> Lowerer<'a> {
         self.depth += added;
         let body = self.expr(b, tail, want);
         self.depth -= added;
-        Ok(with_lets(&all_lets, body?))
+        Ok(with_lets(all_lets, body?))
     }
 
     /// The bindings of `let pattern = value`, in order: a name, or a tuple of them.
@@ -3205,7 +3216,7 @@ impl<'a> Lowerer<'a> {
             b.enter();
             let keys = (|| {
                 let Bound { binders, parts } = self.binders(b, binders)?;
-                let lowered = with_lets(&parts, self.expr(b, key, None)?);
+                let lowered = with_lets(parts.clone(), self.expr(b, key, None)?);
                 let key_ty = lowered.ty;
                 let ty = self.intern(Type::Set(key_ty));
                 let kind = K::SetOf { binders, filter: None, value: Box::new(lowered) };
@@ -3223,7 +3234,7 @@ impl<'a> Lowerer<'a> {
                 let whole = Box::new(self.mk(K::Local(whole), key_ty, *name_span));
                 parts.push((local, self.mk(K::Component(whole, i as u32), part_ty, *name_span)));
             }
-            let value = with_lets(&parts, self.expr(b, value, value_want)?);
+            let value = with_lets(parts, self.expr(b, value, value_want)?);
             let ty = self.intern(Type::Map(key_ty, value.ty));
             let domain = Box::new(ir::Domain::Set(keys));
             Ok(self.mk(K::MapOf { local: whole, domain, value: Box::new(value) }, ty, span))
@@ -3633,10 +3644,12 @@ impl<'a> Lowerer<'a> {
                 let ExprKind::If { cond, then, otherwise } = &cur.kind else {
                     break cur;
                 };
-                if self.depth + COST_ELIF > MAX_EXPR_DEPTH {
-                    return err(cur.span, too_deep_message());
+                if !branches.is_empty() {
+                    if self.depth + COST_ELIF > MAX_EXPR_DEPTH {
+                        return err(cur.span, too_deep_message());
+                    }
+                    self.depth += COST_ELIF;
                 }
-                self.depth += COST_ELIF;
                 let cond = self.expr(b, cond, Some(bool_ty))?;
                 let then = self.step_block(b, then, state)?;
                 let Some(otherwise) = otherwise else {
@@ -4750,15 +4763,11 @@ fn stmt_span(stmt: &Stmt) -> Span {
     }
 }
 
-fn with_lets(lets: &[(LocalId, ir::Expr)], body: ir::Expr) -> ir::Expr {
-    lets.iter().rev().fold(body, |body, (local, value)| {
+fn with_lets(lets: Vec<(LocalId, ir::Expr)>, body: ir::Expr) -> ir::Expr {
+    lets.into_iter().rev().fold(body, |body, (local, value)| {
         let (ty, span) = (body.ty, body.span);
         ir::Expr {
-            kind: ir::ExprKind::Let {
-                local: *local,
-                value: Box::new(value.clone()),
-                body: Box::new(body),
-            },
+            kind: ir::ExprKind::Let { local, value: Box::new(value), body: Box::new(body) },
             ty,
             span,
         }

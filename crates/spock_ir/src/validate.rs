@@ -147,13 +147,16 @@ impl<'p> Validator<'p> {
         let fn_consts = fn_consts(p);
         for (i, c) in p.consts.iter().enumerate() {
             let mut later: Option<(ConstId, Option<FnId>)> = None;
+            let mut seen = vec![false; p.tys.len()];
             let mut check = |id: ConstId, via: Option<FnId>| {
                 if id.index() >= i {
                     later.get_or_insert((id, via));
                 }
             };
-            p.ty_consts(c.ty, &mut |id| check(id, None));
-            c.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut |id| check(id, None)));
+            collect_ty_consts(p, c.ty, &mut seen, &mut |id| check(id, None));
+            c.locals
+                .iter()
+                .for_each(|l| collect_ty_consts(p, l.ty, &mut seen, &mut |id| check(id, None)));
             let mut calls = Vec::new();
             if let Some(value) = &c.value {
                 value.visit(&mut |e| {
@@ -162,7 +165,7 @@ impl<'p> Validator<'p> {
                         ExprKind::Call(f, _) => calls.push(f),
                         _ => {}
                     }
-                    p.ty_consts(e.ty, &mut |id| check(id, None));
+                    collect_ty_consts(p, e.ty, &mut seen, &mut |id| check(id, None));
                 });
             }
             for f in calls {
@@ -667,17 +670,54 @@ impl<'p> Validator<'p> {
 
 /// The constants each function uses: those it names and the bounds of its types, and those of
 /// the functions it calls, through any number of calls.
+fn collect_ty_consts(p: &Program, ty: Ty, seen: &mut [bool], mut f: impl FnMut(ConstId)) {
+    if ty.index() >= seen.len() || seen[ty.index()] {
+        return;
+    }
+    let mut work = vec![ty];
+    while let Some(t) = work.pop() {
+        if t.index() >= seen.len() || seen[t.index()] {
+            continue;
+        }
+        seen[t.index()] = true;
+        match p.ty(t) {
+            Type::Bool | Type::Int => {}
+            Type::Range { lo, hi } => {
+                f(*lo);
+                f(*hi);
+            }
+            Type::Set(a) | Type::Seq(a) => work.push(*a),
+            Type::Map(k, v) => {
+                work.push(*k);
+                work.push(*v);
+            }
+            Type::Tuple(items) => work.extend(items.iter().copied()),
+            Type::Def(id) if id.index() < p.types.len() => match &p.def(*id).kind {
+                TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
+                TypeDefKind::Struct(fields) => work.extend(fields.iter().map(|fld| fld.ty)),
+                TypeDefKind::Variant(ctors) => {
+                    for c in ctors {
+                        work.extend(c.fields.iter().map(|fld| fld.ty));
+                    }
+                }
+            },
+            Type::Def(_) => {}
+        }
+    }
+}
+
 fn fn_consts(p: &Program) -> Vec<BTreeSet<ConstId>> {
     let mut callees: Vec<Vec<FnId>> = Vec::with_capacity(p.fns.len());
     let mut consts: Vec<BTreeSet<ConstId>> = Vec::with_capacity(p.fns.len());
     for f in &p.fns {
         let mut named = BTreeSet::new();
         let mut calls = Vec::new();
-        p.ty_consts(f.ret, &mut |id| {
+        let mut seen = vec![false; p.tys.len()];
+        collect_ty_consts(p, f.ret, &mut seen, |id| {
             named.insert(id);
         });
         for local in &f.locals {
-            p.ty_consts(local.ty, &mut |id| {
+            collect_ty_consts(p, local.ty, &mut seen, |id| {
                 named.insert(id);
             });
         }
@@ -689,7 +729,7 @@ fn fn_consts(p: &Program) -> Vec<BTreeSet<ConstId>> {
                 ExprKind::Call(g, _) => calls.push(g),
                 _ => {}
             }
-            p.ty_consts(e.ty, &mut |id| {
+            collect_ty_consts(p, e.ty, &mut seen, |id| {
                 named.insert(id);
             });
         });

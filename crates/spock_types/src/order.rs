@@ -81,13 +81,51 @@ struct Use {
     via: Option<FnId>,
 }
 
+/// Walks every type reachable from `ty` iteratively, skipping already-visited `Ty`s so
+/// deep nested types (e.g. `Option<Option<...>>`) are traversed O(1) times per `Ty`.
+fn collect_ty_consts(p: &Program, ty: ir::Ty, seen: &mut [bool], mut f: impl FnMut(ConstId)) {
+    if seen[ty.index()] {
+        return;
+    }
+    let mut work = vec![ty];
+    while let Some(t) = work.pop() {
+        if seen[t.index()] {
+            continue;
+        }
+        seen[t.index()] = true;
+        match p.ty(t) {
+            ir::Type::Bool | ir::Type::Int => {}
+            ir::Type::Range { lo, hi } => {
+                f(*lo);
+                f(*hi);
+            }
+            ir::Type::Set(a) | ir::Type::Seq(a) => work.push(*a),
+            ir::Type::Map(k, v) => {
+                work.push(*k);
+                work.push(*v);
+            }
+            ir::Type::Tuple(items) => work.extend(items.iter().copied()),
+            ir::Type::Def(id) => match &p.def(*id).kind {
+                ir::TypeDefKind::Atoms(_) | ir::TypeDefKind::Abstract => {}
+                ir::TypeDefKind::Struct(fields) => work.extend(fields.iter().map(|fld| fld.ty)),
+                ir::TypeDefKind::Variant(ctors) => {
+                    for c in ctors {
+                        work.extend(c.fields.iter().map(|fld| fld.ty));
+                    }
+                }
+            },
+        }
+    }
+}
+
 /// The constants `c` uses: those it names, the bounds of every type in it, and those of the
 /// functions it calls.
 fn uses(p: &Program, c: &ir::Const, fn_uses: &[BTreeSet<usize>]) -> Vec<Use> {
     let mut out = Vec::new();
+    let mut seen = vec![false; p.tys.len()];
     let mut named = |id: ConstId| out.push(Use { konst: id.index(), via: None });
-    p.ty_consts(c.ty, &mut named);
-    c.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut named));
+    collect_ty_consts(p, c.ty, &mut seen, &mut named);
+    c.locals.iter().for_each(|l| collect_ty_consts(p, l.ty, &mut seen, &mut named));
     let mut calls = Vec::new();
     if let Some(value) = &c.value {
         value.visit(&mut |e| {
@@ -97,7 +135,7 @@ fn uses(p: &Program, c: &ir::Const, fn_uses: &[BTreeSet<usize>]) -> Vec<Use> {
             if let ExprKind::Call(f, _) = e.kind {
                 calls.push(f);
             }
-            p.ty_consts(e.ty, &mut named);
+            collect_ty_consts(p, e.ty, &mut seen, &mut named);
         });
     }
     for f in calls {
@@ -114,11 +152,12 @@ fn fn_uses(p: &Program) -> Vec<BTreeSet<usize>> {
     for f in &p.fns {
         let mut consts = BTreeSet::new();
         let mut callees = Vec::new();
+        let mut seen = vec![false; p.tys.len()];
         let mut named = |id: ConstId| {
             consts.insert(id.index());
         };
-        p.ty_consts(f.ret, &mut named);
-        f.locals.iter().for_each(|l| p.ty_consts(l.ty, &mut named));
+        collect_ty_consts(p, f.ret, &mut seen, &mut named);
+        f.locals.iter().for_each(|l| collect_ty_consts(p, l.ty, &mut seen, &mut named));
         f.body.visit(&mut |e| {
             if let ExprKind::Const(id) = e.kind {
                 named(id);
@@ -126,7 +165,7 @@ fn fn_uses(p: &Program) -> Vec<BTreeSet<usize>> {
             if let ExprKind::Call(g, _) = e.kind {
                 callees.push(g.index());
             }
-            p.ty_consts(e.ty, &mut named);
+            collect_ty_consts(p, e.ty, &mut seen, &mut named);
         });
         out.push(consts);
         calls.push(callees);

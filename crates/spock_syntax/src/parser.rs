@@ -1212,10 +1212,12 @@ impl Parser {
             let mut branches = Vec::new();
             let mut acc: Option<Expr> = None;
             loop {
-                if self.depth + COST_ELIF > MAX_EXPR_DEPTH {
-                    return Err(self.too_deep(self.span(), "expression"));
+                if !branches.is_empty() {
+                    if self.depth + COST_ELIF > MAX_EXPR_DEPTH {
+                        return Err(self.too_deep(self.span(), "expression"));
+                    }
+                    self.depth += COST_ELIF;
                 }
-                self.depth += COST_ELIF;
                 let start = self.expect_kw(Keyword::If)?;
                 let cond = self.expr_restricted(NO_STRUCT)?;
                 let then = self.block()?;
