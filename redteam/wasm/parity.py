@@ -27,13 +27,18 @@ MIB = 1 << 20
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("paths", nargs="+")
-    ap.add_argument("--pkg", default=os.path.join(repo_root(), "crates", "spock_wasm", "pkg"),
-                    help="build.sh's package (default: crates/spock_wasm/pkg)")
+    ap.add_argument("--pkg", help="build.sh's package (default: crates/spock_wasm/pkg)")
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--max-distinct", default="600000")
     ap.add_argument("--timeout", type=int, default=600)
     add_common_args(ap, "wasm_parity")
     a = ap.parse_args()
+    if a.pkg is None:
+        # A copy of redteam/ outside a checkout has no crates/spock_wasm/pkg to default to.
+        root = repo_root()
+        if root is None:
+            sys.exit("parity.py isn't in a checkout: give --pkg, the package build.sh builds")
+        a.pkg = os.path.join(root, "crates", "spock_wasm", "pkg")
     if not os.path.exists(os.path.join(a.pkg, "spock.js")):
         sys.exit(f"no {a.pkg}/spock.js: build it with crates/spock_wasm/build.sh")
     isolate_cache()
