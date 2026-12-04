@@ -81,6 +81,10 @@ pub(crate) enum Op2 {
     With,
     /// The set `a` without the element `b`: `a - {b}`.
     Without,
+    /// How many elements the set `a..=b` has, without building it.
+    RangeLen,
+    /// How many the set `a..b` has.
+    RangeLenExcl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

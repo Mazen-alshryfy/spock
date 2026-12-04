@@ -894,6 +894,8 @@ fn op2(heap: &mut Heap, op: Op2, a: Word, b: Word) -> Result<Word> {
         Op2::Push => heap.push(a, b),
         Op2::Range => heap.range(a, b)?,
         Op2::RangeExcl => heap.range_excl(a, b)?,
+        Op2::RangeLen => heap.range_len(a, b, true)?,
+        Op2::RangeLenExcl => heap.range_len(a, b, false)?,
         Op2::Maps => heap.maps(a, b)?,
         Op2::With => heap.with_element(a, b),
         Op2::Without => heap.without_element(a, b),

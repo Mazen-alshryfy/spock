@@ -610,8 +610,12 @@ failed, and the trace to the state being explored. A construct the compiler does
 support yet is an error at compile time, with its span.
 
 - **What is built at once is bounded:** 2^24 elements (`MAX_ELEMENTS`). A range of more is
-  an error when it is built, as the set it is or to count it; a membership test and a loop
-  over it build nothing, and take any range. A comprehension over a range, or over several
+  an error when it is built, and when it is counted, though its bounds say how many it has
+  and no set is built for that; a membership test and a loop over it build nothing either,
+  and take any range. Every value a check builds is kept until it ends, so a loop that
+  counted a range each time round by building it kept 128 MB a turn (the residual of
+  P2-AY). What a loop does build, a union with a range say, is still kept: nothing bounds
+  the values of one evaluation together. A comprehension over a range, or over several
   binders, is an error if its set or map has more elements (the audit's P2-AY: it looped
   over the range without the range's check, and collected any number). The limit is on the
   set, not on the loops: the builder drops duplicates when it holds 2^25 words and goes on if

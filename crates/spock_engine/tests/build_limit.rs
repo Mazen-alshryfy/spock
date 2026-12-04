@@ -94,6 +94,39 @@ fn a_set_of_several_binders(backend: Backend) {
     );
 }
 
+/// A range is counted by its bounds, not built to be counted: a loop that counted one each
+/// time round kept every set it built until the check ended, 128 MB each at 2^24 elements
+/// (the audit's residual of P2-AY). It has as many elements as the set would, and one too
+/// large to build is still the error it was.
+fn a_range_is_counted_by_its_bounds(backend: Backend) {
+    passes(MAX, "(1..=self.n).len() == self.n && (0..self.n).len() == self.n", backend);
+    passes(
+        5,
+        "(self.n..=5).len() == 1 && (self.n..=4).len() == 0 && (self.n..5).len() == 0",
+        backend,
+    );
+    passes(
+        -3,
+        "(self.n..=3).len() == 7 && (self.n..3).len() == 6 && (3..=self.n).len() == 0",
+        backend,
+    );
+    let inclusive =
+        "evaluating State::holds: the set 1..=16777217 has more elements than spock builds";
+    assert_eq!(fails(MAX + 1, "(1..=self.n).len() == self.n", backend), inclusive);
+    let exclusive =
+        "evaluating State::holds: the set 0..16777217 has more elements than spock builds";
+    assert_eq!(fails(MAX + 1, "(0..self.n).len() == self.n", backend), exclusive);
+    // The bounds are evaluated first, in order, as when the set was built.
+    let zero = "evaluating State::holds: division by zero";
+    assert_eq!(fails(0, "((1 / self.n)..=99999999).len() == 0", backend), zero);
+}
+
+#[test]
+fn both_backends_count_a_range_by_its_bounds() {
+    a_range_is_counted_by_its_bounds(Backend::MachineCode);
+    a_range_is_counted_by_its_bounds(Backend::Vm);
+}
+
 #[test]
 fn machine_code_builds_a_set_over_a_range_within_the_limit() {
     a_set_over_a_range(Backend::MachineCode);

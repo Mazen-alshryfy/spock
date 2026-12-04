@@ -412,15 +412,30 @@ impl<'s> Heap<'s> {
         Ok(self.set(&mut subsets))
     }
 
+    /// How many elements the set `lo..=hi` (`inclusive`) or `lo..hi` has, if it is one the
+    /// runtime builds: none when the bounds cross, and an error past [`MAX_ELEMENTS`].
+    fn range_count(lo: i64, hi: i64, inclusive: bool) -> Result<usize> {
+        let n = i128::from(hi) - i128::from(lo) + i128::from(inclusive);
+        if n > MAX_ELEMENTS as i128 {
+            let to = if inclusive { "..=" } else { ".." };
+            return err(format!("the set {lo}{to}{hi} has more elements than spock builds"));
+        }
+        Ok(n.max(0) as usize)
+    }
+
+    /// How many elements the set `lo..=hi` has, or `lo..hi` if not `inclusive`: what
+    /// [`Heap::len`] says of it, without building it, and the error building it is. Counting
+    /// a set the runtime doesn't build is no way to have it counted.
+    pub fn range_len(&mut self, lo: Word, hi: Word, inclusive: bool) -> Result<Word> {
+        let n = Self::range_count(self.as_int(lo), self.as_int(hi), inclusive)?;
+        Ok(self.int(n as i64))
+    }
+
     /// The set `lo..=hi`.
     pub fn range(&mut self, lo: Word, hi: Word) -> Result<Word> {
         let (lo, hi) = (self.as_int(lo), self.as_int(hi));
-        if hi < lo {
+        if Self::range_count(lo, hi, true)? == 0 {
             return Ok(self.set_sorted(&[]));
-        }
-        let n = (i128::from(hi) - i128::from(lo) + 1) as u128;
-        if n > MAX_ELEMENTS as u128 {
-            return err(format!("the set {lo}..={hi} has more elements than spock builds"));
         }
         let mut out = self.take_scratch();
         for k in lo..=hi {
@@ -433,11 +448,8 @@ impl<'s> Heap<'s> {
     /// The set `lo..hi`. Empty whenever `hi <= lo` (including `hi == i64::MIN`).
     pub fn range_excl(&mut self, lo: Word, hi: Word) -> Result<Word> {
         let (lo, hi) = (self.as_int(lo), self.as_int(hi));
-        if hi <= lo {
+        if Self::range_count(lo, hi, false)? == 0 {
             return Ok(self.set_sorted(&[]));
-        }
-        if hi.abs_diff(lo) > MAX_ELEMENTS as u64 {
-            return err(format!("the set {lo}..{hi} has more elements than spock builds"));
         }
         let mut out = self.take_scratch();
         for k in lo..hi {

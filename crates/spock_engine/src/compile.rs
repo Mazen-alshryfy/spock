@@ -1516,6 +1516,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             self.emit(Inst::HasSlot { dst, src, field, key });
             return Ok(dst);
         }
+        // How many elements a range has is its bounds' to say: the set isn't built to be
+        // counted, though one too large to build is the same error, where the range is. A
+        // loop that counts a range each time round kept every one it built (128 MB each at
+        // 2^24 elements) until the check ended.
+        if let (Builtin::Len, [set]) = (b, args)
+            && let ExprKind::Builtin(range @ (Builtin::RangeSet | Builtin::RangeSetExcl), bounds) =
+                &set.kind
+        {
+            let (lo, hi) = (self.expr(&bounds[0], scope)?, self.expr(&bounds[1], scope)?);
+            let op = if *range == Builtin::RangeSet { Op2::RangeLen } else { Op2::RangeLenExcl };
+            let outer = std::mem::replace(&mut self.span, set.span);
+            let dst = self.op2(op, lo, hi);
+            self.span = outer;
+            return Ok(dst);
+        }
         let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
         let arg = |i: usize| regs[i];
         Ok(match b {
@@ -2018,6 +2033,17 @@ mod tests {
     }
 
     #[test]
+    fn a_range_is_counted_without_being_built() {
+        // Its bounds say how many elements it has, whenever they are known.
+        assert!(!builds("z: (self.z..=self.z + 5).len()"));
+        assert!(!builds("z: (self.z..self.z + 5).len()"));
+        assert!(!builds("z: (0..=99999999).len()"));
+        // As a value, or as an operand, it is a set.
+        assert!(builds("s: self.z..=self.z + 5"));
+        assert!(builds("z: ((self.z..=self.z + 5) | {0}).len()"));
+    }
+
+    #[test]
     fn long_chains_compile_in_a_small_stack() {
         // `a || b || ..` and `a + b + ..` nest down their left side as deep as they are long.
         // In wasm the compiler runs on the JavaScript engine's stack, which in Safari's Workers
@@ -2107,6 +2133,7 @@ mod tests {
         assert!(builds("t: (N, [2, self.z])"));
         assert!(builds("b: Blue in {Red, if self.b { Blue } else { Green }}"));
         // Longer ranges, which may never be evaluated, aren't built when compiling.
-        assert!(builds("z: (0..=4096).len()"));
+        assert!(builds("s: 0..=4096"));
+        assert!(builds("z: ((0..=4096) - {1}).len()"));
     }
 }
