@@ -7,8 +7,8 @@
 // else the call was changing. A later call on it could fail, or answer wrong. So after any
 // exception but the module's own, a SpockError, which it throws having returned as it should,
 // this makes a new instance before it rethrows, and no call runs until it has one. The
-// bindings in spock_wasm.js refuse a call into an instance that wasn't replaced, where they
-// still can.
+// bindings in spock_wasm.js refuse every call into an instance that wasn't replaced, until
+// it is.
 import init, {
   __wbg_reset_state as reset,
   check as checkText,

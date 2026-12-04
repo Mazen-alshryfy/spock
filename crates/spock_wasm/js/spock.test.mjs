@@ -1,32 +1,14 @@
 // The module's instance after a call that doesn't return (RFD0011; the audit's P1-Z). Run
 // `crates/spock_wasm/build.sh`, then `node --test crates/spock_wasm/js`.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as bindings from "../pkg/spock_wasm.js";
 import { check, initSync, trace } from "../pkg/spock.js";
+import { chain, dieHard, module, spec } from "./common.mjs";
 
-const pkg = new URL("../pkg/", import.meta.url);
-initSync({ module: readFileSync(new URL("spock_wasm_bg.wasm", pkg)) });
-const dieHard = readFileSync(new URL("../../../specs/die_hard.spock", import.meta.url), "utf8");
+initSync({ module });
 const model = { model: "die_hard" };
 const open = '{"state": {}}\n';
-
-/** A spec of two states, whose step ends in `step` and whose invariant is `inv`. */
-function spec({ step = "Self { ..self, k: 1 }", inv }) {
-  return `struct State { x: 0..=1, k: 0..=1 }
-impl State {
-    action init() -> State { State { x: 0, k: 0 } }
-    action b(self) -> State { require self.k < 1; ${step} }
-    fn inv(self) -> Bool { ${inv} }
-}
-model m { init = State::init; next = State::b; invariants = [State::inv]; deadlock = false; }
-`;
-}
-
-/** A spec whose invariant is a `||` of `n` terms, which the module's frames nest `n` deep. */
-const chain = (n) =>
-  spec({ inv: Array.from({ length: n }, (_, i) => `self.x == ${i % 2}`).join(" || ") });
 
 /** `n` lets, each bound to the one before it, the first to `first`. */
 const lets = (n, first) =>

@@ -8,8 +8,11 @@
 //!
 //! A call that stops without returning, at a trap or when V8 runs out of its own stack, leaves
 //! the instance's memory as it was in the middle of the call, and the instance can't be
-//! trusted with another: `js/spock.js` replaces it after one, and a call into one that wasn't
-//! replaced is refused ([`Call`]).
+//! trusted with another: `js/spock.js` replaces it after one. Without it, a call into an
+//! instance that wasn't replaced is refused ([`Call`]), and so is one whose first allocation
+//! finds the last one unfinished ([`allocator`]). The call after either gets a new instance.
+
+mod allocator;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -85,9 +88,17 @@ static CALLING: AtomicBool = AtomicBool::new(false);
 struct Call;
 
 impl Call {
-    /// The call, or none if the last one stopped without returning.
+    /// The call, or none if the last one stopped without returning. The flag stays set then,
+    /// for every call until the instance is replaced: the request for a new one can be lost
+    /// where V8's stack runs out as it is made.
     fn enter() -> Option<Call> {
-        (!CALLING.swap(true, Ordering::Relaxed)).then_some(Call)
+        if CALLING.swap(true, Ordering::Relaxed) {
+            // Not `then_some(Call)`, which makes the guard first and drops it here, clearing
+            // the flag (the audit's P2-AW).
+            None
+        } else {
+            Some(Call)
+        }
     }
 }
 
@@ -247,11 +258,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_call_that_never_returned_turns_away_the_next() {
+    fn a_call_that_never_returned_turns_away_every_call_after_it() {
         drop(Call::enter().expect("no call under way"));
         let call = Call::enter().expect("the last call returned");
         // As a trap leaves it: the call's frames are gone, and its guard never dropped.
         std::mem::forget(call);
         assert!(Call::enter().is_none(), "a call after one that never returned");
+        assert!(Call::enter().is_none(), "a call after one that was turned away");
+        CALLING.store(false, Ordering::Relaxed);
     }
 }
