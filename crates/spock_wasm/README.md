@@ -49,6 +49,9 @@ loop, on one thread. On five of RFD0004's models, one run each in node, a check 
 states takes about 10 MiB, 8 of it the stack, and past 100,000 states a state takes 100 to
 1,000 bytes, so checks of more than a few hundred thousand states need a smaller model or
 `maxDistinct`. `maxDistinct` doesn't bound a liveness check's product, though (RFD0011).
+The module's memory stops at 2 GiB, less than a browser's tab can hold: a check that needs
+more throws an error that says so, a `RangeError` from `spock.js`, and the next call gets a
+new instance.
 
 A spec that uses another can't be checked yet: there is no file system to read it from.
 `redteam/wasm/parity.py` compares the module's reports with the native build's on every

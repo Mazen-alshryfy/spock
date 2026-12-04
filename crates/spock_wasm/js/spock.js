@@ -70,16 +70,27 @@ const OUT_OF_STACK =
   "(RFD0011).";
 
 /**
+ * How the module's error for a check that ran out of its memory starts. The module's memory
+ * stops at 2 GiB, and the module throws a plain Error from a message in its data, since it
+ * can't allocate to make any other (RFD0011).
+ */
+const OUT_OF_MEMORY = "spock ran out of memory";
+
+/**
  * `error`, or for the engine's own for running out of its stack, V8's and JavaScriptCore's
  * RangeError or SpiderMonkey's InternalError, a RangeError that says what spock was doing,
- * with `error` as its cause. Near the end of the stack making one can throw too: then `error`.
+ * with `error` as its cause, and for the module's for running out of its memory, a RangeError
+ * with its message, as JavaScript's own are. Near the end of the stack making one can throw
+ * too: then `error`.
  */
 function explained(error) {
   try {
     const outOfStack =
       (error instanceof RangeError || error?.name === "InternalError") &&
       /call stack|too much recursion/i.test(String(error.message));
-    return outOfStack ? new RangeError(OUT_OF_STACK, { cause: error }) : error;
+    if (outOfStack) return new RangeError(OUT_OF_STACK, { cause: error });
+    const outOfMemory = String(error?.message).startsWith(OUT_OF_MEMORY);
+    return outOfMemory ? new RangeError(error.message, { cause: error }) : error;
   } catch {
     return error;
   }

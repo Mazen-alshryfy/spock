@@ -7,8 +7,10 @@ import {
   chain,
   deepest,
   dieHard,
+  million,
   module,
   spec,
+  starve,
   sweep,
   timeless,
   withLittleStack,
@@ -122,6 +124,16 @@ test("options the module can't read throw a SpockError, and the instance stays",
   assert.throws(() => trace(dieHard, "", { maxStates: -1 }), { name: "SpockError" });
   assert.equal(instance(), was);
   assert.equal(check(dieHard, model).outcome.kind, "invariant");
+});
+
+test("running out of the module's memory is a RangeError that says so, and the next call answers", () => {
+  const before = timeless(check(dieHard, { model: "die_hard" }));
+  const memory = starve(initSync());
+  assert.throws(() => memory.grow(1), RangeError, "the module's memory stops at 2 GiB");
+  const says = "spock ran out of memory: in wasm a check can use 2 GiB";
+  assert.throws(() => check(million), (e) => e instanceof RangeError && e.message.startsWith(says));
+  const again = timeless(check(dieHard, { model: "die_hard" }));
+  assert.deepEqual(again, before, "die_hard answers as before");
 });
 
 test("a spec nested too deep is an error the report gives, and the instance stays", () => {

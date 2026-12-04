@@ -2,5 +2,12 @@
 # includes, so it is 8 MiB rather than the 256 MiB native checks run on: the loop keeps a
 # spec's calls on its own stack, and Rust's recursion follows only the nesting of a spec's
 # expressions and values. Rust's default in wasm is 1 MiB.
+#
+# The memory stops at 2 GiB, Rust's largest allocation in wasm32, where it would otherwise grow
+# to 4 GiB: a check that needs more gets an error that says so, where Firefox's tab crashed
+# first (the audit's sweep of the playground).
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "link-arg=-zstack-size=8388608"]
+rustflags = [
+  "-C", "link-arg=-zstack-size=8388608",
+  "-C", "link-arg=--max-memory=2147483648",
+]

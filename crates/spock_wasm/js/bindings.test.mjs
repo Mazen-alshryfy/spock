@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as bindings from "../pkg/spock_wasm.js";
-import { deepest, dieHard, module, sweep, timeless } from "./common.mjs";
+import { deepest, dieHard, million, module, starve, sweep, timeless } from "./common.mjs";
 
 bindings.initSync({ module });
 
@@ -51,6 +51,19 @@ test("the bindings take strings, and for an argument that isn't one, a SpockErro
   const trace = () => bindings.trace(dieHard, null, "{}");
   assert.throws(trace, says("the trace must be a string, not null"));
   assert.equal(bindings.initSync({ module }), instance, "the instance stays");
+  const again = timeless(JSON.parse(bindings.check(dieHard, model)));
+  assert.deepEqual(again, before, "die_hard answers as before");
+});
+
+test("the bindings throw an error that says the module ran out of memory, and make a new instance", () => {
+  const model = JSON.stringify({ model: "die_hard" });
+  const before = timeless(JSON.parse(bindings.check(dieHard, model)));
+  const instance = bindings.initSync({ module });
+  starve(instance);
+  const message = "spock ran out of memory: in wasm a check can use 2 GiB";
+  const says = (e) => e.message.startsWith(message);
+  assert.throws(() => bindings.check(million, "{}"), says);
+  assert.notEqual(bindings.initSync({ module }), instance, "a new instance");
   const again = timeless(JSON.parse(bindings.check(dieHard, model)));
   assert.deepEqual(again, before, "die_hard answers as before");
 });

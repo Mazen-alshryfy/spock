@@ -111,3 +111,28 @@ export function withLittleStack(call) {
   };
   return { ...down(), overflows };
 }
+
+/** The 64 KiB pages the module's memory stops at: 2 GiB (`.cargo/config.toml`). */
+export const MAX_PAGES = 32768;
+
+/**
+ * Grows the memory of the instance `exports` is of as far as it goes, none of it the
+ * allocator's, which then has none to grow into, as after a check that used 2 GiB. The pages
+ * stay untouched, so the process holds no more for them. Returns the memory.
+ */
+export function starve(exports) {
+  const { memory } = exports;
+  memory.grow(MAX_PAGES - memory.buffer.byteLength / 65536);
+  return memory;
+}
+
+/** A model of a million states, more than an instance's allocator has free after a few checks. */
+export const million = `struct State { a: 0..=999, b: 0..=999 }
+impl State {
+    action init() -> State { State { a: 0, b: 0 } }
+    action ia(self) -> State { Self { ..self, a: (self.a + 1) % 1000 } }
+    action ib(self) -> State { Self { ..self, b: (self.b + 1) % 1000 } }
+    action next(self) -> State { any { self.ia(), self.ib() } }
+}
+model m { init = State::init; next = State::next; }
+`;

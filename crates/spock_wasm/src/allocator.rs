@@ -8,6 +8,11 @@
 //! out of the module's memory, or hand out memory in use. So an allocation that finds the last
 //! one unfinished asks wasm-bindgen for a new instance and throws an error that refuses its
 //! call, and the glue makes the new instance as the error leaves the call.
+//!
+//! An allocation the module's memory can't hold throws an error that says so, and asks for a
+//! new instance the same way ([`out_of_memory`]). The module's memory stops at 2 GiB
+//! (`.cargo/config.toml`), so a check runs out of it here, before a browser tab or a Worker
+//! runs out of its own.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +68,30 @@ fn refuse() -> ! {
     )
 }
 
+/// `ptr`, an allocation's block, or the [`out_of_memory`] error for a null one. The mark is
+/// clear by then: dlmalloc fails without changing its lists, so the glue can still free what
+/// it allocated for the call as the error leaves it, and no refusal takes the error's place.
+fn held(ptr: *mut u8) -> *mut u8 {
+    if ptr.is_null() {
+        out_of_memory()
+    }
+    ptr
+}
+
+/// Throws an error to JavaScript for an allocation the module's memory can't hold, with a new
+/// instance asked for first, as [`refuse`] does: the call stopped in the middle of its work,
+/// which its instance can't be trusted with again. A null would make Rust trap with no word
+/// of why, and the trap would make no new instance for a caller of the bindings.
+#[cold]
+#[inline(never)]
+fn out_of_memory() -> ! {
+    wasm_bindgen::handler::schedule_reinit();
+    wasm_bindgen::throw_str(
+        "spock ran out of memory: in wasm a check can use 2 GiB, and this one needs more, so \
+         it stopped, and the next call gets a new instance (RFD0011)",
+    )
+}
+
 impl Drop for Allocating {
     fn drop(&mut self) {
         ALLOCATING.store(false, Ordering::Relaxed);
@@ -75,16 +104,20 @@ impl Drop for Allocating {
 unsafe impl GlobalAlloc for Marked {
     #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _allocating = Allocating::enter_or_refuse();
+        let allocating = Allocating::enter_or_refuse();
         // SAFETY: the caller keeps `GlobalAlloc::alloc`'s contract, which is System's.
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        drop(allocating);
+        held(ptr)
     }
 
     #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let _allocating = Allocating::enter_or_refuse();
+        let allocating = Allocating::enter_or_refuse();
         // SAFETY: as for `alloc`. dlmalloc's own zeroed allocation knows new pages are zero.
-        unsafe { System.alloc_zeroed(layout) }
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        drop(allocating);
+        held(ptr)
     }
 
     #[inline(never)]
@@ -97,9 +130,11 @@ unsafe impl GlobalAlloc for Marked {
 
     #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let _allocating = Allocating::enter_or_refuse();
+        let allocating = Allocating::enter_or_refuse();
         // SAFETY: as for `dealloc`, and `new_size` keeps `GlobalAlloc::realloc`'s contract.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        drop(allocating);
+        held(ptr)
     }
 }
 
