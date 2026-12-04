@@ -11,11 +11,67 @@ namespace TypedTLA
 abbrev Var := String
 abbrev Atom := Nat
 
+/-- Bit widths of fixed-width machine integers (`u8..u64`, `i8..i64`). -/
+inductive IntWidth where
+  | w8 : IntWidth
+  | w16 : IntWidth
+  | w32 : IntWidth
+  | w64 : IntWidth
+  deriving Repr, DecidableEq
+
+def IntWidth.bits : IntWidth → Nat
+  | .w8 => 8
+  | .w16 => 16
+  | .w32 => 32
+  | .w64 => 64
+
+def IntWidth.rank : IntWidth → Nat
+  | .w8 => 0
+  | .w16 => 1
+  | .w32 => 2
+  | .w64 => 3
+
+/-- Signedness of fixed-width machine integers. -/
+inductive Signedness where
+  | unsigned : Signedness
+  | signed : Signedness
+  deriving Repr, DecidableEq
+
+def Signedness.rank : Signedness → Nat
+  | .unsigned => 0
+  | .signed => 1
+
+/-- Overflow discipline for fixed-width arithmetic (`checked` default vs explicit modes). -/
+inductive ArithMode where
+  | checked : ArithMode
+  | wrapping : ArithMode
+  | saturating : ArithMode
+  deriving Repr, DecidableEq
+
+/-- Binary fixed-width arithmetic operators (`+`, `-`, `*`). -/
+inductive BvArithOp where
+  | add : BvArithOp
+  | sub : BvArithOp
+  | mul : BvArithOp
+  deriving Repr, DecidableEq
+
+/-- Binary fixed-width bitwise and shift operators (`&`, `|`, `^`, `<<`, `>>`, wrapping shifts). -/
+inductive BvBitOp where
+  | band : BvBitOp
+  | bor : BvBitOp
+  | bxor : BvBitOp
+  | shl : BvBitOp
+  | shr : BvBitOp
+  | wrappingShl : BvBitOp
+  | wrappingShr : BvBitOp
+  deriving Repr, DecidableEq
+
 /-- Types of Typed TLA. -/
 inductive Ty where
   | bool : Ty
   | int : Ty
   | range (lo hi : Int) : Ty
+  | bv (sign : Signedness) (width : IntWidth) : Ty
   | atom : Ty
   | pair (a b : Ty) : Ty
   | sum (left right : Ty) : Ty
@@ -24,11 +80,22 @@ inductive Ty where
   | seq (elem : Ty) : Ty
   deriving Repr, DecidableEq
 
-/-- Widen bounded integer intervals `[lo..hi]` to `Int` (expression-level soundness). -/
+abbrev Ty.u8 : Ty := .bv .unsigned .w8
+abbrev Ty.u16 : Ty := .bv .unsigned .w16
+abbrev Ty.u32 : Ty := .bv .unsigned .w32
+abbrev Ty.u64 : Ty := .bv .unsigned .w64
+abbrev Ty.i8 : Ty := .bv .signed .w8
+abbrev Ty.i16 : Ty := .bv .signed .w16
+abbrev Ty.i32 : Ty := .bv .signed .w32
+abbrev Ty.i64 : Ty := .bv .signed .w64
+
+/-- Widen bounded integer intervals `[lo..hi]` to `Int` (expression-level soundness).
+Fixed-width machine types `Ty.bv` remain distinct nominal types and never widen to `Int`. -/
 def Ty.widen : Ty → Ty
   | .bool => .bool
   | .int => .int
   | .range _ _ => .int
+  | .bv s w => .bv s w
   | .atom => .atom
   | .pair a b => .pair a.widen b.widen
   | .sum a b => .sum a.widen b.widen
@@ -38,7 +105,7 @@ def Ty.widen : Ty → Ty
 
 theorem Ty.widen_idem (t : Ty) : t.widen.widen = t.widen := by
   induction t with
-  | bool | int | range _ _ | atom => rfl
+  | bool | int | range _ _ | bv _ _ | atom => rfl
   | pair a b iha ihb => simp [Ty.widen, iha, ihb]
   | sum a b iha ihb => simp [Ty.widen, iha, ihb]
   | set e ihe => simp [Ty.widen, ihe]
@@ -71,6 +138,7 @@ theorem Subtype.widen_eq {t₁ t₂ : Ty} (h : Subtype t₁ t₂) : t₁.widen =
 inductive Val where
   | bool (b : Bool) : Val
   | int (n : Int) : Val
+  | bv (sign : Signedness) (width : IntWidth) (val : BitVec width.bits) : Val
   | atom (a : Atom) : Val
   | pair (fst snd : Val) : Val
   | inl (v : Val) : Val
@@ -80,11 +148,30 @@ inductive Val where
   | seq (elems : List Val) : Val
   deriving Repr
 
+/-- Mathematical integer denotation of a fixed-width bitvector (`0..2^w-1` or `-2^(w-1)..2^(w-1)-1`). -/
+def bvToIntVal (sign : Signedness) {width : IntWidth} (v : BitVec width.bits) : Int :=
+  match sign with
+  | .unsigned => (v.toNat : Int)
+  | .signed => v.toInt
+
+/-- Minimum representable mathematical integer for `(sign, width)`. -/
+def bvMin (sign : Signedness) (width : IntWidth) : Int :=
+  match sign with
+  | .unsigned => 0
+  | .signed => -(2 ^ (width.bits - 1) : Int)
+
+/-- Maximum representable mathematical integer for `(sign, width)`. -/
+def bvMax (sign : Signedness) (width : IntWidth) : Int :=
+  match sign with
+  | .unsigned => (2 ^ width.bits : Int) - 1
+  | .signed => (2 ^ (width.bits - 1) : Int) - 1
+
 /-- Structural type denotation (`TypeOK_τ(v)`): `v ∈ ⟦τ⟧`. -/
 def HasValType : Val → Ty → Prop
   | .bool _, .bool => True
   | .int _, .int => True
   | .int n, .range lo hi => lo ≤ n ∧ n ≤ hi
+  | .bv s₁ w₁ _, .bv s₂ w₂ => s₁ = s₂ ∧ w₁ = w₂
   | .atom _, .atom => True
   | .pair v₁ v₂, .pair t₁ t₂ => HasValType v₁ t₁ ∧ HasValType v₂ t₂
   | .inl v, .sum t₁ _ => HasValType v t₁
@@ -103,6 +190,7 @@ theorem HasValType.toWiden {v : Val} {t : Ty} (h : HasValType v t) : HasValType 
     cases v with
     | int n => trivial
     | _ => exact False.elim h
+  | bv s w => cases v <;> exact h
   | atom => cases v <;> exact h
   | pair a b iha ihb =>
     cases v with
@@ -131,6 +219,7 @@ inductive Expr where
   | var (x : Var) : Expr
   | boolLit (b : Bool) : Expr
   | intLit (n : Int) : Expr
+  | bvLit (sign : Signedness) (width : IntWidth) (val : BitVec width.bits) : Expr
   | atomLit (a : Atom) : Expr
   | not (e : Expr) : Expr
   | and (e₁ e₂ : Expr) : Expr
@@ -140,6 +229,11 @@ inductive Expr where
   | eq (e₁ e₂ : Expr) : Expr
   | add (e₁ e₂ : Expr) : Expr
   | div (e₁ e₂ : Expr) : Expr
+  | bvArith (mode : ArithMode) (op : BvArithOp) (e₁ e₂ : Expr) : Expr
+  | bvDivRem (isRem : Bool) (e₁ e₂ : Expr) : Expr
+  | bvBitwise (op : BvBitOp) (e₁ e₂ : Expr) : Expr
+  | bvNot (e : Expr) : Expr
+  | bvCmp (strict : Bool) (e₁ e₂ : Expr) : Expr
   | letIn (x : Var) (e₁ e₂ : Expr) : Expr
   | pair (e₁ e₂ : Expr) : Expr
   | fst (e : Expr) : Expr
@@ -189,6 +283,7 @@ inductive HasType : TyEnv → Expr → Ty → Prop where
   | sub {Γ e t₁ t₂} : HasType Γ e t₁ → Subtype t₁ t₂ → HasType Γ e t₂
   | boolLit {Γ b} : HasType Γ (.boolLit b) .bool
   | intLit {Γ n} : HasType Γ (.intLit n) .int
+  | bvLit {Γ s w v} : HasType Γ (.bvLit s w v) (.bv s w)
   | atomLit {Γ a} : HasType Γ (.atomLit a) .atom
   | not {Γ e} : HasType Γ e .bool → HasType Γ (.not e) .bool
   | and {Γ e₁ e₂} : HasType Γ e₁ .bool → HasType Γ e₂ .bool → HasType Γ (.and e₁ e₂) .bool
@@ -198,6 +293,20 @@ inductive HasType : TyEnv → Expr → Ty → Prop where
   | eq {Γ e₁ e₂ τ} : HasType Γ e₁ τ → HasType Γ e₂ τ → HasType Γ (.eq e₁ e₂) .bool
   | add {Γ e₁ e₂} : HasType Γ e₁ .int → HasType Γ e₂ .int → HasType Γ (.add e₁ e₂) .int
   | div {Γ e₁ e₂} : HasType Γ e₁ .int → HasType Γ e₂ .int → HasType Γ (.div e₁ e₂) .int
+  | bvArith {Γ mode op e₁ e₂ s w} :
+      HasType Γ e₁ (.bv s w) → HasType Γ e₂ (.bv s w) →
+      HasType Γ (.bvArith mode op e₁ e₂) (.bv s w)
+  | bvDivRem {Γ isRem e₁ e₂ s w} :
+      HasType Γ e₁ (.bv s w) → HasType Γ e₂ (.bv s w) →
+      HasType Γ (.bvDivRem isRem e₁ e₂) (.bv s w)
+  | bvBitwise {Γ op e₁ e₂ s w} :
+      HasType Γ e₁ (.bv s w) → HasType Γ e₂ (.bv s w) →
+      HasType Γ (.bvBitwise op e₁ e₂) (.bv s w)
+  | bvNot {Γ e s w} :
+      HasType Γ e (.bv s w) → HasType Γ (.bvNot e) (.bv s w)
+  | bvCmp {Γ strict e₁ e₂ s w} :
+      HasType Γ e₁ (.bv s w) → HasType Γ e₂ (.bv s w) →
+      HasType Γ (.bvCmp strict e₁ e₂) .bool
   | letIn {Γ x e₁ e₂ t₁ t₂} :
       HasType Γ e₁ t₁ → HasType (Γ.extend x t₁) e₂ t₂ → HasType Γ (.letIn x e₁ e₂) t₂
   | pair {Γ e₁ e₂ t₁ t₂} :

@@ -34,6 +34,7 @@ noncomputable def sem (ρ : ValEnv) : Expr → Val
       | none => .bool false
   | .boolLit b => .bool b
   | .intLit n => .int n
+  | .bvLit s w v => .bv s w v
   | .atomLit a => .atom a
   | .not e => .bool (!valAsBool (sem ρ e))
   | .and e₁ e₂ => .bool (valAsBool (sem ρ e₁) && valAsBool (sem ρ e₂))
@@ -49,6 +50,36 @@ noncomputable def sem (ρ : ValEnv) : Expr → Val
       match sem ρ e₁, sem ρ e₂ with
       | .int a, .int b => if b = 0 then .int 0 else .int (Int.tdiv a b)
       | _, _ => .int 0
+  | .bvArith mode op e₁ e₂ =>
+      match evalBvBin (fun s w a b =>
+        match evalBvArithVal mode op s w a b with
+        | some r => .ok (.bv s w r)
+        | none => .err) (sem ρ e₁) (sem ρ e₂) with
+      | .ok v => v
+      | .err => .bool false
+  | .bvDivRem isRem e₁ e₂ =>
+      match evalBvBin (fun s w a b =>
+        match evalBvDivRemVal isRem s w a b with
+        | some r => .ok (.bv s w r)
+        | none => .err) (sem ρ e₁) (sem ρ e₂) with
+      | .ok v => v
+      | .err => .bool false
+  | .bvBitwise op e₁ e₂ =>
+      match evalBvBin (fun s w a b =>
+        match evalBvBitwiseVal op s w a b with
+        | some r => .ok (.bv s w r)
+        | none => .err) (sem ρ e₁) (sem ρ e₂) with
+      | .ok v => v
+      | .err => .bool false
+  | .bvNot e =>
+      match sem ρ e with
+      | .bv s w a => .bv s w (~~~a)
+      | _ => .bool false
+  | .bvCmp strict e₁ e₂ =>
+      match evalBvBin (fun s _ a b =>
+        .ok (.bool (evalBvCmpVal strict s a b))) (sem ρ e₁) (sem ρ e₂) with
+      | .ok v => v
+      | .err => .bool false
   | .letIn x e₁ e₂ => sem (ρ.extend x (sem ρ e₁)) e₂
   | .pair e₁ e₂ => .pair (sem ρ e₁) (sem ρ e₂)
   | .fst e =>
@@ -106,6 +137,7 @@ def wd (ρ : ValEnv) : Expr → Prop
   | .var x => ∃ v, ρ x = some v
   | .boolLit _ => True
   | .intLit _ => True
+  | .bvLit _ _ _ => True
   | .atomLit _ => True
   | .not e => wd ρ e
   | .and e₁ e₂ => wd ρ e₁ ∧ (valAsBool (sem ρ e₁) = true → wd ρ e₂)
@@ -118,6 +150,33 @@ def wd (ρ : ValEnv) : Expr → Prop
   | .eq e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
   | .add e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
   | .div e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂ ∧ sem ρ e₂ ≠ .int 0
+  | .bvArith mode op e₁ e₂ =>
+      wd ρ e₁ ∧ wd ρ e₂ ∧
+      match mode with
+      | .wrapping | .saturating => True
+      | .checked =>
+          match sem ρ e₁, sem ρ e₂ with
+          | .bv s₁ w₁ a, .bv s₂ w₂ b =>
+              ∃ h : s₁ = s₂ ∧ w₁ = w₂,
+                inBvBounds s₁ w₁ (mathArith op (bvToIntVal s₁ a) (bvToIntVal s₁ (h.2 ▸ b))) = true
+          | _, _ => False
+  | .bvDivRem isRem e₁ e₂ =>
+      wd ρ e₁ ∧ wd ρ e₂ ∧
+      match sem ρ e₁, sem ρ e₂ with
+      | .bv s₁ w₁ a, .bv s₂ w₂ b =>
+          ∃ h : s₁ = s₂ ∧ w₁ = w₂, (evalBvDivRemVal isRem s₁ w₁ a (h.2 ▸ b)).isSome = true
+      | _, _ => False
+  | .bvBitwise op e₁ e₂ =>
+      wd ρ e₁ ∧ wd ρ e₂ ∧
+      match op with
+      | .band | .bor | .bxor | .wrappingShl | .wrappingShr => True
+      | .shl | .shr =>
+          match sem ρ e₁, sem ρ e₂ with
+          | .bv s₁ w₁ _, .bv s₂ w₂ b =>
+              ∃ h : s₁ = s₂ ∧ w₁ = w₂, (h.2 ▸ b).toNat < w₁.bits
+          | _, _ => False
+  | .bvNot e => wd ρ e
+  | .bvCmp _ e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
   | .letIn x e₁ e₂ => wd ρ e₁ ∧ wd (ρ.extend x (sem ρ e₁)) e₂
   | .pair e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
   | .fst e => wd ρ e
@@ -259,6 +318,12 @@ private theorem val_of_int {v : Val} (h : HasValType v .int) : ∃ n, v = .int n
   cases v <;> try (exact False.elim h)
   exact ⟨_, rfl⟩
 
+private theorem val_of_bv {v : Val} {s : Signedness} {w : IntWidth}
+    (h : HasValType v (.bv s w)) : ∃ a : BitVec w.bits, v = .bv s w a := by
+  cases v <;> try (exact False.elim h)
+  rcases h with ⟨rfl, rfl⟩
+  exact ⟨_, rfl⟩
+
 private theorem val_of_pair {v : Val} {a b : Ty} (h : HasValType v (.pair a b)) :
     ∃ v₁ v₂, v = .pair v₁ v₂ := by
   cases v <;> try (exact False.elim h)
@@ -292,6 +357,7 @@ theorem wd_adequacy {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv}
   | sub _ _ ih => exact ih hEnv hwd
   | boolLit => rfl
   | intLit => rfl
+  | bvLit => rfl
   | atomLit => rfl
   | not h1 ih =>
     have he1 := ih hEnv hwd
@@ -359,6 +425,60 @@ theorem wd_adequacy {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv}
     rcases val_of_int (type_soundness h2 hEnv he2) with ⟨b, hb⟩
     have hb0 : b ≠ 0 := fun h0 => hnz (by rw [hb, h0])
     simp [eval, sem, he1, he2, ha, hb, hb0]
+  | @bvArith _ mode op _ _ s w h1 h2 ih1 ih2 =>
+    rcases hwd with ⟨hwd1, hwd2, hok⟩
+    have he1 := ih1 hEnv hwd1
+    have he2 := ih2 hEnv hwd2
+    rcases val_of_bv (type_soundness h1 hEnv he1) with ⟨a, ha⟩
+    rcases val_of_bv (type_soundness h2 hEnv he2) with ⟨b, hb⟩
+    cases mode with
+    | wrapping =>
+      cases op <;> simp [eval, sem, he1, he2, ha, hb, evalBvBin, evalBvArithVal]
+    | saturating =>
+      simp [eval, sem, he1, he2, ha, hb, evalBvBin, evalBvArithVal]
+    | checked =>
+      simp only [ha, hb] at hok
+      rcases hok with ⟨_, hbounds⟩
+      simp [eval, sem, he1, he2, ha, hb, evalBvBin, evalBvArithVal, hbounds]
+  | bvDivRem h1 h2 ih1 ih2 =>
+    rcases hwd with ⟨hwd1, hwd2, hok⟩
+    have he1 := ih1 hEnv hwd1
+    have he2 := ih2 hEnv hwd2
+    rcases val_of_bv (type_soundness h1 hEnv he1) with ⟨a, ha⟩
+    rcases val_of_bv (type_soundness h2 hEnv he2) with ⟨b, hb⟩
+    simp only [ha, hb] at hok
+    rcases hok with ⟨_, hsome⟩
+    cases hm : evalBvDivRemVal _ _ _ a b
+    · rw [hm] at hsome; cases hsome
+    · simp [eval, sem, he1, he2, ha, hb, evalBvBin, hm]
+  | @bvBitwise _ op _ _ s w h1 h2 ih1 ih2 =>
+    rcases hwd with ⟨hwd1, hwd2, hok⟩
+    have he1 := ih1 hEnv hwd1
+    have he2 := ih2 hEnv hwd2
+    rcases val_of_bv (type_soundness h1 hEnv he1) with ⟨a, ha⟩
+    rcases val_of_bv (type_soundness h2 hEnv he2) with ⟨b, hb⟩
+    cases op with
+    | band | bor | bxor | wrappingShl | wrappingShr =>
+      simp [eval, sem, he1, he2, ha, hb, evalBvBin, evalBvBitwiseVal]
+    | shl =>
+      simp only [ha, hb] at hok
+      rcases hok with ⟨_, hlt⟩
+      simp [eval, sem, he1, he2, ha, hb, evalBvBin, evalBvBitwiseVal, hlt]
+    | shr =>
+      simp only [ha, hb] at hok
+      rcases hok with ⟨_, hlt⟩
+      simp [eval, sem, he1, he2, ha, hb, evalBvBin, evalBvBitwiseVal, hlt]
+  | bvNot h1 ih =>
+    have he1 := ih hEnv hwd
+    rcases val_of_bv (type_soundness h1 hEnv he1) with ⟨a, ha⟩
+    simp [eval, sem, he1, ha]
+  | bvCmp h1 h2 ih1 ih2 =>
+    rcases hwd with ⟨hwd1, hwd2⟩
+    have he1 := ih1 hEnv hwd1
+    have he2 := ih2 hEnv hwd2
+    rcases val_of_bv (type_soundness h1 hEnv he1) with ⟨a, ha⟩
+    rcases val_of_bv (type_soundness h2 hEnv he2) with ⟨b, hb⟩
+    simp [eval, sem, he1, he2, ha, hb, evalBvBin]
   | letIn h1 h2 ih1 ih2 =>
     rcases hwd with ⟨hwd1, hwd2⟩
     have he1 := ih1 hEnv hwd1

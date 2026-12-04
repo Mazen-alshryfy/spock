@@ -15,7 +15,10 @@ axioms (reflexivity, antisymmetry, transitivity, trichotomy, irreflexivity), and
 
 namespace TypedTLA
 
-/-- Constructor tag rank for canonical ordering across value shapes. -/
+/-- Sub-rank `0..7` across the 8 fixed-width types `(sign, width)`. -/
+def Val.bvTag (s : Signedness) (w : IntWidth) : Nat :=
+  4 * s.rank + w.rank
+
 def Val.tagRank : Val → Nat
   | .bool _ => 0
   | .int _ => 1
@@ -26,12 +29,32 @@ def Val.tagRank : Val → Nat
   | .set _ => 6
   | .map _ => 7
   | .seq _ => 8
+  | .bv _ _ _ => 9
+
+private theorem bvTag_inj {s₁ s₂ : Signedness} {w₁ w₂ : IntWidth} :
+    Val.bvTag s₁ w₁ = Val.bvTag s₂ w₂ ↔ s₁ = s₂ ∧ w₁ = w₂ := by
+  cases s₁ <;> cases s₂ <;> cases w₁ <;> cases w₂ <;> decide
+
+private theorem bvToIntVal_inj {s : Signedness} {w : IntWidth} {a b : BitVec w.bits}
+    (h : bvToIntVal s a = bvToIntVal s b) : a = b := by
+  cases s with
+  | unsigned =>
+    simp only [bvToIntVal] at h
+    exact BitVec.eq_of_toNat_eq (by omega)
+  | signed =>
+    simp only [bvToIntVal] at h
+    exact BitVec.eq_of_toInt_eq h
 
 mutual
 /-- Canonical total three-way comparator on finite Typed TLA values. -/
 def Val.cmp : Val → Val → Ordering
   | .bool a, .bool b => compare a b
   | .int a, .int b => compare a b
+  | .bv s₁ w₁ a, .bv s₂ w₂ b =>
+      if s₁ = s₂ ∧ w₁ = w₂ then
+        compare (bvToIntVal s₁ a) (bvToIntVal s₂ b)
+      else
+        compare (Val.bvTag s₁ w₁) (Val.bvTag s₂ w₂)
   | .atom a, .atom b => compare a b
   | .pair a₁ b₁, .pair a₂ b₂ =>
       match Val.cmp a₁ a₂ with
@@ -128,6 +151,13 @@ private theorem cmp_bool_trans {a b c : Bool} (h1 : compare a b = .lt) (h2 : com
 mutual
 theorem Val.cmp_eq_iff (x y : Val) : Val.cmp x y = .eq ↔ x = y := by
   cases x <;> cases y <;> simp [Val.cmp, Val.tagRank]
+  · case bv.bv s₁ w₁ a s₂ w₂ b =>
+    by_cases hsw : s₁ = s₂ ∧ w₁ = w₂
+    · rcases hsw with ⟨rfl, rfl⟩
+      simp only [and_self, ↓reduceIte, cmp_int_eq_iff, heq_eq_eq, true_and]
+      exact ⟨bvToIntVal_inj, fun h => by subst h; rfl⟩
+    · simp only [hsw, ↓reduceIte, cmp_nat_eq_iff, bvTag_inj]
+      exact ⟨fun h => False.elim h, fun ⟨hs, hw, _⟩ => False.elim (hsw ⟨hs, hw⟩)⟩
   · case pair.pair a₁ b₁ a₂ b₂ =>
     cases h : Val.cmp a₁ a₂ with
     | lt =>
@@ -224,7 +254,19 @@ end
 -- Mutual proof of antisymmetry: `(Val.cmp x y).swap = Val.cmp y x`
 mutual
 theorem Val.cmp_swap (x y : Val) : (Val.cmp x y).swap = Val.cmp y x := by
-  cases x <;> cases y <;> simp [Val.cmp, Val.tagRank, cmp_bool_swap, cmp_int_swap, cmp_nat_swap]
+  (cases x <;> cases y <;> simp only [Val.cmp, Val.tagRank]) <;>
+    try (exact cmp_nat_swap _ _)
+  · exact cmp_bool_swap _ _
+  · exact cmp_int_swap _ _
+  · case bv.bv s₁ w₁ a s₂ w₂ b =>
+    by_cases h1 : s₁ = s₂ ∧ w₁ = w₂
+    · rcases h1 with ⟨rfl, rfl⟩
+      simp only [and_self, ↓reduceIte]
+      exact cmp_int_swap _ _
+    · have h2 : ¬ (s₂ = s₁ ∧ w₂ = w₁) := fun h => h1 ⟨h.1.symm, h.2.symm⟩
+      rw [ite_eq_right_iff.2 (fun h => False.elim (h1 h)),
+          ite_eq_right_iff.2 (fun h => False.elim (h2 h))]
+      exact cmp_nat_swap _ _
   · case pair.pair a₁ b₁ a₂ b₂ =>
     have h1 := Val.cmp_swap a₁ a₂
     cases ha : Val.cmp a₁ a₂ <;> rw [ha] at h1 <;> simp [← h1, Val.cmp_swap b₁ b₂]
@@ -261,7 +303,8 @@ end
 /-- Off-diagonal values compare purely by `tagRank`. -/
 private theorem Val.cmp_of_rank_ne {x y : Val} (h : x.tagRank ≠ y.tagRank) :
     Val.cmp x y = compare x.tagRank y.tagRank := by
-  cases x <;> cases y <;> simp [Val.tagRank] at h <;> simp [Val.cmp, Val.tagRank]
+  (cases x <;> cases y <;> simp only [Val.tagRank] at h <;>
+    try (exact False.elim (h rfl))) <;> simp [Val.cmp, Val.tagRank]
 
 /-- If `Val.cmp x y = .lt`, then `x.tagRank ≤ y.tagRank`. -/
 private theorem Val.rank_le_of_cmp_lt {x y : Val} (h : Val.cmp x y = .lt) :
@@ -288,6 +331,32 @@ theorem Val.cmp_lt_trans {x y z : Val} (hxy : Val.cmp x y = .lt) (hyz : Val.cmp 
       cases y <;> simp [Val.tagRank] at hxy_r
       cases z <;> simp [Val.tagRank] at hyz_r
       exact cmp_int_trans hxy hyz
+    | bv s₁ w₁ a =>
+      cases y <;> simp [Val.tagRank] at hxy_r
+      case bv s₂ w₂ b =>
+      cases z <;> simp [Val.tagRank] at hyz_r
+      case bv s₃ w₃ c =>
+      simp only [Val.cmp] at hxy hyz ⊢
+      by_cases h12 : s₁ = s₂ ∧ w₁ = w₂
+      · rcases h12 with ⟨rfl, rfl⟩
+        simp only [and_self, ↓reduceIte] at hxy
+        by_cases h23 : s₁ = s₃ ∧ w₁ = w₃
+        · rcases h23 with ⟨rfl, rfl⟩
+          simp only [and_self, ↓reduceIte] at hyz ⊢
+          exact cmp_int_trans hxy hyz
+        · simp only [h23, ↓reduceIte] at hyz ⊢
+          exact hyz
+      · simp only [h12, ↓reduceIte] at hxy
+        by_cases h23 : s₂ = s₃ ∧ w₂ = w₃
+        · rcases h23 with ⟨rfl, rfl⟩
+          simp only [h12, ↓reduceIte]
+          exact hxy
+        · simp only [h23, ↓reduceIte] at hyz
+          have h13 : ¬ (s₁ = s₃ ∧ w₁ = w₃) := by
+            rintro ⟨rfl, rfl⟩
+            exact Nat.lt_irrefl _ (Nat.lt_trans ((cmp_nat_lt_iff _ _).1 hxy) ((cmp_nat_lt_iff _ _).1 hyz))
+          simp only [h13, ↓reduceIte]
+          exact cmp_nat_trans hxy hyz
     | atom a =>
       cases y <;> simp [Val.tagRank] at hxy_r
       cases z <;> simp [Val.tagRank] at hyz_r

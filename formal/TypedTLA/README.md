@@ -42,6 +42,8 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 | Finite-State Greatest Fixed Points (`gfp`) | `TypedTLA/Probability.lean` | `gfp_fixed`, `gfp_greatest` |
 | Qualitative MDP `almost_surely(eventually P)` vs End-Component Traps, Markov BSCCs, and CTL `AF` | `TypedTLA/Probability.lean` | `positivelyExists_iff_supportReach`, `almostSurely_iff_no_trap_before_target`, `markov_almostSurely_iff`, `demonic_almostSurely_iff_inevitably` |
 | Infinite-Trace `StepFair` Soundness & Exact `Nat` Cylinder Convergence / Trap Lower Bounds | `TypedTLA/Probability.lean` | `almostSurely_sound_stepFair`, `almostSurely_cylinder_bound`, `not_almostSurely_cylinder_lower_bound` |
+| Fixed-Width Integers (`u8..u64`, `i8..i64`): Range Round-Trip & Signedness-Aware `≺_τ` | `TypedTLA/BitVec.lean`, `TypedTLA/Order.lean` | `bvToIntVal_inBounds`, `bvToIntVal_ofInt_eq`, `bv_valLt_iff`, `i8_signed_order_witness` |
+| Fixed-Width Checked vs Wrapping vs Saturating Equivalence, Totality, Shift Guard & Litmus Witnesses | `TypedTLA/BitVec.lean`, `TypedTLA/Eval.lean`, `TypedTLA/Inductive.lean` | `type_soundness`, `wd_adequacy`, `wrapping_arith_total`, `saturating_arith_total`, `bitwise_total`, `checked_wrapping_saturating_agree`, `checked_overflow_iff_err`, `shift_guard_iff_nonneg_lt_width`, `i8_min_div_neg_one_err`, `u8_checked_shl_vs_wrapping_shl`, `i8_ashr_vs_u8_lshr`, `u8_three_modes_witness`, `math_int_refines_bv` |
 
 ## Not mechanized
 

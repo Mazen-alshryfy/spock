@@ -9,6 +9,7 @@ import TypedTLA.Branching
 import TypedTLA.Past
 import TypedTLA.Bounded
 import TypedTLA.Probability
+import TypedTLA.BitVec
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -79,3 +80,19 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.almostSurely_sound_stepFair
 #print axioms TypedTLA.almostSurely_cylinder_bound
 #print axioms TypedTLA.not_almostSurely_cylinder_lower_bound
+-- v0.13: Fixed-width machine integers (`u8..u64`, `i8..i64`)
+#print axioms TypedTLA.bvToIntVal_inBounds
+#print axioms TypedTLA.bvToIntVal_ofInt_eq
+#print axioms TypedTLA.bv_valLt_iff
+#print axioms TypedTLA.i8_signed_order_witness
+#print axioms TypedTLA.wrapping_arith_total
+#print axioms TypedTLA.saturating_arith_total
+#print axioms TypedTLA.bitwise_total
+#print axioms TypedTLA.checked_wrapping_saturating_agree
+#print axioms TypedTLA.checked_overflow_iff_err
+#print axioms TypedTLA.shift_guard_iff_nonneg_lt_width
+#print axioms TypedTLA.i8_min_div_neg_one_err
+#print axioms TypedTLA.u8_checked_shl_vs_wrapping_shl
+#print axioms TypedTLA.i8_ashr_vs_u8_lshr
+#print axioms TypedTLA.u8_three_modes_witness
+#print axioms TypedTLA.math_int_refines_bv

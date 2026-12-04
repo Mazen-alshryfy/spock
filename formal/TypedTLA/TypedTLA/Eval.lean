@@ -167,6 +167,77 @@ def evalChooseSorted (fPred : Val → EvalRes) : List Val → EvalRes
       | .ok (.bool false) => evalChooseSorted fPred xs
       | _ => .err
 
+/-- Bounds check for mathematical integer `z` in fixed-width domain `(sign, width)`. -/
+def inBvBounds (sign : Signedness) (width : IntWidth) (z : Int) : Bool :=
+  decide (bvMin sign width ≤ z ∧ z ≤ bvMax sign width)
+
+/-- Clamp mathematical integer `z` to `[bvMin sign width, bvMax sign width]`. -/
+def clampBv (sign : Signedness) (width : IntWidth) (z : Int) : Int :=
+  if z < bvMin sign width then bvMin sign width
+  else if bvMax sign width < z then bvMax sign width
+  else z
+
+/-- Pure mathematical integer counterpart of `+`, `-`, `*`. -/
+def mathArith : BvArithOp → Int → Int → Int
+  | .add => (· + ·)
+  | .sub => (· - ·)
+  | .mul => (· * ·)
+
+/-- Fixed-width arithmetic kernel across `checked`, `wrapping`, and `saturating` modes. -/
+def evalBvArithVal (mode : ArithMode) (op : BvArithOp) (s : Signedness) (w : IntWidth)
+    (a b : BitVec w.bits) : Option (BitVec w.bits) :=
+  let z := mathArith op (bvToIntVal s a) (bvToIntVal s b)
+  match mode with
+  | .checked => if inBvBounds s w z then some (BitVec.ofInt w.bits z) else none
+  | .wrapping =>
+      some (match op with | .add => a + b | .sub => a - b | .mul => a * b)
+  | .saturating => some (BitVec.ofInt w.bits (clampBv s w z))
+
+/-- Checked fixed-width truncating division and remainder (trapping on `/ 0` and `MIN / -1`). -/
+def evalBvDivRemVal (isRem : Bool) (s : Signedness) (w : IntWidth)
+    (a b : BitVec w.bits) : Option (BitVec w.bits) :=
+  let za := bvToIntVal s a
+  let zb := bvToIntVal s b
+  if zb = 0 then none
+  else
+    let q := Int.tdiv za zb
+    if inBvBounds s w q then
+      some (BitVec.ofInt w.bits (if isRem then Int.tmod za zb else q))
+    else none
+
+/-- Fixed-width bitwise and shift kernel (`&`, `|`, `^`, checked `<<`/`>>`, wrapping shifts). -/
+def evalBvBitwiseVal (op : BvBitOp) (s : Signedness) (w : IntWidth)
+    (a b : BitVec w.bits) : Option (BitVec w.bits) :=
+  match op with
+  | .band => some (a &&& b)
+  | .bor => some (a ||| b)
+  | .bxor => some (a ^^^ b)
+  | .shl => if b.toNat < w.bits then some (BitVec.shiftLeft a b.toNat) else none
+  | .shr =>
+      if b.toNat < w.bits then
+        some (match s with
+          | .unsigned => BitVec.ushiftRight a b.toNat
+          | .signed => BitVec.sshiftRight a b.toNat)
+      else none
+  | .wrappingShl => some (BitVec.shiftLeft a (b.toNat % w.bits))
+  | .wrappingShr =>
+      some (match s with
+        | .unsigned => BitVec.ushiftRight a (b.toNat % w.bits)
+        | .signed => BitVec.sshiftRight a (b.toNat % w.bits))
+
+/-- Signedness-aware comparison (`<` when `strict = true`, `≤` when `strict = false`). -/
+def evalBvCmpVal (strict : Bool) (s : Signedness) {w : IntWidth}
+    (a b : BitVec w.bits) : Bool :=
+  if strict then decide (bvToIntVal s a < bvToIntVal s b)
+  else decide (bvToIntVal s a ≤ bvToIntVal s b)
+
+/-- Dispatch a homogeneous binary fixed-width operation on runtime `Val`s. -/
+def evalBvBin (f : (s : Signedness) → (w : IntWidth) → BitVec w.bits → BitVec w.bits → EvalRes) :
+    Val → Val → EvalRes
+  | .bv s₁ w₁ a, .bv s₂ w₂ b =>
+      if h : s₁ = s₂ ∧ w₁ = w₂ then f s₁ w₁ a (h.2 ▸ b) else .err
+  | _, _ => .err
+
 /-- Big-step partial operational semantics of Typed TLA expressions. -/
 def eval (ρ : ValEnv) : Expr → EvalRes
   | .var x =>
@@ -175,6 +246,7 @@ def eval (ρ : ValEnv) : Expr → EvalRes
       | none => .err
   | .boolLit b => .ok (.bool b)
   | .intLit n => .ok (.int n)
+  | .bvLit s w v => .ok (.bv s w v)
   | .atomLit a => .ok (.atom a)
   | .not e =>
       match eval ρ e with
@@ -221,6 +293,39 @@ def eval (ρ : ValEnv) : Expr → EvalRes
       match eval ρ e₁, eval ρ e₂ with
       | .ok (.int a), .ok (.int b) =>
           if b = 0 then .err else .ok (.int (Int.tdiv a b))
+      | _, _ => .err
+  | .bvArith mode op e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok v₁, .ok v₂ =>
+          evalBvBin (fun s w a b =>
+            match evalBvArithVal mode op s w a b with
+            | some r => .ok (.bv s w r)
+            | none => .err) v₁ v₂
+      | _, _ => .err
+  | .bvDivRem isRem e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok v₁, .ok v₂ =>
+          evalBvBin (fun s w a b =>
+            match evalBvDivRemVal isRem s w a b with
+            | some r => .ok (.bv s w r)
+            | none => .err) v₁ v₂
+      | _, _ => .err
+  | .bvBitwise op e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok v₁, .ok v₂ =>
+          evalBvBin (fun s w a b =>
+            match evalBvBitwiseVal op s w a b with
+            | some r => .ok (.bv s w r)
+            | none => .err) v₁ v₂
+      | _, _ => .err
+  | .bvNot e =>
+      match eval ρ e with
+      | .ok (.bv s w a) => .ok (.bv s w (~~~a))
+      | _ => .err
+  | .bvCmp strict e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok v₁, .ok v₂ =>
+          evalBvBin (fun s _ a b => .ok (.bool (evalBvCmpVal strict s a b))) v₁ v₂
       | _, _ => .err
   | .letIn x e₁ e₂ =>
       match eval ρ e₁ with
@@ -381,6 +486,7 @@ theorem type_soundness {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv} {v : Val}
     exact ih hEnv hev
   | boolLit => cases hev; trivial
   | intLit => cases hev; trivial
+  | bvLit => cases hev; exact ⟨rfl, rfl⟩
   | atomLit => cases hev; trivial
   | not _ _ =>
     simp only [eval] at hev
@@ -486,6 +592,94 @@ theorem type_soundness {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv} {v : Val}
         split at hev
         · cases hev
         · cases hev; trivial
+  | bvArith _ _ ih1 ih2 =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        have ht1 := ih1 hEnv h1
+        have ht2 := ih2 hEnv h2
+        cases v1 <;> try (exact False.elim ht1)
+        cases v2 <;> try (exact False.elim ht2)
+        rcases ht1 with ⟨rfl, rfl⟩
+        rcases ht2 with ⟨hs, hw⟩; cases hs; cases hw
+        simp only [evalBvBin, and_self, ↓reduceDIte] at hev
+        cases hm : evalBvArithVal _ _ _ _ _ _ <;> rw [hm] at hev
+        · cases hev
+        · cases hev; exact ⟨rfl, rfl⟩
+  | bvDivRem _ _ ih1 ih2 =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        have ht1 := ih1 hEnv h1
+        have ht2 := ih2 hEnv h2
+        cases v1 <;> try (exact False.elim ht1)
+        cases v2 <;> try (exact False.elim ht2)
+        rcases ht1 with ⟨rfl, rfl⟩
+        rcases ht2 with ⟨hs, hw⟩; cases hs; cases hw
+        simp only [evalBvBin, and_self, ↓reduceDIte] at hev
+        cases hm : evalBvDivRemVal _ _ _ _ _ <;> rw [hm] at hev
+        · cases hev
+        · cases hev; exact ⟨rfl, rfl⟩
+  | bvBitwise _ _ ih1 ih2 =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        have ht1 := ih1 hEnv h1
+        have ht2 := ih2 hEnv h2
+        cases v1 <;> try (exact False.elim ht1)
+        cases v2 <;> try (exact False.elim ht2)
+        rcases ht1 with ⟨rfl, rfl⟩
+        rcases ht2 with ⟨hs, hw⟩; cases hs; cases hw
+        simp only [evalBvBin, and_self, ↓reduceDIte] at hev
+        cases hm : evalBvBitwiseVal _ _ _ _ _ <;> rw [hm] at hev
+        · cases hev
+        · cases hev; exact ⟨rfl, rfl⟩
+  | bvNot _ ih =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      have ht1 := ih hEnv h1
+      cases v1 <;> try (exact False.elim ht1)
+      rcases ht1 with ⟨rfl, rfl⟩
+      cases hev; exact ⟨rfl, rfl⟩
+  | bvCmp _ _ ih1 ih2 =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        have ht1 := ih1 hEnv h1
+        have ht2 := ih2 hEnv h2
+        cases v1 <;> try (exact False.elim ht1)
+        cases v2 <;> try (exact False.elim ht2)
+        rcases ht1 with ⟨rfl, rfl⟩
+        rcases ht2 with ⟨hs, hw⟩; cases hs; cases hw
+        simp only [evalBvBin, and_self, ↓reduceDIte] at hev
+        cases hev; trivial
   | letIn _ _ ih1 ih2 =>
     simp only [eval] at hev
     cases h1 : eval ρ _ with
