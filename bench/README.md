@@ -40,10 +40,54 @@ TLC's with one worker, whose depth is exact, and against the baseline's, which a
 engine must not alter. Points from other result files can be added, so a run of spock alone
 can be drawn against an earlier run of TLC.
 
-Caveats:
+Caveats for the TLC corpus suite:
 
 - The machine may be shared. Compare the load averages in the results before trusting a run,
   and rerun points taken under load.
 - TLC's time includes the JVM's start, about half a second. That is what a user waits for, but
   it dominates small models.
 - TLC with several workers reports a depth that is an estimate, and its generated count varies.
+
+## Five language features, three other checkers
+
+[`features/run.ts`](features/run.ts) asks how long it takes to answer the **same finite question** from
+source, including startup and any counterexample the CLI normally prints. These are paired cases and
+negative controls, not a comparison of the full languages. The `179 models: … the same` oracle is a
+correctness check on a different corpus, not this benchmark.
+
+| Port | Matched questions | What makes the comparison valid |
+| --- | --- | --- |
+| [NuSMV](https://nusmv.fbk.eu/userman/v27/nusmv.pdf) (native BDD checker) | From every state is a goal reachable (`AG EF`)? Does it become inevitable by change *k*? Was a shipment signed on **this** path? Does an unsigned byte wrap as specified? | Same initial state and successors; no fairness declarations or nonterminal self-loops. NuSMV's `ABF 0..k` counts transitions; on this chain those are changes until the terminal. For past time the inclusive `O` predicate is stutter-invariant. Word addition is compared to **explicit wrapping**, not Spock's checked `+`. |
+| [PRISM](https://www.prismmodelchecker.org/manual/PropertySpecification/ThePOperator) (`-explicit`) | Does delivery have probability one under **every** scheduler? Positive probability under all or some? | A retry's self and advance outcomes are one distribution, unlike a separate scheduler arm that can park forever. PRISM assigns each outcome ½; only their positive support matters here. Require the expected state/choice/transition counts and `maybe=0` from its graph classification, never a numerical threshold estimate. |
+| [Quint → TLC](https://quint.sh/docs/model-checkers) | Does the sequence counter stay in byte range around a full cycle, and is “never zero” false at 254 → 255 → 0? | Exhaustive finite TLC BFS (normal TLC fingerprint caveat), not Quint random simulation or bounded Apalache checking. Quint encodes wrap explicitly with `int`; it is **not** a native word-arithmetic comparison. Time includes Node, Quint→TLA+ via a new Apalache process, and the TLC JVM. |
+
+Use a saved release-build Spock from the named commit. Install external tools **before** timing; nothing
+requires a system-wide install. The reference versions are native [NuSMV 2.7.0](https://nusmv.fbk.eu/downloads.html),
+[PRISM 4.11](https://github.com/prismmodelchecker/prism/releases/tag/v4.11),
+[`@informalsystems/quint@0.35.0`](https://github.com/quint-co/quint/releases/tag/v0.35.0), a JDK 21,
+and [Apalache 0.62.4](https://github.com/apalache-mc/apalache/releases/tag/v0.62.4) extracted at
+`$QUINT_HOME/apalache-dist-0.62.4/apalache/`. Do not launch a shared translation service.
+
+```sh
+export SPOCK_BIN="$HOME/.cache/spock/spock-$(git rev-parse --short HEAD)" SPOCK_REV="$(git rev-parse HEAD)"
+# Set NUSMV_BIN, PRISM_BIN and QUINT_BIN to the installed executables,
+# JAVA_HOME to the JDK (with bin/java and release), QUINT_HOME to the preseeded cache.
+node --test --test-concurrency=1 bench/features/*.test.ts
+node bench/features/run.ts --ports nusmv,prism,quint --repeats 3 --out bench/results/my-feature-run.json
+node bench/features/table.ts bench/results/my-feature-run.json
+```
+
+Node 22.18+ on POSIX. Select whole ports or use `--cases` with comma-separated case IDs.
+**One checker invocation at a time per user**, including its subprocesses. The lock is
+`~/.cache/spock/feature-bench.lock`; never remove a live owner's lock. Don't schedule builds or other
+benchmarks during a run. Checks run at nice +10 with one search worker, a 30 s wall deadline, a
+70,000-state Spock cap, 512 MiB per Java heap and 2 GiB **sampled** process-group RSS (every 200 ms;
+short peaks can be missed). Inputs are deliberately small and fixed. No GPU or network service is timed.
+
+Each case warms each tool once, then rotates Spock JIT, Spock VM and the other checker in each round.
+Round zero, all absolute millisecond samples, tool IDs, the load, input hashes and known state counts are
+saved in JSON. On timeout, an unchecked property, unexpected diagnostic, wrong count or missing answer,
+the run stops **incomplete**; the table refuses to use it. Do not infer checker throughput from CLI
+latency on a tiny model, or compare state counts from a BDD with explicitly enumerated states.
+The `fleet-repair-14` case is a useful contrast: repairing 14 independent sites in any order yields
+16,384 reachable subsets but a compact symbolic representation. It asks the same `AG EF` question.
