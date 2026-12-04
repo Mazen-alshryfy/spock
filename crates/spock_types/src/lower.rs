@@ -128,7 +128,7 @@ fn lower_files(
         expect: crate::Expect::Ok,
         specs: HashMap::new(),
         types: HashMap::new(),
-        alias_stack: Vec::new(),
+        alias_stack: HashSet::new(),
         alias_tys: HashMap::new(),
         ctors: HashMap::new(),
         consts: HashMap::new(),
@@ -418,7 +418,7 @@ struct Lowerer<'a> {
     /// Types, constants, constructors and callables are by qualified name: `State`,
     /// `consensus::State`.
     types: HashMap<String, TypeName<'a>>,
-    alias_stack: Vec<String>,
+    alias_stack: HashSet<String>,
     /// What each alias names, lowered once: a range's bounds are new constants each time
     /// they're lowered, and `Option<Node>` must be one type wherever it's written.
     alias_tys: HashMap<String, Ty>,
@@ -465,17 +465,21 @@ const COST_ELIF: usize = 1;
 const COST_CHAIN: usize = 1;
 
 fn too_deep_message() -> String {
+    too_deep_kind("expression")
+}
+
+fn too_deep_kind(what: &str) -> String {
     #[cfg(target_arch = "wasm32")]
     {
         format!(
-            "expression is nested deeper than {MAX_EXPR_DEPTH} levels \
+            "{what} is nested deeper than {MAX_EXPR_DEPTH} levels \
              (the wasm build's limit, with nested calls, blocks, and lists counting as several; \
              installed `spock` allows 12,000)"
         )
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels")
+        format!("{what} is nested deeper than {MAX_EXPR_DEPTH} levels")
     }
 }
 
@@ -1031,15 +1035,15 @@ impl<'a> Lowerer<'a> {
                 if let Some(ty) = self.alias_tys.get(key) {
                     return Ok(*ty);
                 }
-                if self.alias_stack.iter().any(|k| k == key) {
+                if self.alias_stack.contains(key) {
                     return err(
                         name.span,
                         format!("type {} is defined in terms of itself", name.text),
                     );
                 }
-                self.alias_stack.push(key.to_owned());
+                self.alias_stack.insert(key.to_owned());
                 let ty = self.in_unit(unit, |this| this.ty(target));
-                self.alias_stack.pop();
+                self.alias_stack.remove(key);
                 let ty = ty?;
                 self.alias_tys.insert(key.to_owned(), ty);
                 Ok(ty)
@@ -1049,6 +1053,16 @@ impl<'a> Lowerer<'a> {
     }
 
     fn ty(&mut self, t: &TypeExpr) -> R<Ty> {
+        if self.depth + COST_EXPR > MAX_EXPR_DEPTH {
+            return err(t.span, too_deep_kind("type"));
+        }
+        self.depth += COST_EXPR;
+        let res = crate::grow_stack(|| self.ty_inner(t));
+        self.depth -= COST_EXPR;
+        res
+    }
+
+    fn ty_inner(&mut self, t: &TypeExpr) -> R<Ty> {
         match &t.kind {
             TypeExprKind::Tuple(items) => {
                 let items = items.iter().map(|i| self.ty(i)).collect::<R<Vec<_>>>()?;

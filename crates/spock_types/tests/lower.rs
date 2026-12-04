@@ -1316,3 +1316,37 @@ model m {{
     let p = load("typed_chains.spock", &spec, None).expect("typed binary chains lower cleanly");
     assert_eq!(p.validate(), Ok(()));
 }
+
+#[test]
+fn deep_type_alias_chain_and_limit() {
+    let make = |n: usize| {
+        let mut s = String::new();
+        for i in 0..n - 1 {
+            s.push_str(&format!("type T{i} = T{};\n", i + 1));
+        }
+        s.push_str(&format!(
+            "type T{} = 0..=1;\nstruct State {{ x: T0 }}\nimpl State {{\n    action init() -> State {{ State {{ x: 0 }} }}\n    action step(self) -> State {{ Self {{ x: 1 - self.x }} }}\n}}\nmodel m {{ init = State::init; next = State::step; }}\n",
+            n - 1
+        ));
+        s
+    };
+    let ok_spec = make(9_000);
+    let err_spec = make(12_500);
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let p = load("alias_ok.spock", &ok_spec, None)
+                .expect("9,000-alias chain lowers on a 1 MiB stack");
+            assert_eq!(p.validate(), Ok(()));
+            let err = load("alias_too_deep.spock", &err_spec, None)
+                .expect_err("12,500-alias chain hits type depth limit");
+            assert!(
+                err.message.contains("type is nested deeper than 12000 levels"),
+                "unexpected diagnostic: {}",
+                err.message
+            );
+        })
+        .expect("spawn 1 MiB thread")
+        .join()
+        .expect("alias chain test completed without stack overflow");
+}
