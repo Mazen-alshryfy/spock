@@ -748,7 +748,7 @@ impl Reader<'_, '_, '_> {
         let program = self.program;
         let pat = match seen {
             Seen::Unknown => Pat::Any,
-            Seen::Is(value) => Pat::Is(encode(self.heap, value)?),
+            Seen::Is(value) => Pat::Is(self.word(value, ty)?),
             Seen::Fields(parts) => {
                 let tys = parts_of(program, ty)
                     .ok_or_else(|| format!("a {} has no fields", program.show(ty)))?;
@@ -760,12 +760,12 @@ impl Reader<'_, '_, '_> {
                 Pat::Fields(parts.collect::<Result<_, _>>()?)
             }
             Seen::Keys(keys) => {
-                let &Type::Map(_, v) = program.ty(ty) else {
+                let &Type::Map(k, v) = program.ty(ty) else {
                     return Err(format!("a {} has no keys", program.show(ty)));
                 };
                 let mut out = Vec::with_capacity(keys.len());
                 for (key, seen) in keys {
-                    out.push((encode(self.heap, key)?, self.pat(seen, v)?));
+                    out.push((self.word(key, k)?, self.pat(seen, v)?));
                 }
                 Pat::Keys(out)
             }
@@ -786,6 +786,87 @@ impl Reader<'_, '_, '_> {
             Pat::Items(items) if items.is_empty() => Pat::Any,
             pat => pat,
         })
+    }
+}
+
+impl Reader<'_, '_, '_> {
+    /// The word of `value`, which an event says is a value of type `ty`, if it is one.
+    ///
+    /// The engine reads a word by the type of the place it is in: it takes a field's word for
+    /// an integer, a set or a variant because the field's type says so, and looks it up in
+    /// the store accordingly. The front end only makes values of the type it reads them at,
+    /// but an event is a public type that anyone can build, so the kind is checked here: a
+    /// Bool where the state has a set would be read as whatever entry of the store its bits
+    /// name (the audit's P1-AG).
+    fn word(&mut self, value: &Value, ty: Ty) -> Result<Word, String> {
+        if !fits(self.program, value, ty) {
+            let (ty, found) = (self.program.show(ty), kind(value));
+            return Err(format!("expected a value of {ty}, found {found}"));
+        }
+        encode(self.heap, value)
+    }
+}
+
+/// Whether `value` is a value of type `ty` as the engine holds one: of the type's kind, and
+/// its parts of theirs, all the way down, with every atom and constructor one the type has.
+///
+/// Not whether an integer is within its range, or a map's key within its key type: a state
+/// with one that isn't is outside its types, which is the model's to say, and its word is
+/// still an integer's.
+fn fits(program: &Program, value: &Value, ty: Ty) -> bool {
+    let all = |values: &[Value], fields: &[spock_ir::Field]| {
+        values.len() == fields.len()
+            && values.iter().zip(fields).all(|(v, f)| fits(program, v, f.ty))
+    };
+    match (value, program.ty(ty)) {
+        (Value::Bool(_), Type::Bool) => true,
+        (Value::Int(_), Type::Int | Type::Range { .. }) => true,
+        (Value::Atom(of, i), Type::Def(id)) => {
+            of == id
+                && match &program.def(*id).kind {
+                    TypeDefKind::Atoms(atoms) => (*i as usize) < atoms.len(),
+                    TypeDefKind::Abstract => true,
+                    TypeDefKind::Struct(_) | TypeDefKind::Variant(_) => false,
+                }
+        }
+        (Value::Struct(of, values), Type::Def(id)) => {
+            of == id
+                && matches!(&program.def(*id).kind, TypeDefKind::Struct(fields) if all(values, fields))
+        }
+        (Value::Ctor(of, c, values), Type::Def(id)) => {
+            of == id
+                && matches!(
+                    &program.def(*id).kind,
+                    TypeDefKind::Variant(ctors)
+                        if ctors.get(*c as usize).is_some_and(|ctor| all(values, &ctor.fields))
+                )
+        }
+        (Value::Tuple(values), Type::Tuple(tys)) => {
+            values.len() == tys.len() && values.iter().zip(tys).all(|(v, t)| fits(program, v, *t))
+        }
+        (Value::Set(items), Type::Set(t)) | (Value::Seq(items), Type::Seq(t)) => {
+            items.iter().all(|v| fits(program, v, *t))
+        }
+        (Value::Map(pairs), Type::Map(k, v)) => {
+            pairs.iter().all(|(key, value)| fits(program, key, *k) && fits(program, value, *v))
+        }
+        _ => false,
+    }
+}
+
+/// What kind of value `value` is, for an error: itself if it is a Bool or an integer. A
+/// value that fits no type can't be shown as one.
+fn kind(value: &Value) -> String {
+    match value {
+        Value::Bool(b) => b.to_string(),
+        Value::Int(n) => n.to_string(),
+        Value::Atom(..) => "an atom".into(),
+        Value::Struct(..) => "a struct".into(),
+        Value::Ctor(..) => "a constructor".into(),
+        Value::Tuple(_) => "a tuple".into(),
+        Value::Set(_) => "a set".into(),
+        Value::Seq(_) => "a sequence".into(),
+        Value::Map(_) => "a map".into(),
     }
 }
 

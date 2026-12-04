@@ -520,6 +520,15 @@ pub struct Rejected { pub line: Option<u32>, /* the reason */ }
   `next` or stutters, and each state after a line matches that line.
 - **Determinism:** the same trace and model give the same report: the same sets in the
   same order, and the same behavior and misses.
+- **An event's values are of their places' types.** The engine reads a word by the type of
+  the field or argument it is in, so an event is checked when it is read: a value of
+  another kind than its place (a Bool for an integer, an atom the type lacks, a struct with
+  a field missing) is refused there, with what was expected. The front end only makes
+  values of the types it reads them at, but `Event` is a public type, and `validate` and a
+  session take any (the audit's P1-AG: such a value was looked up in the store as an entry
+  it wasn't). An integer outside its range is still a state outside its types, the model's
+  to refuse. Behind that, the store panics on a word that names no entry, which a check
+  reports, instead of reading the memory its bits name.
 
 ### Testing and validation
 

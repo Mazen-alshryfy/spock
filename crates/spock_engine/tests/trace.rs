@@ -605,6 +605,172 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
 }
 
+/// A spec with a field of each kind of type, for events whose values are of another kind.
+const KINDS: &str = r#"
+type Proc;
+type Light = | Off | On(Int)
+struct Pt { a: Int, b: Bool }
+struct State {
+    x: 0..=1000000,
+    s: Set<0..=3>,
+    o: Option<Int>,
+    l: Light,
+    p: Pt,
+    m: Map<Proc, Int>,
+    q: Seq<Int>,
+    t: (Int, Bool),
+    w: Proc,
+}
+impl State {
+    action init() -> State {
+        State {
+            x: 0, s: {1}, o: None, l: Off, p: Pt { a: 0, b: false },
+            m: { p -> 0 for p: Proc }, q: [], t: (0, false), w: choose p: Proc { true },
+        }
+    }
+    action bump(self, p: Proc) -> State {
+        Self { ..self, x: self.x + 1, m: self.m.update(p, self.m[p] + 1) }
+    }
+    action next(self) -> State { any p: Proc { self.bump(p) } }
+}
+model m { type Proc = {a, b}; init = State::init; next = State::next; deadlock = false; }
+"#;
+
+/// An event is a public type: anyone can put a value of any kind in any field. The engine
+/// reads a field's word by the field's type, so a Bool where the state has an integer was
+/// looked up in the store as an entry (the audit's P1-AG: a crash, or another value's words).
+/// Such an event is refused when it is read, with what was expected, by `validate` and by a
+/// session, which is left as it was. The front end never makes one.
+#[test]
+fn a_value_of_another_kind_than_its_place_is_refused_not_read() {
+    let program = load(KINDS, "m");
+    let ty = |name: &str| {
+        let found = program.types.iter().position(|t| t.name == name);
+        spock_ir::TypeId(found.unwrap_or_else(|| panic!("no type {name}")) as u32)
+    };
+    let (light, pt) = (ty("Light"), ty("Pt"));
+    let other = Value::Bool(true);
+    // The fields, in order, each with values that aren't of its type and what the error says
+    // it found.
+    let wrong: [(&str, Vec<(Value, &str)>); 9] = [
+        ("0..=1000000", vec![(other.clone(), "true"), (set(vec![int(1)]), "a set")]),
+        ("Set<0..=3>", vec![(other.clone(), "true"), (set(vec![other.clone()]), "a set")]),
+        ("Option<Int>", vec![(int(3), "3"), (Value::Ctor(light, 0, vec![]), "a constructor")]),
+        (
+            "Light",
+            vec![
+                (int(3), "3"),
+                // A constructor the type lacks, and one with a payload of another kind.
+                (Value::Ctor(light, 7, vec![]), "a constructor"),
+                (Value::Ctor(light, 1, vec![other.clone()]), "a constructor"),
+                (Value::Ctor(light, 1, vec![]), "a constructor"),
+            ],
+        ),
+        (
+            "Pt",
+            vec![
+                (Value::Tuple(vec![int(0), other.clone()]), "a tuple"),
+                (Value::Struct(pt, vec![int(0)]), "a struct"),
+                (Value::Struct(pt, vec![other.clone(), other.clone()]), "a struct"),
+            ],
+        ),
+        (
+            "Map<Proc, Int>",
+            vec![
+                (set(vec![]), "a set"),
+                (Value::Map(vec![(int(0), int(0))]), "a map"),
+                (Value::Map(vec![(atom(&program, "Proc", 0), other.clone())]), "a map"),
+            ],
+        ),
+        ("Seq<Int>", vec![(set(vec![]), "a set"), (Value::Seq(vec![other.clone()]), "a sequence")]),
+        (
+            "(Int, Bool)",
+            vec![
+                (Value::Tuple(vec![int(0)]), "a tuple"),
+                (Value::Tuple(vec![int(0), int(1)]), "a tuple"),
+            ],
+        ),
+        (
+            "Proc",
+            vec![
+                (int(0), "0"),
+                // An atom the type lacks, and one of another type.
+                (atom(&program, "Proc", 2), "an atom"),
+                (Value::Atom(pt, 0), "an atom"),
+            ],
+        ),
+    ];
+    let fields = wrong.len();
+    let start = Event { action: None, state: Seen::Unknown, line: 1 };
+    let saw = |field: usize, seen: Seen| {
+        let mut parts = vec![Seen::Unknown; fields];
+        parts[field] = seen;
+        Event { action: None, state: Seen::Fields(parts), line: 2 }
+    };
+    let refusal =
+        |ty: &str, found: &str| format!("line 2: expected a value of {ty}, found {found}");
+    let mut events = Vec::new();
+    for (field, (ty, values)) in wrong.iter().enumerate() {
+        for (value, found) in values {
+            events.push((saw(field, Seen::Is(value.clone())), refusal(ty, found)));
+        }
+    }
+    // A key of another kind than the map's keys, and parts of another kind inside a struct,
+    // a tuple and a sequence the event saw only some of.
+    let keys = Seen::Keys(vec![(int(0), Seen::Unknown)]);
+    events.push((saw(5, keys), refusal("Proc", "0")));
+    let part = Seen::Fields(vec![Seen::Unknown, Seen::Is(int(1))]);
+    events.push((saw(4, part.clone()), refusal("Bool", "1")));
+    events.push((saw(7, part), refusal("Bool", "1")));
+    events.push((saw(6, Seen::Items(vec![(0, Seen::Is(other.clone()))])), refusal("Int", "true")));
+    // An argument of another kind than its parameter.
+    let bump = action(&program, "State::bump");
+    let call =
+        Event { action: Some((bump, vec![Seen::Is(int(0))])), state: Seen::Unknown, line: 2 };
+    events.push((call, refusal("Proc", "0")));
+
+    let options = Options::default();
+    let mut session = Session::open(&program, &options).expect("it compiles");
+    assert_eq!(session.push(&start), Ok(1));
+    for (event, refused) in &events {
+        let trace = Trace { events: vec![start.clone(), event.clone()] };
+        let report = validate(&program, &trace, &options);
+        let Outcome::Error { message, at: Some(1), .. } = &report.outcome else {
+            panic!("{event:?}: {report:?}")
+        };
+        assert_eq!(message, refused, "{event:?}");
+        // A session refuses it alike, and goes on as if it hadn't come.
+        let report = session.push(event).expect_err("a value of another kind");
+        let Outcome::Error { message, .. } = &report.outcome else { panic!("{report:?}") };
+        assert_eq!(message, refused, "{event:?}");
+        assert_eq!(session.matched(), 1);
+    }
+    // Values of the right kinds are read as before: the state after one step, whole.
+    let spock_ir::Type::Def(option) = program.ty(program.state_fields()[2].ty) else {
+        panic!("Option<Int> is a variant")
+    };
+    let a = atom(&program, "Proc", 0);
+    let b = atom(&program, "Proc", 1);
+    let whole = vec![
+        int(1),
+        set(vec![int(1)]),
+        Value::Ctor(*option, 0, vec![]),
+        Value::Ctor(light, 0, vec![]),
+        Value::Struct(pt, vec![int(0), Value::Bool(false)]),
+        Value::Map(vec![(a.clone(), int(1)), (b, int(0))]),
+        Value::Seq(vec![]),
+        Value::Tuple(vec![int(0), Value::Bool(false)]),
+        a.clone(),
+    ];
+    let step = Event {
+        action: Some((bump, vec![Seen::Is(a)])),
+        state: Seen::Fields(whole.into_iter().map(Seen::Is).collect()),
+        line: 2,
+    };
+    assert_eq!(session.push(&step), Ok(1));
+    assert_eq!(session.matched(), 2);
+}
+
 #[test]
 fn a_state_two_steps_reach_is_kept_once() {
     // Two actions take the same step.

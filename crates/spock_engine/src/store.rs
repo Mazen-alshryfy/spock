@@ -187,9 +187,16 @@ impl Store {
     }
 
     /// The kind and words of the entry `word` names.
+    ///
+    /// # Panics
+    ///
+    /// If `word` names no entry: a Bool, a small integer, an atom or a constructor without a
+    /// payload. Its bits would be read as an entry's id, and whatever memory that names as an
+    /// entry. The types rule it out, and this makes a mistake about them a panic, which a
+    /// check reports, instead of a read of that memory.
     #[inline]
     pub fn get(&self, word: Word) -> (Kind, &[Word]) {
-        debug_assert!(word.is_compound());
+        assert!(word.is_compound(), "a word that names no entry of the store");
         self.entry(word.id())
     }
 
