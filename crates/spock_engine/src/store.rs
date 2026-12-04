@@ -17,7 +17,7 @@ use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
     cell::UnsafeCell,
     sync::{
-        Condvar, Mutex,
+        Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -330,11 +330,17 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        for arena in &self.arenas {
-            for (cell, size) in arena.chunks.iter().zip(arena.sizes.iter()) {
-                let base = cell.load(Ordering::Relaxed);
+        for arena in &mut self.arenas {
+            // An arena's writers make its chunks in order, and the last one left off before
+            // chunk `made`. The cells from it on were never written, and macOS brings a page
+            // into memory when it is first read: half a MiB an arena, for nothing.
+            let (_, _, made) = *arena.left.get_mut().unwrap_or_else(PoisonError::into_inner);
+            for (cell, size) in arena.chunks[..made].iter_mut().zip(&mut arena.sizes[..made]) {
+                #[cfg(test)]
+                tests::READ.set(tests::READ.get() + 1);
+                let base = *cell.get_mut();
                 if !base.is_null() {
-                    let layout = Layout::array::<u64>(size.load(Ordering::Relaxed)).unwrap();
+                    let layout = Layout::array::<u64>(*size.get_mut()).unwrap();
                     // SAFETY: `alloc_chunk` allocated `base` with this layout.
                     unsafe { dealloc(base.cast(), layout) };
                 }
@@ -558,6 +564,8 @@ pub(crate) mod tests {
     thread_local! {
         /// The table this thread's stores find no memory for, by what it holds.
         pub(crate) static NO_MEMORY: Cell<Option<&'static str>> = const { Cell::new(None) };
+        /// How many cells of their chunk tables this thread's stores read as they drop.
+        pub(crate) static READ: Cell<usize> = const { Cell::new(0) };
     }
 
     #[test]
@@ -579,6 +587,15 @@ pub(crate) mod tests {
     /// The word of `[1]` in `store`.
     fn store_one(store: &Store) -> Word {
         store.writer(0).intern(Kind::Seq, &[Word::int(1)])
+    }
+
+    #[test]
+    fn a_dropped_store_reads_only_the_chunks_it_made() {
+        let store = Store::new(8, 2);
+        store_one(&store);
+        READ.set(0);
+        drop(store);
+        assert_eq!(READ.get(), 1, "one chunk made, of {CHUNKS} in each of two arenas");
     }
 
     #[test]
