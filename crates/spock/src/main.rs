@@ -79,8 +79,9 @@ enum Command {
     /// The trace is JSON lines, as `spock check --json` writes a behavior's steps, or a
     /// behavior as `spock check` prints one. What a state of the trace leaves out is unknown,
     /// and so is `_` (`null` in JSON). The exit code is 0 when a behavior of the model matches
-    /// the trace, 14 when none does, and 150 for an error in the spec or the trace, or while
-    /// checking it.
+    /// the trace, 12 or 13 when one does and an invariant or a property fails on it, 14 when
+    /// none does, 16 when it matches but misses a coverage gate, and 150 for an error in the
+    /// spec or the trace, or while checking it.
     Trace(trace::TraceArgs),
     /// Check every model in `.spock` files and directories against its `expect` setting.
     ///
