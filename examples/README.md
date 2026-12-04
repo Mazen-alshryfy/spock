@@ -49,6 +49,8 @@ The trace matches with a hidden `sample` before each `publish`. Change the last 
 
 ## Check an implementation from TypeScript
 
+For the full fresh-install loop with Vitest, Bun and Node, run `node npm/e2e/run.mjs` ([installed consumer tests](../npm/e2e/README.md)).
+
 The [test-runner recipe](test-runners/stock-ledger.mts) sends snapshots from a fresh warehouse to `spock trace --json`, using the `conserved` model in [stock_ledger.spock](stock_ledger.spock). Both tests should pass: returning the unit matches, and losing it must exit `14` with a divergence on line 3, the cancellation. No npm dependencies are needed.
 
 From the repository root, with `spock` on `PATH` or `SPOCK_BIN` set to a binary (for example, `./target/release/spock`):

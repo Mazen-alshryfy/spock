@@ -1,3 +1,6 @@
+// Keep this import in matcher.d.ts so the Vitest declarations load before augmentation,
+// even when a consumer type-checks its plugin config before the test importing expect.
+import "vitest";
 import { expect } from "vitest";
 import { evaluateCoverage, extractTraceCoverage } from "./coverage.js";
 import { formatConformanceFailure } from "./format.js";

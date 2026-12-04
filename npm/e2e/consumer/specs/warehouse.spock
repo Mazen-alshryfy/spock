@@ -1,0 +1,27 @@
+struct State { free: Int, held: Int }
+
+impl State {
+    action init() -> State { State { free: 2, held: 0 } }
+
+    action reserve(self) -> State {
+        require self.free > 0;
+        State { free: self.free - 1, held: self.held + 1 }
+    }
+
+    action cancel(self) -> State {
+        require self.held > 0;
+        State { free: self.free + 1, held: self.held - 1 }
+    }
+
+    action next(self) -> State { any { self.reserve(), self.cancel() } }
+
+    fn conservation(self) -> Bool { self.free + self.held == 2 }
+    fn nonnegative(self) -> Bool { self.free >= 0 && self.held >= 0 }
+}
+
+model warehouse {
+    init = State::init;
+    next = State::next;
+    invariants = [State::conservation, State::nonnegative];
+    deadlock = false;
+}

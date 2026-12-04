@@ -1,0 +1,19 @@
+{
+  "name": "spock-consumer-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "model": "spock check specs/warehouse.spock --model warehouse --workers 1 --no-cache --json",
+    "typecheck": "tsc --noEmit",
+    "test:vitest": "vitest run --maxWorkers=1 --no-file-parallelism",
+    "test:bun": "bun test ./warehouse.bun.test.mts",
+    "test:node": "node --test ./warehouse.node.test.mts"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "spock-cli": "0.12.0",
+    "typescript": "5.9.3",
+    "vitest": "4.1.0",
+    "vitest-spock": "0.12.0"
+  }
+}

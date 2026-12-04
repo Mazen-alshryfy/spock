@@ -11,6 +11,8 @@ bun add --dev vitest-spock spock-cli
 npm install --save-dev vitest-spock spock-cli
 ```
 
+For a complete project with a spec, an implementation, and a test you can deliberately break, see the [installed consumer example](https://github.com/leostera/spock/tree/main/npm/e2e).
+
 ## Node Vitest
 
 ```ts
