@@ -364,6 +364,26 @@ Chromium and Firefox Workers, as did each of the sweep's 484 checks. The error s
 the limit is the wasm build's, and that the installed `spock` allows 12,000 levels
 (946b992).
 
+A WebKit Worker that has checked a few specs has less stack for the next than a fresh one,
+or one that has checked dozens, probably because JavaScriptCore runs the module's functions
+in its middle tier, BBQ, after a check or so, and in its optimizing tier after about 40. At
+b051e19, with the limit lifted, 35de9ff7 found specs nested by hand that ran out of such a
+Worker's stack, in the front end's frames, under the limit: sets in sets 102 deep, where
+the limit took 167, a quantifier in a quantifier's body 83 (100), an `if` as an `if`'s
+condition 152 (167), and `Self { ..Self { .. } }` 151 (167). Since 77cdc5b the front end
+charges a level in wasm by what it takes of a used WebKit Worker's stack: an expression 5,
+a block 4, a prefix operator 3, and a set's or a map's braces 4, as a list's, so each
+nested shape stops at least 1.5 times short of where a used Worker runs out, which
+35de9ff7 found unchanged at 77cdc5b with the limit lifted (quantifiers: 55 against 83).
+The limit takes 55 levels of sets, sequences, tuples, calls, indexing, `if`s in branches or
+quantifiers in bodies, each nested in itself, 54 of `any` steps, 99 of parentheses, `if`s as
+conditions or updates, 84 of types, 72 `==>`s, 45 of `0 - (..)` and 62 of `-(..)` or
+`!(..)`, and chains, lets, `require`s and `else if`s of 483 to 498. In WebKit 27.2, a Worker
+that first checked each of the 35 shapes with a limit 1, 2, 5, 10, 20 or 40 times at half
+its limit checked it just under the limit twice, and gave the limit's error at it, in 3,360
+checks with no overflow; with the module before 77cdc5b, the four shapes above ran out on 20
+of their 24 pages. Chromium 159 and Firefox 159, after one check, did the same.
+
 workerd, as wrangler runs it, gives V8 its default stack, 984 KB, as node does. There each
 of the 23 shapes, at the deepest the module takes, checks in a fresh Worker, and all of
 them in one. With V8's stack at 200 KB, 8 of them, one for each way of nesting, still
