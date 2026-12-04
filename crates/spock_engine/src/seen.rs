@@ -380,9 +380,15 @@ impl SeenSet {
 
 impl Drop for SeenSet {
     fn drop(&mut self) {
-        for arena in &self.arenas {
-            for cell in &arena.chunks {
-                let base = cell.load(Ordering::Acquire);
+        for arena in &mut self.arenas {
+            // `append` puts state `len` in chunk `len / CHUNK`, so only chunks below
+            // `published / CHUNK + 1` can have been made. Reading further touches
+            // untouched pages of the chunk table (half a MiB an arena on macOS).
+            let made = (*arena.published.get_mut() / CHUNK + 1).min(arena.chunks.len());
+            for cell in &mut arena.chunks[..made] {
+                #[cfg(test)]
+                tests::READ.set(tests::READ.get() + 1);
+                let base = *cell.get_mut();
                 if !base.is_null() {
                     // SAFETY: allocated in `append` as a boxed slice of this many u64s.
                     drop(unsafe {
@@ -565,5 +571,22 @@ mod tests {
         let set = SeenSet::new(1, 4, 1);
         let _a = set.writer(0);
         let _b = set.writer(0);
+    }
+
+    thread_local! {
+        pub(crate) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn drop_reads_only_made_chunks() {
+        let set = SeenSet::new(4, 2, 4);
+        {
+            let mut w = set.writer(0);
+            let state = [1, 2, 3, 4];
+            w.insert(&state, hash::words(&state), 0);
+        }
+        READ.set(0);
+        drop(set);
+        assert_eq!(READ.get(), 4);
     }
 }
