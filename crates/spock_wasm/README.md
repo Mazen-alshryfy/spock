@@ -25,9 +25,10 @@ replaces the module's instance after a call that stops any other way: at a trap,
 V8 runs out of its own stack, a `RangeError`, as a call made with little of it left does.
 Such a call leaves the instance's memory as it was in the middle of the call, so an
 instance kept after it could fail, or answer wrong (RFD0011). The bindings in
-`spock_wasm.js` take and give JSON text, and replace nothing: the call after one that
-stopped is refused, and the one after that gets a new instance. A spec nested deeper than
-512 levels is an error its report gives.
+`spock_wasm.js` take and give JSON text, and replace nothing themselves: after a call that
+stopped, they refuse each call until wasm-bindgen has made a new instance, which it does as
+a refused call ends, unless V8's stack runs out first. A spec nested deeper than 512 levels
+is an error its report gives.
 
 A Worker can't make code at run time, so the engine runs the compiled code with the VM's
 loop, on one thread. On five of RFD0004's models, one run each in node, a check takes 1.4 to
@@ -45,4 +46,5 @@ model in `specs/`.
 
 `./build.sh` builds the module, its bindings and `spock.js` into `pkg/`. It needs the
 `wasm32-unknown-unknown` target and the wasm-bindgen CLI at the version in `Cargo.lock`.
-`node --test js` then runs the tests of `spock.js` and the bindings.
+`node --test js` then runs the tests of `spock.js` and the bindings, each file in a process
+of its own.

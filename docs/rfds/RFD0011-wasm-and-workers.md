@@ -19,9 +19,9 @@ benchmark models, and a third of the time Pulley, Cranelift's interpreter, takes
 in wasm has one worker and no clock, so its budgets count states. The engine's part is
 implemented (08419fc), and so are the crate's `check` and `trace`, with a JavaScript wrapper
 that replaces the module's instance after a call that doesn't return (214acd4, 3f3ee09,
-66b78bb), and the engine's trace sessions (ea0c5fb). On every model in `specs/` that the
-module can check, it gives the native build's report (8a9a8ca). Its first tables are small,
-so a check of a few states takes about 10 MiB of a Worker's 128 MB (54ea5af).
+66b78bb, c732249), and the engine's trace sessions (ea0c5fb). On every model in `specs/`
+that the module can check, it gives the native build's report (8a9a8ca). Its first tables
+are small, so a check of a few states takes about 10 MiB of a Worker's 128 MB (54ea5af).
 `TraceSession`'s bindings, the budgets and the tests in workerd are next.
 
 ## Motivation
@@ -234,7 +234,7 @@ and its check takes 7.6 GB natively. In wasm, a vector of its product passes was
 of 2 GiB on one allocation, at 2,368 MiB, and the panic aborts the call, as
 `RuntimeError: unreachable` (Unresolved: a memory budget).
 
-### Calls that don't return (implemented, 66b78bb)
+### Calls that don't return (implemented, 66b78bb, c732249)
 
 A call into the module can stop without returning: at a trap, a `WebAssembly.RuntimeError`
 to JavaScript, which is what a panic is in wasm, or when V8 runs out of its own stack and
@@ -257,13 +257,29 @@ So no call runs on an instance after one that stopped:
   instance keeps its memory, so calls failing in a burst hold more for a while.
   wasm-bindgen's glue keeps one instance per JavaScript module, so whatever imports
   `spock.js` in an isolate shares it, and a replacement is for all of them.
-- **The module refuses a call into an instance that wasn't replaced.** A flag is set as a
-  call starts and cleared as it returns, so a call that stopped leaves it set. The next
-  call is refused with an error that says why, and asks wasm-bindgen for a new instance
-  after it (`handler::schedule_reinit`). Code that calls the bindings itself gets one
-  refused call, never an answer from memory that can't be trusted. Where the stack pointer
-  has left the stack, a call traps before the module can refuse it, and only the host can
-  replace the instance.
+- **The module refuses every call into an instance that wasn't replaced.** A flag is set as
+  a call starts and cleared as it returns, so a call that stopped leaves it set, until the
+  instance is replaced. Each call is refused with an error that says why, and asks
+  wasm-bindgen for a new instance after it (`handler::schedule_reinit`). The glue allocates
+  a call's arguments before the call and frees its answer after it, outside the flag, so
+  the allocator has a flag of its own: an allocation that finds the last one unfinished
+  refuses its call the same way (c732249). Code that calls the bindings itself gets a
+  refused call, or several where V8's stack is too short to ask for a new instance, and
+  never an answer from an instance a call stopped in.
+
+The audit found the first version wrong (P2-AW, at 66b78bb). A refusal cleared the flag:
+`then_some(Call)` makes the guard before it asks, and drops it on a refusal. Where V8's
+stack ran out as the refused call asked for a new instance, nothing replaced the instance,
+and the next call ran on it. Each call that stopped there left the stack pointer lower,
+until it left the module's memory and every call trapped with "memory access out of
+bounds". The audit's `redteam/wasm/little_stack.mjs --raw` trapped so in each of its six
+runs in node 26, as in each of four of ours, on chains 50 to 500 deep. With the fix, in six
+runs of 40 rounds at five depths, 70,059 to 80,903 calls a run ended in a `RangeError` and
+67,557 to 77,799 in a refusal, with no trap and no changed report. `spock.js` replaces the
+instance after any exception, so it met neither: in 40 rounds, 162,936 `RangeError`s and no
+changed report. `js/bindings.test.mjs` checks the bindings so, in a process of its own:
+after the thousands of calls of the other tests, the stack's layout no longer shows the
+case.
 
 A deep spec was the audit's way to stop a call so. At dec9423, in node 26, a fresh instance
 checked chains of `||`, `&&` and `+` up to 2,075 levels deep, of `else if` up to 2,074,
