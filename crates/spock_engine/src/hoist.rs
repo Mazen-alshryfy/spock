@@ -44,23 +44,68 @@ impl<'p> Hoist<'p> {
 
     /// `step`, with what can leave each loop moved out of it, inner loops first so that a
     /// statement can leave several.
+    ///
+    /// A step's lets, `require`s and `else if`s nest each in the last, as deep as a spec
+    /// writes them, deeper than wasm's stack holds in some engines (RFD0011), so down a chain
+    /// of them in a loop, and the step is rebuilt from the chain's end. A `require` is an `if`
+    /// whose `else` stops, and the chain goes on in its `then`; after an `else if`, in its
+    /// `else`, once its `then` is done, as the recursion did.
     pub(crate) fn step(&mut self, step: &Step) -> Step {
+        enum Link<'s> {
+            Let(LocalId, &'s Expr),
+            Require(&'s Expr),
+            Else(&'s Expr, Step),
+        }
+        let mut links = Vec::new();
+        let mut rest = step;
+        loop {
+            match rest {
+                Step::Let { local, value, then } => {
+                    links.push(Link::Let(*local, value));
+                    rest = then;
+                }
+                Step::If { cond, then, otherwise } if matches!(**otherwise, Step::Stop) => {
+                    links.push(Link::Require(cond));
+                    rest = then;
+                }
+                Step::If { cond, then, otherwise } => {
+                    let then = self.step(then);
+                    links.push(Link::Else(cond, then));
+                    rest = otherwise;
+                }
+                _ => break,
+            }
+        }
+        let mut out = self.step_one(rest);
+        for link in links.into_iter().rev() {
+            out = match link {
+                Link::Let(local, value) => {
+                    Step::Let { local, value: value.clone(), then: Box::new(out) }
+                }
+                Link::Require(cond) => Step::If {
+                    cond: cond.clone(),
+                    then: Box::new(out),
+                    otherwise: Box::new(Step::Stop),
+                },
+                Link::Else(cond, then) => {
+                    Step::If { cond: cond.clone(), then: Box::new(then), otherwise: Box::new(out) }
+                }
+            };
+        }
+        out
+    }
+
+    /// `step`, but for a `let` or an `if`, which [`Hoist::step`] takes.
+    fn step_one(&mut self, step: &Step) -> Step {
         match step {
+            Step::Let { .. } | Step::If { .. } => unreachable!("`step` takes lets and ifs"),
             Step::Yield(e) => Step::Yield(e.clone()),
             Step::Stop => Step::Stop,
-            Step::Let { local, value, then } => {
-                Step::Let { local: *local, value: value.clone(), then: Box::new(self.step(then)) }
-            }
             Step::OneOf { local, domain, then } => {
                 let body = self.step(then);
                 self.out_of(*local, domain, body)
             }
             Step::Any(branches) => Step::Any(branches.iter().map(|b| self.step(b)).collect()),
-            Step::If { cond, then, otherwise } => Step::If {
-                cond: cond.clone(),
-                then: Box::new(self.step(then)),
-                otherwise: Box::new(self.step(otherwise)),
-            },
             Step::Match { scrutinee, arms } => Step::Match {
                 scrutinee: scrutinee.clone(),
                 arms: arms.iter().map(|(p, arm)| (p.clone(), self.step(arm))).collect(),

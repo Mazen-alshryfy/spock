@@ -164,47 +164,50 @@ pub fn step_actions(program: &Program) -> Vec<String> {
         visiting: &mut Vec<(ActionId, ActionId, bool)>,
         out: &mut Vec<ActionId>,
     ) {
-        match step {
-            Step::Yield(_) => {
-                if !out.contains(&namer) {
-                    out.push(namer);
+        // The steps still to walk, each with the locals that hold `self` there, on a stack: a
+        // step's lets, `require`s and `else if`s nest each in the last, as deep as a spec writes
+        // them. The walk recurses only into the actions a step calls, which don't recurse.
+        let mut todo = vec![(step, self_locals.to_vec())];
+        while let Some((step, mut self_locals)) = todo.pop() {
+            match step {
+                Step::Yield(_) => {
+                    if !out.contains(&namer) {
+                        out.push(namer);
+                    }
                 }
-            }
-            Step::Stop => {}
-            Step::Let { local, value, then } => {
-                let mut next_self = self_locals.to_vec();
-                if matches!(value.kind, ExprKind::Local(l) if self_locals.contains(&l)) {
-                    next_self.push(*local);
-                } else {
-                    next_self.retain(|l| l != local);
+                Step::Stop => {}
+                Step::Let { local, value, then } => {
+                    if matches!(value.kind, ExprKind::Local(l) if self_locals.contains(&l)) {
+                        self_locals.push(*local);
+                    } else {
+                        self_locals.retain(|l| l != local);
+                    }
+                    todo.push((then, self_locals));
                 }
-                walk(program, then, namer, cur_names, &next_self, visiting, out);
-            }
-            Step::OneOf { local, then, .. } => {
-                let mut next_self = self_locals.to_vec();
-                next_self.retain(|l| l != local);
-                walk(program, then, namer, cur_names, &next_self, visiting, out);
-            }
-            Step::Any(branches) => {
-                for b in branches {
-                    walk(program, b, namer, cur_names, self_locals, visiting, out);
+                Step::OneOf { local, then, .. } => {
+                    self_locals.retain(|l| l != local);
+                    todo.push((then, self_locals));
                 }
-            }
-            Step::If { then, otherwise, .. } => {
-                walk(program, then, namer, cur_names, self_locals, visiting, out);
-                walk(program, otherwise, namer, cur_names, self_locals, visiting, out);
-            }
-            Step::Match { arms, .. } => {
-                for (_, body) in arms {
-                    walk(program, body, namer, cur_names, self_locals, visiting, out);
+                Step::Any(branches) => {
+                    todo.extend(branches.iter().map(|b| (b, self_locals.clone())));
                 }
-            }
-            Step::Bind { local, action, args, then } => {
-                let tail = matches!(
-                    then.as_ref(),
-                    Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == *local
-                );
-                if tail {
+                Step::If { then, otherwise, .. } => {
+                    todo.push((otherwise, self_locals.clone()));
+                    todo.push((then, self_locals));
+                }
+                Step::Match { arms, .. } => {
+                    todo.extend(arms.iter().map(|(_, body)| (body, self_locals.clone())));
+                }
+                Step::Bind { local, action, args, then } => {
+                    let tail = matches!(
+                        then.as_ref(),
+                        Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == *local
+                    );
+                    if !tail {
+                        self_locals.retain(|l| l != local);
+                        todo.push((then, self_locals));
+                        continue;
+                    }
                     let callee = &program.actions[action.index()];
                     let has_self = callee.locals.first().is_some_and(|l| l.name == "self");
                     let on_self = if has_self {
@@ -232,10 +235,6 @@ pub fn step_actions(program: &Program) -> Vec<String> {
                         );
                         visiting.pop();
                     }
-                } else {
-                    let mut next_self = self_locals.to_vec();
-                    next_self.retain(|l| l != local);
-                    walk(program, then, namer, cur_names, &next_self, visiting, out);
                 }
             }
         }

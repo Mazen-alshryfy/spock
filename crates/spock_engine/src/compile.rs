@@ -369,7 +369,7 @@ struct Compiler<'p, 'h, 's> {
     loops: Vec<u32>,
     hoist: Hoist<'p>,
     /// Each action's body with what can leave its loops moved out of them.
-    bodies: HashMap<ActionId, Rc<Step>>,
+    bodies: Bodies,
     /// Where an error in the code emitted now is reported.
     span: Span,
     /// The actions being compiled, inside one another: to catch an action calling itself, and
@@ -380,6 +380,24 @@ struct Compiler<'p, 'h, 's> {
     splits: bool,
     /// What runs the code, its constants' too.
     backend: Backend,
+}
+
+/// The bodies of the actions compiled, each with what can leave its loops moved out of it.
+/// They're copies, as deep as their lets, `require`s and `else if`s, deeper than wasm's stack
+/// holds their drop glue in some engines (RFD0011), so they're dropped in a loop, as the
+/// program is (`spock_ir::drop_step`).
+#[derive(Default)]
+struct Bodies(HashMap<ActionId, Rc<Step>>);
+
+impl Drop for Bodies {
+    fn drop(&mut self) {
+        for (_, body) in self.0.drain() {
+            // The compiler holds no other copy of a body once it's done.
+            if let Ok(body) = Rc::try_unwrap(body) {
+                spock_ir::drop_step(body);
+            }
+        }
+    }
 }
 
 impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
@@ -398,7 +416,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             reads: None,
             loops: Vec::new(),
             hoist: Hoist::new(p),
-            bodies: HashMap::new(),
+            bodies: Bodies::default(),
             span: p.model.span,
             actions: Vec::new(),
             inlined: 0,
@@ -631,19 +649,61 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     // Steps.
 
+    /// `s`. Lets, `require`s and `else if`s nest each in the last, as deep as a spec writes
+    /// them, deeper than wasm's stack holds in some engines (RFD0011), so down a chain of them
+    /// in a loop, to the code the recursion would emit. A `require` is an `if` whose `else`
+    /// stops, and the chain goes on in its `then`; after an `else if`, in its `else`. The
+    /// labels after the `if`s are placed at the chain's end, the last `if`'s first.
     fn step(&mut self, s: &Step, scope: &mut Scope, y: Yield) -> R<()> {
+        let mut labels = Vec::new();
+        let mut s = s;
+        loop {
+            match s {
+                Step::Let { local, value, then } => {
+                    let depth = scope.depth(value);
+                    let bind = match self.cache_level(value, depth) {
+                        Some(level) => Bind::Reg(self.cached(value, scope, level)?),
+                        None => self.bind_value(value, scope)?,
+                    };
+                    scope.set_at(*local, bind, depth);
+                    s = then;
+                }
+                Step::If { cond, then, otherwise } => {
+                    let c = match self.cache_level(cond, scope.depth(cond)) {
+                        Some(level) => self.cached(cond, scope, level)?,
+                        None => self.expr(cond, scope)?,
+                    };
+                    let (other, end) = (self.label(), self.label());
+                    self.emit(Inst::Test { cond: c, when: false, to: other });
+                    if matches!(**otherwise, Step::Stop) {
+                        labels.extend([end, other]);
+                        s = then;
+                    } else {
+                        self.step(then, scope, y)?;
+                        self.emit(Inst::Jump { to: end });
+                        self.place(other);
+                        labels.push(end);
+                        s = otherwise;
+                    }
+                }
+                _ => {
+                    self.step_one(s, scope, y)?;
+                    break;
+                }
+            }
+        }
+        for label in labels.into_iter().rev() {
+            self.place(label);
+        }
+        Ok(())
+    }
+
+    /// `s`, but for a `let` or an `if`, which [`Compiler::step`] takes.
+    fn step_one(&mut self, s: &Step, scope: &mut Scope, y: Yield) -> R<()> {
         match s {
+            Step::Let { .. } | Step::If { .. } => unreachable!("`step` takes lets and ifs"),
             Step::Yield(e) => self.yield_state(e, scope, y),
             Step::Stop => Ok(()),
-            Step::Let { local, value, then } => {
-                let depth = scope.depth(value);
-                let bind = match self.cache_level(value, depth) {
-                    Some(level) => Bind::Reg(self.cached(value, scope, level)?),
-                    None => self.bind_value(value, scope)?,
-                };
-                scope.set_at(*local, bind, depth);
-                self.step(then, scope, y)
-            }
             Step::OneOf { local, domain, then } if self.splits => {
                 let nested = self.has_choice(then);
                 let it = self.code.iters;
@@ -675,24 +735,6 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
                 Ok(())
             }
-            Step::If { cond, then, otherwise } => {
-                let c = match self.cache_level(cond, scope.depth(cond)) {
-                    Some(level) => self.cached(cond, scope, level)?,
-                    None => self.expr(cond, scope)?,
-                };
-                let (other, end) = (self.label(), self.label());
-                self.emit(Inst::Test { cond: c, when: false, to: other });
-                self.step(then, scope, y)?;
-                if !matches!(**otherwise, Step::Stop) {
-                    self.emit(Inst::Jump { to: end });
-                    self.place(other);
-                    self.step(otherwise, scope, y)?;
-                } else {
-                    self.place(other);
-                }
-                self.place(end);
-                Ok(())
-            }
             Step::Match { scrutinee, arms } => {
                 let v = self.expr(scrutinee, scope)?;
                 let end = self.label();
@@ -717,11 +759,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     /// The body of action `id`, with what can leave its loops moved out of them.
     fn body(&mut self, id: ActionId) -> Rc<Step> {
-        if let Some(body) = self.bodies.get(&id) {
+        if let Some(body) = self.bodies.0.get(&id) {
             return body.clone();
         }
         let body = Rc::new(self.hoist.step(&self.p.actions[id.index()].body));
-        self.bodies.insert(id, body.clone());
+        self.bodies.0.insert(id, body.clone());
         body
     }
 
@@ -747,18 +789,24 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Whether `step` holds a choice of `init`'s that can be split: a `one_of`, here or in
     /// an action it calls.
     fn has_choice(&self, step: &Step) -> bool {
-        match step {
-            Step::Yield(_) | Step::Stop => false,
-            Step::OneOf { .. } => true,
-            Step::Let { then, .. } => self.has_choice(then),
-            Step::Any(branches) => branches.iter().any(|b| self.has_choice(b)),
-            Step::If { then, otherwise, .. } => self.has_choice(then) || self.has_choice(otherwise),
-            Step::Match { arms, .. } => arms.iter().any(|(_, arm)| self.has_choice(arm)),
-            // Actions don't recurse (spock_ir validates it), so this ends.
-            Step::Bind { action, then, .. } => {
-                self.has_choice(&self.p.actions[action.index()].body) || self.has_choice(then)
+        // The steps still to look in, on a stack: lets, `require`s and `else if`s nest as deep
+        // as a spec writes them.
+        let mut todo = vec![step];
+        while let Some(step) = todo.pop() {
+            match step {
+                Step::Yield(_) | Step::Stop => {}
+                Step::OneOf { .. } => return true,
+                Step::Let { then, .. } => todo.push(then),
+                Step::Any(branches) => todo.extend(branches),
+                Step::If { then, otherwise, .. } => todo.extend([&**then, &**otherwise]),
+                Step::Match { arms, .. } => todo.extend(arms.iter().map(|(_, arm)| arm)),
+                // Actions don't recurse (spock_ir validates it), so this ends.
+                Step::Bind { action, then, .. } => {
+                    todo.extend([&self.p.actions[action.index()].body, &**then]);
+                }
             }
         }
+        false
     }
 
     /// `then` with `local` bound to each successor of `action(args)`.
@@ -1019,6 +1067,48 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         r
     }
 
+    /// `e`, a `let` or an `if`. A block's lets nest each in the last, as an `if`'s `else if`s
+    /// do, as deep as a spec writes them, deeper than wasm's stack holds in some engines
+    /// (RFD0011), so down a chain of them in a loop, to the code the recursion would emit:
+    /// each `if` moves its value into its register at the chain's end, the last `if` first.
+    fn chain(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
+        // Each `if` passed: its register, the label after it, and its span.
+        let mut ifs = Vec::new();
+        let mut e = e;
+        while matches!(e.kind, ExprKind::Let { .. } | ExprKind::If { .. }) {
+            // As `expr` sets it for each expression it compiles. Neither is a literal.
+            self.span = e.span;
+            match &e.kind {
+                ExprKind::Let { local, value, body } => {
+                    let bind = self.bind_value(value, scope)?;
+                    scope.set(*local, bind);
+                    e = body;
+                }
+                ExprKind::If { cond, then, otherwise } => {
+                    let c = self.expr(cond, scope)?;
+                    let dst = self.reg();
+                    let (other, end) = (self.label(), self.label());
+                    self.emit(Inst::Test { cond: c, when: false, to: other });
+                    let t = self.expr(then, scope)?;
+                    self.emit(Inst::Move { dst, src: t });
+                    self.emit(Inst::Jump { to: end });
+                    self.place(other);
+                    ifs.push((dst, end, e.span));
+                    e = otherwise;
+                }
+                _ => unreachable!("only a `let` or an `if` is in the chain"),
+            }
+        }
+        let mut value = self.expr(e, scope)?;
+        for (dst, end, span) in ifs.into_iter().rev() {
+            self.span = span;
+            self.emit(Inst::Move { dst, src: value });
+            self.place(end);
+            value = dst;
+        }
+        Ok(value)
+    }
+
     fn expr_kind(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         if self.is_literal(e) {
@@ -1083,20 +1173,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             ExprKind::Binary(op, a, b) => self.binary(*op, a, b, scope)?,
             ExprKind::Builtin(b, args) => self.builtin(*b, args, scope)?,
             ExprKind::Call(f, args) => self.call(*f, args, scope)?,
-            ExprKind::If { cond, then, otherwise } => {
-                let c = self.expr(cond, scope)?;
-                let dst = self.reg();
-                let (other, end) = (self.label(), self.label());
-                self.emit(Inst::Test { cond: c, when: false, to: other });
-                let t = self.expr(then, scope)?;
-                self.emit(Inst::Move { dst, src: t });
-                self.emit(Inst::Jump { to: end });
-                self.place(other);
-                let o = self.expr(otherwise, scope)?;
-                self.emit(Inst::Move { dst, src: o });
-                self.place(end);
-                dst
-            }
+            ExprKind::If { .. } | ExprKind::Let { .. } => self.chain(e, scope)?,
             ExprKind::Match { scrutinee, arms } => {
                 let v = self.expr(scrutinee, scope)?;
                 let dst = self.reg();
@@ -1112,11 +1189,6 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.fail("no arm of the match matched");
                 self.place(end);
                 dst
-            }
-            ExprKind::Let { local, value, body } => {
-                let bind = self.bind_value(value, scope)?;
-                scope.set(*local, bind);
-                self.expr(body, scope)?
             }
             ExprKind::Struct(_, fields) | ExprKind::Tuple(fields) => {
                 self.build(Build::Tuple, None, fields, scope)?
@@ -1975,6 +2047,53 @@ mod tests {
             let store = Store::new(12, 1);
             let mut heap = Heap::new(store.writer(0));
             compile(&program, &[], &[], &mut heap, Backend::default()).is_ok()
+        };
+        let small = std::thread::Builder::new().stack_size(256 * 1024);
+        let compiled = std::thread::scope(|s| small.spawn_scoped(s, compiles).map(|t| t.join()));
+        assert!(matches!(compiled, Ok(Ok(true))), "the spec compiles");
+    }
+
+    #[test]
+    fn long_lets_and_else_ifs_compile_in_a_small_stack() {
+        // A block's lets nest each in the last, as an `if`'s `else if`s and an action's
+        // `require`s do, as deep as a spec writes them. The compiler goes down them in a loop,
+        // as do its copies of the actions' bodies, hoisted and dropped, and the naming of a
+        // trace's steps, so a stack the recursion would need many times over holds chains of
+        // 3,000 (RFD0011).
+        let n = 3000;
+        let lets: String = (1..n).map(|i| format!("let v{i} = v{} + 1; ", i - 1)).collect();
+        let else_ifs: String =
+            (0..n).map(|i| format!("if self.x == {i} {{ {i} }} else ")).collect();
+        let statements = |v: &str| -> String {
+            (1..n).map(|i| format!("let {v}{i} = {v}{}; require {v}{i} <= 1; ", i - 1)).collect()
+        };
+        let else_steps: String = (0..n)
+            .map(|i| format!("if self.x == {i} {{ Self {{ x: {} }} }} else ", (i + 1) % 2))
+            .collect();
+        let source = format!(
+            "struct State {{ x: 0..=1 }}
+            impl State {{
+                action init() -> State {{ let i0 = one_of(0..=1); {init}State {{ x: i{last} }} }}
+                action flip(self) -> State {{ let s0 = self.x; {flip}Self {{ x: 1 - s{last} }} }}
+                action pick(self) -> State {{ let k = one_of(0..=1); {pick}{{ Self {{ x: k }} }} }}
+                action next(self) -> State {{ any {{ self.flip(), self.pick() }} }}
+                fn lets(self) -> Int {{ let v0 = self.x; {lets}v{last} - {last} }}
+                fn else_ifs(self) -> Int {{ {else_ifs}{{ 7 }} }}
+                fn fits(self) -> Bool {{ self.lets() == self.x && self.else_ifs() <= 1 }}
+            }}
+            model m {{ init = State::init; next = State::next; invariants = [State::fits]; }}",
+            init = statements("i"),
+            flip = statements("s"),
+            pick = else_steps,
+            last = n - 1,
+        );
+        let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
+        let compiles = || {
+            let store = Store::new(12, 1);
+            let mut heap = Heap::new(store.writer(0));
+            // The VM's loop, as in wasm: machine code would take seconds in cranelift.
+            let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm).is_ok();
+            compiled && crate::trace::step_actions(&program) == ["State::flip", "State::pick"]
         };
         let small = std::thread::Builder::new().stack_size(256 * 1024);
         let compiled = std::thread::scope(|s| small.spawn_scoped(s, compiles).map(|t| t.join()));
