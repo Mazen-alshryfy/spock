@@ -1,0 +1,12 @@
+{
+  "name": "spock-wasm-workerd",
+  "private": true,
+  "type": "module",
+  "description": "spock's wasm module in a Worker and a Durable Object, checked against the native build (RFD0011)",
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.0"
+  }
+}

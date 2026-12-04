@@ -1,0 +1,4 @@
+node_modules/
+.wrangler/
+# wrangler is pinned exactly, and pins workerd and Miniflare exactly.
+package-lock.json

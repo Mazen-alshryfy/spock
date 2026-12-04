@@ -1,0 +1,73 @@
+// spock's wasm module (crates/spock_wasm, RFD0011) in a Worker, and in a Durable Object that
+// checks each of its own steps against a spec before it keeps it. A Worker can't make code at
+// run time, so the module is imported, and compiled as the Worker is deployed.
+import { DurableObject } from "cloudflare:workers";
+import { check, initSync, trace } from "../../pkg/spock.js";
+import wasm from "../../pkg/spock_wasm_bg.wasm";
+import ACCOUNT from "./account.spock";
+
+initSync({ module: wasm });
+
+export default {
+  /**
+   * `POST /check {source, options}` and `POST /trace {source, trace, options}` give the
+   * module's report, or what it threw. `POST /account/NAME/ACTION {amount}` takes a step of
+   * the account NAME, and `GET /account/NAME` gives its balance and its trace.
+   */
+  async fetch(request, env) {
+    const { pathname } = new URL(request.url);
+    const [, what, name, action] = pathname.split("/");
+    if (what === "account") {
+      const account = env.ACCOUNT.getByName(name);
+      if (request.method === "GET") return Response.json(await account.read());
+      if (!Object.hasOwn(ACTIONS, action)) return new Response("no such action", { status: 404 });
+      const { amount } = await request.json();
+      return Response.json(await account.take(action, amount));
+    }
+    const body = await request.json();
+    if (what === "check") return answer(() => check(body.source, body.options));
+    if (what === "trace") return answer(() => trace(body.source, body.trace, body.options));
+    return new Response("no such route", { status: 404 });
+  },
+};
+
+/** The report `run` gives, or the name and message of what it threw. */
+function answer(run) {
+  try {
+    return Response.json({ report: run() });
+  } catch (error) {
+    return Response.json({ thrown: { name: error.name, message: error.message } });
+  }
+}
+
+/** What each of the account's actions does to its balance. */
+const ACTIONS = {
+  deposit: (balance, amount) => balance + amount,
+  // A bug: more than the account holds empties it. The spec's `require` refuses that step.
+  withdraw: (balance, amount) => Math.max(0, balance - amount),
+};
+
+/**
+ * An account, kept by a Durable Object, that checks each step against account.spock before it
+ * keeps it: its trace so far, and the step, as `spock trace` reads them, must match a behavior
+ * of the spec. A step the spec doesn't take is refused, and the account stays as it was.
+ */
+export class Account extends DurableObject {
+  /** The account's balance, and its trace: the JSON lines of its states. */
+  async read() {
+    const balance = (await this.ctx.storage.get("balance")) ?? 0;
+    const lines = (await this.ctx.storage.get("lines")) ?? [JSON.stringify({ state: { balance } })];
+    return { balance, lines };
+  }
+
+  /** Takes the step `action(amount)`, if the spec does: `{ok, balance}`, or the report why not. */
+  async take(action, amount) {
+    const { balance, lines } = await this.read();
+    const next = ACTIONS[action](balance, amount);
+    const line = JSON.stringify({ action, args: [amount], state: { balance: next } });
+    const report = trace(ACCOUNT, [...lines, line].join("\n"), { model: "account" });
+    if (report.outcome.kind !== "matches") return { ok: false, balance, report };
+    await this.ctx.storage.put({ balance: next, lines: [...lines, line] });
+    return { ok: true, balance: next };
+  }
+}

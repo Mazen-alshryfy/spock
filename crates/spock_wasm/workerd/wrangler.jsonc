@@ -1,0 +1,14 @@
+// spock's wasm module in a Worker and in a Durable Object, for the tests in test/ (RFD0011).
+// No compatibility flags. At this date workerd has Node's modules built in, without
+// `nodejs_compat`, but neither the module nor spock.js imports one: a browser has none.
+{
+  "name": "spock-workers",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  // The account's spec, imported as text.
+  "rules": [{ "type": "Text", "globs": ["**/*.spock"], "fallthrough": true }],
+  "durable_objects": {
+    "bindings": [{ "name": "ACCOUNT", "class_name": "Account" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Account"] }]
+}

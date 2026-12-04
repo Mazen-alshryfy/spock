@@ -1,0 +1,31 @@
+// An account that takes deposits and withdrawals, and never goes below zero.
+type Amount = 1..=100;
+
+struct Account {
+    balance: 0..=1000,
+}
+
+impl Account {
+    action init() -> Account {
+        Account { balance: 0 }
+    }
+
+    action deposit(self, n: Amount) -> Account {
+        require self.balance + n <= 1000;
+        Self { balance: self.balance + n }
+    }
+
+    action withdraw(self, n: Amount) -> Account {
+        require n <= self.balance;
+        Self { balance: self.balance - n }
+    }
+
+    action next(self) -> Account {
+        any n: Amount { any { self.deposit(n), self.withdraw(n) } }
+    }
+}
+
+model account {
+    init = Account::init;
+    next = Account::next;
+}
