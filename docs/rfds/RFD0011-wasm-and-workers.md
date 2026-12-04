@@ -336,7 +336,8 @@ Since 52db0cf the front end lowers chains of `||`, `&&`, arithmetic and `else if
 recursing, and in wasm charges each level of the other shapes by the stack it takes, so the
 same specs check in every browser and in Workers: calls, `any` steps, patterns and nested
 types under 100 deep, parentheses and tuple types under 200, `if` steps and `!` under 150,
-`elif` steps and a step's lets under 300, and flat chains about 500. Since 2e61f7c it
+`elif` steps and a step's lets under 300 (about 500 since 12de3e8), and flat chains about
+500. Since 2e61f7c it
 builds the error at the limit once its frames have unwound, and the error says that
 nested calls, blocks and lists count as several levels. In each of WebKit, Chromium and
 Firefox, all 464 checks of 232 nested specs, run forward and then reversed in one Worker,
