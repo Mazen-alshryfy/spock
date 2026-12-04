@@ -424,12 +424,17 @@ gzipped: 138 KB of it is annotate-snippets, which renders `spock`'s errors. At 9
 answers how many states the run could be in after it, or gives the report of why no
 behavior matches it, and leaves the session as it was before. `behavior` gives a behavior
 that matches the events so far. `trace::validate` is a client of it. Natively, a session's
-calls run on a big stack it makes when it opens, switched to for each call with corosensei
-(8fd33a5). A thread for each call, as `validate` starts one for a whole trace, took 29 to 35
-µs of a push of a counter's event, the audit's P3, and the push now takes 0.5 µs at the
-median (`crates/spock_engine/bench/session-push-2026-12-04.json`). In wasm they run where
-they are called. The bindings are planned. A session keeps each event's line and the
-states the run could be in after it, so its memory grows with the trace (Unresolved).
+calls run on a big stack, switched to for each call with corosensei (8fd33a5). A thread for
+each call, as `validate` starts one for a whole trace, took 29 to 35 µs of a push of a
+counter's event, the audit's P3, and the push now takes 0.5 µs at the median
+(`crates/spock_engine/bench/session-push-2026-12-04.json`). A session holds no stack between
+its calls (0089973): one is kept for the next call of any session, and a call while another
+runs maps one of its own, as a thread did. With a stack in each, as at 8fd33a5, a thousand
+sessions open at once took 264 MiB of address space each, and now take 8.3 MiB, their
+stores' first tables (`session-stacks-2026-12-04.json`); a call that can't map a stack is an
+error, not a panic. In wasm they run where they are called. The bindings are planned. A
+session keeps each event's line and the states the run could be in after it, so its memory
+grows with the trace (Unresolved).
 
 ### Validation (in part: 8a9a8ca, 2bf2499, e198aa2, b3f14e6)
 
