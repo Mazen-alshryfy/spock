@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Runs spock's wasm module on one spec, for parity.py, through js/spock.js. Prints the report
-// as `spock check --json` or `spock trace --json` would, or what the call threw, and on stderr
-// how long the call took and how big the module's memory was after it.
+// as `spock check --json` or `spock trace --json` would, with as its `text` what `spock check`
+// or `spock trace` would print, or what the call threw, and on stderr how long the call took
+// and how big the module's memory was after it.
 //   run.mjs check PKG SPEC MODEL MAX_DISTINCT
 //   run.mjs trace PKG SPEC MODEL TRACE
 import { readFileSync } from "node:fs";
@@ -20,8 +21,13 @@ let report;
 try {
   report =
     what === "check"
-      ? spock.check(source, { path: spec, model, maxDistinct: Number(arg) })
-      : spock.trace(source, readFileSync(arg, "utf8"), { path: spec, tracePath: arg, model });
+      ? spock.check(source, { path: spec, model, maxDistinct: Number(arg), text: true })
+      : spock.trace(source, readFileSync(arg, "utf8"), {
+          path: spec,
+          tracePath: arg,
+          model,
+          text: true,
+        });
 } catch (error) {
   report = { thrown: `${error.name}: ${error.message}` };
 }
