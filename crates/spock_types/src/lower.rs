@@ -453,6 +453,11 @@ const MAX_EXPR_DEPTH: usize = 512;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_EXPR_DEPTH: usize = 12_000;
 
+#[cfg(target_arch = "wasm32")]
+const COST_EXPR: usize = 5;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_EXPR: usize = 1;
+
 const COST_STEP_STMT: usize = 1;
 
 const COST_ELIF: usize = 1;
@@ -1788,12 +1793,12 @@ impl<'a> Lowerer<'a> {
     }
 
     fn expr_inner(&mut self, b: &mut Body, e: &Expr, want: Option<Ty>) -> R<ir::Expr> {
-        if self.depth >= MAX_EXPR_DEPTH {
+        if self.depth + COST_EXPR > MAX_EXPR_DEPTH {
             return err(e.span, too_deep_message());
         }
-        self.depth += 1;
+        self.depth += COST_EXPR;
         let res = crate::grow_stack(|| self.expr_inner_body(b, e, want));
-        self.depth -= 1;
+        self.depth -= COST_EXPR;
         res
     }
 
@@ -3684,12 +3689,12 @@ impl<'a> Lowerer<'a> {
 
     /// The step `e` takes: a state, an action call, or a choice of steps.
     fn step(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {
-        if self.depth >= MAX_EXPR_DEPTH {
+        if self.depth + COST_EXPR > MAX_EXPR_DEPTH {
             return err(e.span, too_deep_message());
         }
-        self.depth += 1;
+        self.depth += COST_EXPR;
         let res = crate::grow_stack(|| self.step_inner(b, e, state));
-        self.depth -= 1;
+        self.depth -= COST_EXPR;
         res
     }
 
