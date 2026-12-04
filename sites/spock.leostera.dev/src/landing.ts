@@ -5,6 +5,7 @@
  */
 import { esc } from './html.ts';
 import { onboardPrompt } from './onboarding.ts';
+import { EXAMPLES_CATALOGUE, PREVIEW_EXAMPLES, previewSource } from './preview.ts';
 import { compareCard, gpuTable, gpuVsCpuTable, proveTable } from './results.ts';
 import { GPU_RUN, paintCode, paintTerminal, STEPS } from './sessions.ts';
 
@@ -110,6 +111,23 @@ function hooks(): string {
     </div>`;
 }
 
+function previewExamples(): string {
+  const examples = PREVIEW_EXAMPLES.map(({ topic, question, file, chapter, chapterTitle }) => `
+      <li>
+        <p><strong>${esc(topic)}.</strong> ${esc(question)}</p>
+        <p class="example-links"><a href="${previewSource(file)}"><code>${esc(file)}</code></a>
+          <span aria-hidden="true"> · </span><a href="${chapter}">Read ${esc(chapterTitle)}</a></p>
+      </li>`).join('');
+  return `
+  <section class="results" aria-labelledby="examples">
+    <h2 id="examples">Five questions to ask of a model</h2>
+    <p>These examples preview what’s on <code>main</code>. Read them online or check them with a CLI built from the same checkout. The <a href="/try">browser playground</a> still runs release examples; don’t assume your installed CLI supports preview syntax.</p>
+    <ul class="preview-examples">${examples}
+    </ul>
+    <p><a href="${EXAMPLES_CATALOGUE}">Browse the examples catalogue on GitHub</a></p>
+  </section>`;
+}
+
 function onboardButton(): string {
   const marks = AGENTS.map((a) => `<img src="/logos/${a}.svg" width="22" height="22" alt="">`).join('');
   return `<div class="onboard-action">
@@ -157,6 +175,8 @@ export function landing(): string {
     <p>TLA+’s two-phase commit, ported to spock with one guard missing. Every panel is verbatim output from spock ${VERSION}. New to formal specs? <a href="/book">The Little Checker</a> teaches spock from zero.</p>
     ${walkthrough()}
   </section>
+
+  ${previewExamples()}
 
   <section class="results" aria-labelledby="speed">
     <h2 id="speed">Every state, exactly, fast</h2>

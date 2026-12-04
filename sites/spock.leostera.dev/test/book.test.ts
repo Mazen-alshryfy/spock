@@ -2,8 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
 import { CHAPTERS, qaCount } from '../src/book/chapters/index.ts';
 import { inline } from '../src/book/render.ts';
+import type { VerifiedCheck } from '../src/book/types.ts';
 import { handle } from '../src/worker.ts';
 
 function resolveSpockBin(): string | null {
@@ -18,8 +20,8 @@ function resolveSpockBin(): string | null {
 }
 
 describe('The Little Checker — structure and routing', () => {
-  test('all 8 chapters satisfy Socratic invariants', () => {
-    expect(CHAPTERS.length).toBe(8);
+  test('all 12 chapters satisfy Socratic invariants', () => {
+    expect(CHAPTERS.length).toBe(12);
     const slugs = new Set<string>();
 
     for (const [i, ch] of CHAPTERS.entries()) {
@@ -61,7 +63,7 @@ describe('The Little Checker — structure and routing', () => {
     expect(html).toContain('The Little Checker');
   });
 
-  test('GET /book serves the cover, Preface for humans + agents, and all 8 chapters with strict CSP', async () => {
+  test('GET /book serves the cover, Preface for humans + agents, and all 12 chapters with strict CSP', async () => {
     const res = handle(new Request('https://spock.leostera.dev/book'));
     expect(res).not.toBeNull();
     expect(res!.status).toBe(200);
@@ -91,6 +93,13 @@ describe('The Little Checker — structure and routing', () => {
       expect(html).not.toMatch(/\sstyle="/);
       expect(html).not.toContain('**');
       expect(html).not.toContain('is-locked');
+      for (const block of ch.blocks) {
+        if (block.kind !== 'example') continue;
+        expect(html).toContain(`href="https://github.com/leostera/spock/blob/main/${block.filename}"`);
+        for (const { model } of block.checks) {
+          expect(html).toContain(`--model ${model}`);
+        }
+      }
     }
 
     const slashRedirect = handle(new Request('https://spock.leostera.dev/book/'));
@@ -114,12 +123,25 @@ describe('The Little Checker — structure and routing', () => {
   });
 });
 
-describe('The Little Checker — executable verification against spock 0.10.0', () => {
+describe('The Little Checker — executable verification against Spock main', () => {
   const spockBin = resolveSpockBin();
+  const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
 
   for (const ch of CHAPTERS) {
-    test(`Chapter ${ch.number} (${ch.slug}): ${ch.checks.length} live spock checks`, () => {
-      expect(ch.checks.length).toBeGreaterThan(0);
+    const canonical = ch.blocks.flatMap<VerifiedCheck>((block) =>
+      block.kind === 'example'
+        ? block.checks.map((check) => ({
+            command: 'check',
+            specFile: join(repoRoot, block.filename),
+            model: check.model,
+            expectExit: check.expectExit,
+            expectContains: [check.expectContains],
+          }))
+        : [],
+    );
+    const checks = [...ch.checks, ...canonical];
+    test(`Chapter ${ch.number} (${ch.slug}): ${checks.length} live spock checks`, () => {
+      expect(checks.length).toBeGreaterThan(0);
       if (!spockBin) {
         throw new Error('spock binary not found (set SPOCK_BIN or install ~/.cargo/bin/spock)');
       }
@@ -130,7 +152,7 @@ describe('The Little Checker — executable verification against spock 0.10.0', 
           writeFileSync(join(dir, f.filename), f.content, 'utf8');
         }
 
-        for (const chk of ch.checks) {
+        for (const chk of checks) {
           const args: string[] = [chk.command, chk.specFile];
           if (chk.command === 'trace') {
             if (!chk.traceFile) throw new Error(`Missing traceFile for ${chk.specFile}`);
@@ -142,12 +164,17 @@ describe('The Little Checker — executable verification against spock 0.10.0', 
           if (chk.command === 'check' || chk.command === 'prove') {
             args.push('--no-cache');
           }
+          if (chk.command === 'check') {
+            args.push('--workers', '1');
+          }
           if (chk.extraArgs) {
             args.push(...chk.extraArgs);
           }
 
           const proc = Bun.spawnSync([spockBin, ...args], {
             cwd: dir,
+            timeout: 5_000,
+            killSignal: 'SIGKILL',
             stdout: 'pipe',
             stderr: 'pipe',
           });

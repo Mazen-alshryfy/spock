@@ -3,6 +3,8 @@
  * prints the built-in language reference (`spock skill`), and walks through CPU/GPU checking,
  * unbounded proving with CTI triage, and coverage-gated production trace validation.
  */
+import { EXAMPLES_CATALOGUE, PREVIEW_EXAMPLES, previewSource } from './preview.ts';
+
 export const ORIGIN = 'https://spock.leostera.dev';
 
 export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/llms.txt to set up spock in this project.`;
@@ -27,8 +29,8 @@ verification modes:
 
 ## Install
 
-Always use the latest release: specs and this guide follow it, and \`spock skill\` describes the
-binary that prints it. Compare the installed version with the latest one:
+For normal project onboarding, use the latest release. The workflow below uses released
+features, and \`spock skill\` describes the binary that prints it. Compare the installed version with the latest one:
 
 \`\`\`sh
 spock --version   # prints e.g. "spock 0.12.0", or fails if spock isn't installed
@@ -74,6 +76,18 @@ spock skill
 Read the output of \`spock skill\` before writing your first \`.spock\` file. It covers types,
 structs, tagged sums, sets/maps/sequences, actions, invariants, liveness/fairness, inductive
 proofs, GPU checking, and trace validation in full.
+
+## Preview examples on main
+
+The [examples catalogue](${EXAMPLES_CATALOGUE}) is on \`main\`. The following examples
+use preview syntax: read them online, or use a CLI built from the same checkout if asked
+to try them. Don't assume the installed release or the [browser playground](${ORIGIN}/try)
+supports them. For project specs, use only syntax described by the installed binary's
+\`spock skill\`, unless the project explicitly targets a preview checkout.
+
+${PREVIEW_EXAMPLES.map(({ topic, question, file, chapter, chapterTitle }) =>
+  `- **${topic}:** ${question} [${file}](${previewSource(file)}) · [${chapterTitle}](${ORIGIN}${chapter})`,
+).join('\n')}
 
 ## Workflow in a project
 

@@ -2,9 +2,8 @@
  * Domain types for *The Little Checker* — a Socratic web book on Typed TLA and Spock,
  * modeled closely on *The Little Schemer*, *The Little Typer*, and *The Little Erlanger*.
  *
- * Every `.spock` snippet and `.jsonl` trace quoted in the book is stored alongside the
- * chapter as executable data, so `bun test` runs every single one through `spock` to keep
- * all verdicts, state counts, and diagnostics 100% truthful.
+ * Book tests run the inline fixtures and the linked repository examples through Spock.
+ * Repository examples are read at test time, not copied into the chapter or read by the Worker.
  */
 
 export interface CodeBlock {
@@ -43,7 +42,19 @@ export interface InterludeBlock {
   readonly reserve?: string;
 }
 
-export type Block = QaFrame | LawBlock | RuleBlock | InterludeBlock;
+export interface ExampleBlock {
+  readonly kind: 'example';
+  readonly filename: `examples/${string}.spock`;
+  readonly checks: readonly ExampleCheck[];
+}
+
+export interface ExampleCheck {
+  readonly model: string;
+  readonly expectExit: 0 | 13;
+  readonly expectContains: string;
+}
+
+export type Block = QaFrame | LawBlock | RuleBlock | InterludeBlock | ExampleBlock;
 
 export interface VerifiedCheck {
   readonly command: 'check' | 'prove' | 'trace';

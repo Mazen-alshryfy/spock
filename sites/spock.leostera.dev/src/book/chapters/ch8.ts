@@ -222,7 +222,7 @@ two: ok, a behavior matches all 4 states of full.jsonl (at most 1 candidate stat
       ],
       aCode: {
         look: 'editor',
-        text: `// Rust cargo test (spock_trace = { version = "0.10", features = ["tracing"] })
+        text: `// Rust cargo test (spock_trace = { version = "0.12", features = ["tracing"] })
 let run = spock_trace::tracing::capture();
 exercise_lock_scenario();
 run.check("specs/lock.spock", Some("two")).unwrap();
@@ -240,7 +240,7 @@ await expect(trace).toConformTo("specs/lock.spock", {
     },
     {
       kind: 'law',
-      title: 'The Last Law — The Law of Reality',
+      title: 'The Law of Reality',
       body: [
         'A specification that never meets your code is a bedtime story.',
         'Replay real traces against your spec in CI so design and implementation stay honest together.',
@@ -248,9 +248,8 @@ await expect(trace).toConformTo("specs/lock.spock", {
     },
     {
       kind: 'interlude',
-      heading: 'You made it to the end of The Little Checker.',
-      note: 'Now go read a spec with clear eyes, help your agents write sharper ones, break a guard on purpose — and have another biscuit.',
-      reserve: 'Live long, and check every world. 🖖',
+      heading: 'One trace is one history.',
+      note: 'Now turn the page and ask what the other paths through a model can do.',
     },
   ],
   files: [

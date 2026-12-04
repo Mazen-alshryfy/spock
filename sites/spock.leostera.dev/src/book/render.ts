@@ -105,6 +105,14 @@ function renderBlock(block: Block): string {
   ${paragraphs(block.body)}
 </section>`;
   }
+  if (block.kind === 'example') {
+    const path = esc(block.filename);
+    const commands = block.checks.map(({ model }) => `spock check ${block.filename} --model ${model}`);
+    return `<section class="interlude">
+  <p>With a Spock binary built from main (not v0.12), run these checks from the repository root against <a href="https://github.com/leostera/spock/blob/main/${path}"><code>${path}</code></a>:</p>
+  ${codeBlock({ look: 'terminal', text: commands.join('\n') })}
+</section>`;
+  }
   return `<section class="interlude">
   <h2>${esc(block.heading)}</h2>
   ${block.note ? `<p>${inline(block.note)}</p>` : ''}
@@ -180,6 +188,7 @@ export function bookCover(): string {
   </section>
 
   <section class="contents" aria-labelledby="contents-heading">
+    <p>Chapters 9–12 use features on <a href="https://github.com/leostera/spock/tree/main">Spock’s main branch</a>, not in the v0.12 release. Run their examples with a Spock binary built from that checkout, from its repository root.</p>
     <h2 id="contents-heading">Contents</h2>
     <ol class="toc">
       ${rows}

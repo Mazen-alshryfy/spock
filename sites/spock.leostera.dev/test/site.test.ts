@@ -65,6 +65,34 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('href="/try"');
   });
 
+  test('main preview links lead to source files and book chapters, not playground inputs', async () => {
+    const origin = 'https://spock.leostera.dev';
+    const repo = 'https://github.com/leostera/spock';
+    const html = await handle(new Request(origin))!.text();
+    const guide = await handle(new Request(`${origin}/llms.txt`))!.text();
+    expect(html).toContain('same checkout');
+    expect(guide).toContain('installed release');
+    expect(html).toContain(`href="${repo}/tree/main/examples"`);
+    expect(guide).toContain(`${repo}/tree/main/examples`);
+
+    for (const [file, chapter] of [
+      ['recovery_routes.spock', 'paths-and-deadlines'],
+      ['lease_deadline.spock', 'paths-and-deadlines'],
+      ['signed_release.spock', 'history-at-joins'],
+      ['retry_delivery.spock', 'chance-and-schedulers'],
+      ['sequence_window.spock', 'machine-arithmetic'],
+    ] as const) {
+      const source = `${repo}/blob/main/examples/${file}`;
+      expect(html).toContain(`href="${source}"`);
+      expect(guide).toContain(source);
+      expect(readFileSync(resolve(import.meta.dir, '../../../examples', file), 'utf8').trim()).not.toBe('');
+      expect(html).toContain(`href="/book/${chapter}"`);
+      expect(guide).toContain(`${origin}/book/${chapter}`);
+      expect(handle(new Request(`${origin}/book/${chapter}`))?.status).toBe(200);
+      expect(EXAMPLES.some((example) => example.file.split('/').pop() === file)).toBe(false);
+    }
+  });
+
   test("the playground's examples are specs/ as they are now", () => {
     // If this fails, run `bun scripts/examples.ts`.
     expect(readFileSync(OUT, 'utf8')).toBe(render());
