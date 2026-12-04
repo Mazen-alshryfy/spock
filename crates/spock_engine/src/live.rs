@@ -37,6 +37,7 @@ use std::{
     },
 };
 
+use rustc_hash::FxHashMap;
 use spock_ir::FnId;
 
 use crate::{
@@ -122,6 +123,23 @@ impl Graph {
             .map(step)
             .chain(std::iter::once((s, STUTTER)))
             .chain((at..edges.end).map(step))
+    }
+
+    /// The `k`th of [`Graph::steps`], if there are that many.
+    fn step(&self, s: u32, k: u32) -> Option<(u32, u32)> {
+        let edges = self.edges(s);
+        let k = k as usize;
+        if k > edges.len() {
+            return None;
+        }
+        let below = self.succ[edges.clone()].partition_point(|t| *t < s);
+        Some(match k.cmp(&below) {
+            std::cmp::Ordering::Less => (self.succ[edges.start + k], (edges.start + k) as u32),
+            std::cmp::Ordering::Equal => (s, STUTTER),
+            std::cmp::Ordering::Greater => {
+                (self.succ[edges.start + k - 1], (edges.start + k - 1) as u32)
+            }
+        })
     }
 }
 
@@ -1038,7 +1056,7 @@ impl<'v> PartSearch<'v> {
         let mut steps: Vec<(u32, u32)> = Vec::new();
         for component in &self.candidates {
             for &n in component {
-                for &(m, e) in product.successors(n) {
+                for (m, e) in product.successors(n) {
                     if e != STUTTER && component.binary_search(&m).is_ok() {
                         steps.push((product.state(n), e));
                     }
@@ -1069,6 +1087,14 @@ impl Plan {
 }
 
 /// The product of the graph and an automaton, built as it is searched.
+///
+/// A node's successors are the steps of its state that its automaton state's literals allow,
+/// to each next automaton state. A search reads them several times: to number the nodes, to
+/// find the components, and for each component's fairness. They are kept while they are few
+/// ([`Kept`]), and past that walked again wherever they are needed, in the same order: kept,
+/// they were most of a liveness check's memory, 2.8 billion of them for one property of
+/// bcast_folklore's `four` (22 GB, for 501,552 states), where a node and its walk take 20
+/// bytes. Walking them makes that check a quarter to a half longer (RFD0006, The method).
 struct Product<'v> {
     values: &'v Values<'v>,
     graph: &'v Graph,
@@ -1076,39 +1102,158 @@ struct Product<'v> {
     fair: &'v [FairInstance],
     /// Each node's graph state and automaton state.
     nodes: Vec<(u32, u32)>,
-    /// The node of each graph state and automaton state, at `s * states + q`.
-    ids: Vec<u32>,
-    /// Each expanded node's successors, as a range of `succ`.
-    edges: Vec<Option<(u32, u32)>>,
-    /// The successors, each with the graph's step to it.
+    /// The node of each graph state and automaton state.
+    ids: Ids,
+    /// Whether each node is expanded: every one of its successors is a node.
+    expanded: Vec<bool>,
+    /// The successors of the expanded nodes, while the product keeps them.
+    kept: Option<Kept>,
+    /// The most it keeps.
+    most: usize,
+}
+
+/// The successors of the expanded nodes, kept: each with the graph's step to it, a node's
+/// together. A product keeps them until an expansion takes them past [`kept_edges`], and
+/// then lets them all go: how many there will be isn't known before they are made.
+#[derive(Default)]
+struct Kept {
+    /// Each node's successors, once it is expanded, as a range of `succ`.
+    ranges: Vec<(u32, u32)>,
     succ: Vec<(u32, u32)>,
+}
+
+impl Kept {
+    /// Expanded node `n`'s successors.
+    #[inline]
+    fn of(&self, n: u32) -> &[(u32, u32)] {
+        let (from, to) = self.ranges[n as usize];
+        &self.succ[from as usize..to as usize]
+    }
+}
+
+/// The most successors a product keeps, 8 bytes each: 1 GiB of them, and 16 MiB in wasm.
+/// `SPOCK_LIVE_KEPT_EDGES` gives another number: 0 to walk them always or a few to stop
+/// keeping them mid-search, as `tests/live_edges.rs` does to compare the ways, or more on a
+/// machine with memory to spare.
+fn kept_edges() -> usize {
+    const MOST: usize = if cfg!(target_family = "wasm") { 1 << 21 } else { 1 << 27 };
+    let most = std::env::var("SPOCK_LIVE_KEPT_EDGES").ok().and_then(|n| n.parse().ok());
+    // A range of them is two `u32`s.
+    most.unwrap_or(MOST).min(u32::MAX as usize)
+}
+
+/// A node's successors, each with the graph's step to it: read where they are kept, or
+/// walked again. What looks through many nodes' kept successors reads [`Kept::of`] instead:
+/// a loop over this is one over a walk, which a loop over a slice shouldn't pay for.
+enum Successors<'p, 'v> {
+    Kept(std::slice::Iter<'p, (u32, u32)>),
+    Walked { product: &'p Product<'v>, n: u32, at: Cursor },
+}
+
+impl Iterator for Successors<'_, '_> {
+    type Item = (u32, u32);
+
+    #[inline]
+    fn next(&mut self) -> Option<(u32, u32)> {
+        match self {
+            Successors::Kept(kept) => kept.next().copied(),
+            Successors::Walked { product, n, at } => product.next(*n, at),
+        }
+    }
 }
 
 const NONE: u32 = u32::MAX;
 
+/// The most pairs of a graph state and an automaton state [`Ids`] keeps in a table, 4 bytes
+/// each: 1 GiB of it, and 16 MiB in wasm. Past that, it keeps the pairs the search reaches in
+/// a map, which is slower to look up.
+const DENSE_IDS: usize = if cfg!(target_family = "wasm") { 1 << 22 } else { 1 << 28 };
+
+/// The node of each graph state `s` and automaton state `q`: by `s * states + q` in a table,
+/// or in a map when the table would be large.
+enum Ids {
+    Dense(Vec<u32>),
+    Sparse(FxHashMap<u64, u32>),
+}
+
+/// Where a walk through a node's successors is: at the `k`th step of its state (its stutter
+/// among them, in order), to `t` by step `e`, and the `r`th automaton state after it, where
+/// `r` is 0 until the step is known to be allowed. Through successors that are kept
+/// ([`Kept`]), it is at the `k`th of them, and ends at the `r`th.
+#[derive(Clone, Copy)]
+struct Cursor {
+    k: u32,
+    r: u32,
+    t: u32,
+    e: u32,
+}
+
+/// A walk from a node's first successor.
+const FIRST: Cursor = Cursor { k: 0, r: 0, t: 0, e: 0 };
+
+/// A walk that has no successors left.
+const DONE: Cursor = Cursor { k: u32::MAX, r: 0, t: 0, e: 0 };
+
 impl<'v> Product<'v> {
     fn new(values: &'v Values<'v>, automaton: &'v Automaton, fair: &'v [FairInstance]) -> Self {
         let graph = values.graph;
+        let most = kept_edges();
         Product {
             values,
             graph,
             automaton,
             fair,
             nodes: Vec::new(),
-            ids: vec![NONE; graph.states() * automaton.labels.len()],
-            edges: Vec::new(),
-            succ: Vec::new(),
+            ids: match graph.states().checked_mul(automaton.labels.len()) {
+                Some(pairs) if pairs <= DENSE_IDS => Ids::Dense(vec![NONE; pairs]),
+                _ => Ids::Sparse(FxHashMap::default()),
+            },
+            expanded: Vec::new(),
+            kept: (most > 0).then(Kept::default),
+            most,
         }
     }
 
+    /// The node of graph state `s` and automaton state `q`, made if it is new.
+    #[inline(always)]
     fn node(&mut self, s: u32, q: u32) -> u32 {
-        let at = s as usize * self.automaton.labels.len() + q as usize;
-        if self.ids[at] == NONE {
-            self.ids[at] = self.nodes.len() as u32;
+        let states = self.automaton.labels.len();
+        let fresh = self.nodes.len() as u32;
+        let id = match &mut self.ids {
+            Ids::Dense(ids) => {
+                let id = &mut ids[s as usize * states + q as usize];
+                if *id == NONE {
+                    *id = fresh;
+                }
+                *id
+            }
+            Ids::Sparse(ids) => {
+                *ids.entry(u64::from(s) * states as u64 + u64::from(q)).or_insert(fresh)
+            }
+        };
+        if id == fresh {
             self.nodes.push((s, q));
-            self.edges.push(None);
+            self.expanded.push(false);
+            if let Some(kept) = &mut self.kept {
+                kept.ranges.push((0, 0));
+            }
         }
-        self.ids[at]
+        id
+    }
+
+    /// The node of graph state `s` and automaton state `q`, which is one: a successor of an
+    /// expanded node.
+    #[inline]
+    fn id(&self, s: u32, q: u32) -> u32 {
+        let states = self.automaton.labels.len();
+        let id = match &self.ids {
+            Ids::Dense(ids) => ids[s as usize * states + q as usize],
+            Ids::Sparse(ids) => {
+                ids.get(&(u64::from(s) * states as u64 + u64::from(q))).copied().unwrap_or(NONE)
+            }
+        };
+        debug_assert_ne!(id, NONE, "a successor of an expanded node is a node");
+        id
     }
 
     /// Whether literal `l` holds on state `s`, or its step `e`.
@@ -1119,32 +1264,136 @@ impl<'v> Product<'v> {
         }
     }
 
-    /// Expands node `n`, once: its successors are the steps of its state that its automaton
-    /// state's literals allow, to each next automaton state.
-    fn expand(&mut self, n: u32) {
-        if self.edges[n as usize].is_some() {
-            return;
+    /// Whether node `n` has successors at all: whether its automaton state's literals on
+    /// states hold on its state.
+    #[inline(always)]
+    fn open(&self, n: u32) -> bool {
+        let (s, q) = self.nodes[n as usize];
+        self.automaton.labels[q as usize].iter().all(|l| l.atom.step || self.holds(l, s, STUTTER))
+    }
+
+    /// A walk through expanded node `n`'s successors, from the first.
+    fn cursor(&self, n: u32) -> Cursor {
+        if let Some(kept) = &self.kept {
+            let (from, to) = kept.ranges[n as usize];
+            return Cursor { k: from, r: to, t: 0, e: 0 };
+        }
+        if self.open(n) { FIRST } else { DONE }
+    }
+
+    /// The successor of expanded node `n` at `at`, with the graph's step to it, and moves `at`
+    /// past it.
+    #[inline(always)]
+    fn next(&self, n: u32, at: &mut Cursor) -> Option<(u32, u32)> {
+        if let Some(kept) = &self.kept {
+            if at.k == at.r {
+                return None;
+            }
+            at.k += 1;
+            return Some(kept.succ[at.k as usize - 1]);
+        }
+        let (t, r, e) = self.walk(n, at)?;
+        Some((self.id(t, r), e))
+    }
+
+    /// The successor of node `n` at `at`, as its graph state, its automaton state and the
+    /// graph's step to it, and moves `at` past it: the steps of `n`'s state that its automaton
+    /// state's literals on steps allow, each to every next automaton state, in order. For a
+    /// product that doesn't keep them.
+    #[inline]
+    fn walk(&self, n: u32, at: &mut Cursor) -> Option<(u32, u32, u32)> {
+        let q = self.nodes[n as usize].1;
+        if at.r != 0 {
+            if let Some(&r) = self.automaton.next[q as usize].get(at.r as usize) {
+                at.r += 1;
+                return Some((at.t, r, at.e));
+            }
+            at.k += 1;
+            at.r = 0;
+        }
+        self.next_step(n, at)
+    }
+
+    /// [`Product::walk`] from the start of step `at.k`: the first successor of the next step
+    /// the literals on steps allow.
+    fn next_step(&self, n: u32, at: &mut Cursor) -> Option<(u32, u32, u32)> {
+        let (s, q) = self.nodes[n as usize];
+        let label = &self.automaton.labels[q as usize];
+        let &first = self.automaton.next[q as usize].first()?;
+        loop {
+            let (t, e) = self.graph.step(s, at.k)?;
+            if label.iter().all(|l| !l.atom.step || self.holds(l, s, e)) {
+                (at.t, at.e, at.r) = (t, e, 1);
+                return Some((t, first, e));
+            }
+            at.k += 1;
+        }
+    }
+
+    /// Expands node `n`, once: makes each of its successors a node, in order, so the nodes are
+    /// numbered the same whether the successors are kept or walked again.
+    ///
+    /// If this takes the successors kept past the most the product keeps, it stops keeping
+    /// them, and returns the range each expanded node's were at: a walk through kept
+    /// successors that is under way has to go on as one that isn't ([`Product::rewalk`]).
+    #[must_use]
+    fn expand(&mut self, n: u32) -> Option<Vec<(u32, u32)>> {
+        if self.expanded[n as usize] {
+            return None;
         }
         let (s, q) = self.nodes[n as usize];
-        let from = self.succ.len() as u32;
-        let (automaton, graph) = (self.automaton, self.graph);
+        let (graph, automaton) = (self.graph, self.automaton);
         let label = &automaton.labels[q as usize];
-        if label.iter().all(|l| l.atom.step || self.holds(l, s, STUTTER)) {
+        let from = self.kept.as_ref().map_or(0, |kept| kept.succ.len());
+        if self.open(n) {
             for (t, e) in graph.steps(s) {
                 if label.iter().all(|l| !l.atom.step || self.holds(l, s, e)) {
                     for &r in &automaton.next[q as usize] {
                         let m = self.node(t, r);
-                        self.succ.push((m, e));
+                        if let Some(kept) = &mut self.kept {
+                            kept.succ.push((m, e));
+                        }
                     }
                 }
             }
         }
-        self.edges[n as usize] = Some((from, self.succ.len() as u32));
+        self.expanded[n as usize] = true;
+        let kept = self.kept.as_mut()?;
+        match u32::try_from(kept.succ.len()) {
+            // `from` is no more than `most`, which fits a `u32` too.
+            Ok(to) if kept.succ.len() <= self.most => {
+                kept.ranges[n as usize] = (from as u32, to);
+                None
+            }
+            _ => self.kept.take().map(|kept| kept.ranges),
+        }
     }
 
-    fn successors(&self, n: u32) -> &[(u32, u32)] {
-        let (from, to) = self.edges[n as usize].expect("an expanded node");
-        &self.succ[from as usize..to as usize]
+    /// The walk through expanded node `n`'s successors that has passed `passed` of them, for
+    /// a product that doesn't keep them.
+    fn rewalk(&self, n: u32, passed: u32) -> Cursor {
+        debug_assert!(self.kept.is_none());
+        let mut at = self.cursor(n);
+        for _ in 0..passed {
+            self.walk(n, &mut at);
+        }
+        at
+    }
+
+    /// The successors of expanded node `n`, each with the graph's step to it.
+    #[inline]
+    fn successors(&self, n: u32) -> Successors<'_, 'v> {
+        debug_assert!(self.expanded[n as usize], "an expanded node");
+        match &self.kept {
+            Some(kept) => Successors::Kept(kept.of(n).iter()),
+            None => Successors::Walked { product: self, n, at: self.cursor(n) },
+        }
+    }
+
+    /// The successor of expanded node `n` at `at`, and moves `at` past it.
+    #[inline(always)]
+    fn successor_at(&self, n: u32, at: &mut Cursor) -> Option<u32> {
+        self.next(n, at).map(|(m, _)| m)
     }
 
     /// The nodes of the initial states, with the automaton's initial states.
@@ -1177,12 +1426,28 @@ impl<'v> Product<'v> {
         candidates
     }
 
-    /// Whether `component`, sorted, has a cycle, and a node in every acceptance set.
+    /// Whether `component`, sorted, has a cycle, and a node in every acceptance set. A
+    /// component of two or more nodes has a cycle; one node has one if it steps to itself.
     fn accepting(&self, component: &[u32]) -> bool {
-        let member = |m: &u32| component.binary_search(m).is_ok();
-        let cycle = component.iter().any(|&n| self.successors(n).iter().any(|(m, _)| member(m)));
+        let cycle = match component {
+            [n] => self.loops(*n),
+            _ => true,
+        };
         let q = |n: &u32| self.nodes[*n as usize].1 as usize;
         cycle && self.automaton.accepting.iter().all(|set| component.iter().any(|n| set[q(n)]))
+    }
+
+    /// Whether expanded node `n` is one of its successors. The graph has no steps from a state
+    /// to itself but the stutter, so only a stutter to the same automaton state can be.
+    fn loops(&self, n: u32) -> bool {
+        if let Some(kept) = &self.kept {
+            return kept.of(n).iter().any(|(m, _)| *m == n);
+        }
+        let (s, q) = self.nodes[n as usize];
+        let label = &self.automaton.labels[q as usize];
+        self.open(n)
+            && self.automaton.next[q as usize].contains(&q)
+            && label.iter().all(|l| !l.atom.step || self.holds(l, s, STUTTER))
     }
 
     /// The lasso to the fair component nearest `roots`, if any. Tarjan's algorithm finds the
@@ -1212,21 +1477,28 @@ impl<'v> Product<'v> {
     ) -> bool {
         let inside = |m: u32| within.is_none_or(|w| w.binary_search(&m).is_ok());
         let mut stack: Vec<u32> = Vec::new();
-        let mut calls: Vec<(u32, usize)> = Vec::new();
+        let mut calls: Vec<(u32, Cursor)> = Vec::new();
         marks.visit(root);
-        self.expand(root);
+        // No walk is under way yet.
+        let _ = self.expand(root);
         stack.push(root);
-        calls.push((root, 0));
-        while let Some(&(n, i)) = calls.last() {
-            let next = self.successors(n).get(i).map(|(m, _)| *m);
-            calls.last_mut().expect("a call").1 += 1;
+        calls.push((root, self.cursor(root)));
+        while let Some((n, at)) = calls.last_mut() {
+            let n = *n;
+            let next = self.successor_at(n, at);
             match next {
                 Some(m) if inside(m) => match marks.get(m) {
                     None => {
                         marks.visit(m);
-                        self.expand(m);
+                        if let Some(ranges) = self.expand(m) {
+                            // The walks under way were through successors that are kept no
+                            // longer: each goes on from as many as it had passed.
+                            for (n, at) in &mut calls {
+                                *at = self.rewalk(*n, at.k - ranges[*n as usize].0);
+                            }
+                        }
                         stack.push(m);
-                        calls.push((m, 0));
+                        calls.push((m, self.cursor(m)));
                     }
                     Some(mark) if mark.on_stack => marks.lower(n, mark.index),
                     Some(_) => {}
@@ -1262,15 +1534,19 @@ impl<'v> Product<'v> {
     /// `component`, sorted, if it has a cycle that meets every acceptance set and satisfies
     /// the fairness, with what the cycle must go through; or such a component inside it.
     fn fair_component(&mut self, component: Vec<u32>) -> Option<FairCycle> {
-        let member = |m: u32| component.binary_search(&m).is_ok();
-        let edges: Vec<(u32, u32, u32)> = component
-            .iter()
-            .flat_map(|&n| self.successors(n).iter().map(move |&(m, e)| (n, m, e)))
-            .filter(|(_, m, _)| member(*m))
-            .collect();
-        if edges.is_empty() {
-            return None;
-        }
+        // The component's steps, which each fairness may look through: gathered once while
+        // the product keeps its successors, and walked again each time once it doesn't, when
+        // one component can have more of them than fit.
+        let gathered: Option<Vec<(u32, u32, u32)>> = self.kept.as_ref().map(|kept| {
+            let mut steps = Vec::new();
+            for &n in &component {
+                let inside = kept.of(n).iter().filter(|(m, _)| component.binary_search(m).is_ok());
+                steps.extend(inside.map(|&(m, e)| (n, m, e)));
+            }
+            steps
+        });
+        let gathered = gathered.as_deref();
+        self.step_inside(gathered, &component, |_, _| true)?;
         let mut witnesses = Vec::new();
         for set in &self.automaton.accepting {
             let n = component.iter().find(|&&n| set[self.nodes[n as usize].1 as usize])?;
@@ -1278,12 +1554,12 @@ impl<'v> Product<'v> {
         }
         let values = self.values;
         for instance in self.fair {
-            let taken = edges.iter().find(|(n, _, e)| {
-                *e != STUTTER
-                    && values.holds(Atom { step: true, pred: instance.taken }, self.state(*n), *e)
+            let taken = self.step_inside(gathered, &component, |n, e| {
+                e != STUTTER
+                    && values.holds(Atom { step: true, pred: instance.taken }, self.state(n), e)
                         == instance.taken_positive
             });
-            if let Some(&(n, m, _)) = taken {
+            if let Some((n, m, _)) = taken {
                 witnesses.push(Witness::Edge(n, m));
                 continue;
             }
@@ -1322,6 +1598,29 @@ impl<'v> Product<'v> {
         self.nodes[n as usize].0
     }
 
+    /// The first step inside `component` whose source and graph step `holds` of: of those
+    /// `gathered`, if they were, and else of [`Product::inside`], which are the same.
+    fn step_inside(
+        &self,
+        gathered: Option<&[(u32, u32, u32)]>,
+        component: &[u32],
+        holds: impl Fn(u32, u32) -> bool,
+    ) -> Option<(u32, u32, u32)> {
+        match gathered {
+            Some(steps) => steps.iter().copied().find(|&(n, _, e)| holds(n, e)),
+            None => self.inside(component).find(|&(n, _, e)| holds(n, e)),
+        }
+    }
+
+    /// The steps inside `component`, sorted: from a node of it to a node of it, with the
+    /// graph's step.
+    fn inside<'a>(&'a self, component: &'a [u32]) -> impl Iterator<Item = (u32, u32, u32)> + 'a {
+        component
+            .iter()
+            .flat_map(move |&n| self.successors(n).map(move |(m, e)| (n, m, e)))
+            .filter(move |(_, m, _)| component.binary_search(m).is_ok())
+    }
+
     /// A shortest path from a root to `component`, then a cycle in it through every witness,
     /// as graph states without stutters, and the index the last steps back to.
     fn lasso(&self, roots: &[u32], component: &[u32], witnesses: &[Witness]) -> (Vec<u32>, usize) {
@@ -1343,8 +1642,7 @@ impl<'v> Product<'v> {
         let at = *cycle.last().expect("a node");
         let starts: Vec<u32> = self
             .successors(at)
-            .iter()
-            .map(|(m, _)| *m)
+            .map(|(m, _)| m)
             .filter(|m| component.binary_search(m).is_ok())
             .collect();
         let back = self.path(&starts, |m| m == entry, within);
@@ -1389,10 +1687,10 @@ impl<'v> Product<'v> {
                 path.reverse();
                 return path;
             }
-            if self.edges[n as usize].is_none() {
+            if !self.expanded[n as usize] {
                 continue;
             }
-            for &(m, _) in self.successors(n) {
+            for (m, _) in self.successors(n) {
                 let inside = within.is_none_or(|w| w.binary_search(&m).is_ok());
                 if inside && !parent.contains_key(&m) {
                     parent.insert(m, n);

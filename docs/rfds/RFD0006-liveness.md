@@ -148,6 +148,35 @@ For a property `P`:
 3. **The product.** Nodes are pairs of a graph state and an automaton state, from the
    initial states with the automaton's initial states. It is built as it is searched, and
    not stored apart from the nodes it visits.
+   - **A node's successors** are its state's steps that its automaton state's literals
+     allow, to each next automaton state. The search reads them several times: to number
+     the nodes, to find the components, and for each candidate's fairness. They used to be
+     kept, all of them, and were most of a check's memory: 2.8 billion for one property of
+     bcast_folklore's `four`, 22 GB for a graph of 501,552 states.
+   - **Kept while few.** Now a product keeps them until an expansion takes them past 2^27
+     (1 GiB, 8 bytes each; 2^21 in wasm), and then lets them all go and walks them again
+     wherever it needs them, in the same order, so the nodes are numbered the same and the
+     report is the same, to the lasso. How many there will be isn't known before they are
+     made: the bound, the graph's steps times the automaton's, is far too high for an
+     automaton of many states. The walks under way when it lets go, Tarjan's, go on from as
+     many successors as each had passed.
+   - **What it costs.** A product under the limit is searched as before, within a few
+     percent (aba_asyn_byz's `four`, 6%). Over it, the check takes a third to a half longer:
+     bcast_folklore's `four` takes 1.4 GB and 67 s instead of 22 GB and 48 s on a Linux
+     server, and 1.9 GB and about 35 s instead of 21 GB and 23 s on an M4 Pro. In wasm it
+     now gives its report, in 1.1 GB, where it ran out of the module's memory. Past the
+     limit each candidate's fairness looks through the component's steps and stops at the
+     first it wants, instead of gathering them all first. `SPOCK_LIVE_KEPT_EDGES` sets the
+     limit: more on a machine with memory to spare, 0 to walk always.
+   - An index into the kept successors was 32 bits, which 2.8 billion of them nearly
+     filled: a product of 4.3 billion would have wrapped it. Kept successors are now at
+     most 2^27, and walked ones have no index.
+   - The table from a pair to its node has an entry for every pair up to 2^28 (1 GiB; 2^22
+     in wasm), and past that is a map of the pairs the search reaches.
+   - `tests/live_edges.rs` checks that keeping, walking and letting go at several points
+     report the same, with a violation only reachable through a successor still to come
+     when the product lets go; `redteam/engine/live_edges_diff.py` compares the ways on
+     every model.
 4. **Fair cycles.** Tarjan's algorithm finds the product's strongly connected components.
    A component is a candidate when it has a cycle and meets each acceptance set. The
    workers then evaluate the fairness's predicates on the candidates' states and steps
