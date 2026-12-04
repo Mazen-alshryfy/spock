@@ -113,42 +113,86 @@ unsafe impl Sync for Store {}
 // SAFETY: as above; nothing in the store belongs to a thread.
 unsafe impl Send for Store {}
 
-pub(crate) fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
-    let n = 1usize << log2;
-    let layout = Layout::array::<AtomicU64>(n).expect("a table this size");
-    // SAFETY: the layout isn't empty, and zero is a valid AtomicU64. Zeroed pages come from
-    // the OS untouched, so a large table costs memory only where it is used.
-    unsafe {
-        let ptr = alloc_zeroed(layout).cast::<AtomicU64>();
-        assert!(!ptr.is_null(), "out of memory for a table of {n} slots");
-        Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, n))
+/// A table there was no memory for: its length, and what it holds.
+#[derive(Clone, Copy, Debug)]
+pub struct NoMemory {
+    len: usize,
+    of: &'static str,
+}
+
+impl std::fmt::Display for NoMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "out of memory for a table of {} {}", self.len, self.of)
     }
+}
+
+/// A table of `len` zeroed `T`s, which hold `of`, or the memory there wasn't for it. Zeroed
+/// pages come from the OS untouched, so a large table costs memory only where it is used.
+///
+/// # Safety
+///
+/// Zero is a valid `T`, `T` isn't zero-sized, and `len` isn't 0.
+unsafe fn zeroed<T>(len: usize, of: &'static str) -> Result<Box<[T]>, NoMemory> {
+    let no = NoMemory { len, of };
+    #[cfg(test)]
+    if tests::NO_MEMORY.get() == Some(of) {
+        return Err(no);
+    }
+    let layout = Layout::array::<T>(len).map_err(|_| no)?;
+    // SAFETY: the layout isn't empty, by the caller's word.
+    let ptr = unsafe { alloc_zeroed(layout) }.cast::<T>();
+    if ptr.is_null() {
+        return Err(no);
+    }
+    // SAFETY: `ptr` is `len` zeroed `T`s from the global allocator, laid out as an array, and
+    // zero is a valid `T`.
+    Ok(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) })
+}
+
+pub(crate) fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
+    // SAFETY: zero is a valid AtomicU64, which has 8 bytes, and 2^log2 isn't 0.
+    unsafe { zeroed(1 << log2, "slots") }.unwrap_or_else(|no| panic!("{no}"))
 }
 
 impl Store {
     /// A store with `2^log2` slots and an arena for each of `writers` writers.
+    ///
+    /// # Panics
+    ///
+    /// If there's no memory for its tables, which [`Store::try_new`] says instead.
     pub fn new(log2: u32, writers: usize) -> Store {
+        Store::try_new(log2, writers).unwrap_or_else(|no| panic!("{no}"))
+    }
+
+    /// [`Store::new`], or the table there was no memory for: a system that keeps many trace
+    /// sessions may run out of it for a new one's store.
+    pub fn try_new(log2: u32, writers: usize) -> Result<Store, NoMemory> {
         assert!(writers > 0 && writers <= 256, "1 to 256 writers");
-        let arenas = (0..writers)
-            .map(|_| Arena {
-                chunks: (0..CHUNKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
-                sizes: (0..CHUNKS).map(|_| AtomicUsize::new(0)).collect(),
+        // SAFETY: zero is a valid AtomicU64, which has 8 bytes, and 2^log2 isn't 0.
+        let slots = unsafe { zeroed(1 << log2, "slots") }?;
+        let arena = || {
+            Ok(Arena {
+                // SAFETY: zero is a null AtomicPtr and a 0 AtomicUsize, neither is zero-sized,
+                // and CHUNKS isn't 0.
+                chunks: unsafe { zeroed(CHUNKS, "chunks") }?,
+                sizes: unsafe { zeroed(CHUNKS, "chunks' sizes") }?,
                 count: AtomicUsize::new(0),
                 claimed: AtomicBool::new(false),
                 left: Mutex::new((None, 0, 0)),
                 in_intern: AtomicBool::new(false),
             })
-            .collect::<Box<[Arena]>>();
+        };
+        let arenas = (0..writers).map(|_| arena()).collect::<Result<Box<[Arena]>, _>>()?;
         let tables = arenas.iter().map(|a| a.chunks.as_ptr()).collect();
-        Store {
-            slots: UnsafeCell::new(zeroed_slots(log2)),
+        Ok(Store {
+            slots: UnsafeCell::new(slots),
             capacity: AtomicUsize::new(1usize << log2),
             arenas,
             tables,
             growing: AtomicBool::new(false),
             grow_mu: Mutex::new(()),
             grow_cv: Condvar::new(),
-        }
+        })
     }
 
     /// Each writer's table of chunks: an entry with id `id` has its header at word
@@ -507,8 +551,35 @@ impl<'s> StoreWriter<'s> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The table this thread's stores find no memory for, by what it holds.
+        pub(crate) static NO_MEMORY: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn a_store_with_no_memory_for_a_table_says_which() {
+        // 2^61 slots take 16 EiB, more than an address space holds.
+        let no = Store::try_new(61, 1).err().expect("no memory for 16 EiB");
+        assert_eq!(no.to_string(), format!("out of memory for a table of {} slots", 1u64 << 61));
+        for (table, len) in [("slots", 256), ("chunks", CHUNKS), ("chunks' sizes", CHUNKS)] {
+            NO_MEMORY.set(Some(table));
+            let no = Store::try_new(8, 2).err().expect("no memory");
+            NO_MEMORY.set(None);
+            assert_eq!(no.to_string(), format!("out of memory for a table of {len} {table}"));
+        }
+        let store = Store::try_new(8, 1).expect("memory");
+        assert_eq!(store_one(&store), store_one(&store));
+        assert_eq!(store.len(), 1);
+    }
+
+    /// The word of `[1]` in `store`.
+    fn store_one(store: &Store) -> Word {
+        store.writer(0).intern(Kind::Seq, &[Word::int(1)])
+    }
 
     #[test]
     fn equal_values_get_one_word() {

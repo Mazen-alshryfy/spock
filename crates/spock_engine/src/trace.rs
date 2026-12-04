@@ -434,7 +434,9 @@ impl Session {
             at: None,
             behavior: Vec::new(),
         };
-        let store = Store::new(FIRST_LOG2, 1);
+        // A system that keeps many sessions may have no memory left for a new one's store:
+        // that is an error, as no stack is.
+        let store = Store::try_new(FIRST_LOG2, 1).map_err(|no| error(no.to_string(), None))?;
         let lowered = properties::lower(program);
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
@@ -1656,6 +1658,7 @@ fn outside(
 #[cfg(test)]
 mod tests {
     use super::{Options, Outcome, Session};
+    use crate::store::{FIRST_LOG2, tests::NO_MEMORY};
     use crate::threads::tests::{KEPT_STACK, MAPPED, NO_STACK};
     use spock_ir::{ActionId, Event, Program, Seen, Value};
     use std::sync::{PoisonError, atomic::Ordering::Relaxed};
@@ -1729,5 +1732,21 @@ model m { init = State::init; next = State::tick; deadlock = false; }
         assert_eq!(session.matched(), 1);
         assert_eq!(session.push(&event(tick, 1)), Ok(1));
         assert_eq!(session.behavior().expect("a stack").len(), 2);
+    }
+
+    #[test]
+    fn an_open_with_no_memory_for_the_store_is_an_error() {
+        let (program, tick) = counter();
+        let options = Options::default();
+        NO_MEMORY.set(Some("slots"));
+        let opened = Session::open(&program, &options);
+        NO_MEMORY.set(None);
+        let slots = format!("out of memory for a table of {} slots", 1u64 << FIRST_LOG2);
+        let Some(Outcome::Error { message, at: None, .. }) = opened.err() else {
+            panic!("the open isn't an error");
+        };
+        assert_eq!(message, slots);
+        let mut session = Session::open(&program, &options).expect("a session");
+        assert_eq!(session.push(&event(tick, 0)), Ok(1));
     }
 }
