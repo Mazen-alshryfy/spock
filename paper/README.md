@@ -3,7 +3,7 @@
 Two companion single-column LaTeX papers:
 
 1. **`typed-tla.tex` → `typed-tla.pdf`** (<https://spock.leostera.dev/typed-tla.pdf>)
-   *Typed Temporal Logic of Actions* — formal foundations (syntax, static typing rules, canonical total order and deterministic short-circuiting `choose`, big-step partial operational semantics, type soundness, stuttering invariance across $\Box/\Diamond/\leadsto/\mathsf{WF}/\mathsf{SF}$, $\mathsf{wd}$-INV inductive proof calculus, total-map/interval static discharge, EPR fragment, $\mathcal{M}_{\mathbb{Z}}$ vs. $\mathcal{M}_{\mathbb{I}_{64}}$ refinement, and sound & complete action-labeled frontier trace refinement; core meta-theory mechanized in 2,875 lines of pure Lean 4 under `formal/TypedTLA/`).
+   *Typed Temporal Logic of Actions* — formal foundations (syntax, static typing rules, nominal fixed-width integers `u8..u64`/`i8..i64` alongside `Int` and `Range`, signedness-aware canonical total order and deterministic short-circuiting `choose`, big-step partial operational semantics across checked/wrapping/saturating arithmetic and bitwise shifts, type soundness, stuttering invariance and exact finite-state decision procedures across $\Box/\Diamond/\leadsto/\mathsf{WF}/\mathsf{SF}$, past-time LTL + stutter-idempotent finite-bitmask monitoring, step-bounded `within(k)`, CTL branching time and $\mathrm{CTL}\setminus X$ stuttering bisimulation, qualitative MDP probability `random` + `almost_surely` with exact $\mathbb{N}$ cylinder bounds, $\mathsf{wd}$-INV inductive proof calculus, total-map/interval static discharge, EPR fragment, parametric machine-integer refinement, and sound & complete action-labeled frontier trace refinement; core meta-theory mechanized in 7,862 lines of pure Lean 4 across 11 modules under `formal/TypedTLA/`).
 
 2. **`spock.tex` → `spock.pdf`** (<https://spock.leostera.dev/paper.pdf>)
    *Spock: Statically Typed Temporal Logic of Actions with Native Compilation, Automatic Proofs, and Trace Conformance* — companion systems & tutorial paper (language ergonomics, Cranelift JIT exact-state engine, pure-Rust EPR/CDCL/RUP + Z3/cvc5 prover, Rust/TypeScript trace collectors, oracle parity, benchmarks, and 16 rounds of independent adversarial differential auditing).
@@ -36,4 +36,4 @@ tectonic -X compile typed-tla.tex
 tectonic -X compile spock.tex
 ```
 
-Both documents use standard `article` + `mathpazo` + `inconsolata` and compile cleanly with `tectonic` or `pdflatex` + `bibtex`.
+`typed-tla.tex` uses ACM `acmart` (`acmsmall,nonacm`) and `spock.tex` uses standard `article` + `mathpazo` + `inconsolata`; both compile cleanly with `tectonic` or `pdflatex` + `bibtex`.
