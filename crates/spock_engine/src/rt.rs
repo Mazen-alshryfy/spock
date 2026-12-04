@@ -51,8 +51,11 @@ fn err<T>(message: impl Into<String>) -> Result<T> {
     Err(Error::new(message))
 }
 
-/// The most elements a set, map or sequence the runtime builds at once may have.
-pub(crate) const MAX_ELEMENTS: usize = 1 << 24;
+/// The most elements a set, map or sequence the runtime builds at once may have: a range, the
+/// maps from one set to another, and what a comprehension collects where no collection that
+/// exists bounds it (`Code::limited`). A union or a concatenation is as big as its operands.
+/// Building more is an error, which another backend that doesn't build them must report too.
+pub const MAX_ELEMENTS: usize = 1 << 24;
 /// The most elements of a set whose subsets the runtime builds.
 const MAX_SUBSETS_OF: usize = 20;
 
@@ -240,10 +243,16 @@ impl<'s> Heap<'s> {
 
     /// The set of `elements`, which this sorts and dedups.
     pub fn set(&mut self, elements: &mut Vec<Word>) -> Word {
+        self.distinct(elements);
+        self.writer.intern(Kind::Set, elements)
+    }
+
+    /// Sorts `elements` and drops the duplicates: a set's elements, as [`Heap::set_sorted`]
+    /// takes them.
+    pub fn distinct(&self, elements: &mut Vec<Word>) {
         let store = self.store;
         elements.sort_unstable_by(|a, b| cmp(store, *a, *b));
         elements.dedup();
-        self.writer.intern(Kind::Set, elements)
     }
 
     /// The set of `elements`, already sorted and without duplicates.

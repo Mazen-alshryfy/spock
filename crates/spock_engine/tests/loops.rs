@@ -135,6 +135,11 @@ fn every_operation_that_can_fail_stays_in_a_loop_that_doesnt_run() {
         "(0..=self.n).len()",
         "-LOW",
         "tenth(self.z)",
+        // A set or a map of more elements than the runtime builds (`tests/build_limit.rs`).
+        // In the last, nothing but the number of pairs can fail.
+        "{ y for y in 0..=self.n }.len()",
+        "{ k -> 0 for k in 0..=self.n }.len()",
+        "{ (a, b) for a in 0..=4096, b in 0..=4096 }.len()",
     ] {
         let report = check(&format!(
             "any {{

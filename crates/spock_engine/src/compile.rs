@@ -100,6 +100,26 @@ impl Scope {
 const FOLD_MAX: usize = 1 << 12;
 
 /// The element of `e`, if it is a set literal with one.
+/// Whether a domain is a range the code loops over without building it (`Compiler::each`).
+fn is_range(domain: &Domain) -> bool {
+    matches!(
+        domain,
+        Domain::Set(set)
+            if matches!(set.kind, ExprKind::Builtin(Builtin::RangeSet | Builtin::RangeSetExcl, _))
+    )
+}
+
+/// Whether loops over `domains` can run more times than a collection that exists has
+/// elements: there are several, or the one is over a range. What a comprehension collects in
+/// such loops is limited (`Code::limited`); `Hoist::can_fail` knows the same of it.
+pub(crate) fn unbounded<'d>(mut domains: impl Iterator<Item = &'d Domain>) -> bool {
+    match (domains.next(), domains.next()) {
+        (None, _) => false,
+        (Some(only), None) => is_range(only),
+        (Some(_), Some(_)) => true,
+    }
+}
+
 fn only_element(e: &Expr) -> Option<&Expr> {
     match &e.kind {
         ExprKind::Set(elements) if elements.len() == 1 => Some(&elements[0]),
@@ -935,7 +955,18 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     fn builder(&mut self) -> u32 {
         self.code.builders += 1;
+        self.code.limited.push(None);
         self.code.builders - 1
+    }
+
+    /// A builder for what a comprehension over `domains` collects, a `kind`: limited to as
+    /// many elements as the runtime builds unless one collection bounds its loops.
+    fn collector<'d>(&mut self, kind: Build, domains: impl Iterator<Item = &'d Domain>) -> u32 {
+        let b = self.builder();
+        if unbounded(domains) {
+            self.code.limited[b as usize] = Some(kind);
+        }
+        b
     }
 
     fn expr(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
@@ -1108,7 +1139,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::SetOf { binders, filter, value } => {
-                let b = self.builder();
+                let b = self.collector(Build::Set, binders.iter().map(|(_, domain)| domain));
                 self.emit(Inst::BuildStart { b });
                 self.nest(binders, scope, &mut |c, scope| {
                     let skip = c.label();
@@ -1126,7 +1157,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::MapOf { local, domain, value } => {
-                let b = self.builder();
+                let b = self.collector(Build::SortedMap, std::iter::once(&**domain));
                 self.emit(Inst::BuildStart { b });
                 self.each(domain, scope, |c, scope, elem| {
                     scope.set(*local, Bind::Reg(elem));

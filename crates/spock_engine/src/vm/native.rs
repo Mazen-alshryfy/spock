@@ -35,7 +35,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 
-use super::{Builder, Iter, Sink, Vm, build, op1, op2, op3};
+use super::{Builder, Iter, Sink, Vm, op1, op2, op3};
 use crate::{
     code::*,
     layout::Immediate,
@@ -950,14 +950,14 @@ impl Gen<'_, '_> {
                 self.b.switch_to_block(room);
                 let w = self.reg(src);
                 let ptr = self.b.ins().load(I64, flags, builder, BUILDER_PTR);
-                let at = self.b.ins().ishl_imm_u(len, 3);
-                let at = self.b.ins().iadd(ptr, at);
-                self.b.ins().store(self.mem.built, w, at, 0);
+                let slot = self.b.ins().ishl_imm_u(len, 3);
+                let slot = self.b.ins().iadd(ptr, slot);
+                self.b.ins().store(self.mem.built, w, slot, 0);
                 let len = self.b.ins().iadd_imm_s(len, 1);
                 self.b.ins().store(flags, len, builder, BUILDER_LEN);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(full);
-                self.call(H::BuildPush, &[b.into(), r(src)]);
+                self.fallible(H::BuildPush, &[b.into(), r(src), at]);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
             }
@@ -1465,7 +1465,7 @@ const HELPERS: &[Helper] = &[
     ("spock_unsplit", h_unsplit as *const u8, 0),
     ("spock_fail", h_fail as *const u8, 2),
     ("spock_iter_range", h_iter_range as *const u8, 5),
-    ("spock_build_push", h_build_push as *const u8, 2),
+    ("spock_build_push", h_build_push as *const u8, 3),
     ("spock_build_finish", h_build_finish as *const u8, 4),
     ("spock_op1", h_op1 as *const u8, 4),
     ("spock_op2", h_op2 as *const u8, 5),
@@ -1657,11 +1657,14 @@ extern "C" fn h_iter_range(
     })
 }
 
-extern "C" fn h_build_push(ctx: *mut Ctx, b: i64, src: i64) -> i64 {
+/// Machine code calls this only for a builder that is full.
+extern "C" fn h_build_push(ctx: *mut Ctx, b: i64, src: i64, at: i64) -> i64 {
     helper(ctx, |r| {
         let w = r.reg(src);
-        r.vm.builders[b as usize].push(w);
-        0
+        match r.vm.build_push(r.heap, b as u32, w) {
+            Ok(()) => 0,
+            Err(e) => r.fail(e, at),
+        }
     })
 }
 
@@ -1670,7 +1673,7 @@ const BUILDS: [Build; 6] =
 
 extern "C" fn h_build_finish(ctx: *mut Ctx, b: i64, dst: i64, kind: i64, at: i64) -> i64 {
     helper(ctx, |r| {
-        let w = build(r.heap, BUILDS[kind as usize], &mut r.vm.builders[b as usize]);
+        let w = r.vm.build_finish(r.heap, b as u32, BUILDS[kind as usize]);
         r.tri(w, dst, at)
     })
 }

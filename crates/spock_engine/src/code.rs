@@ -108,6 +108,16 @@ pub(crate) enum Build {
     Data,
 }
 
+impl Build {
+    /// The words a builder pushes for `elements` elements: a map's keys and values.
+    pub fn words(self, elements: usize) -> usize {
+        match self {
+            Build::Map | Build::SortedMap => 2 * elements,
+            Build::Set | Build::Seq | Build::Tuple | Build::Data => elements,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Inst {
     Const {
@@ -431,6 +441,11 @@ pub(crate) struct Code {
     pub regs: u32,
     pub iters: u32,
     pub builders: u32,
+    /// For each builder, what it builds if no collection that exists bounds the words its
+    /// loops push: a comprehension over a range, which is never built, or over several
+    /// binders. The runtime keeps such a set or map within `MAX_ELEMENTS` elements
+    /// (`Vm::build_room`). None for a builder that a collection or the code itself bounds.
+    pub limited: Vec<Option<Build>>,
     /// The machine code of the finished program (RFD0004, slice 5), which every run runs.
     pub native: Option<crate::vm::Native>,
 }

@@ -609,6 +609,17 @@ An error stops the check. The report has the message, the span of the expression
 failed, and the trace to the state being explored. A construct the compiler doesn't
 support yet is an error at compile time, with its span.
 
+- **What is built at once is bounded:** 2^24 elements (`MAX_ELEMENTS`). A range of more is
+  an error when it is built, as the set it is or to count it; a membership test and a loop
+  over it build nothing, and take any range. A comprehension over a range, or over several
+  binders, is an error if its set or map has more elements (the audit's P2-AY: it looped
+  over the range without the range's check, and collected any number). The limit is on the
+  set, not on the loops: the builder drops duplicates when it holds 2^25 words and goes on if
+  what is left fits, so its memory stays bounded and a filter or a value that leaves fewer
+  elements passes. A comprehension over a collection that exists is no bigger than it and is
+  never refused, so it can still leave a loop. A union or a concatenation is as big as its
+  operands, and isn't checked. `tests/build_limit.rs` checks each on both backends.
+
 ### Invariants
 
 - **The same report**, whatever the number of workers. Every engine test runs its model

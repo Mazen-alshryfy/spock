@@ -135,8 +135,12 @@ impl<'p> Hoist<'p> {
                 | ExprKind::Ctor(..)
                 | ExprKind::Set(_)
                 | ExprKind::Seq(_)
-                | ExprKind::Quant { .. }
-                | ExprKind::SetOf { .. } => false,
+                | ExprKind::Quant { .. } => false,
+                // A set of more elements than the runtime builds is an error, where no
+                // collection bounds the comprehension's loops (`compile::unbounded`): over
+                // several binders here, and over a range where its bounds don't rule it out,
+                // below.
+                ExprKind::SetOf { binders, .. } => binders.len() > 1,
                 ExprKind::Unary(op, _) => match op {
                     UnOp::Not => false,
                     UnOp::Neg => true,

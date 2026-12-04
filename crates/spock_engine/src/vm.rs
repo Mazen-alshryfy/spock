@@ -16,7 +16,7 @@ pub(crate) use native::Native;
 use crate::{
     code::*,
     layout::Domain,
-    rt::{Arith, Error, Heap, Result, SetOp},
+    rt::{Arith, Error, Heap, MAX_ELEMENTS, Result, SetOp},
     split::{Enter, Splitter},
     word::Word,
 };
@@ -166,7 +166,9 @@ struct Saved<'s> {
 
 /// The words a `BuildStart` to `BuildFinish` collects. Machine code pushes a word itself
 /// while there is room, at these fields' offsets: the words are `buf`'s, whose first `len`
-/// are written, and whose own length stays 0 but while [`Builder::with_words`] runs.
+/// are written, and whose own length stays 0 but while [`Builder::with_words`] runs. `cap`
+/// is `buf`'s capacity, or less for a builder that may hold no more words
+/// ([`Vm::build_room`]).
 #[repr(C)]
 pub(crate) struct Builder {
     ptr: *mut Word,
@@ -191,19 +193,26 @@ impl Builder {
         self.len = 0;
     }
 
+    /// Whether the next word needs room made for it first.
     #[inline]
-    fn push(&mut self, w: Word) {
-        if self.len == self.cap {
-            self.grow();
-        }
-        // SAFETY: `len` is below `cap`, `buf`'s capacity.
+    fn full(&self) -> bool {
+        self.len == self.cap
+    }
+
+    /// Puts `w` after the words pushed. The builder isn't full.
+    #[inline]
+    fn put(&mut self, w: Word) {
+        debug_assert!(self.len < self.cap);
+        // SAFETY: `len` is below `cap`, which is at most `buf`'s capacity.
         unsafe { self.ptr.add(self.len).write(w) };
         self.len += 1;
     }
 
-    #[cold]
-    fn grow(&mut self) {
-        self.with_words(|words| words.reserve(words.len().max(8)));
+    /// Makes room for more words, up to `max` in all. The builder holds fewer.
+    fn grow(&mut self, max: usize) {
+        let more = self.len.max(8).min(max - self.len);
+        self.with_words(|words| words.reserve(more));
+        self.cap = self.cap.min(max);
     }
 
     /// The words pushed.
@@ -415,6 +424,57 @@ impl<'c, 's> Vm<'c, 's> {
         };
         self.iters[it as usize] = iter;
         Ok(())
+    }
+
+    /// `BuildPush`: `w` goes after the words builder `b` holds.
+    #[inline]
+    fn build_push(&mut self, heap: &Heap<'s>, b: u32, w: Word) -> Result<()> {
+        if self.builders[b as usize].full() {
+            self.build_room(heap, b)?;
+        }
+        self.builders[b as usize].put(w);
+        Ok(())
+    }
+
+    /// Room for a word in builder `b`, which is full.
+    ///
+    /// A builder whose loops no collection bounds (`Code::limited`) holds at most
+    /// [`MAX_WORDS`] words. When it has that many, a set drops its duplicates, and goes on if
+    /// what is left is a set the runtime builds, of [`MAX_ELEMENTS`] elements at most: so a
+    /// set is refused exactly when it has more, however many times its loops ran, and the
+    /// builder's memory stays bounded. A map's keys are distinct as they come, so it is
+    /// refused at the key after [`MAX_ELEMENTS`].
+    #[cold]
+    fn build_room(&mut self, heap: &Heap<'s>, b: u32) -> Result<()> {
+        let builder = &mut self.builders[b as usize];
+        let Some(kind) = self.code.limited[b as usize] else {
+            builder.grow(usize::MAX);
+            return Ok(());
+        };
+        if builder.len >= MAX_WORDS {
+            let too_many_already = match kind {
+                Build::Set => {
+                    builder.with_words(|words| heap.distinct(words));
+                    builder.cap = builder.cap.min(MAX_WORDS);
+                    builder.len > MAX_ELEMENTS
+                }
+                // The word to push is a key past the last a map may have.
+                _ => true,
+            };
+            if too_many_already {
+                return Err(too_many(kind));
+            }
+        }
+        if builder.full() {
+            builder.grow(MAX_WORDS);
+        }
+        Ok(())
+    }
+
+    /// `BuildFinish`: what builder `b` holds, as a `kind`.
+    fn build_finish(&mut self, heap: &mut Heap<'s>, b: u32, kind: Build) -> Result<Word> {
+        let limited = self.code.limited[b as usize].is_some();
+        build(heap, kind, &mut self.builders[b as usize], limited)
     }
 
     /// `StackMark`: the subroutine stack's depth, as a word.
@@ -704,10 +764,10 @@ impl<'c, 's> Vm<'c, 's> {
                 Inst::BuildStart { b } => self.builders[b as usize].clear(),
                 Inst::BuildPush { b, src } => {
                     let w = self.regs[src as usize];
-                    self.builders[b as usize].push(w);
+                    tri!(self.build_push(heap, b, w));
                 }
                 Inst::BuildFinish { b, dst, kind } => {
-                    let w = tri!(build(heap, kind, &mut self.builders[b as usize]));
+                    let w = tri!(self.build_finish(heap, b, kind));
                     self.regs[dst as usize] = w;
                 }
                 Inst::Op1 { op, dst, a } => {
@@ -751,9 +811,32 @@ fn op3(heap: &mut Heap, op: Op3, a: Word, b: Word, c: Word) -> Result<Word> {
     }
 }
 
-fn build(heap: &mut Heap, kind: Build, builder: &mut Builder) -> Result<Word> {
+/// The most words a builder whose loops no collection bounds holds: a map's keys and values,
+/// or twice the elements of a set, whose duplicates go when it gets there.
+const MAX_WORDS: usize = 2 * MAX_ELEMENTS;
+
+/// The error for a comprehension that builds more than the runtime does.
+fn too_many(kind: Build) -> Error {
+    Error::new(match kind {
+        Build::Map | Build::SortedMap => "this map has more keys than spock builds",
+        _ => "this set has more elements than spock builds",
+    })
+}
+
+/// What `builder` holds, as a `kind`. A `limited` builder's loops no collection bounds, so
+/// what it built may be more than the runtime builds (`Vm::build_room`).
+fn build(heap: &mut Heap, kind: Build, builder: &mut Builder, limited: bool) -> Result<Word> {
+    if limited {
+        if kind == Build::Set {
+            builder.with_words(|words| heap.distinct(words));
+        }
+        if builder.len > kind.words(MAX_ELEMENTS) {
+            return Err(too_many(kind));
+        }
+    }
     let words = builder.words();
     Ok(match kind {
+        Build::Set if limited => heap.set_sorted(words),
         Build::Set => builder.with_words(|words| heap.set(words)),
         Build::Seq => heap.seq(words),
         Build::Map => {
