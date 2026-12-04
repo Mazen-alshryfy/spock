@@ -16,17 +16,18 @@ const MAX_EXPR_DEPTH: usize = 512;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_EXPR_DEPTH: usize = 12_000;
 
-// On `wasm32`, WebKit's Worker stack is ~512 KiB (half of V8's), and recursive parser
-// constructs take multiple wasm frames per level (e.g. `postfix -> list -> expr -> binary`
-// for calls and `any` steps). Weight each recursive frame on `wasm32` by its stack cost
-// while keeping flat iterative chains (`||`, `&&`, `+`, `let`, `else if`) at cost 1.
+// On `wasm32`, WebKit's Worker stack is ~512 KiB (half of V8's), and its middle JIT tier
+// (BBQ, active after ~1–40 checks) uses the largest frames of any browser tier. Weight each
+// recursive parser construct on `wasm32` against WebKit's used-Worker stack so every nested
+// shape keeps ~1.5x+ margin, while flat iterative chains (`||`, `&&`, `+`, `-`, `|`, `&`,
+// `++`, `let`, `require`, `else if`) stay at cost 1.
 #[cfg(target_arch = "wasm32")]
-const COST_EXPR: usize = 3;
+const COST_EXPR: usize = 5;
 #[cfg(not(target_arch = "wasm32"))]
 const COST_EXPR: usize = 1;
 
 #[cfg(target_arch = "wasm32")]
-const COST_PREFIX: usize = 2;
+const COST_PREFIX: usize = 3;
 #[cfg(not(target_arch = "wasm32"))]
 const COST_PREFIX: usize = 1;
 
@@ -42,7 +43,7 @@ const COST_CHAIN: usize = 1;
 const COST_STMT: usize = 1;
 
 #[cfg(target_arch = "wasm32")]
-const COST_BLOCK: usize = 2;
+const COST_BLOCK: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 const COST_BLOCK: usize = 0;
 
@@ -1122,6 +1123,11 @@ impl Parser {
         if self.eat(Punct::RBrace) {
             return Ok(expr(ExprKind::Set(Vec::new()), self.prev_span()));
         }
+        self.with_depth(start, "expression", COST_LIST, |p| p.braces_body(start))
+    }
+
+    fn braces_body(&mut self, start: Span) -> Result<Expr> {
+        let expr = |kind, end: Span| Expr { kind, span: start.to(end) };
         let first = self.expr()?;
         if self.eat(Punct::Arrow) {
             let value = self.expr()?;
