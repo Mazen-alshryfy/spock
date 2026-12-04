@@ -1,7 +1,9 @@
 // The playground: an editor for a spec, and the report spock gives it, from spock's wasm build
 // in a Worker (worker.js). The page compiles the module once, as it loads, and gives it to each
 // Worker it starts; Cancel terminates the Worker and starts another, which only instantiates.
-// A link carries a spec in its hash, compressed; the editor keeps a draft in localStorage.
+// A link carries a spec in its hash, compressed (link.js); the editor keeps a draft in
+// localStorage.
+import { pack, unpack } from './link.js';
 
 const $ = (id) => document.getElementById(id);
 const source = $('source');
@@ -74,7 +76,8 @@ start();
 ready.then(
   () => {
     runButton.disabled = false;
-    if (!running) say(`Ready. ${MAC ? '⌘' : 'Ctrl'} ↵ checks the model.`);
+    // Unless the page has something to say already, such as a link it couldn't read.
+    if (!running && !status.className) say(`Ready. ${MAC ? '⌘' : 'Ctrl'} ↵ checks the model.`);
   },
   (error) => say(`Couldn’t start spock in this browser: ${error.message}`, 'fault'),
 );
@@ -98,6 +101,9 @@ async function check() {
   } catch (error) {
     finish(id);
     say(`Couldn’t start spock in this browser: ${error.message}`, 'fault');
+    // The next Check tries again, with a new Worker: the failure may have been the network's.
+    worker.terminate();
+    start();
     return;
   }
   if (running?.id !== id) return;
@@ -113,8 +119,6 @@ async function check() {
     if (running?.id !== id) return;
     finish(id);
     crashed({ name: 'Error', message: event.message || 'the Worker stopped', ms: 0 });
-    w.terminate();
-    start();
   };
   w.postMessage({
     type: 'check',
@@ -142,8 +146,13 @@ function finish(id) {
   cancelButton.hidden = true;
 }
 
+/**
+ * Shows what a check that gave no report threw, and starts a new Worker: the old one's memory
+ * goes with it, which after a trap is everything the check had allocated.
+ */
 function crashed({ name, message, ms }) {
   const trap = name === 'RuntimeError' || /unreachable|out of memory|memory access/i.test(message);
+  const stack = name === 'RangeError' && /JavaScript engine's stack/.test(message);
   const lines = trap
     ? [
         `error: spock stopped with a WebAssembly trap (${message})`,
@@ -152,8 +161,12 @@ function crashed({ name, message, ms }) {
       ]
     : [`error: ${message}`];
   output.innerHTML = paintReport(lines.join('\n'));
-  say(`spock stopped after ${seconds(ms)}.`, 'fault');
+  if (trap) say(`✗ spock ran out of memory in this tab after ${seconds(ms)}`, 'fault');
+  else if (stack) say('✗ the spec nests deeper than this browser can check', 'fault');
+  else say(`✗ spock stopped after ${seconds(ms)}`, 'fault');
   mark(null);
+  worker.terminate();
+  start();
 }
 
 // ── Reports ─────────────────────────────────────────────────────────────────────────────────
@@ -456,6 +469,8 @@ function models(prefer) {
 }
 
 function load({ text, file, model, example }) {
+  // A check under way is of the spec this replaces: its report would land under the new one.
+  if (running) stop(false);
   current = { file, example };
   source.value = text;
   source.scrollTop = 0;
@@ -508,14 +523,19 @@ function restore() {
   }
 }
 
-/** A link to the spec as it is: an example by name, or the text compressed into the hash. */
+/**
+ * A link to the spec as it is: an example by name, or the text compressed into the hash. None
+ * for a spec bigger than a link carries.
+ */
 async function link() {
   const params = new URLSearchParams();
   const example = current.example;
   if (example && source.value === example.source) params.set('example', example.id);
   else {
+    const packed = await pack(source.value);
+    if (packed === null) return null;
     params.set('file', current.file);
-    params.set('spec', await pack(source.value));
+    params.set('spec', packed);
   }
   if (modelSelect.value && modelSelect.value !== example?.model) params.set('model', modelSelect.value);
   return `${location.origin}${location.pathname}#${params}`;
@@ -537,40 +557,18 @@ async function fromLink() {
     blurb.textContent = 'From a shared link.';
     return true;
   } catch {
-    say('That link’s spec couldn’t be read; here is the first example instead.', 'fault');
+    say('✗ That link’s spec couldn’t be read.', 'fault');
     return false;
   }
 }
 
-/** `text` as base64url: deflated (`d…`) where the browser can, else as it is (`r…`). */
-async function pack(text) {
-  const bytes = new TextEncoder().encode(text);
-  if (typeof CompressionStream !== 'function') return `r${base64(bytes)}`;
-  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
-  return `d${base64(new Uint8Array(await new Response(stream).arrayBuffer()))}`;
-}
-
-async function unpack(packed) {
-  const bytes = unbase64(packed.slice(1));
-  if (packed[0] === 'r') return new TextDecoder().decode(bytes);
-  if (packed[0] !== 'd') throw new Error('not a packed spec');
-  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-  return new TextDecoder().decode(await new Response(stream).arrayBuffer());
-}
-
-function base64(bytes) {
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function unbase64(s) {
-  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
-  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
-}
-
 shareButton.addEventListener('click', async () => {
   const url = await link();
+  if (url === null) {
+    shareButton.textContent = 'Too big to share';
+    setTimeout(() => (shareButton.textContent = 'Share'), 2000);
+    return;
+  }
   history.replaceState(null, '', url);
   let copied = false;
   try {
@@ -583,7 +581,12 @@ shareButton.addEventListener('click', async () => {
   setTimeout(() => (shareButton.textContent = 'Share'), 2000);
 });
 
-window.addEventListener('hashchange', () => fromLink());
+// Another link opened in this tab: its spec replaces this one, and this one's report goes.
+window.addEventListener('hashchange', async () => {
+  if (!(await fromLink())) return;
+  output.innerHTML = '';
+  if (!running) say(`Loaded from the link. ${MAC ? '⌘' : 'Ctrl'} ↵ checks ${modelSelect.value || 'it'}.`);
+});
 
 // ── Keys and start ──────────────────────────────────────────────────────────────────────────
 
