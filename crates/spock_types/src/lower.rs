@@ -2823,7 +2823,6 @@ impl<'a> Lowerer<'a> {
     ) -> R<ir::Expr> {
         use ir::{BinOp as O, ExprKind as K};
         let bool_ty = self.bool_ty();
-        let int = self.int_ty();
         let mk = |this: &Self, op, l: ir::Expr, r: ir::Expr, ty| {
             this.mk(K::Binary(op, Box::new(l), Box::new(r)), ty, span)
         };
@@ -2831,6 +2830,9 @@ impl<'a> Lowerer<'a> {
             BinaryOp::And | BinaryOp::Or => self.bool_chain(b, op, lhs, rhs, span),
             BinaryOp::Add | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem if matches!(&lhs.kind, ExprKind::Binary { op: op2, .. } if *op2 == op) => {
                 self.int_chain(b, op, lhs, rhs, span)
+            }
+            BinaryOp::Sub | BinaryOp::Union | BinaryOp::Intersect | BinaryOp::Concat if matches!(&lhs.kind, ExprKind::Binary { op: op2, .. } if *op2 == op) => {
+                self.typed_chain(b, op, lhs, rhs, want, span)
             }
             BinaryOp::Implies => {
                 let l = self.expr(b, lhs, Some(bool_ty))?;
@@ -2869,53 +2871,105 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.pair(b, lhs, rhs)?
                 };
-                let lt = self.program.ty(l.ty).clone();
-                let set = matches!(lt, Type::Set(_));
-                let numeric = self.is_int(l.ty);
-                let (op, ty) = match op {
-                    BinaryOp::Eq => (O::Eq, bool_ty),
-                    BinaryOp::Ne => (O::Ne, bool_ty),
-                    BinaryOp::Le if set => (O::Subset, bool_ty),
-                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge if numeric => (
-                        match op {
-                            BinaryOp::Lt => O::Lt,
-                            BinaryOp::Le => O::Le,
-                            BinaryOp::Gt => O::Gt,
-                            _ => O::Ge,
-                        },
-                        bool_ty,
-                    ),
-                    BinaryOp::Sub if set => (O::Diff, l.ty),
-                    BinaryOp::Union if set => (O::Union, l.ty),
-                    BinaryOp::Intersect if set => (O::Intersect, l.ty),
-                    BinaryOp::Concat if matches!(lt, Type::Seq(_)) => (O::Concat, l.ty),
-                    BinaryOp::Add
-                    | BinaryOp::Sub
-                    | BinaryOp::Mul
-                    | BinaryOp::Div
-                    | BinaryOp::Rem
-                        if numeric =>
-                    {
-                        (
-                            match op {
-                                BinaryOp::Add => O::Add,
-                                BinaryOp::Sub => O::Sub,
-                                BinaryOp::Mul => O::Mul,
-                                BinaryOp::Div => O::Div,
-                                _ => O::Rem,
-                            },
-                            int,
-                        )
-                    }
-                    _ => {
-                        return err(
-                            span,
-                            format!("`{}` doesn't apply to a {}", op.text(), self.show(l.ty)),
-                        );
-                    }
-                };
+                let (op, ty) = self.resolve_binary_op(op, l.ty, span)?;
                 Ok(mk(self, op, l, r, ty))
             }
+        }
+    }
+
+    /// Lowers a left-associated `-`/`|`/`&`/`++` chain iteratively so long chains use O(1)
+    /// stack while preserving exact type inference, option coercion, and IR depth accounting.
+    fn typed_chain(
+        &mut self,
+        b: &mut Body,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        want: Option<Ty>,
+        span: Span,
+    ) -> R<ir::Expr> {
+        let keeps = want.is_some_and(|w| matches!(self.program.ty(w), Type::Set(_) | Type::Seq(_)));
+        let mut tail = vec![(rhs, span)];
+        let mut cur = lhs;
+        while let ExprKind::Binary { op: op2, lhs: l2, rhs: r2 } = &cur.kind
+            && *op2 == op
+        {
+            if self.depth + tail.len() * COST_CHAIN >= MAX_EXPR_DEPTH {
+                return err(cur.span, too_deep_message());
+            }
+            tail.push((r2, cur.span));
+            cur = l2;
+        }
+        let (first_rhs, first_span) = tail.pop().expect("at least one link");
+        let saved = self.depth;
+        self.depth = saved + tail.len() * COST_CHAIN;
+        let res = (|| {
+            let (l, r) = if keeps {
+                let l = self.expr(b, cur, want)?;
+                let r = self.expr(b, first_rhs, Some(l.ty))?;
+                (l, r)
+            } else {
+                self.pair(b, cur, first_rhs)?
+            };
+            let (ir_op, ty) = self.resolve_binary_op(op, l.ty, first_span)?;
+            let mut acc =
+                self.mk(ir::ExprKind::Binary(ir_op, Box::new(l), Box::new(r)), ty, first_span);
+            for (r_ast, link_span) in tail.into_iter().rev() {
+                self.depth -= COST_CHAIN;
+                let (l, r) = if keeps {
+                    let r = self.expr(b, r_ast, Some(acc.ty))?;
+                    (acc, r)
+                } else {
+                    self.pair_rhs(b, acc, r_ast)?
+                };
+                let (ir_op, ty) = self.resolve_binary_op(op, l.ty, link_span)?;
+                acc = self.mk(ir::ExprKind::Binary(ir_op, Box::new(l), Box::new(r)), ty, link_span);
+            }
+            Ok(acc)
+        })();
+        self.depth = saved;
+        res
+    }
+
+    fn resolve_binary_op(&mut self, op: BinaryOp, lty: Ty, span: Span) -> R<(ir::BinOp, Ty)> {
+        use ir::BinOp as O;
+        let bool_ty = self.bool_ty();
+        let int = self.int_ty();
+        let lt = self.program.ty(lty);
+        let set = matches!(lt, Type::Set(_));
+        let numeric = self.is_int(lty);
+        match op {
+            BinaryOp::Eq => Ok((O::Eq, bool_ty)),
+            BinaryOp::Ne => Ok((O::Ne, bool_ty)),
+            BinaryOp::Le if set => Ok((O::Subset, bool_ty)),
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge if numeric => Ok((
+                match op {
+                    BinaryOp::Lt => O::Lt,
+                    BinaryOp::Le => O::Le,
+                    BinaryOp::Gt => O::Gt,
+                    _ => O::Ge,
+                },
+                bool_ty,
+            )),
+            BinaryOp::Sub if set => Ok((O::Diff, lty)),
+            BinaryOp::Union if set => Ok((O::Union, lty)),
+            BinaryOp::Intersect if set => Ok((O::Intersect, lty)),
+            BinaryOp::Concat if matches!(lt, Type::Seq(_)) => Ok((O::Concat, lty)),
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
+                if numeric =>
+            {
+                Ok((
+                    match op {
+                        BinaryOp::Add => O::Add,
+                        BinaryOp::Sub => O::Sub,
+                        BinaryOp::Mul => O::Mul,
+                        BinaryOp::Div => O::Div,
+                        _ => O::Rem,
+                    },
+                    int,
+                ))
+            }
+            _ => err(span, format!("`{}` doesn't apply to a {}", op.text(), self.show(lty))),
         }
     }
 
@@ -2970,6 +3024,11 @@ impl<'a> Lowerer<'a> {
             return Ok((l, r));
         }
         let l = self.expr(b, lhs, None)?;
+        self.pair_rhs(b, l, rhs)
+    }
+
+    /// Lowers the right operand of a pair whose left operand `l` is already lowered.
+    fn pair_rhs(&mut self, b: &mut Body, l: ir::Expr, rhs: &Expr) -> R<(ir::Expr, ir::Expr)> {
         let r = self.expr_inner(b, rhs, Some(l.ty))?;
         self.expect_ty(r.ty, l.ty, rhs.span)?;
         if self.needs_option_coerce(r.ty, l.ty) {

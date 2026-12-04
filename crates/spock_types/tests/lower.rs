@@ -1277,3 +1277,42 @@ model m {{
     let p = load("p1af.spock", &spec, None).expect("deep lets/sets/opts/ifs lower cleanly");
     assert_eq!(p.validate(), Ok(()));
 }
+
+#[test]
+fn typed_binary_chains_lower_iteratively() {
+    // Long `|`, `&`, set `-`, int `-`, and `++` chains (both with `want = Some(Set/Seq)` and
+    // inferred via `pair`, including a context-dependent `{}` / `[]` leftmost operand) lower
+    // iteratively without blowing a small thread stack.
+    let n = 450;
+    let union = format!("{{}} | {}", vec!["{1}"; n].join(" | "));
+    let inter = format!("{{}} & {}", vec!["{1}"; n].join(" & "));
+    let sdiff = format!("{{}} - {}", vec!["{1}"; n].join(" - "));
+    let idiff = vec!["self.x"; n + 1].join(" - ");
+    let concat = format!("[] ++ {}", vec!["[1]"; n].join(" ++ "));
+    let spec = format!(
+        "struct State {{ x: 0..=1 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0 }} }}
+    action step(self) -> State {{ self }}
+    fn f_union(self) -> Set<Int> {{ {union} }}
+    fn f_inter(self) -> Set<Int> {{ {inter} }}
+    fn f_sdiff(self) -> Set<Int> {{ {sdiff} }}
+    fn f_concat(self) -> Seq<Int> {{ {concat} }}
+    fn inv(self) -> Bool {{
+        ({union}).len() >= 0
+        && ({inter}).len() >= 0
+        && ({sdiff}).len() >= 0
+        && ({idiff}) <= 1
+        && ({concat}).len() >= 0
+    }}
+}}
+model m {{
+    init = State::init;
+    next = State::step;
+    invariants = [State::inv];
+    deadlock = false;
+}}"
+    );
+    let p = load("typed_chains.spock", &spec, None).expect("typed binary chains lower cleanly");
+    assert_eq!(p.validate(), Ok(()));
+}
