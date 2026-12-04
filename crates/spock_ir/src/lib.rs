@@ -1012,21 +1012,34 @@ impl Drop for Program {
         for a in self.actions.drain(..) {
             work.push(DropItem::Step(a.body));
         }
-        while let Some(item) = work.pop() {
-            match item {
-                DropItem::Expr(e) => drain_ir_expr(&mut work, e.kind),
-                DropItem::Step(s) => drain_ir_step(&mut work, s),
-                DropItem::Pattern(p) => match p {
-                    Pattern::Wild
-                    | Pattern::Bool(_)
-                    | Pattern::Int(_)
-                    | Pattern::Bind(_)
-                    | Pattern::Atom(..) => {}
-                    Pattern::Ctor(_, _, items) | Pattern::Tuple(items) | Pattern::Or(items) => {
-                        work.extend(items.into_iter().map(DropItem::Pattern));
-                    }
-                },
-            }
+        drain(work);
+    }
+}
+
+/// Drops `step` in a loop, as a `Program` drops its trees: a tree's drop glue takes a frame of
+/// the call stack for each level, and its lets, `require`s and `else if`s nest as deep as the
+/// spec writes them. For a step that lives outside a `Program`, as the engine's copy of an
+/// action's body.
+pub fn drop_step(step: Step) {
+    drain(vec![DropItem::Step(step)]);
+}
+
+/// Drops the trees in `work`, and theirs, without recursion.
+fn drain(mut work: Vec<DropItem>) {
+    while let Some(item) = work.pop() {
+        match item {
+            DropItem::Expr(e) => drain_ir_expr(&mut work, e.kind),
+            DropItem::Step(s) => drain_ir_step(&mut work, s),
+            DropItem::Pattern(p) => match p {
+                Pattern::Wild
+                | Pattern::Bool(_)
+                | Pattern::Int(_)
+                | Pattern::Bind(_)
+                | Pattern::Atom(..) => {}
+                Pattern::Ctor(_, _, items) | Pattern::Tuple(items) | Pattern::Or(items) => {
+                    work.extend(items.into_iter().map(DropItem::Pattern));
+                }
+            },
         }
     }
 }
@@ -1094,5 +1107,35 @@ mod tests {
             .expect("spawn 64 KiB thread")
             .join()
             .expect("visit 100k chain without overflow");
+    }
+
+    #[test]
+    fn drop_step_uses_no_call_stack() {
+        // An action's lets, each with a deep expression, in `else if`s: its drop glue would take
+        // frames for every level of both.
+        let span = Span { file: 0, lo: 0, hi: 0 };
+        let sum = |n: i64| {
+            (1..n).fold(int_expr(0), |sum, i| Expr {
+                kind: ExprKind::Binary(BinOp::Add, Box::new(sum), Box::new(int_expr(i))),
+                ty: Ty(1),
+                span,
+            })
+        };
+        let lets = (0..100_000).fold(Step::Yield(sum(10)), |then, i| Step::Let {
+            local: LocalId(i),
+            value: sum(3),
+            then: Box::new(then),
+        });
+        let step = (0..1_000).fold(lets, |otherwise, i| Step::If {
+            cond: sum(if i == 0 { 100_000 } else { 10 }),
+            then: Box::new(Step::Stop),
+            otherwise: Box::new(otherwise),
+        });
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || drop_step(step))
+            .expect("spawn 64 KiB thread")
+            .join()
+            .expect("drop a deep step without overflow");
     }
 }
