@@ -6,7 +6,7 @@ Timings aside, the reports must be identical, and the module's text, with `text:
 be what `spock check` or `spock trace` prints. A spec that uses another file can't be checked
 in wasm, which reads no files, and is counted apart. Each model's line gives both times and the
 module's memory after the check, which a Worker's 128 MB must hold. A module that throws
-instead of answering, as when a check needs more than wasm32's 4 GiB, is counted apart too,
+instead of answering, as when a check needs more than the module's 2 GiB, is counted apart too,
 with what it threw and the memory it had then.
 
 Build the module first, with crates/spock_wasm/build.sh.
@@ -20,8 +20,8 @@ from differential import models_of, specs_in
 from trace_diff import traces
 from workers_diff import strip
 
-# What the module says when a spec's `use` makes it read a file.
-NO_FILES = "operation not supported on this platform"
+# What the module says when a spec's `use` makes it read a file (946b992).
+NO_FILES = "the wasm build checks only the file it is given"
 MIB = 1 << 20
 
 def main():
