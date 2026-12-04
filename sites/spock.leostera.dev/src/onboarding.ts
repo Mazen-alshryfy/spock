@@ -31,7 +31,7 @@ Always use the latest release: specs and this guide follow it, and \`spock skill
 binary that prints it. Compare the installed version with the latest one:
 
 \`\`\`sh
-spock --version   # prints e.g. "spock 0.11.0", or fails if spock isn't installed
+spock --version   # prints e.g. "spock 0.12.0", or fails if spock isn't installed
 curl -fsSL https://api.github.com/repos/leostera/spock/releases/latest | grep '"tag_name"'
 # or: npm view spock-cli version
 \`\`\`
@@ -100,7 +100,7 @@ spock check specs/protocol.spock --model any_n --symbolic --depth 8
 
 4. Tie the spec to your real implementation's tests:
 
-- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.11", features = ["tracing"] }\`
+- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.12", features = ["tracing"] }\`
   under \`[dev-dependencies]\` (zero production dependency). Hook existing \`tracing\` / \`log\`
   events, OTLP/JSON spans, or JSON logs and enforce coverage with
   \`Coverage::new().require_all_actions().require_all_fields()\`.

@@ -8,7 +8,7 @@ import { onboardPrompt } from './onboarding.ts';
 import { compareCard, gpuTable, gpuVsCpuTable, proveTable } from './results.ts';
 import { GPU_RUN, paintCode, paintTerminal, STEPS } from './sessions.ts';
 
-const VERSION = '0.11.0';
+const VERSION = '0.12.0';
 const AGENTS = ['claude', 'codex', 'opencode', 'pi'];
 
 /** Trace hooks, one per language. Add a language by adding an entry. */
@@ -21,7 +21,7 @@ const HOOKS = [
     summary: 'reads tracing, log and OpenTelemetry events in cargo test.',
     code: `// Cargo.toml
 // [dev-dependencies]
-// spock_trace = { version = "0.11", features = ["tracing"] }
+// spock_trace = { version = "0.12", features = ["tracing"] }
 
 // The coordinator logs each step with plain tracing events:
 tracing::info!(target: "spock", action = "prepare", arg = rm.name());
