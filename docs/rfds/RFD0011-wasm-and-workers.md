@@ -20,7 +20,8 @@ in wasm has one worker and no clock, so its budgets count states. The engine's p
 implemented (08419fc), and so are the crate's `check` and `trace`, with a JavaScript wrapper
 that replaces the module's instance after a call that doesn't return (214acd4, 3f3ee09,
 66b78bb, c732249), and the engine's trace sessions (ea0c5fb). On every model in `specs/`
-that the module can check, it gives the native build's report (8a9a8ca). Its first tables
+that the module can check, it gives the native build's report (8a9a8ca), and with the
+option `text`, what the native build prints (7f7cd57). Its first tables
 are small, so a check of a few states takes about 10 MiB of a Worker's 128 MB (54ea5af).
 `TraceSession`'s bindings, the budgets and the tests in workerd are next.
 
@@ -197,7 +198,10 @@ the caller's thread (`store::in_parallel`).
 
 On `wasm32-unknown-unknown`, reading std's clock panics. `clock::Instant` is std's
 `Instant` elsewhere, and there a moment whose durations are all zero. No answer depends on
-time. The time a check took is reported as 0.
+time. The engine reports the time a check took as 0, and `spock_wasm` reports instead what
+JavaScript's `performance.now()` measured around the engine's work (7f7cd57). Browsers and
+node advance that clock while code runs. Workers don't, so that code can't time what it
+shares a machine with, and there the time is still 0.
 
 ### Budgets (planned)
 
@@ -318,7 +322,7 @@ A `TraceSession` lives in its instance, so a replacement loses it. wasm-bindgen 
 object with the instance it came from, so a lost session's finalizer doesn't free memory in
 the new instance. A Durable Object would open a new session on the events it has.
 
-### The crate (in part: 214acd4, 3f3ee09, 66b78bb)
+### The crate (in part: 214acd4, 3f3ee09, 66b78bb, 7f7cd57)
 
 `crates/spock_wasm` is a `cdylib` built with wasm-bindgen (decided by Leo, 2026-12-03). It
 parses and type-checks a spec with `spock_syntax` and `spock_types`, which read no files,
@@ -327,11 +331,18 @@ and checks it with `spock_engine`. So it can't check a spec that uses another fi
 and `spock trace --json`'s, written by the same code, `spock_report::json`, which the JSON
 moved to from `crates/spock/src/json.rs` (c6db20f). Its bindings, `check` and `trace`, take
 and give JSON text. `js/spock.js` wraps them for JavaScript: options as an object, the
-report parsed, and a new instance after a call that doesn't return. A Worker loads the
-module with Wrangler's static import, `import wasm from "./spock_wasm_bg.wasm"`. The
-`wasm-release` profile builds it: release, with fat LTO, and `strip = false`, since
-stripping drops the `target_features` section wasm-bindgen reads. At 54ea5af the module is
-1.59 MB, and 517 KB gzipped.
+report parsed, and a new instance after a call that doesn't return. With the option `text`,
+a report also has as its `text` what `spock check` or `spock trace` prints for it, without
+color, by the same code (7f7cd57). JSON gives tuples, sets and sequences all as arrays, and
+maps as arrays of pairs, so a page that shows a report needs the text to tell `{r1 ->
+Working}` from `[(r1, Working)]`, and people expect errors with their source, and behaviors
+with each step's changes, as `spock` prints them. The text's Spock quote was picked by a
+64-bit hash taken as a `usize`, which is 32 bits in wasm, so the module picked another quote
+than the native build (b13f2d2). A Worker loads the module with Wrangler's static import,
+`import wasm from "./spock_wasm_bg.wasm"`. The `wasm-release` profile builds it: release,
+with fat LTO, and `strip = false`, since stripping drops the `target_features` section
+wasm-bindgen reads. At 7f7cd57 the module is 1.84 MB, and 604 KB gzipped. The text added 232
+KB, and 78 KB gzipped: 138 KB of it is annotate-snippets, which renders `spock`'s errors.
 
 `TraceSession` is RFD0008's validation, a step at a time. The engine's side is
 `trace::Session` (ea0c5fb). `open` compiles the model. `push` takes the next event and
@@ -342,15 +353,17 @@ on a big stack natively, as `validate`'s do, and where they are called in wasm. 
 are planned. A session keeps each event's line and the states the run could be in after
 it, so its memory grows with the trace (Unresolved).
 
-### Validation (in part: 8a9a8ca)
+### Validation (in part: 8a9a8ca, 2bf2499)
 
 - **Parity in wasm (implemented, 8a9a8ca).** `redteam/wasm/parity.py` runs every model in
   `specs/` with native `spock check --json`, and with the module under node through
   `spock.js`, and compares the reports, timings aside. It compares `spock trace --json` with
   the module's `trace` too, on `redteam/engine/trace_diff.py`'s traces: each counterexample
   as it is, its states alone, its actions alone and reversed, and lines that observe
-  nothing. At 54ea5af, 149 models and 559 traces give the same reports, and none differ. 34
-  models use another file, and bcast_folklore's `four` throws (Memory).
+  nothing. Since 2bf2499 it compares the module's text with what `spock check` and `spock
+  trace` print, too. At 7f7cd57, 149 models and 559 traces give the same reports and the
+  same text, and none differ. 34 models use another file, and bcast_folklore's `four`
+  throws (Memory).
 - **workerd (planned).** Tests in `workers/` run on `@cloudflare/vitest-pool-workers`: a
   Worker checks specs and compares the reports with native JSON, and a Durable Object
   validates its own transitions and rejects one the spec doesn't allow.
@@ -466,7 +479,7 @@ Object couldn't validate its steps synchronously, inside its own transaction.
 - **The loop's speed in V8.** Under node, at a load of about 11, the module took 2.97 times
   as long as native machine code at the median, and 1.41 to 4.73 times, on the 31 models
   native takes 0.5 s or more for (54ea5af). A measurement on a quiet machine is to come.
-- **The `.wasm`'s size** with `opt-level = "z"`, against release's 1.59 MB.
+- **The `.wasm`'s size** with `opt-level = "z"`, against release's 1.84 MB.
 - **A memory budget (for Leo).** `max_distinct` doesn't bound a liveness check's product
   (Memory), and a state takes 100 to 993 bytes. A budget in bytes, counted by the module's
   allocator and checked where `max_distinct` is and as the product grows, would end a check
