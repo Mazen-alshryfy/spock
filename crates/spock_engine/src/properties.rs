@@ -28,7 +28,7 @@ use spock_ir::{
     PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
 };
 
-use crate::{branch, rt::Error};
+use crate::{branch, past, rt::Error};
 
 /// A program whose model checks the safety parts of its properties.
 pub(crate) struct Lowered<'p> {
@@ -40,6 +40,7 @@ pub(crate) struct Lowered<'p> {
     pub unchecked: Vec<String>,
     pub live: Live,
     pub branch: branch::Properties<'p>,
+    pub past: past::Properties,
 }
 
 /// What the liveness check runs (RFD0006).
@@ -130,8 +131,10 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             unchecked: vec![],
             live: Live::default(),
             branch: branch::Properties::default(),
+            past: past::Properties::default(),
         });
     }
+    let past = past::Properties::lower(program)?;
     let mut branch = branch::Properties::default();
     for property in properties {
         branch.add(program, property)?;
@@ -141,7 +144,9 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
     let mut unchecked = Vec::new();
     let mut live = Live::default();
     for property in properties {
-        if matches!(property.formula, Temporal::Branch(_)) {
+        if matches!(property.formula, Temporal::Branch(_))
+            || property.formula.past_safety().is_some()
+        {
             unchecked.push(property.name.clone());
             continue;
         }
@@ -188,7 +193,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             live.fairness.push(fair);
         }
     }
-    Ok(Lowered { program: Cow::Owned(lowered), initial, unchecked, live, branch })
+    Ok(Lowered { program: Cow::Owned(lowered), initial, unchecked, live, branch, past })
 }
 
 /// Builds a liveness part's formula, adding its predicates and domains to the program.
@@ -232,7 +237,9 @@ impl<'a> Template<'a> {
                 Formula::Quant { exists, local: *local, domain, body }
             }
             Temporal::State(..) | Temporal::Step(..) => unreachable!("a predicate has no level"),
-            Temporal::Branch(_) => unreachable!("branching formulas are checked separately"),
+            Temporal::Branch(_) | Temporal::Past(_) => {
+                unreachable!("graph properties are checked separately")
+            }
         }
     }
 
@@ -396,7 +403,9 @@ fn level(formula: &Temporal) -> Level {
     match formula {
         Temporal::State(..) => Level::State,
         Temporal::Step(..) => Level::Step,
-        Temporal::Branch(_) => unreachable!("branching formulas are checked separately"),
+        Temporal::Branch(_) | Temporal::Past(_) => {
+            unreachable!("graph properties are checked separately")
+        }
         Temporal::Always(_) | Temporal::Eventually(_) | Temporal::LeadsTo(..) => Level::Temporal,
         Temporal::Not(p) | Temporal::All(_, _, p) | Temporal::Any(_, _, p) => level(p),
         Temporal::Implies(p, q) => level(p).max(level(q)),
@@ -479,7 +488,8 @@ impl Build {
             Temporal::Always(_)
             | Temporal::Eventually(_)
             | Temporal::LeadsTo(..)
-            | Temporal::Branch(_) => {
+            | Temporal::Branch(_)
+            | Temporal::Past(_) => {
                 unreachable!("a part checked as safety has no temporal operator inside")
             }
         }

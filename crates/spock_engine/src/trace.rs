@@ -445,6 +445,12 @@ impl Session {
                 Some(program.model.span),
             ));
         }
+        if lowered.past.plan.is_some() {
+            return Err(error(
+                "trace checking does not check past properties; run `spock check` instead".into(),
+                Some(program.model.span),
+            ));
+        }
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
         let compiled = match compile(&program, &initial, &[], &mut heap, backend) {

@@ -103,9 +103,40 @@ EF currently reports the verdict, not a witness trace.
   property useful. Counting machine transitions would make bounded answers depend on
   arbitrary stutters.
 
+## Asking about the past
+
+[A shipping model](../../specs/shipping_history.spock) reaches `Ready` either with or without
+sign-off. `always(State::shipped ==> once(State::signed))` requires a sign-off on **that
+shipment's own history**. It does not suffice for some other path to have visited `Signed`.
+`spock test specs/shipping_history.spock` checks both versions.
+
+In the first history fragment a whole property is `always(H)`. H is built from closed state
+predicates, Boolean connectives and the following operators
+([`Past.lean`](../../formal/TypedTLA/TypedTLA/Past.lean), `SatisfiesAt`):
+
+| H | At the initial state | After a step |
+|---|---|---|
+| `once(P)` | P | P now or once(P) previously |
+| `historically(P)` | P | P now and historically(P) previously |
+| `since(P, Q)` | Q | Q now or (P now and since(P, Q) previously) |
+| `previously(P)` / `weak_previously(P)` | false / true | P at the previous index |
+| `prev_distinct(P)` | false | P at the last index of the previous **distinct** state run; false if none |
+
+The checker searches pairs of a full user state and its packed monitor bits. Unlike the
+ordinary graph, the product must consider an *implicit stutter at every state*, even
+where Next emits nothing: on a stutter the user state stays equal but `previously(P)` can
+change. A failed check reports a shortest history of user states, including repeated
+states if a stutter matters. `--max-distinct` separately bounds the base and product searches;
+without an explicit limit this product stops at one million pairs. Reaching the limit is
+an error, not proof. The state count in the report still counts user states.
+
+The first slice does not mix past with arbitrary future/branching/bounded formulas or
+lift it into `invariants = [...]`. Symmetry, view, constraints, fairness and trace checking
+are not supported with these properties. GPU and SMT follow the same fallback/unchecked
+policy as branching questions.
+
 ## Other v0.13 work
 
-[`Past.lean`](../../formal/TypedTLA/TypedTLA/Past.lean),
 [`Probability.lean`](../../formal/TypedTLA/TypedTLA/Probability.lean) and
 [`BitVec.lean`](../../formal/TypedTLA/TypedTLA/BitVec.lean) give separate contracts.
 The finite MDP solver distinguishes a scheduler's choice from the positive support of

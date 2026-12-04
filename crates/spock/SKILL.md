@@ -304,6 +304,11 @@ most two state changes, not two seconds or two checks. A deadlock outside `P` fa
 with a large bound. Try `spock test specs/recovery_choices.spock`. For the supported
 fragment and restrictions see RFD0012. These operators are on main, not in v0.12.
 
+To check a history, write `always(State::shipped ==> once(State::signed))`. The sign-off
+must have happened on the very path that shipped the item. `since(P, Q)` starts at Q;
+`previously(P)` is initially false and counts even a stutter, while `prev_distinct(P)`
+reads the preceding different state run. See `specs/shipping_history.spock`.
+
 ## Models
 
 A model picks the values to check with and what must hold. A file may have several.

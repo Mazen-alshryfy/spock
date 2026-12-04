@@ -348,9 +348,9 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
     Ok(Plan { parts, states, steps, formula_states, formula_steps })
 }
 
-/// A predicate-only plan for CTL. The workers use the same evaluation as for LTL,
-/// but the branching checker reads the resulting state labels instead of a tableau.
-pub(crate) fn branch_plan(predicates: &[(FnId, String)]) -> Plan {
+/// A predicate-only plan for CTL and past safety. The workers use the same
+/// evaluation as for LTL, but those checkers read the resulting state labels.
+pub(crate) fn state_plan(predicates: &[(FnId, String)]) -> Plan {
     let states: Vec<_> = predicates
         .iter()
         .map(|(f, what)| (Pred { f: *f, args: Vec::new() }, what.clone()))

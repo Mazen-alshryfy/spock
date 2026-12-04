@@ -350,6 +350,22 @@ fn a_branch_check_validates_the_entire_tree_and_is_not_a_path_formula() {
 }
 
 #[test]
+fn checked_history_reads_one_state_and_only_occurs_in_always_safety() {
+    use PastFormula as H;
+    let history = |f| Temporal::Past(Box::new(H::WeakPreviously(Box::new(H::State(f)))));
+    let always = |p| Temporal::Always(Box::new(p));
+    assert!(with_property(always(history(FnId(0)))).validate().is_ok());
+    for formula in [
+        history(FnId(0)),
+        always(always(history(FnId(0)))),
+        always(history(MOVES)),
+        always(history(FnId(99))),
+    ] {
+        assert!(with_property(formula).validate().is_err());
+    }
+}
+
+#[test]
 fn an_assumption_is_a_function_of_no_state_to_bool() {
     let mut program = lost_update();
     let bool_ty = program.intern(Type::Bool);

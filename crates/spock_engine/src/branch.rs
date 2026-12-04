@@ -70,7 +70,7 @@ fn contains_branch(formula: &Temporal) -> bool {
                 nodes.push(q);
             }
             Temporal::And(ps) | Temporal::Or(ps) => nodes.extend(ps),
-            Temporal::State(..) | Temporal::Step(..) => {}
+            Temporal::State(..) | Temporal::Step(..) | Temporal::Past(_) => {}
         }
     }
     false

@@ -39,6 +39,7 @@ fn step_predicate(span: Span, around: Around) -> R<()> {
 }
 
 mod branching;
+mod history;
 mod make;
 mod refine;
 
@@ -4337,6 +4338,13 @@ impl<'a> Lowerer<'a> {
                 };
                 if let ir::Temporal::Branch(tree) = &formula {
                     tree.check_depth().map_err(|message| Diagnostic::new(e.span, message))?;
+                } else if let Some(tree) = formula.past_safety() {
+                    tree.check_depth().map_err(|message| Diagnostic::new(e.span, message))?;
+                } else if formula.contains_past() {
+                    return err(
+                        e.span,
+                        "past-time predicates need a whole property of the form always(history)",
+                    );
                 }
                 m.properties.push(ir::Property {
                     name,
@@ -4529,6 +4537,29 @@ impl<'a> Lowerer<'a> {
                 let arg = |this: &mut Self, b: &mut Body, i: usize| {
                     this.temporal_in(b, &args[i].value, state, depth, Around::Operator, changes)
                 };
+                if let Some(op) = history::operator(&name) {
+                    if changes.is_some() {
+                        return err(
+                            e.span,
+                            format!("bounded past operator {name} is not supported yet"),
+                        );
+                    }
+                    let history_arg = |this: &mut Self, b: &mut Body, i| {
+                        history::predicate(arg(this, b, i)?, args[i].value.span)
+                    };
+                    let p = match (op, args.len()) {
+                        (history::Operator::Unary(op), 1) => op(history_arg(self, b, 0)?),
+                        (history::Operator::Since, 2) => ir::PastFormula::Since(
+                            history_arg(self, b, 0)?,
+                            history_arg(self, b, 1)?,
+                        ),
+                        (history::Operator::Since, _) => {
+                            return err(e.span, "since takes two history predicates");
+                        }
+                        _ => return err(e.span, format!("{name} takes one history predicate")),
+                    };
+                    return Ok(T::Past(Box::new(p)));
+                }
                 if let Some(op) = branching::operator(&name, changes, e.span)? {
                     if args.len() != 1 {
                         return err(e.span, format!("{name} takes one formula"));
@@ -4603,6 +4634,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Unary { op: ast::UnaryOp::Not, operand } => {
                 match self.temporal_in(b, operand, state, depth, around, changes)? {
                     T::Branch(p) => Ok(T::Branch(Box::new(B::Not(p)))),
+                    T::Past(p) => Ok(T::Past(Box::new(ir::PastFormula::Not(p)))),
                     p => Ok(T::Not(Box::new(p))),
                 }
             }
@@ -4620,6 +4652,15 @@ impl<'a> Lowerer<'a> {
                         BinaryOp::And => B::And(l, r),
                         BinaryOp::Or => B::Or(l, r),
                         _ => B::Implies(l, r),
+                    })));
+                }
+                if matches!(l, T::Past(_)) || matches!(r, T::Past(_)) {
+                    let p = history::predicate(l, lhs.span)?;
+                    let q = history::predicate(r, rhs.span)?;
+                    return Ok(T::Past(Box::new(match op {
+                        BinaryOp::And => ir::PastFormula::And(p, q),
+                        BinaryOp::Or => ir::PastFormula::Or(p, q),
+                        _ => ir::PastFormula::Implies(p, q),
                     })));
                 }
                 Ok(match op {

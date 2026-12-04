@@ -1,0 +1,38 @@
+// Ready does not record whether someone signed off. Check the history of *each* path to it.
+type Stage = | Open | Signed | Ready | Shipped
+const SKIP_SIGNOFF: Bool;
+
+struct State { stage: Stage }
+
+impl State {
+    action init() -> State { State { stage: Open } }
+    action next(self) -> State {
+        match self.stage {
+            Open => any {
+                State { stage: Signed },
+                { require SKIP_SIGNOFF; State { stage: Ready } },
+            },
+            Signed => State { stage: Ready },
+            Ready => State { stage: Shipped },
+            Shipped => self,
+        }
+    }
+
+    fn shipped(self) -> Bool { self.stage == Shipped }
+    fn signed(self) -> Bool { self.stage == Signed }
+    fn signed_before_shipping() -> Temporal { always(State::shipped ==> once(State::signed)) }
+}
+
+model signed_orders {
+    const SKIP_SIGNOFF = false;
+    init = State::init;
+    next = State::next;
+    properties = [State::signed_before_shipping];
+    deadlock = false;
+}
+
+model missing_signoff {
+    ..signed_orders;
+    const SKIP_SIGNOFF = true;
+    expect = property(State::signed_before_shipping);
+}

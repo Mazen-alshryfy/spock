@@ -679,6 +679,13 @@ impl<'p> Validator<'p> {
                         predicate(*f, 1, "branching-time predicate")?;
                     }
                 }
+            } else if let Some(tree) = property.formula.past_safety() {
+                tree.check_depth().map_err(|message| invalid(property.span, message))?;
+                for (node, _) in tree.nodes() {
+                    if let crate::PastFormula::State(f) = node {
+                        predicate(*f, 1, "past-time predicate")?;
+                    }
+                }
             } else {
                 self.temporal(&property.formula, false, property.span, &scope)?;
             }
@@ -713,6 +720,10 @@ impl<'p> Validator<'p> {
             Temporal::Branch(_) => {
                 Err(invalid(span, "a branching-time formula must be a whole property"))
             }
+            Temporal::Past(_) => Err(invalid(
+                span,
+                "past-time predicates need a whole property of the form always(history)",
+            )),
             Temporal::State(f, args) => self.predicate_call(*f, 1, args, span, scope),
             Temporal::Step(f, args) => {
                 self.predicate_call(*f, 2, args, span, scope)?;

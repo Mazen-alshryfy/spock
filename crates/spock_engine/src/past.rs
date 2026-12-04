@@ -1,0 +1,199 @@
+//! Finite-prefix monitors for the pure-past fragment of `TypedTLA/Past.lean`.
+//!
+//! Explore `(user_state, MonitorBits)`, not just `user_state`: two paths can
+//! reach the same user state with different histories. The monitor doesn't
+//! change what `Next`, fairness, or a state predicate sees as the user state.
+
+mod lower;
+pub(crate) mod product;
+pub(crate) use lower::Properties;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeId(pub(crate) usize);
+
+/// A pure-past formula DAG in dependency order. Leaves are state predicates,
+/// not action predicates or future formulas; lowering must reject those.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Node<A> {
+    Atom(A),
+    Not(NodeId),
+    And(NodeId, NodeId),
+    Or(NodeId, NodeId),
+    Implies(NodeId, NodeId),
+    Once(NodeId),
+    Historically(NodeId),
+    Since(NodeId, NodeId),
+    Previously(NodeId),
+    WeakPreviously(NodeId),
+    PrevDistinct(NodeId),
+}
+
+impl<A> Node<A> {
+    fn operands(&self) -> [Option<NodeId>; 2] {
+        match *self {
+            Self::Atom(_) => [None, None],
+            Self::Not(a)
+            | Self::Once(a)
+            | Self::Historically(a)
+            | Self::Previously(a)
+            | Self::WeakPreviously(a)
+            | Self::PrevDistinct(a) => [Some(a), None],
+            Self::And(a, b) | Self::Or(a, b) | Self::Implies(a, b) | Self::Since(a, b) => {
+                [Some(a), Some(b)]
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PlanError {
+    /// Cyclic, forward, or nonexistent operand.
+    InvalidOperand {
+        node: NodeId,
+        operand: NodeId,
+    },
+    InvalidRoot(NodeId),
+}
+
+/// An edge between adjacent indices, classified by exact equality of the
+/// original user states, not the monitor bits, a view, or an atom valuation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UserStep {
+    Stutter,
+    Change,
+}
+
+/// An opaque product-state component, comparable/hashable within one plan.
+/// Includes visible root labels and just the values needed by future steps.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MonitorBits(Box<[u64]>);
+
+impl MonitorBits {
+    fn get(&self, index: usize) -> bool {
+        self.0[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    fn set(&mut self, index: usize) {
+        self.0[index / 64] |= 1 << (index % 64);
+    }
+}
+
+pub(crate) struct MonitorPlan<A> {
+    nodes: Vec<Node<A>>,
+    /// Node slots in the packed state; None means evaluation scratch only.
+    slots: Vec<Option<usize>>,
+    roots: Vec<usize>,
+    bit_count: usize,
+}
+
+impl<A> MonitorPlan<A> {
+    /// `roots` are the formulas the caller will read, in label order.
+    pub(crate) fn new(nodes: Vec<Node<A>>, roots: &[NodeId]) -> Result<Self, PlanError> {
+        let mut retained = vec![false; nodes.len()];
+        for &root in roots {
+            *retained.get_mut(root.0).ok_or(PlanError::InvalidRoot(root))? = true;
+        }
+        for (index, node) in nodes.iter().enumerate() {
+            for operand in node.operands().into_iter().flatten() {
+                if operand.0 >= index {
+                    return Err(PlanError::InvalidOperand { node: NodeId(index), operand });
+                }
+            }
+            match *node {
+                Node::Once(_) | Node::Historically(_) | Node::Since(_, _) => retained[index] = true,
+                Node::Previously(a) | Node::WeakPreviously(a) => retained[a.0] = true,
+                Node::PrevDistinct(a) => {
+                    retained[a.0] = true;
+                    retained[index] = true;
+                }
+                _ => {}
+            }
+        }
+        let mut bit_count = 0;
+        let slots: Vec<_> = retained
+            .into_iter()
+            .map(|keep| {
+                keep.then(|| {
+                    let slot = bit_count;
+                    bit_count += 1;
+                    slot
+                })
+            })
+            .collect();
+        let roots = roots.iter().map(|root| slots[root.0].unwrap()).collect();
+        Ok(Self { nodes, slots, roots, bit_count })
+    }
+
+    /// Observe index zero. `atom` evaluates leaves on this index's user state.
+    /// Evaluation is eager, including operands whose values may be needed at
+    /// later indices. A fallible leaf aborts rather than supplying a truth value.
+    pub(crate) fn initialize<E>(
+        &self,
+        atom: impl FnMut(&A) -> Result<bool, E>,
+    ) -> Result<MonitorBits, E> {
+        self.observe(None, atom)
+    }
+
+    /// Observe the next index. `previous` must come from this plan. Even a
+    /// stutter must be supplied: `previously` can change its output on one,
+    /// including when it occurs under another past operator.
+    pub(crate) fn advance<E>(
+        &self,
+        previous: &MonitorBits,
+        step: UserStep,
+        atom: impl FnMut(&A) -> Result<bool, E>,
+    ) -> Result<MonitorBits, E> {
+        assert_eq!(previous.0.len(), self.bit_count.div_ceil(64));
+        self.observe(Some((previous, step)), atom)
+    }
+
+    /// Read a designated root by its position in the plan's `roots` list.
+    /// `bits` must come from this plan.
+    pub(crate) fn label(&self, bits: &MonitorBits, root: usize) -> Option<bool> {
+        self.roots.get(root).map(|&slot| bits.get(slot))
+    }
+
+    fn observe<E>(
+        &self,
+        previous: Option<(&MonitorBits, UserStep)>,
+        mut atom: impl FnMut(&A) -> Result<bool, E>,
+    ) -> Result<MonitorBits, E> {
+        let mut now: Vec<bool> = Vec::with_capacity(self.nodes.len());
+        let mut bits = MonitorBits(vec![0; self.bit_count.div_ceil(64)].into_boxed_slice());
+        let prior = |bits: &MonitorBits, node: NodeId| bits.get(self.slots[node.0].unwrap());
+        for (index, node) in self.nodes.iter().enumerate() {
+            let me = NodeId(index);
+            let value = match *node {
+                Node::Atom(ref atom_id) => atom(atom_id)?,
+                Node::Not(a) => !now[a.0],
+                Node::And(a, b) => now[a.0] && now[b.0],
+                Node::Or(a, b) => now[a.0] || now[b.0],
+                Node::Implies(a, b) => !now[a.0] || now[b.0],
+                Node::Once(a) => now[a.0] || previous.is_some_and(|(p, _)| prior(p, me)),
+                Node::Historically(a) => now[a.0] && previous.is_none_or(|(p, _)| prior(p, me)),
+                Node::Since(a, b) => {
+                    now[b.0] || (now[a.0] && previous.is_some_and(|(p, _)| prior(p, me)))
+                }
+                Node::Previously(a) => previous.is_some_and(|(p, _)| prior(p, a)),
+                Node::WeakPreviously(a) => previous.is_none_or(|(p, _)| prior(p, a)),
+                Node::PrevDistinct(a) => match previous {
+                    None => false,
+                    Some((p, UserStep::Change)) => prior(p, a),
+                    // The previous run's last index is unchanged on a stutter.
+                    Some((p, UserStep::Stutter)) => prior(p, me),
+                },
+            };
+            now.push(value);
+            if let Some(slot) = self.slots[index]
+                && value
+            {
+                bits.set(slot);
+            }
+        }
+        Ok(bits)
+    }
+}
+
+#[cfg(test)]
+#[path = "past/tests.rs"]
+mod tests;

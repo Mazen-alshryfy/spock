@@ -26,11 +26,13 @@ use serde::{Deserialize, Serialize};
 
 pub mod bitvec;
 mod branching;
+mod past;
 mod trace;
 mod validate;
 mod value;
 
 pub use branching::{BranchFormula, BranchOp};
+pub use past::PastFormula;
 pub use trace::{Event, Seen, Trace};
 pub use validate::Invalid;
 pub use value::{Value, abstract_atom, positional};
@@ -538,6 +540,9 @@ pub enum Temporal {
     /// A state formula of branching time, checked at every initial state. Only at the root:
     /// its path quantifiers do not range over the enclosing path of an LTL formula.
     Branch(Box<BranchFormula>),
+    /// A closed history predicate. Currently supported only directly under a whole-property
+    /// `Always`. It is not a state predicate: the same state can have different histories.
+    Past(Box<PastFormula>),
 }
 
 /// `weakly_fair(..)` or `strongly_fair(..)` of an action, for every combination of the binders'
@@ -871,6 +876,7 @@ impl Program {
 enum DropItem {
     Temporal(Temporal),
     Branch(BranchFormula),
+    Past(PastFormula),
     Expr(Expr),
     Step(Step),
     Pattern(Pattern),
@@ -1028,6 +1034,7 @@ pub fn drop_step(step: Step) {
 fn drain(mut work: Vec<DropItem>) {
     while let Some(item) = work.pop() {
         match item {
+            DropItem::Past(p) => p.into_children(|child| work.push(DropItem::Past(child))),
             DropItem::Branch(formula) => match formula {
                 BranchFormula::State(_) => {}
                 BranchFormula::Not(p) | BranchFormula::Paths(_, p) => {
@@ -1042,6 +1049,7 @@ fn drain(mut work: Vec<DropItem>) {
             },
             DropItem::Temporal(formula) => match formula {
                 Temporal::Branch(p) => work.push(DropItem::Branch(*p)),
+                Temporal::Past(p) => work.push(DropItem::Past(*p)),
                 Temporal::State(_, args) | Temporal::Step(_, args) => {
                     work.extend(args.into_iter().map(DropItem::Expr));
                 }

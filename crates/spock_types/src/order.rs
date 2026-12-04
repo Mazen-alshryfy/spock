@@ -340,8 +340,8 @@ fn temporal(t: &mut Temporal, new: &[ConstId]) {
 
 fn temporal_inner(t: &mut Temporal, new: &[ConstId]) {
     match t {
-        // Branch predicates refer to functions, not directly to constant IDs.
-        Temporal::Branch(_) => {}
+        // Both trees refer to functions, not directly to constant IDs.
+        Temporal::Branch(_) | Temporal::Past(_) => {}
         Temporal::State(_, args) | Temporal::Step(_, args) => {
             args.iter_mut().for_each(|a| expr(a, new))
         }

@@ -25,15 +25,15 @@ use std::{
     time::Duration,
 };
 
-use spock_ir::{ActionId, FnId, Program};
+use spock_ir::{ActionId, Program};
 
 use crate::{
     Backend, branch,
     clock::Instant,
     code::{Arg, Compiled, Fields, Predicate, Src},
     compile::compile,
-    hash, live,
-    properties::{self, Live},
+    hash, live, past,
+    properties::{self, Live, Lowered},
     report::{
         ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode, decode_fields,
         decode_overflowing, decode_state,
@@ -400,11 +400,15 @@ pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> R
                 };
             }
         };
-        let (program, initial) = (&*lowered.program, &lowered.initial[..]);
-        let (mut report, live) =
-            run(program, initial, &lowered.live, &lowered.branch, options, backend);
-        if !live {
+        let (mut report, reached_graph_checks) = run(&lowered, options, backend);
+        if !reached_graph_checks {
             report.unchecked = lowered.unchecked;
+        } else if lowered.past.plan.is_some() {
+            report.unchecked = lowered
+                .unchecked
+                .into_iter()
+                .filter(|name| report.unchecked.contains(name))
+                .collect();
         }
         report
     });
@@ -465,6 +469,12 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
     if !lowered.branch.formulas.is_empty() {
         return rejected(
             Error::new("branching properties require the CPU reachable-graph check")
+                .at(program.model.span),
+        );
+    }
+    if lowered.past.plan.is_some() {
+        return rejected(
+            Error::new("past properties require the CPU reachable-graph check")
                 .at(program.model.span),
         );
     }
@@ -581,14 +591,9 @@ fn temporal_error(err: Error) -> Outcome {
 }
 
 /// The report, and whether the post-search properties were reached.
-fn run(
-    program: &Program,
-    initial: &[FnId],
-    live: &Live,
-    branch: &branch::Properties<'_>,
-    options: &Options,
-    backend: Backend,
-) -> (Report, bool) {
+fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, bool) {
+    let (program, initial, live, branch, past) =
+        (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
     let started = Instant::now();
     let workers = threads::workers(options.workers);
     let store = Store::new(FIRST_LOG2, workers + 1);
@@ -601,8 +606,13 @@ fn run(
         elapsed: started.elapsed(),
         unchecked: Vec::new(),
     };
+    if past.plan.is_some()
+        && let Err(err) = past::product::check_model(&program.model)
+    {
+        return (report(0, 0, 0, temporal_error(err)), false);
+    }
     let mut fns = live.fns.clone();
-    fns.extend(branch.predicates.iter().map(|&(f, _)| (f, 1, 0)));
+    fns.extend(branch.predicates.iter().chain(&past.predicates).map(|&(f, _)| (f, 1, 0)));
     let mut compiled = match compile(program, initial, &fns, &mut heap, backend) {
         Ok(compiled) => compiled,
         Err(err) => {
@@ -679,7 +689,7 @@ fn run(
             cv: Condvar::new(),
         },
         done: AtomicBool::new(false),
-        record: !live.properties.is_empty() || !branch.formulas.is_empty(),
+        record: !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some(),
         key_at,
     };
     std::thread::scope(|s| {
@@ -703,9 +713,9 @@ fn run(
                 Some(stopped) => stopped,
                 None => search.levels(),
             };
-            // Neither LTL nor CTL gets a partial graph (e.g. a state-limit stop).
+            // No graph check gets a partial graph (e.g. a state-limit stop).
             if outcome == Outcome::Ok && shared.record {
-                let (outcome, unchecked) = search.temporal(live, branch);
+                let (outcome, unchecked) = search.temporal(live, branch, past);
                 return (outcome, depth, true, unchecked);
             }
             (outcome, depth, false, Vec::new())
@@ -988,9 +998,14 @@ impl Search<'_, '_> {
         }
     }
 
-    /// Both post-search checkers consume the same graph and numbering. The roots
-    /// are the entire first frontier; empty Init makes both checks vacuous.
-    fn temporal(&mut self, live: &Live, branch: &branch::Properties<'_>) -> (Outcome, Vec<String>) {
+    /// The post-search checkers share the complete user-state graph. The roots
+    /// are the entire first frontier; empty Init makes the checks vacuous.
+    fn temporal(
+        &mut self,
+        live: &Live,
+        branch: &branch::Properties<'_>,
+        past: &past::Properties,
+    ) -> (Outcome, Vec<String>) {
         let ids: Arc<[StateId]> = self.frontiers.iter().flat_map(|f| f.iter().copied()).collect();
         if ids.is_empty() {
             return (Outcome::Ok, Vec::new());
@@ -1003,6 +1018,7 @@ impl Search<'_, '_> {
                     .iter()
                     .map(|p| p.name.clone())
                     .chain(branch.formulas.iter().map(|(name, _)| (*name).to_owned()))
+                    .chain(past.names.iter().cloned())
                     .collect();
                 return (temporal_error(err), unchecked);
             }
@@ -1011,16 +1027,23 @@ impl Search<'_, '_> {
         if !live.properties.is_empty() {
             let outcome = self.liveness(live, &ids, graph.clone(), &initial);
             if outcome != Outcome::Ok {
-                let unchecked =
-                    branch.formulas.iter().map(|(name, _)| (*name).to_owned()).collect();
+                let unchecked = branch
+                    .formulas
+                    .iter()
+                    .map(|(name, _)| (*name).to_owned())
+                    .chain(past.names.iter().cloned())
+                    .collect();
                 return (outcome, unchecked);
             }
         }
-        if branch.formulas.is_empty() {
-            (Outcome::Ok, Vec::new())
-        } else {
-            self.branching(branch, &ids, graph, &initial)
+        if !branch.formulas.is_empty() {
+            let (outcome, mut unchecked) = self.branching(branch, &ids, graph.clone(), &initial);
+            if outcome != Outcome::Ok {
+                unchecked.extend(past.names.iter().cloned());
+                return (outcome, unchecked);
+            }
         }
+        self.past_safety(past, &ids, graph, &initial)
     }
 
     fn graph(&mut self, ids: &[StateId]) -> Result<live::Graph, Error> {
@@ -1116,6 +1139,55 @@ impl Search<'_, '_> {
         Outcome::TemporalViolated { name: lasso.name, trace, ending }
     }
 
+    fn past_safety(
+        &mut self,
+        past: &past::Properties,
+        ids: &Arc<[StateId]>,
+        graph: Arc<live::Graph>,
+        initial: &[u32],
+    ) -> (Outcome, Vec<String>) {
+        let Some(monitor) = &past.plan else { return (Outcome::Ok, Vec::new()) };
+        let plan = live::state_plan(&past.predicates);
+        let eval = Arc::new(live::Eval::new(&plan, graph));
+        if let Some(err) =
+            run_live(self.shared, self.crew.as_mut(), &eval, ids, live::Job::formulas(&plan))
+        {
+            return (temporal_error(err), past.names.clone());
+        }
+        let values = eval.values();
+        let failure = match past::product::check(
+            &self.shared.program.model,
+            &eval.graph,
+            initial,
+            monitor,
+            self.options.max_distinct,
+            |state, &atom| Ok(values.state(atom, state)),
+        ) {
+            Ok(None) => return (Outcome::Ok, Vec::new()),
+            Ok(Some(failure)) => failure,
+            Err(err) => return (temporal_error(err), past.names.clone()),
+        };
+        let states: Vec<_> = failure.states.iter().map(|&state| ids[state as usize]).collect();
+        let mut trace = vec![self.values(states[0])];
+        for step in states.windows(2) {
+            trace.push(if step[0] == step[1] {
+                self.values(step[1])
+            } else {
+                self.step_into(step[0], step[1])
+            });
+        }
+        let name = past.names[failure.root].clone();
+        // Only the failing root is decided; reaching it does not prove the others.
+        let unchecked = past
+            .names
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| k != failure.root)
+            .map(|(_, name)| name.clone())
+            .collect();
+        (Outcome::TemporalViolated { name, trace, ending: Ending::Prefix }, unchecked)
+    }
+
     fn branching(
         &mut self,
         branch: &branch::Properties<'_>,
@@ -1123,7 +1195,7 @@ impl Search<'_, '_> {
         graph: Arc<live::Graph>,
         initial: &[u32],
     ) -> (Outcome, Vec<String>) {
-        let plan = live::branch_plan(&branch.predicates);
+        let plan = live::state_plan(&branch.predicates);
         let eval = Arc::new(live::Eval::new(&plan, graph));
         if let Some(err) =
             run_live(self.shared, self.crew.as_mut(), &eval, ids, live::Job::formulas(&plan))

@@ -505,6 +505,9 @@ pub(crate) fn branching_eligibility(program: &Program) -> Result<(), Ineligible>
     if program.model.properties.iter().any(|p| matches!(p.formula, spock_ir::Temporal::Branch(_))) {
         return Err(Ineligible::new("branching-time properties require the CPU reachable graph"));
     }
+    if program.model.properties.iter().any(|p| p.formula.past_safety().is_some()) {
+        return Err(Ineligible::new("past-time properties require the CPU history check"));
+    }
     Ok(())
 }
 
