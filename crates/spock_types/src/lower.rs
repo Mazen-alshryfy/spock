@@ -3462,10 +3462,16 @@ impl<'a> Lowerer<'a> {
             }
         }
         let wild = |p: &ir::Pattern| matches!(p, ir::Pattern::Wild | ir::Pattern::Bind(_));
+        if !split.is_empty() && split.iter().all(|row| wild(row[0])) {
+            let rows = split.iter().map(|row| row[1..].to_vec()).collect();
+            let mut witness = crate::grow_stack(|| self.uncovered(tys, rows))?;
+            witness.insert(0, "_".into());
+            return Some(witness);
+        }
         let Some(heads) = self.heads(ty) else {
             // Only a wildcard covers every value of a type without constructors, such as `Int`.
             let rows = split.iter().filter(|row| wild(row[0])).map(|row| row[1..].to_vec());
-            let mut witness = self.uncovered(tys, rows.collect())?;
+            let mut witness = crate::grow_stack(|| self.uncovered(tys, rows.collect()))?;
             witness.insert(0, "_".into());
             return Some(witness);
         };
@@ -3486,7 +3492,8 @@ impl<'a> Lowerer<'a> {
             });
             let fields: Vec<Ty> =
                 head.fields.iter().map(|f| f.1).chain(tys.iter().copied()).collect();
-            if let Some(mut witness) = self.uncovered(&fields, rows.collect()) {
+            if let Some(mut witness) = crate::grow_stack(|| self.uncovered(&fields, rows.collect()))
+            {
                 let rest = witness.split_off(arity);
                 return Some(std::iter::once(head.write(&witness)).chain(rest).collect());
             }
