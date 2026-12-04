@@ -21,6 +21,12 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.short_circuit_choose_example
 #print axioms TypedTLA.tdiv_neg_example
 #print axioms TypedTLA.stuttering_invariance
+#print axioms TypedTLA.alwaysStep_false_iff
+#print axioms TypedTLA.eventuallyStep_true_iff
+#print axioms TypedTLA.neg_alwaysStep
+#print axioms TypedTLA.neg_eventuallyStep
+#print axioms TypedTLA.weakFair_iff_formula
+#print axioms TypedTLA.strongFair_iff_formula
 #print axioms TypedTLA.wd_adequacy
 #print axioms TypedTLA.wd_inv_sound
 #print axioms TypedTLA.two_stage_strengthening_sound

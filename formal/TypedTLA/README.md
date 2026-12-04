@@ -9,7 +9,7 @@ of **Typed Temporal Logic of Actions (Typed TLA)** (`paper/typed-tla.tex`).
 lake build
 ```
 
-Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` audit in ~3 seconds).
+Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` audit in seconds).
 
 ## Mechanized Theorems
 
@@ -20,7 +20,9 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 | Prop. 3.2 (Order Independence of Well-Defined Quantifiers) | `TypedTLA/Order.lean` | `forall_order_indep` |
 | Thm. 3.3 (Static Type Soundness) | `TypedTLA/Eval.lean` | `type_soundness` |
 | Remark 4.1 (Comprehension Filter Counterexample) | `TypedTLA/Eval.lean` | `comprehension_filter_counterexample` |
-| Thm. 3.4 (Stuttering Invariance: `□`, `◇`, `⇝`, `WF`, `SF`) | `TypedTLA/Temporal.lean` | `stuttering_invariance` |
+| Thm. 3.4 (Stuttering Invariance: `□`, `◇`, `⇝`, `WF`, `SF`, and step predicates under `□` and `◇`) | `TypedTLA/Temporal.lean` | `stuttering_invariance` |
+| Step predicates: `□([A]_v ∨ ψ)` and `◇(⟨A⟩_v ∧ ψ)` are each other's negation, and are TLA's `□[A]_v` and `◇⟨A⟩_v` | `TypedTLA/Temporal.lean` | `neg_alwaysStep`, `neg_eventuallyStep`, `alwaysStep_false_iff`, `eventuallyStep_true_iff` |
+| `WF` and `SF` are formulas of the logic | `TypedTLA/Temporal.lean` | `weakFair_iff_formula`, `strongFair_iff_formula` |
 | Lemma 4.1 (Adequacy of `wd`) | `TypedTLA/Inductive.lean` | `wd_adequacy` |
 | Thm. 4.2 (Soundness of `wd`-INV) | `TypedTLA/Inductive.lean` | `wd_inv_sound` |
 | Thm. 4.3 (Soundness of Two-Stage Premise Strengthening) | `TypedTLA/Inductive.lean` | `two_stage_strengthening_sound` |
@@ -29,3 +31,19 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 | Thm. 5.1 (Soundness & Completeness of Frontier Conformance) | `TypedTLA/Trace.lean` | `frontier_sound_and_complete` |
 | Monotonicity of Frontier Emptiness | `TypedTLA/Trace.lean` | `frontier_empty_monotone` |
 | Unenabled Action Label Discipline | `TypedTLA/Trace.lean` | `unenabled_label_cannot_step` |
+
+## Not mechanized
+
+What spock implements and this development doesn't yet prove anything about. Each is tested
+against TLC and against spock's other engines; a change to any of them comes with its
+statement and proof here.
+
+- The evaluation of actions (`require`, `any`, `one_of`): the transition relation is abstract.
+- Refinement mappings (`refines .. via`, RFD0005).
+- Symmetry reduction (RFD0007).
+- State and step constraints.
+- The search for fair cycles that decides a temporal property on a finite graph (RFD0006).
+- The operators beyond the expression core of `Syntax.lean`: subtraction, multiplication and
+  comparison, set union and difference, map update, sequences beyond `head` and `tail`,
+  structs, variants and `match`.
+- EPR decidability (the paper's Prop. 4.5), a classical argument proved on paper.

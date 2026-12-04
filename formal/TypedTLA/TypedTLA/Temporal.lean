@@ -6,10 +6,13 @@ Formalizes:
 - Infinite behaviors `Behavior S := Nat → S`,
 - Complete linear-time temporal operators without `○`: state predicates, boolean
   connectives, `Always` (`□`), `Eventually` (`◇`), `LeadsTo` (`⇝`),
+- Step predicates, where the engine takes them (RFD0006): under `□` as `[A]_v`, which a
+  stutter satisfies, and under `◇` as `⟨A⟩_v`, which it doesn't, each beside any formula,
 - Action enablement (`Enabled`), weak fairness (`WF`), and strong fairness (`SF`),
 - Stuttering equivalence via monotone surjective reindexing (`StutterStep` / `StutterEquiv`),
 - **Theorem 3.3 (`stuttering_invariance`):** stuttering-equivalent behaviors agree on
-  `NextOrStutter`, every `TemporalFormula`, `WeakFair`, and `StrongFair`.
+  `NextOrStutter`, every `TemporalFormula`, `WeakFair`, and `StrongFair`,
+- `weakFair_iff_formula`, `strongFair_iff_formula`: fairness is a formula of the logic.
 -/
 
 namespace TypedTLA
@@ -38,7 +41,20 @@ def NonStutterStep {S : Type} (A : S → S → Prop) (s s' : S) : Prop :=
 def Enabled {S : Type} (A : S → S → Prop) (s : S) : Prop :=
   ∃ s', NonStutterStep A s s'
 
-/-- Stuttering-invariant temporal formulas (without next-state operator `○`). -/
+/-- Stuttering-invariant temporal formulas (without next-state operator `○`).
+
+A predicate of a step has no constructor of its own: alone, it would tell a behavior from the
+same behavior with a stutter before its first step. It comes under the operator that makes
+it insensitive to stutters, as in the engine (RFD0006, "Step predicates"), where the nearest
+of `always` and `eventually` above a step predicate decides how a stutter counts:
+
+- `alwaysStep A ψ` is `□([A]_v ∨ ψ)`: at every point, the step is an `A` step or a stutter,
+  or `ψ` holds from there. TLA's `□[A]_v` is `alwaysStep A ⊥`.
+- `eventuallyStep A ψ` is `◇(⟨A⟩_v ∧ ψ)`: at some point, the step is an `A` step that isn't
+  a stutter, and `ψ` holds from there. TLA's `◇⟨A⟩_v` is `eventuallyStep A ⊤`.
+
+A state predicate beside a step predicate is part of the action (`[A ∨ P]_v`), and `∧` under
+`□` and `∨` under `◇` distribute, so these two say every formula the engine accepts. -/
 inductive TemporalFormula (S : Type) where
   | state (P : S → Prop) : TemporalFormula S
   | neg (φ : TemporalFormula S) : TemporalFormula S
@@ -47,6 +63,12 @@ inductive TemporalFormula (S : Type) where
   | always (φ : TemporalFormula S) : TemporalFormula S
   | eventually (φ : TemporalFormula S) : TemporalFormula S
   | leadsTo (φ ψ : TemporalFormula S) : TemporalFormula S
+  | alwaysStep (A : S → S → Prop) (ψ : TemporalFormula S) : TemporalFormula S
+  | eventuallyStep (A : S → S → Prop) (ψ : TemporalFormula S) : TemporalFormula S
+
+/-- `[A]_v` at a step: an `A` step, or a stutter. -/
+def StepOrStutter {S : Type} (A : S → S → Prop) (s s' : S) : Prop :=
+  A s s' ∨ s' = s
 
 /-- Temporal satisfaction `σ ⊨ φ`. -/
 def Satisfies {S : Type} : Behavior S → TemporalFormula S → Prop
@@ -57,6 +79,8 @@ def Satisfies {S : Type} : Behavior S → TemporalFormula S → Prop
   | σ, .always φ => ∀ k, Satisfies (σ.drop k) φ
   | σ, .eventually φ => ∃ k, Satisfies (σ.drop k) φ
   | σ, .leadsTo φ ψ => ∀ k, Satisfies (σ.drop k) φ → ∃ m, m ≥ k ∧ Satisfies (σ.drop m) ψ
+  | σ, .alwaysStep A ψ => ∀ k, StepOrStutter A (σ k) (σ (k + 1)) ∨ Satisfies (σ.drop k) ψ
+  | σ, .eventuallyStep A ψ => ∃ k, NonStutterStep A (σ k) (σ (k + 1)) ∧ Satisfies (σ.drop k) ψ
 
 /-- Weak fairness `WF(A)`: `□◇(¬Enabled(A)) ∨ □◇⟨A⟩`. -/
 def WeakFair {S : Type} (A : S → S → Prop) (σ : Behavior S) : Prop :=
@@ -103,6 +127,23 @@ theorem StutterMap.surj {f : Nat → Nat} (hf : StutterMap f) : ∀ n, ∃ i, f 
         · omega
         · exact ⟨m + 1, by omega⟩
 
+/-- Every `n` has a last index sent to it: the one whose step is `σ₂`'s step from `n`. -/
+theorem StutterMap.last {f : Nat → Nat} (hf : StutterMap f) (n : Nat) :
+    ∃ i, f i = n ∧ f (i + 1) = n + 1 := by
+  rcases hf.surj (n + 1) with ⟨N, hN⟩
+  suffices ∀ k, n + 1 ≤ f k → ∃ i, f i = n ∧ f (i + 1) = n + 1 from
+    this N (Nat.le_of_eq hN.symm)
+  intro k
+  induction k with
+  | zero => rw [hf.zero]; omega
+  | succ m ihm =>
+    intro hm
+    by_cases hprev : n + 1 ≤ f m
+    · exact ihm hprev
+    · rcases hf.step m with hs | hs
+      · omega
+      · exact ⟨m, by omega, by omega⟩
+
 /-- One behavior `σ₁` is a stuttering expansion of `σ₂` via `f`. -/
 def StutterRefines {S : Type} (σ₁ σ₂ : Behavior S) : Prop :=
   ∃ f, StutterMap f ∧ ∀ i, σ₁ i = σ₂ (f i)
@@ -124,6 +165,15 @@ private theorem drop_stutterMap {f : Nat → Nat} (hf : StutterMap f) (k : Nat) 
     refine ⟨j, ?_⟩
     have hle : f j ≤ f (k + j) := hf.mono (Nat.le_add_left j k)
     omega
+
+/-- A suffix of a stuttering expansion is a stuttering expansion of the suffix it maps to. -/
+private theorem stutterRefines_drop {S : Type} {σ₁ σ₂ : Behavior S} {f : Nat → Nat}
+    (hf : StutterMap f) (hEq : ∀ i, σ₁ i = σ₂ (f i)) (k : Nat) :
+    StutterRefines (σ₁.drop k) (σ₂.drop (f k)) := by
+  refine ⟨fun i => f (k + i) - f k, drop_stutterMap hf k, fun i => ?_⟩
+  simp only [Behavior.drop, hEq]
+  have hle : f k ≤ f (k + i) := hf.mono (Nat.le_add_right k i)
+  congr 1; omega
 
 theorem stutterRefines_nextOrStutter {S : Type} {R : S → S → Prop} {σ₁ σ₂ : Behavior S}
     (h : StutterRefines σ₁ σ₂) :
@@ -247,98 +297,172 @@ theorem stutterRefines_satisfies {S : Type} {σ₁ σ₂ : Behavior S}
         have hle : f m ≤ f (m + i) := hf.mono (Nat.le_add_right m i)
         congr 1; omega
       exact ⟨m, hkm, (ih2 hdrop2).2 hn⟩
+  | alwaysStep A ψ ih =>
+    rcases h with ⟨f, hf, hEq⟩
+    simp only [Satisfies]
+    constructor
+    · intro h1 n
+      -- The last index sent to `n`: its step in `σ₁` is `σ₂`'s step from `n`.
+      rcases hf.last n with ⟨i, hi, hi1⟩
+      have hdrop := stutterRefines_drop hf hEq i
+      rw [hi] at hdrop
+      rcases h1 i with hstep | hψ
+      · left
+        rw [hEq i, hEq (i + 1), hi, hi1] at hstep
+        exact hstep
+      · exact Or.inr ((ih hdrop).1 hψ)
+    · intro h2 k
+      rcases hf.step k with hs | hs
+      · -- `σ₁` stutters here.
+        left; right
+        rw [hEq k, hEq (k + 1), hs]
+      · rcases h2 (f k) with hstep | hψ
+        · left
+          rw [hEq k, hEq (k + 1), hs]
+          exact hstep
+        · exact Or.inr ((ih (stutterRefines_drop hf hEq k)).2 hψ)
+  | eventuallyStep A ψ ih =>
+    rcases h with ⟨f, hf, hEq⟩
+    simp only [Satisfies]
+    constructor
+    · intro ⟨k, ⟨hA, hne⟩, hψ⟩
+      rw [hEq k, hEq (k + 1)] at hA hne
+      rcases hf.step k with hs | hs
+      · rw [hs] at hne; exact False.elim (hne rfl)
+      · rw [hs] at hA hne
+        exact ⟨f k, ⟨hA, hne⟩, (ih (stutterRefines_drop hf hEq k)).1 hψ⟩
+    · intro ⟨n, ⟨hA, hne⟩, hψ⟩
+      rcases hf.last n with ⟨i, hi, hi1⟩
+      have hdrop := stutterRefines_drop hf hEq i
+      rw [hi] at hdrop
+      refine ⟨i, ⟨?_, ?_⟩, (ih hdrop).2 hψ⟩
+      · rw [hEq i, hEq (i + 1), hi, hi1]; exact hA
+      · rw [hEq i, hEq (i + 1), hi, hi1]; exact hne
 
-private theorem stutterRefines_infNonStutter {S : Type} {A : S → S → Prop} {σ₁ σ₂ : Behavior S}
-    (h : StutterRefines σ₁ σ₂) :
-    (∀ k, ∃ m, m ≥ k ∧ NonStutterStep A (σ₁ m) (σ₁ (m + 1))) ↔
-    (∀ k, ∃ m, m ≥ k ∧ NonStutterStep A (σ₂ m) (σ₂ (m + 1))) := by
-  rcases h with ⟨f, hf, hEq⟩
+/-! ## Step predicates and fairness, as formulas
+
+`alwaysStep` and `eventuallyStep` are TLA's `□[A]_v` and `◇⟨A⟩_v` when nothing stands beside
+the step predicate, each is the other's negation, and with them weak and strong fairness are
+formulas of the logic: Theorem 3.3 covers them as it covers any other. -/
+
+/-- `alwaysStep A ⊥` is `□[A]_v`: every step is an `A` step or a stutter. -/
+theorem alwaysStep_false_iff {S : Type} (A : S → S → Prop) (σ : Behavior S) :
+    Satisfies σ (.alwaysStep A (.state fun _ => False)) ↔ NextOrStutter A σ := by
+  simp only [Satisfies, StepOrStutter, NextOrStutter, or_false]
+
+/-- `eventuallyStep A ⊤` is `◇⟨A⟩_v`: some step is an `A` step that isn't a stutter. -/
+theorem eventuallyStep_true_iff {S : Type} (A : S → S → Prop) (σ : Behavior S) :
+    Satisfies σ (.eventuallyStep A (.state fun _ => True)) ↔
+      ∃ k, NonStutterStep A (σ k) (σ (k + 1)) := by
+  simp only [Satisfies, and_true]
+
+/-- `¬□([A]_v ∨ ψ)` is `◇(⟨¬A⟩_v ∧ ¬ψ)`: the engine pushes a negation to the predicates this
+way, so a step predicate under a negated `always` counts as one under `eventually`. -/
+theorem neg_alwaysStep {S : Type} (A : S → S → Prop) (ψ : TemporalFormula S) (σ : Behavior S) :
+    Satisfies σ (.neg (.alwaysStep A ψ)) ↔
+      Satisfies σ (.eventuallyStep (fun s s' => ¬ A s s') (.neg ψ)) := by
+  simp only [Satisfies, StepOrStutter, NonStutterStep]
   constructor
-  · intro h1 k
-    rcases hf.surj k with ⟨i₀, hi₀⟩
-    rcases h1 i₀ with ⟨m, him, hA, hne⟩
-    rw [hEq m, hEq (m + 1)] at hA hne
-    rcases hf.step m with hs | hs
-    · rw [hs] at hne; exact False.elim (hne rfl)
-    · rw [hs] at hA hne
-      refine ⟨f m, ?_, hA, hne⟩
-      rw [← hi₀]; exact hf.mono him
-  · intro h2 k
-    rcases h2 (f k) with ⟨n, hfn, hA, hne⟩
-    rcases hf.surj (n + 1) with ⟨N, hN⟩
-    have hstep : ∃ m, f m = n ∧ f (m + 1) = n + 1 := by
-      suffices ∀ j, n + 1 ≤ f j → ∃ m, f m = n ∧ f (m + 1) = n + 1 from this N (Nat.le_of_eq hN.symm)
-      intro j
-      induction j with
-      | zero => rw [hf.zero]; omega
-      | succ m ihm =>
-        intro hm
-        by_cases hprev : n + 1 ≤ f m
-        · exact ihm hprev
-        · rcases hf.step m with hs | hs
-          · omega
-          · exact ⟨m, by omega, by omega⟩
-    rcases hstep with ⟨m, hm, hm1⟩
-    have hmk : k ≤ m := by
-      by_cases hlt : m < k
-      · have hle : f (m + 1) ≤ f k := hf.mono hlt
-        omega
-      · omega
-    refine ⟨m, hmk, ?_, ?_⟩
-    · rw [hEq m, hEq (m + 1), hm, hm1]; exact hA
-    · rw [hEq m, hEq (m + 1), hm, hm1]; exact hne
+  · intro h
+    rcases Classical.not_forall.mp h with ⟨k, hk⟩
+    exact ⟨k, ⟨fun hA => hk (Or.inl (Or.inl hA)), fun hs => hk (Or.inl (Or.inr hs))⟩,
+      fun hψ => hk (Or.inr hψ)⟩
+  · intro ⟨k, ⟨hA, hs⟩, hψ⟩ h
+    rcases h k with (hA' | hs') | hψ'
+    · exact hA hA'
+    · exact hs hs'
+    · exact hψ hψ'
+
+/-- `¬◇(⟨A⟩_v ∧ ψ)` is `□([¬A]_v ∨ ¬ψ)`. -/
+theorem neg_eventuallyStep {S : Type} (A : S → S → Prop) (ψ : TemporalFormula S)
+    (σ : Behavior S) :
+    Satisfies σ (.neg (.eventuallyStep A ψ)) ↔
+      Satisfies σ (.alwaysStep (fun s s' => ¬ A s s') (.neg ψ)) := by
+  simp only [Satisfies, StepOrStutter, NonStutterStep]
+  constructor
+  · intro h k
+    by_cases hψ : Satisfies (σ.drop k) ψ
+    · left
+      by_cases hs : σ (k + 1) = σ k
+      · exact Or.inr hs
+      · exact Or.inl fun hA => h ⟨k, ⟨hA, hs⟩, hψ⟩
+    · exact Or.inr hψ
+  · intro h ⟨k, ⟨hA, hs⟩, hψ⟩
+    rcases h k with (hA' | hs') | hψ'
+    · exact hA' hA
+    · exact hs hs'
+    · exact hψ' hψ
+
+/-- `□◇P` of a state predicate, on the behavior itself. -/
+private theorem always_eventually_state_iff {S : Type} (P : S → Prop) (σ : Behavior S) :
+    Satisfies σ (.always (.eventually (.state P))) ↔ ∀ k, ∃ m, m ≥ k ∧ P (σ m) := by
+  simp only [Satisfies, Behavior.drop, Nat.add_zero]
+  constructor
+  · intro h k
+    rcases h k with ⟨j, hj⟩
+    exact ⟨k + j, Nat.le_add_right k j, hj⟩
+  · intro h k
+    rcases h k with ⟨m, hkm, hm⟩
+    exact ⟨m - k, by rw [Nat.add_sub_of_le hkm]; exact hm⟩
+
+/-- `□◇⟨A⟩_v`, on the behavior itself. -/
+private theorem always_eventuallyStep_iff {S : Type} (A : S → S → Prop) (σ : Behavior S) :
+    Satisfies σ (.always (.eventuallyStep A (.state fun _ => True))) ↔
+      ∀ k, ∃ m, m ≥ k ∧ NonStutterStep A (σ m) (σ (m + 1)) := by
+  simp only [Satisfies, Behavior.drop, and_true]
+  constructor
+  · intro h k
+    rcases h k with ⟨j, hj⟩
+    exact ⟨k + j, Nat.le_add_right k j, by rw [Nat.add_assoc]; exact hj⟩
+  · intro h k
+    rcases h k with ⟨m, hkm, hm⟩
+    refine ⟨m - k, ?_⟩
+    rw [← Nat.add_assoc, Nat.add_sub_of_le hkm]
+    exact hm
+
+/-- Weak fairness is the formula `□◇¬Enabled(A) ∨ □◇⟨A⟩_v`. -/
+theorem weakFair_iff_formula {S : Type} (A : S → S → Prop) (σ : Behavior S) :
+    WeakFair A σ ↔
+      Satisfies σ (.or (.always (.eventually (.state fun s => ¬ Enabled A s)))
+        (.always (.eventuallyStep A (.state fun _ => True)))) := by
+  have h1 := always_eventually_state_iff (fun s => ¬ Enabled A s) σ
+  have h2 := always_eventuallyStep_iff A σ
+  simp only [Satisfies] at h1 h2 ⊢
+  unfold WeakFair
+  rw [h1, h2]
+
+/-- Strong fairness is the formula `◇□¬Enabled(A) ∨ □◇⟨A⟩_v`. -/
+theorem strongFair_iff_formula {S : Type} (A : S → S → Prop) (σ : Behavior S) :
+    StrongFair A σ ↔
+      Satisfies σ (.or (.eventually (.always (.state fun s => ¬ Enabled A s)))
+        (.always (.eventuallyStep A (.state fun _ => True)))) := by
+  have h2 := always_eventuallyStep_iff A σ
+  simp only [Satisfies] at h2 ⊢
+  unfold StrongFair
+  rw [h2]
+  simp only [Behavior.drop, Nat.add_zero]
+  constructor
+  · rintro (⟨k, hk⟩ | h)
+    · exact Or.inl ⟨k, fun d => hk (k + d) (Nat.le_add_right k d)⟩
+    · exact Or.inr h
+  · rintro (⟨k, hk⟩ | h)
+    · refine Or.inl ⟨k, fun m hkm => ?_⟩
+      have := hk (m - k)
+      rw [Nat.add_sub_of_le hkm] at this
+      exact this
+    · exact Or.inr h
 
 theorem stutterRefines_weakFair {S : Type} {A : S → S → Prop} {σ₁ σ₂ : Behavior S}
     (h : StutterRefines σ₁ σ₂) :
     WeakFair A σ₁ ↔ WeakFair A σ₂ := by
-  have h1 := stutterRefines_satisfies h (.always (.eventually (.state (fun s => ¬ Enabled A s))))
-  have h2 := stutterRefines_infNonStutter (A := A) h
-  unfold WeakFair
-  constructor
-  · intro hw
-    rcases hw with hdis | hact
-    · left
-      intro k
-      have : Satisfies σ₁ (.always (.eventually (.state (fun s => ¬ Enabled A s)))) := by
-        intro j; rcases hdis j with ⟨m, hjm, hne⟩; exact ⟨m - j, by simp [Satisfies, Behavior.drop]; rw [Nat.add_sub_of_le hjm]; exact hne⟩
-      rcases h1.1 this k with ⟨d, hd⟩
-      exact ⟨k + d, Nat.le_add_right k d, hd⟩
-    · exact Or.inr (h2.1 hact)
-  · intro hw
-    rcases hw with hdis | hact
-    · left
-      intro k
-      have : Satisfies σ₂ (.always (.eventually (.state (fun s => ¬ Enabled A s)))) := by
-        intro j; rcases hdis j with ⟨m, hjm, hne⟩; exact ⟨m - j, by simp [Satisfies, Behavior.drop]; rw [Nat.add_sub_of_le hjm]; exact hne⟩
-      rcases h1.2 this k with ⟨d, hd⟩
-      exact ⟨k + d, Nat.le_add_right k d, hd⟩
-    · exact Or.inr (h2.2 hact)
+  rw [weakFair_iff_formula, weakFair_iff_formula]
+  exact stutterRefines_satisfies h _
 
 theorem stutterRefines_strongFair {S : Type} {A : S → S → Prop} {σ₁ σ₂ : Behavior S}
     (h : StutterRefines σ₁ σ₂) :
     StrongFair A σ₁ ↔ StrongFair A σ₂ := by
-  have h1 := stutterRefines_satisfies h (.eventually (.always (.state (fun s => ¬ Enabled A s))))
-  have h2 := stutterRefines_infNonStutter (A := A) h
-  unfold StrongFair
-  constructor
-  · intro hs
-    rcases hs with hdis | hact
-    · left
-      have : Satisfies σ₁ (.eventually (.always (.state (fun s => ¬ Enabled A s)))) := by
-        rcases hdis with ⟨k, hk⟩
-        exact ⟨k, fun d => hk (k + d) (Nat.le_add_right k d)⟩
-      rcases h1.1 this with ⟨k, hk⟩
-      exact ⟨k, fun m hkm => by have := hk (m - k); simp [Satisfies, Behavior.drop, Nat.add_sub_of_le hkm] at this; exact this⟩
-    · exact Or.inr (h2.1 hact)
-  · intro hs
-    rcases hs with hdis | hact
-    · left
-      have : Satisfies σ₂ (.eventually (.always (.state (fun s => ¬ Enabled A s)))) := by
-        rcases hdis with ⟨k, hk⟩
-        exact ⟨k, fun d => hk (k + d) (Nat.le_add_right k d)⟩
-      rcases h1.2 this with ⟨k, hk⟩
-      exact ⟨k, fun m hkm => by have := hk (m - k); simp [Satisfies, Behavior.drop, Nat.add_sub_of_le hkm] at this; exact this⟩
-    · exact Or.inr (h2.2 hact)
+  rw [strongFair_iff_formula, strongFair_iff_formula]
+  exact stutterRefines_satisfies h _
 
 /-- **Theorem 3.3 (Stuttering Invariance):**
 Stuttering-equivalent behaviors agree on initial states, `NextOrStutter`, every
