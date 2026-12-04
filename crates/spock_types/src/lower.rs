@@ -117,12 +117,14 @@ fn lower_files(
             files.push(unit.path.clone());
         }
     }
+    let mut program = ir::Program::default();
+    program.files = files;
     let mut lowerer = Lowerer {
         units,
         cur: 0,
         model,
         allow_abstract,
-        program: ir::Program { files, ..ir::Program::default() },
+        program,
         expect: crate::Expect::Ok,
         specs: HashMap::new(),
         types: HashMap::new(),
@@ -451,9 +453,9 @@ const MAX_EXPR_DEPTH: usize = 512;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_EXPR_DEPTH: usize = 12_000;
 
-// On `wasm32`, WebKit's Worker stack (~512 KiB) overflows in `spock_engine::compile::Compiler::step`
-// around ~320 nested `ir::Step` nodes after JSC warms up; weight step statements at 2 on `wasm32`
-// so `steplets` cap cleanly at ~255 before reaching the engine.
+// On `wasm32`, WebKit's Worker stack (~512 KiB) overflows in `spock_engine::hoist::Hoist::step`
+// around ~350 nested `ir::Step::Let` nodes; weight step statements at 2 on `wasm32` until
+// `Hoist::step` and `Compiler::step` walk `Step::Let` chains iteratively.
 #[cfg(target_arch = "wasm32")]
 const COST_STEP_STMT: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
@@ -464,9 +466,6 @@ const COST_ELIF: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
 const COST_ELIF: usize = 1;
 
-#[cfg(target_arch = "wasm32")]
-const COST_CHAIN: usize = 2;
-#[cfg(not(target_arch = "wasm32"))]
 const COST_CHAIN: usize = 1;
 
 fn too_deep_message() -> String {
@@ -474,7 +473,8 @@ fn too_deep_message() -> String {
     {
         format!(
             "expression is nested deeper than {MAX_EXPR_DEPTH} levels \
-             (nested calls, blocks, and lists count as several)"
+             (the wasm build's limit, with nested calls, blocks, and lists counting as several; \
+             installed `spock` allows 12,000)"
         )
     }
     #[cfg(not(target_arch = "wasm32"))]

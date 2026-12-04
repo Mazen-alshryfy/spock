@@ -266,45 +266,44 @@ impl<'p> Validator<'p> {
         Ok(())
     }
 
-    fn step(&self, step: &Step, scope: &Scope) -> Result {
-        crate::grow_stack(|| self.step_inner(step, scope))
-    }
-
-    fn step_inner(&self, step: &Step, scope: &Scope) -> Result {
-        match step {
-            Step::Yield(state) => self.expr(state, scope),
-            Step::Stop => Ok(()),
-            Step::Let { local, value, then } => {
-                self.local(*local, value.span, scope)?;
-                self.expr(value, scope)?;
-                self.step(then, scope)
-            }
-            Step::OneOf { local, domain, then } => {
-                self.local(*local, Span::default(), scope)?;
-                self.domain(domain, Span::default(), scope)?;
-                self.step(then, scope)
-            }
-            Step::Any(branches) => branches.iter().try_for_each(|b| self.step(b, scope)),
-            Step::If { cond, then, otherwise } => {
-                self.expr(cond, scope)?;
-                self.step(then, scope)?;
-                self.step(otherwise, scope)
-            }
-            Step::Match { scrutinee, arms } => {
-                self.expr(scrutinee, scope)?;
-                for (pattern, arm) in arms {
-                    self.pattern(pattern, scrutinee.span, scope)?;
-                    self.step(arm, scope)?;
+    fn step(&self, root: &Step, scope: &Scope) -> Result {
+        let mut todo = vec![root];
+        while let Some(step) = todo.pop() {
+            match step {
+                Step::Yield(state) => self.expr(state, scope)?,
+                Step::Stop => {}
+                Step::Let { local, value, then } => {
+                    self.local(*local, value.span, scope)?;
+                    self.expr(value, scope)?;
+                    todo.push(then);
                 }
-                Ok(())
-            }
-            Step::Bind { local, action, args, then } => {
-                let span = args.first().map_or_else(Span::default, |a| a.span);
-                self.local(*local, span, scope)?;
-                self.call(self.action_id(*action, span)?.params, args, span, scope)?;
-                self.step(then, scope)
+                Step::OneOf { local, domain, then } => {
+                    self.local(*local, Span::default(), scope)?;
+                    self.domain(domain, Span::default(), scope)?;
+                    todo.push(then);
+                }
+                Step::Any(branches) => todo.extend(branches.iter().rev()),
+                Step::If { cond, then, otherwise } => {
+                    self.expr(cond, scope)?;
+                    todo.push(otherwise);
+                    todo.push(then);
+                }
+                Step::Match { scrutinee, arms } => {
+                    self.expr(scrutinee, scope)?;
+                    for (pattern, _) in arms {
+                        self.pattern(pattern, scrutinee.span, scope)?;
+                    }
+                    todo.extend(arms.iter().rev().map(|(_, arm)| arm));
+                }
+                Step::Bind { local, action, args, then } => {
+                    let span = args.first().map_or_else(Span::default, |a| a.span);
+                    self.local(*local, span, scope)?;
+                    self.call(self.action_id(*action, span)?.params, args, span, scope)?;
+                    todo.push(then);
+                }
             }
         }
+        Ok(())
     }
 
     /// A call of a predicate on `states` states and then `args`.
@@ -392,11 +391,36 @@ impl<'p> Validator<'p> {
         }
     }
 
-    fn expr(&self, expr: &Expr, scope: &Scope) -> Result {
-        crate::grow_stack(|| self.expr_inner(expr, scope))
+    fn expr(&self, root: &Expr, scope: &Scope) -> Result {
+        let mut todo = vec![root];
+        while let Some(expr) = todo.pop() {
+            self.validate_expr_node(expr, scope, &mut todo)?;
+        }
+        Ok(())
     }
 
-    fn expr_inner(&self, expr: &Expr, scope: &Scope) -> Result {
+    fn push_domain<'a>(
+        &self,
+        d: &'a Domain,
+        span: Span,
+        scope: &Scope,
+        todo: &mut Vec<&'a Expr>,
+    ) -> Result {
+        match d {
+            Domain::Set(set) => {
+                todo.push(set);
+                Ok(())
+            }
+            Domain::Type(ty) => self.domain(&Domain::Type(*ty), span, scope),
+        }
+    }
+
+    fn validate_expr_node<'a>(
+        &self,
+        expr: &'a Expr,
+        scope: &Scope,
+        todo: &mut Vec<&'a Expr>,
+    ) -> Result {
         let span = expr.span;
         self.ty(expr.ty, span)?;
         match &expr.kind {
@@ -405,9 +429,12 @@ impl<'p> Validator<'p> {
             ExprKind::Const(id) => self.const_id(*id, span),
             ExprKind::Local(id) => self.local(*id, span, scope),
             ExprKind::Field(base, field) => {
-                self.expr(base, scope)?;
+                self.ty(base.ty, base.span)?;
                 match self.program.ty(base.ty) {
-                    Type::Def(id) if (*field as usize) < self.field_count(*id, span)? => Ok(()),
+                    Type::Def(id) if (*field as usize) < self.field_count(*id, span)? => {
+                        todo.push(base);
+                        Ok(())
+                    }
                     _ => Err(invalid(
                         span,
                         format!("field {field} of a {} doesn't exist", self.program.show(base.ty)),
@@ -415,9 +442,12 @@ impl<'p> Validator<'p> {
                 }
             }
             ExprKind::Component(base, i) => {
-                self.expr(base, scope)?;
+                self.ty(base.ty, base.span)?;
                 match self.program.ty(base.ty) {
-                    Type::Tuple(items) if (*i as usize) < items.len() => Ok(()),
+                    Type::Tuple(items) if (*i as usize) < items.len() => {
+                        todo.push(base);
+                        Ok(())
+                    }
                     _ => Err(invalid(
                         span,
                         format!("component {i} of a {} doesn't exist", self.program.show(base.ty)),
@@ -425,32 +455,51 @@ impl<'p> Validator<'p> {
                 }
             }
             ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
-                self.expr(a, scope)?;
-                self.expr(b, scope)
+                todo.push(b);
+                todo.push(a);
+                Ok(())
             }
-            ExprKind::Unary(_, a) => self.expr(a, scope),
+            ExprKind::Unary(_, a) => {
+                todo.push(a);
+                Ok(())
+            }
             ExprKind::Builtin(_, args)
             | ExprKind::Tuple(args)
             | ExprKind::Set(args)
-            | ExprKind::Seq(args) => args.iter().try_for_each(|a| self.expr(a, scope)),
-            ExprKind::Call(f, args) => self.call(self.fn_id(*f, span)?.params, args, span, scope),
+            | ExprKind::Seq(args) => {
+                todo.extend(args.iter().rev());
+                Ok(())
+            }
+            ExprKind::Call(f, args) => {
+                let params = self.fn_id(*f, span)?.params;
+                if args.len() != params as usize {
+                    return Err(invalid(
+                        span,
+                        format!("a call with {} arguments to {params} parameters", args.len()),
+                    ));
+                }
+                todo.extend(args.iter().rev());
+                Ok(())
+            }
             ExprKind::If { cond, then, otherwise } => {
-                self.expr(cond, scope)?;
-                self.expr(then, scope)?;
-                self.expr(otherwise, scope)
+                todo.push(otherwise);
+                todo.push(then);
+                todo.push(cond);
+                Ok(())
             }
             ExprKind::Match { scrutinee, arms } => {
-                self.expr(scrutinee, scope)?;
-                for (pattern, arm) in arms {
+                for (pattern, _) in arms {
                     self.pattern(pattern, span, scope)?;
-                    self.expr(arm, scope)?;
                 }
+                todo.extend(arms.iter().rev().map(|(_, arm)| arm));
+                todo.push(scrutinee);
                 Ok(())
             }
             ExprKind::Let { local, value, body } => {
                 self.local(*local, span, scope)?;
-                self.expr(value, scope)?;
-                self.expr(body, scope)
+                todo.push(body);
+                todo.push(value);
+                Ok(())
             }
             ExprKind::Struct(ty, fields) => {
                 let count = self.field_count(*ty, span)?;
@@ -464,51 +513,72 @@ impl<'p> Validator<'p> {
                         ),
                     ));
                 }
-                fields.iter().try_for_each(|f| self.expr(f, scope))
+                todo.extend(fields.iter().rev());
+                Ok(())
             }
             ExprKind::Ctor(ty, ctor, fields) => {
                 self.ctor(*ty, *ctor, fields.len(), span)?;
-                fields.iter().try_for_each(|f| self.expr(f, scope))
+                todo.extend(fields.iter().rev());
+                Ok(())
             }
-            ExprKind::Map(pairs) => pairs.iter().try_for_each(|(k, v)| {
-                self.expr(k, scope)?;
-                self.expr(v, scope)
-            }),
-            ExprKind::Update { base, updates } => {
-                self.expr(base, scope)?;
-                for (path, value) in updates {
-                    for step in path {
-                        if let PathStep::Index(key) = step {
-                            self.expr(key, scope)?;
-                        }
-                    }
-                    self.expr(value, scope)?;
+            ExprKind::Map(pairs) => {
+                for (k, v) in pairs.iter().rev() {
+                    todo.push(v);
+                    todo.push(k);
                 }
                 Ok(())
             }
+            ExprKind::Update { base, updates } => {
+                for (path, value) in updates.iter().rev() {
+                    todo.push(value);
+                    for step in path.iter().rev() {
+                        if let PathStep::Index(key) = step {
+                            todo.push(key);
+                        }
+                    }
+                }
+                todo.push(base);
+                Ok(())
+            }
             ExprKind::Quant { binders, body, .. } => {
-                self.binders(binders, span, scope)?;
-                self.expr(body, scope)
+                todo.push(body);
+                for (local, domain) in binders.iter().rev() {
+                    self.local(*local, span, scope)?;
+                    self.push_domain(domain, span, scope, todo)?;
+                }
+                Ok(())
             }
             ExprKind::Choose { local, domain, body } => {
                 self.local(*local, span, scope)?;
-                self.domain(domain, span, scope)?;
-                self.expr(body, scope)
+                todo.push(body);
+                self.push_domain(domain, span, scope, todo)
             }
             ExprKind::SetOf { binders, filter, value } => {
-                self.binders(binders, span, scope)?;
+                todo.push(value);
                 if let Some(filter) = filter {
-                    self.expr(filter, scope)?;
+                    todo.push(filter);
                 }
-                self.expr(value, scope)
+                for (local, domain) in binders.iter().rev() {
+                    self.local(*local, span, scope)?;
+                    self.push_domain(domain, span, scope, todo)?;
+                }
+                Ok(())
             }
             ExprKind::MapOf { local, domain, value } => {
                 self.local(*local, span, scope)?;
-                self.domain(domain, span, scope)?;
-                self.expr(value, scope)
+                todo.push(value);
+                self.push_domain(domain, span, scope, todo)
             }
             ExprKind::Enabled(action, args) => {
-                self.call(self.action_id(*action, span)?.params, args, span, scope)
+                let params = self.action_id(*action, span)?.params;
+                if args.len() != params as usize {
+                    return Err(invalid(
+                        span,
+                        format!("a call with {} arguments to {params} parameters", args.len()),
+                    ));
+                }
+                todo.extend(args.iter().rev());
+                Ok(())
             }
         }
     }

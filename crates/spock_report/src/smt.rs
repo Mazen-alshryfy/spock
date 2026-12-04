@@ -274,10 +274,9 @@ mod tests {
     use super::*;
 
     fn empty_program() -> Program {
-        Program {
-            model: Model { name: "m".into(), deadlock: false, ..Model::default() },
-            ..Program::default()
-        }
+        let mut program = Program::default();
+        program.model = Model { name: "m".into(), deadlock: false, ..Model::default() };
+        program
     }
 
     #[test]

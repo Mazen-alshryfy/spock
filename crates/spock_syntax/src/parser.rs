@@ -40,10 +40,15 @@ const COST_ELIF: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
 const COST_ELIF: usize = 1;
 
-#[cfg(target_arch = "wasm32")]
-const COST_CHAIN: usize = 2;
-#[cfg(not(target_arch = "wasm32"))]
 const COST_CHAIN: usize = 1;
+
+// On `wasm32`, a cold WebKit Worker overflows `spock_engine::compile::Compiler::expr`
+// around 500 nested `let`s and `Hoist::step` around 350 `Step::Let`s; weight block
+// statements at 2 on `wasm32` so both stay safely under WebKit's cold stack limit.
+#[cfg(target_arch = "wasm32")]
+const COST_STMT: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_STMT: usize = 1;
 
 #[cfg(target_arch = "wasm32")]
 const COST_BLOCK: usize = 2;
@@ -121,7 +126,8 @@ fn too_deep_message(what: &str) -> String {
     {
         format!(
             "{what} is nested deeper than {MAX_EXPR_DEPTH} levels \
-             (nested calls, blocks, and lists count as several)"
+             (the wasm build's limit, with nested calls, blocks, and lists counting as several; \
+             installed `spock` allows 12,000)"
         )
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -809,7 +815,7 @@ impl Parser {
                     let value = self.expr()?;
                     let end = self.expect(Punct::Semi)?;
                     stmts.push(Stmt::Let { pattern, ty, value, span: let_start.to(end) });
-                    self.depth += 1;
+                    self.depth += COST_STMT;
                 } else if self.at_kw(Keyword::Require) {
                     if self.depth + COST_PATTERN > MAX_EXPR_DEPTH {
                         return Err(self.too_deep(self.span(), "expression"));
@@ -821,13 +827,13 @@ impl Parser {
                         let value = self.expr()?;
                         let end = self.expect(Punct::Semi)?;
                         stmts.push(Stmt::RequireLet { pattern, value, span: req_start.to(end) });
-                        self.depth += 1;
+                        self.depth += COST_STMT;
                         continue;
                     }
                     let cond = self.expr()?;
                     let end = self.expect(Punct::Semi)?;
                     stmts.push(Stmt::Require { cond, span: req_start.to(end) });
-                    self.depth += 1;
+                    self.depth += COST_STMT;
                 } else if self.at(Punct::RBrace) {
                     return Err(Diagnostic::new(self.span(), "a block ends with its value"));
                 } else {

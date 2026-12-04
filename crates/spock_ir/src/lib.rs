@@ -593,26 +593,34 @@ impl Step {
 impl Expr {
     /// Calls `f` on this expression and every expression inside it, outside in.
     pub fn visit(&self, f: &mut dyn FnMut(&Expr)) {
-        grow_stack(|| self.visit_inner(f));
+        // Explicit stack with children pushed in reverse so visit order matches recursion
+        // without consuming machine stack on long expression chains.
+        let mut todo = vec![self];
+        while let Some(e) = todo.pop() {
+            f(e);
+            let at = todo.len();
+            e.children(&mut |c| todo.push(c));
+            todo[at..].reverse();
+        }
     }
 
-    fn visit_inner(&self, f: &mut dyn FnMut(&Expr)) {
-        f(self);
-        let domain = |d: &Domain, f: &mut dyn FnMut(&Expr)| {
+    /// Calls `f` on each expression directly inside this one, in order.
+    fn children<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
+        fn domain<'a>(d: &'a Domain, f: &mut dyn FnMut(&'a Expr)) {
             if let Domain::Set(set) = d {
-                set.visit(f);
+                f(set);
             }
-        };
+        }
         match &self.kind {
             ExprKind::Bool(_)
             | ExprKind::Int(_)
             | ExprKind::Atom(..)
             | ExprKind::Const(_)
             | ExprKind::Local(_) => {}
-            ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => a.visit(f),
+            ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => f(a),
             ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
-                a.visit(f);
-                b.visit(f);
+                f(a);
+                f(b);
             }
             ExprKind::Builtin(_, args)
             | ExprKind::Call(_, args)
@@ -621,50 +629,50 @@ impl Expr {
             | ExprKind::Tuple(args)
             | ExprKind::Set(args)
             | ExprKind::Seq(args)
-            | ExprKind::Enabled(_, args) => args.iter().for_each(|a| a.visit(f)),
+            | ExprKind::Enabled(_, args) => args.iter().for_each(f),
             ExprKind::If { cond, then, otherwise } => {
-                cond.visit(f);
-                then.visit(f);
-                otherwise.visit(f);
+                f(cond);
+                f(then);
+                f(otherwise);
             }
             ExprKind::Match { scrutinee, arms } => {
-                scrutinee.visit(f);
-                arms.iter().for_each(|(_, arm)| arm.visit(f));
+                f(scrutinee);
+                arms.iter().for_each(|(_, arm)| f(arm));
             }
             ExprKind::Let { value, body, .. } => {
-                value.visit(f);
-                body.visit(f);
+                f(value);
+                f(body);
             }
             ExprKind::Map(pairs) => pairs.iter().for_each(|(k, v)| {
-                k.visit(f);
-                v.visit(f);
+                f(k);
+                f(v);
             }),
             ExprKind::Update { base, updates } => {
-                base.visit(f);
+                f(base);
                 for (path, value) in updates {
                     for step in path {
                         if let PathStep::Index(key) = step {
-                            key.visit(f);
+                            f(key);
                         }
                     }
-                    value.visit(f);
+                    f(value);
                 }
             }
             ExprKind::Quant { binders, body, .. } => {
                 binders.iter().for_each(|(_, d)| domain(d, f));
-                body.visit(f);
+                f(body);
             }
             ExprKind::SetOf { binders, filter, value } => {
                 binders.iter().for_each(|(_, d)| domain(d, f));
                 if let Some(filter) = filter {
-                    filter.visit(f);
+                    f(filter);
                 }
-                value.visit(f);
+                f(value);
             }
             ExprKind::Choose { domain: d, body: value, .. }
             | ExprKind::MapOf { domain: d, value, .. } => {
                 domain(d, f);
-                value.visit(f);
+                f(value);
             }
         }
     }
@@ -862,5 +870,229 @@ impl Program {
             }
         }
         Show(self, ty).to_string()
+    }
+}
+
+enum DropItem {
+    Expr(Expr),
+    Step(Step),
+    Pattern(Pattern),
+}
+
+fn push_domain(work: &mut Vec<DropItem>, domain: Domain) {
+    if let Domain::Set(set) = domain {
+        work.push(DropItem::Expr(set));
+    }
+}
+
+fn drain_ir_expr(work: &mut Vec<DropItem>, kind: ExprKind) {
+    match kind {
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Atom(..)
+        | ExprKind::Const(_)
+        | ExprKind::Local(_) => {}
+        ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => {
+            work.push(DropItem::Expr(*a));
+        }
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+            work.push(DropItem::Expr(*a));
+            work.push(DropItem::Expr(*b));
+        }
+        ExprKind::Builtin(_, args)
+        | ExprKind::Call(_, args)
+        | ExprKind::Struct(_, args)
+        | ExprKind::Ctor(_, _, args)
+        | ExprKind::Tuple(args)
+        | ExprKind::Set(args)
+        | ExprKind::Seq(args)
+        | ExprKind::Enabled(_, args) => {
+            work.extend(args.into_iter().map(DropItem::Expr));
+        }
+        ExprKind::If { cond, then, otherwise } => {
+            work.push(DropItem::Expr(*cond));
+            work.push(DropItem::Expr(*then));
+            work.push(DropItem::Expr(*otherwise));
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            work.push(DropItem::Expr(*scrutinee));
+            for (pat, arm) in arms {
+                work.push(DropItem::Pattern(pat));
+                work.push(DropItem::Expr(arm));
+            }
+        }
+        ExprKind::Let { value, body, .. } => {
+            work.push(DropItem::Expr(*value));
+            work.push(DropItem::Expr(*body));
+        }
+        ExprKind::Map(pairs) => {
+            for (k, v) in pairs {
+                work.push(DropItem::Expr(k));
+                work.push(DropItem::Expr(v));
+            }
+        }
+        ExprKind::Update { base, updates } => {
+            work.push(DropItem::Expr(*base));
+            for (path, value) in updates {
+                for step in path {
+                    if let PathStep::Index(key) = step {
+                        work.push(DropItem::Expr(key));
+                    }
+                }
+                work.push(DropItem::Expr(value));
+            }
+        }
+        ExprKind::Quant { binders, body, .. } => {
+            for (_, d) in binders {
+                push_domain(work, d);
+            }
+            work.push(DropItem::Expr(*body));
+        }
+        ExprKind::SetOf { binders, filter, value } => {
+            for (_, d) in binders {
+                push_domain(work, d);
+            }
+            if let Some(filter) = filter {
+                work.push(DropItem::Expr(*filter));
+            }
+            work.push(DropItem::Expr(*value));
+        }
+        ExprKind::Choose { domain, body, .. } | ExprKind::MapOf { domain, value: body, .. } => {
+            push_domain(work, *domain);
+            work.push(DropItem::Expr(*body));
+        }
+    }
+}
+
+fn drain_ir_step(work: &mut Vec<DropItem>, step: Step) {
+    match step {
+        Step::Yield(e) => work.push(DropItem::Expr(e)),
+        Step::Stop => {}
+        Step::Let { value, then, .. } => {
+            work.push(DropItem::Expr(value));
+            work.push(DropItem::Step(*then));
+        }
+        Step::OneOf { domain, then, .. } => {
+            push_domain(work, domain);
+            work.push(DropItem::Step(*then));
+        }
+        Step::Any(branches) => work.extend(branches.into_iter().map(DropItem::Step)),
+        Step::If { cond, then, otherwise } => {
+            work.push(DropItem::Expr(cond));
+            work.push(DropItem::Step(*then));
+            work.push(DropItem::Step(*otherwise));
+        }
+        Step::Match { scrutinee, arms } => {
+            work.push(DropItem::Expr(scrutinee));
+            for (pat, arm) in arms {
+                work.push(DropItem::Pattern(pat));
+                work.push(DropItem::Step(arm));
+            }
+        }
+        Step::Bind { args, then, .. } => {
+            work.extend(args.into_iter().map(DropItem::Expr));
+            work.push(DropItem::Step(*then));
+        }
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        // Dismantle deep `Expr`, `Step` and `Pattern` trees iteratively so dropping a `Program`
+        // uses O(1) call stack on both native threads and WebKit Workers.
+        let mut work = Vec::new();
+        for c in self.consts.drain(..) {
+            if let Some(e) = c.value {
+                work.push(DropItem::Expr(e));
+            }
+        }
+        for f in self.fns.drain(..) {
+            work.push(DropItem::Expr(f.body));
+        }
+        for a in self.actions.drain(..) {
+            work.push(DropItem::Step(a.body));
+        }
+        while let Some(item) = work.pop() {
+            match item {
+                DropItem::Expr(e) => drain_ir_expr(&mut work, e.kind),
+                DropItem::Step(s) => drain_ir_step(&mut work, s),
+                DropItem::Pattern(p) => match p {
+                    Pattern::Wild
+                    | Pattern::Bool(_)
+                    | Pattern::Int(_)
+                    | Pattern::Bind(_)
+                    | Pattern::Atom(..) => {}
+                    Pattern::Ctor(_, _, items) | Pattern::Tuple(items) | Pattern::Or(items) => {
+                        work.extend(items.into_iter().map(DropItem::Pattern));
+                    }
+                },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int_expr(n: i64) -> Expr {
+        Expr { kind: ExprKind::Int(n), ty: Ty(1), span: Span { file: 0, lo: 0, hi: 0 } }
+    }
+
+    #[test]
+    fn expr_visit_preserves_preorder_and_uses_no_call_stack() {
+        let leaf = |n| Box::new(int_expr(n));
+        let span = Span { file: 0, lo: 0, hi: 0 };
+        let tree = Expr {
+            kind: ExprKind::If {
+                cond: leaf(1),
+                then: Box::new(Expr {
+                    kind: ExprKind::Binary(BinOp::Add, leaf(2), leaf(3)),
+                    ty: Ty(1),
+                    span,
+                }),
+                otherwise: leaf(4),
+            },
+            ty: Ty(1),
+            span,
+        };
+        let mut seen = Vec::new();
+        tree.visit(&mut |e| {
+            if let ExprKind::Int(n) = e.kind {
+                seen.push(n);
+            }
+        });
+        assert_eq!(seen, vec![1, 2, 3, 4]);
+
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let mut cur = int_expr(0);
+                for i in 1..=100_000 {
+                    cur = Expr {
+                        kind: ExprKind::Binary(BinOp::Add, Box::new(cur), Box::new(int_expr(i))),
+                        ty: Ty(1),
+                        span,
+                    };
+                }
+                let mut count = 0usize;
+                let mut last = -1i64;
+                cur.visit(&mut |e| {
+                    count += 1;
+                    if let ExprKind::Int(n) = e.kind {
+                        assert_eq!(n, last + 1);
+                        last = n;
+                    }
+                });
+                assert_eq!(count, 200_001);
+                assert_eq!(last, 100_000);
+                // Dismantle iteratively so `Box<Expr>`'s derived Drop doesn't recurse on 64 KiB.
+                while let ExprKind::Binary(_, l, _) = cur.kind {
+                    cur = *l;
+                }
+            })
+            .expect("spawn 64 KiB thread")
+            .join()
+            .expect("visit 100k chain without overflow");
     }
 }

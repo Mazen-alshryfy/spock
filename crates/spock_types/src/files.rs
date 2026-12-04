@@ -58,14 +58,25 @@ fn read_uses(
         if sources.iter().any(|s: &Source| s.path == used) {
             continue;
         }
-        let text = std::fs::read_to_string(&used).map_err(|e| {
-            Diagnostic::new(u.file.span, format!("can't read {used}: {e}")).in_file(path)
-        })?;
-        let parsed = spock_syntax::parse(&text).map_err(|d| d.in_file(&used))?;
-        chain.push(used.clone());
-        read_uses(&parsed, &used, chain, sources)?;
-        chain.pop();
-        sources.push(Source { path: used, file: parsed });
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err(Diagnostic::new(
+                u.file.span,
+                format!("can't read {used}: the wasm build checks only the file it is given"),
+            )
+            .in_file(path));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let text = std::fs::read_to_string(&used).map_err(|e| {
+                Diagnostic::new(u.file.span, format!("can't read {used}: {e}")).in_file(path)
+            })?;
+            let parsed = spock_syntax::parse(&text).map_err(|d| d.in_file(&used))?;
+            chain.push(used.clone());
+            read_uses(&parsed, &used, chain, sources)?;
+            chain.pop();
+            sources.push(Source { path: used, file: parsed });
+        }
     }
     Ok(())
 }
