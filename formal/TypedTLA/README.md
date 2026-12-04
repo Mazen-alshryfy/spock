@@ -39,6 +39,9 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 | Soundness & Bitwise Stutter-Idempotence of Finite-Bitmask Past Monitor | `TypedTLA/Past.lean` | `pastMonitor_sound`, `pastMonitor_stutter_idempotent` |
 | Bounded `within(k)` Non-Stuttering Step Counting vs Raw Index Trivialization | `TypedTLA/Bounded.lean` | `stutterRefines_changesBetween`, `rawWithinEventually_not_stutter_invariant`, `rawWithinEventually_trivializes_on_fair_tla`, `stutterEquiv_bounded_invariance` |
 | Bounded BFS & `k`-Round DP Decision Procedures (`EF_{≤k}`, `AF_{≤k}`, `⇝_{≤k}`) | `TypedTLA/Bounded.lean` | `possiblyWithin_iff_bfs`, `possiblyWithin_iff_raw_steps`, `inevitablyWithin_iff_dp`, `leadsToWithin_iff_dp` |
+| Finite-State Greatest Fixed Points (`gfp`) | `TypedTLA/Probability.lean` | `gfp_fixed`, `gfp_greatest` |
+| Qualitative MDP `almost_surely(eventually P)` vs End-Component Traps, Markov BSCCs, and CTL `AF` | `TypedTLA/Probability.lean` | `positivelyExists_iff_supportReach`, `almostSurely_iff_no_trap_before_target`, `markov_almostSurely_iff`, `demonic_almostSurely_iff_inevitably` |
+| Infinite-Trace `StepFair` Soundness & Exact `Nat` Cylinder Convergence / Trap Lower Bounds | `TypedTLA/Probability.lean` | `almostSurely_sound_stepFair`, `almostSurely_cylinder_bound`, `not_almostSurely_cylinder_lower_bound` |
 
 ## Not mechanized
 

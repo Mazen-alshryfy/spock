@@ -8,6 +8,7 @@ import TypedTLA.Fixpoint
 import TypedTLA.Branching
 import TypedTLA.Past
 import TypedTLA.Bounded
+import TypedTLA.Probability
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -68,3 +69,13 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.possiblyWithin_iff_raw_steps
 #print axioms TypedTLA.inevitablyWithin_iff_dp
 #print axioms TypedTLA.leadsToWithin_iff_dp
+-- v0.13: Qualitative probability (MDPs, attractors, traps, StepFair, cylinder bounds)
+#print axioms TypedTLA.gfp_fixed
+#print axioms TypedTLA.gfp_greatest
+#print axioms TypedTLA.positivelyExists_iff_supportReach
+#print axioms TypedTLA.almostSurely_iff_no_trap_before_target
+#print axioms TypedTLA.markov_almostSurely_iff
+#print axioms TypedTLA.demonic_almostSurely_iff_inevitably
+#print axioms TypedTLA.almostSurely_sound_stepFair
+#print axioms TypedTLA.almostSurely_cylinder_bound
+#print axioms TypedTLA.not_almostSurely_cylinder_lower_bound
