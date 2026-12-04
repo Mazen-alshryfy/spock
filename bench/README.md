@@ -55,6 +55,13 @@ source, including startup and any counterexample the CLI normally prints. These 
 negative controls, not a comparison of the full languages. The `179 models: … the same` oracle is a
 correctness check on a different corpus, not this benchmark.
 
+![Six matched checks, median end-to-end milliseconds](results/2026-12-04-de99e3c-features.svg)
+
+[All 27 cases and individual runs on an M1 Ultra](results/2026-12-04-de99e3c-features.json).
+The six panels have independent scales. Read these as command latencies, not engine speedups:
+NuSMV represents the fleet symbolically; PRISM and Quint → TLC include JVM startup.
+Spock is the build of `de99e3c`, not the v0.12.0 release that shares its version string.
+
 | Port | Matched questions | What makes the comparison valid |
 | --- | --- | --- |
 | [NuSMV](https://nusmv.fbk.eu/userman/v27/nusmv.pdf) (native BDD checker) | From every state is a goal reachable (`AG EF`)? Does it become inevitable by change *k*? Was a shipment signed on **this** path? Does an unsigned byte wrap as specified? | Same initial state and successors; no fairness declarations or nonterminal self-loops. NuSMV's `ABF 0..k` counts transitions; on this chain those are changes until the terminal. For past time the inclusive `O` predicate is stutter-invariant. Word addition is compared to **explicit wrapping**, not Spock's checked `+`. |
@@ -74,7 +81,7 @@ export SPOCK_BIN="$HOME/.cache/spock/spock-$(git rev-parse --short HEAD)" SPOCK_
 # JAVA_HOME to the JDK (with bin/java and release), QUINT_HOME to the preseeded cache.
 node --test --test-concurrency=1 bench/features/*.test.ts
 node bench/features/run.ts --ports nusmv,prism,quint --repeats 3 --out bench/results/my-feature-run.json
-node bench/features/table.ts bench/results/my-feature-run.json
+node bench/features/table.ts bench/results/my-feature-run.json bench/results/my-feature-run.svg
 ```
 
 Node 22.18+ on POSIX. Select whole ports or use `--cases` with comma-separated case IDs.
