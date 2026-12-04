@@ -54,7 +54,9 @@ fn pick(pool: &'static [&'static str], seed: &str) -> String {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    let quote = pool[(h as usize) % pool.len()];
+    // In u64: as a usize, the hash would lose its high half where a usize is 32 bits, as in
+    // wasm, and the quote would differ from the native build's (RFD0011).
+    let quote = pool[(h % pool.len() as u64) as usize];
     format!("🖖 \"{quote}\" — Spock\n")
 }
 
