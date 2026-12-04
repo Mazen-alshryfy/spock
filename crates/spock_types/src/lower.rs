@@ -1029,27 +1029,76 @@ impl<'a> Lowerer<'a> {
 
     /// The type of the qualified name `key`, written `name`.
     fn type_named(&mut self, key: &str, name: &ast::Ident) -> R<Ty> {
-        match self.types.get(key).copied() {
-            Some(TypeName::Def(id)) => Ok(self.intern(Type::Def(id))),
-            Some(TypeName::Alias(target, unit)) => {
-                if let Some(ty) = self.alias_tys.get(key) {
-                    return Ok(*ty);
+        let mut cur_key = key.to_owned();
+        let mut cur_name = name.clone();
+        let mut visited: Vec<String> = Vec::new();
+        let saved_depth = self.depth;
+        let res = (|| loop {
+            match self.types.get(&cur_key).copied() {
+                Some(TypeName::Def(id)) => return Ok(self.intern(Type::Def(id))),
+                Some(TypeName::Alias(target, unit)) => {
+                    if let Some(ty) = self.alias_tys.get(&cur_key) {
+                        return Ok(*ty);
+                    }
+                    if self.alias_stack.contains(&cur_key) {
+                        return err(
+                            cur_name.span,
+                            format!("type {} is defined in terms of itself", cur_name.text),
+                        );
+                    }
+                    if self.depth + COST_CHAIN > MAX_EXPR_DEPTH {
+                        return err(target.span, too_deep_kind("type"));
+                    }
+                    self.depth += COST_CHAIN;
+                    self.alias_stack.insert(cur_key.clone());
+                    visited.push(cur_key.clone());
+                    if let Some((next_key, next_name)) =
+                        self.in_unit(unit, |this| Ok(this.bare_alias_step(target)))?
+                    {
+                        cur_key = next_key;
+                        cur_name = next_name;
+                        continue;
+                    }
+                    return self.in_unit(unit, |this| this.ty(target));
                 }
-                if self.alias_stack.contains(key) {
-                    return err(
-                        name.span,
-                        format!("type {} is defined in terms of itself", name.text),
-                    );
-                }
-                self.alias_stack.insert(key.to_owned());
-                let ty = self.in_unit(unit, |this| this.ty(target));
-                self.alias_stack.remove(key);
-                let ty = ty?;
-                self.alias_tys.insert(key.to_owned(), ty);
-                Ok(ty)
+                None => return err(cur_name.span, format!("there's no type {}", cur_name.text)),
             }
-            None => err(name.span, format!("there's no type {}", name.text)),
+        })();
+        self.depth = saved_depth;
+        for k in &visited {
+            self.alias_stack.remove(k);
         }
+        let ty = res?;
+        for k in visited {
+            self.alias_tys.insert(k, ty);
+        }
+        Ok(ty)
+    }
+
+    /// If `t` is a bare named type (no type arguments, not a built-in), returns its qualified
+    /// key and written identifier so `type_named` can follow bare alias chains iteratively.
+    fn bare_alias_step(&self, t: &TypeExpr) -> Option<(String, ast::Ident)> {
+        let TypeExprKind::Path(path, args) = &t.kind else {
+            return None;
+        };
+        if !args.is_empty() {
+            return None;
+        }
+        let (unit, rest) = self.scoped(path);
+        if rest.len() != 1 {
+            return None;
+        }
+        if unit != self.cur {
+            return Some((self.qualify(path), ast::Ident { text: path.text(), span: path.span }));
+        }
+        let name = path.last();
+        if matches!(
+            name.text.as_str(),
+            "Bool" | "Int" | "Set" | "Seq" | "Option" | "Map" | "Temporal" | "Fairness"
+        ) {
+            return None;
+        }
+        Some((self.q(&name.text), name.clone()))
     }
 
     fn ty(&mut self, t: &TypeExpr) -> R<Ty> {
