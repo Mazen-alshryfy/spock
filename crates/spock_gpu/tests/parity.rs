@@ -1723,6 +1723,38 @@ model const_chunk { init = State::init; next = State::step; invariants = [State:
         assert_eq!(metal, PackedOutcome::EvalError, "P2-AM {m}: metal={metal:?}");
         eprintln!("[RAW P2-AM OK] {m:<15} cpu=Error packed=EvalError metal=EvalError");
     }
+
+    // P1-AD: inlined into `run_actions`, Metal's compiler dropped the error flag `write` sets
+    // when `self.me.len() % self.d()` divides by zero, so `m` came out ok on Metal. Every
+    // action is outlined on Metal now; `c_const_else` was the control that always passed.
+    let p1ad_src = r#"
+struct Pt { x: -1..=1, y: 0..=1 }
+struct State { a: -1..=2, me: Map<0..=1, Bool>, mp: Map<0..=1, Pt>, t: -3..=4 }
+impl State {
+    action init() -> State { State { a: 0, me: {}, mp: {}, t: 0 } }
+    action set_a(self) -> State { let v = one_of(-1..=2); Self { ..self, a: v } }
+    action put_me(self) -> State { let key = one_of(0..=1); let v = one_of({false, true}); Self { ..self, me: self.me.update(key, v) } }
+    action rm_me(self) -> State { let key = one_of(0..=1); Self { ..self, me: self.me.remove(key) } }
+    action put_mp(self) -> State { let key = one_of(0..=1); let x = one_of(-1..=1); let y = one_of(0..=1); Self { ..self, mp: self.mp.update(key, Pt { x: x, y: y }) } }
+    action rm_mp(self) -> State { let key = one_of(0..=1); Self { ..self, mp: self.mp.remove(key) } }
+    fn d(self) -> Int { if self.mp.contains_key(0) { self.mp[0].x } else { 3 } }
+    fn val(self) -> Int { self.a / (if (self.me.len() % self.d()) == 0 { 1 } else { (self.me.len() % self.d()) }) }
+    fn val_c(self) -> Int { self.a / (if (self.me.len() % self.d()) == 0 { 1 } else { 2 }) }
+    action write(self) -> State { Self { ..self, t: self.val() } }
+    action write_c(self) -> State { Self { ..self, t: self.val_c() } }
+    action next(self) -> State { any { self.set_a(), self.put_me(), self.rm_me(), self.put_mp(), self.rm_mp(), self.write() } }
+    action next_c(self) -> State { any { self.set_a(), self.put_me(), self.rm_me(), self.put_mp(), self.rm_mp(), self.write_c() } }
+    fn inv(self) -> Bool { true }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model c_const_else { init = State::init; next = State::next_c; invariants = [State::inv]; deadlock = false; }
+"#;
+    for m in ["m", "c_const_else"] {
+        let (cpu, packed, metal, _api) = run_raw_one(p1ad_src, m);
+        assert!(matches!(cpu, Outcome::Error { .. }), "P1-AD {m}: cpu={cpu:?}");
+        assert_eq!(packed, PackedOutcome::EvalError, "P1-AD {m}: packed={packed:?}");
+        assert_eq!(metal, PackedOutcome::EvalError, "P1-AD {m}: metal={metal:?}");
+    }
 }
 
 #[test]

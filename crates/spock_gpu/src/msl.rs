@@ -568,8 +568,15 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
     // Eliminates `enabled_mask` + `mask[]` + `switch(k)` warp divergence AND enables `PreStep::Let`
     check_cap(&s, target)?;
     // CSE across guards and writes! Outline (`noinline`) large action sets so compilers stay O(N).
+    // On Metal every action is outlined. Inlined into `run_actions`, in its loop and switch or in
+    // a straight line, AGX compiled an action that sets an error flag into one that dropped it,
+    // so `--gpu` said ok where the engine reports a division by zero (P1-AD). The MSL is right:
+    // the same MSL with the action outlined reports the error, and passing the flags by value
+    // doesn't help. Outlining costs Metal's compiler nothing since P2-AV, and some BFS time on
+    // models with few small actions (about 15% on paxos_commit and lamport_mutex).
     let total_action_nodes: usize = prog.actions.iter().map(count_action_nodes).sum();
-    let outline_actions = total_action_nodes > 8000 || prog.actions.len() > 64;
+    let outline_actions =
+        target == CodegenTarget::Msl || total_action_nodes > 8000 || prog.actions.len() > 64;
     for (ai, act) in prog.actions.iter().enumerate() {
         let mut eg = ExprGen::new(use_i32);
         let is_dead_end = action_is_dead_end(act);

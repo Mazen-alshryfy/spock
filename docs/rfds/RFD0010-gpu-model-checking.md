@@ -181,6 +181,13 @@ Compiler & codegen highlights:
 - Shared lowering environments (P1-AC). A binder copies the environment of symbolic values, which
   are now reference-counted: copying the values themselves took memory cubic in the depth of a
   nested tuple pattern (one `let` per level), past 4 GB at 300 levels.
+- Every action outlined on Metal (P1-AD). Inlined into `run_actions`, in its loop and switch or
+  in a straight line, Metal's compiler turned an action that sets an error flag (a division by
+  zero after a map's `len() %` a divisor read from a map of structs) into code that dropped the
+  flag, so `--gpu` said ok where the engine reports the error. The MSL was right: outlined with
+  `noinline`, the same action reports it, and returning the flags by value doesn't. Outlining
+  costs nothing to compile and up to about 15% of BFS time on models of few small actions
+  (paxos_commit, lamport_mutex). CUDA still inlines below the outline rule.
 - `PreStep::Let` common subexpression elimination, straight-line per-action `run_actions`
   (eliminating `enabled_mask` + `switch(k)` warp divergence), constant-indexed `get_word`/`set_word`
   switches (`w <= 16`) for Apple GPU LLVM SROA register promotion, automatic per-action `noinline`
