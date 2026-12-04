@@ -1,0 +1,8 @@
+use types;
+use net;
+struct State { m: types::Msg }
+impl State {
+  action init() -> State { State { m: types::Msg { v: 0 } } }
+  action next(self) -> State { Self { m: net::send(self.m) } }
+}
+model m { init = State::init; next = State::next; }

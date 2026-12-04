@@ -1,0 +1,2 @@
+use types;
+fn send(m: types::Msg) -> types::Msg { types::flip(m) }

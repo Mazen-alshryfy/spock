@@ -1,0 +1,2 @@
+struct Msg { v: 0..=1 }
+fn flip(m: Msg) -> Msg { Msg { v: 1 - m.v } }
