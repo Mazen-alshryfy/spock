@@ -1195,7 +1195,7 @@ fn a_session_answers_an_event_at_a_time_as_validate_does_the_trace() {
         let Some((i, report)) = stopped else {
             let Outcome::Matches { behavior } = &whole.outcome else { panic!("case {case}") };
             assert_eq!(session.matched(), events.len(), "case {case}");
-            assert_eq!(&session.behavior(), behavior, "case {case}");
+            assert_eq!(&session.behavior().expect("a stack"), behavior, "case {case}");
             matched += 1;
             continue;
         };
@@ -1210,7 +1210,8 @@ fn a_session_answers_an_event_at_a_time_as_validate_does_the_trace() {
         }
         let next = open(events[i].line);
         assert_eq!(session.push(&next).map_err(answer), fresh.push(&next).map_err(answer));
-        assert_eq!(session.behavior(), fresh.behavior(), "case {case}");
+        let (ours, theirs) = (session.behavior(), fresh.behavior());
+        assert_eq!(ours.expect("a stack"), theirs.expect("a stack"), "case {case}");
         refused += 1;
     }
     assert!(matched > 30 && refused > 30, "{matched} matched, {refused} refused");
@@ -1229,7 +1230,7 @@ fn an_event_a_session_refuses_leaves_it_as_it_was() {
     )
     .events;
     let mut session = Session::open(&program, &Options::default()).expect("it compiles");
-    assert_eq!(session.behavior(), []);
+    assert_eq!(session.behavior().expect("a stack"), []);
     assert_eq!(session.push(&events[0]), Ok(1));
     assert_eq!(session.push(&events[1]), Ok(1));
     // The lost update: b's increment can't leave x at 1.
@@ -1246,7 +1247,7 @@ fn an_event_a_session_refuses_leaves_it_as_it_was() {
 "#,
     );
     let Outcome::Matches { behavior } = whole.outcome else { panic!("{whole:?}") };
-    assert_eq!(session.behavior(), behavior);
+    assert_eq!(session.behavior().expect("a stack"), behavior);
     assert_eq!(session.matched(), 3);
 }
 
@@ -1273,13 +1274,13 @@ fn a_session_on_a_spec_nested_deep_runs_on_a_big_stack() {
     assert_eq!(session.push(&open(1)), Ok(1));
     // A stutter, or the step to k = 1.
     assert_eq!(session.push(&open(2)), Ok(2));
-    assert_eq!(session.behavior().len(), 2);
+    assert_eq!(session.behavior().expect("a stack").len(), 2);
 }
 
 #[test]
-fn a_session_runs_on_its_own_stack_whatever_stack_its_caller_has() {
+fn a_session_runs_on_a_big_stack_whatever_stack_its_caller_has() {
     // A caller with 64 KiB of stack, which the spec's recursion would overflow at once: the
-    // session's calls run on the stack it made when it opened.
+    // session's calls run on a big stack, not the caller's.
     let program = nested_deep();
     std::thread::Builder::new()
         .stack_size(64 << 10)
@@ -1287,17 +1288,17 @@ fn a_session_runs_on_its_own_stack_whatever_stack_its_caller_has() {
             let mut session = Session::open(&program, &Options::default()).expect("it compiles");
             assert_eq!(session.push(&open(1)), Ok(1));
             assert_eq!(session.push(&open(2)), Ok(2));
-            assert_eq!(session.behavior().len(), 2);
+            assert_eq!(session.behavior().expect("a stack").len(), 2);
         })
         .expect("a thread")
         .join()
-        .expect("the session's calls ran on its own stack");
+        .expect("the session's calls ran on a big stack");
 }
 
 #[test]
-fn a_session_takes_its_stack_from_thread_to_thread() {
-    // Opened on one thread, pushed on another, and asked for its behavior on the first: its
-    // stack is the session's, not a thread's.
+fn a_session_runs_on_a_big_stack_on_any_thread() {
+    // Opened on one thread, pushed on another, and asked for its behavior on the first: each
+    // call runs on a big stack, whichever thread makes it.
     let mut session = Session::open(&nested_deep(), &Options::default()).expect("it compiles");
     assert_eq!(session.push(&open(1)), Ok(1));
     let mut session = std::thread::spawn(move || {
@@ -1306,7 +1307,7 @@ fn a_session_takes_its_stack_from_thread_to_thread() {
     })
     .join()
     .expect("a push on another thread");
-    assert_eq!(session.behavior().len(), 2);
+    assert_eq!(session.behavior().expect("a stack").len(), 2);
 }
 
 fn decode_s(fields: &[Value]) -> brute::S {

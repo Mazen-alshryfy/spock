@@ -30,7 +30,7 @@ use crate::{
     rt::{Error, Heap},
     search::{failing, panic_message},
     store::{FIRST_LOG2, Store},
-    threads::BigStack,
+    threads::{self, NoStack},
     vm::Vm,
     word::Word,
 };
@@ -319,14 +319,16 @@ fn run(
 /// events so far. An event it refuses leaves it as it was, so the system can refuse the step
 /// too. [`validate`] checks a whole trace on one.
 ///
-/// Its calls run on a big stack of its own, made when it opens, as [`validate`] runs on a
-/// thread with one: matching an event recurses once per level of the spec (P1-AA, P1-AB). In
-/// wasm they run on the caller's stack. A panic, a bug in the engine, is resumed on the
-/// caller, where [`validate`] reports it as an error, and leaves the session of no use.
+/// Its calls run on a big stack, as [`validate`] runs on a thread with one: matching an event
+/// recurses once per level of the spec (P1-AA, P1-AB). A session holds none between its
+/// calls: one is kept for the next call of any session, and a call while another runs maps
+/// one of its own (P3). A call that finds no stack and can't map one is an error, which
+/// leaves the session as it was. In wasm the calls run on the caller's stack. A panic, a bug
+/// in the engine, is resumed on the caller, where [`validate`] reports it as an error, and
+/// leaves the session of no use.
 pub struct Session {
     model: Model,
     progress: Progress,
-    stack: BigStack,
 }
 
 /// What a session checks events against: the model, compiled.
@@ -415,9 +417,9 @@ impl Session {
         options: &Options,
         backend: Backend,
     ) -> Result<Session, Outcome> {
-        let mut stack = BigStack::new();
-        let (model, progress) = stack.run(|| Session::open_here(program, options, backend))?;
-        Ok(Session { model, progress, stack })
+        let opened = threads::on_session_stack(|| Session::open_here(program, options, backend));
+        let (model, progress) = opened.unwrap_or_else(|no| Err(no_stack(no, None)))?;
+        Ok(Session { model, progress })
     }
 
     /// [`Session::open_on`]'s model and progress, on the caller's stack.
@@ -492,8 +494,14 @@ impl Session {
     /// far and it: then the number of states the run could be in after it. Otherwise the
     /// report of why not, its `at` the event's index, and the session is as it was before.
     pub fn push(&mut self, event: &Event) -> Result<usize, Report> {
-        let Session { model, progress, stack } = self;
-        stack.run(|| progress.push(model, &mut Machines::new(model), event))
+        let Session { model, progress } = self;
+        let started = Instant::now();
+        let pushed =
+            threads::on_session_stack(|| progress.push(model, &mut Machines::new(model), event));
+        pushed.unwrap_or_else(|no| {
+            let outcome = no_stack(no, Some(progress.events.len()));
+            Err(progress.report(started, outcome))
+        })
     }
 
     /// How many events a behavior matches: every one pushed.
@@ -502,11 +510,17 @@ impl Session {
     }
 
     /// A behavior that matches the events so far, from its initial state to the state after
-    /// the last, hidden steps included. Empty before the first event.
-    pub fn behavior(&mut self) -> Vec<Matched> {
-        let Session { model, progress, stack } = self;
-        stack.run(|| progress.behavior(model))
+    /// the last, hidden steps included. Empty before the first event. An error only where
+    /// there was no stack to find it on.
+    pub fn behavior(&mut self) -> Result<Vec<Matched>, Outcome> {
+        let Session { model, progress } = self;
+        threads::on_session_stack(|| progress.behavior(model)).map_err(|no| no_stack(no, None))
     }
+}
+
+/// The error of a session's call that found no stack to run on, at the event `at` for a push.
+fn no_stack(no: NoStack, at: Option<usize>) -> Outcome {
+    Outcome::Error { message: no.to_string(), span: None, at, behavior: Vec::new() }
 }
 
 impl Progress {
@@ -1636,5 +1650,84 @@ fn outside(
         // A map field holds a key outside its key type.
         Some(overflow) => Some(types.overflowing(store, slots, overflow).unwrap_or("").to_owned()),
         None => types.failing(store, slots, parent).map(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Options, Outcome, Session};
+    use crate::threads::tests::{KEPT_STACK, MAPPED, NO_STACK};
+    use spock_ir::{ActionId, Event, Program, Seen, Value};
+    use std::sync::{PoisonError, atomic::Ordering::Relaxed};
+
+    /// A counter, with its tick.
+    fn counter() -> (Program, ActionId) {
+        let source = "struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action tick(self) -> State { Self { x: self.x + 1 } }
+}
+model m { init = State::init; next = State::tick; deadlock = false; }
+";
+        let program = spock_types::load("counter.spock", source, Some("m")).expect("the spec");
+        let found = program.actions.iter().position(|a| a.name == "State::tick");
+        (program, ActionId(found.expect("State::tick") as u32))
+    }
+
+    /// The counter's `i`th event: its initial state, or a tick to `i`.
+    fn event(tick: ActionId, i: u32) -> Event {
+        Event {
+            action: (i > 0).then(|| (tick, Vec::new())),
+            state: Seen::Fields(vec![Seen::Is(Value::Int(i64::from(i)))]),
+            line: i + 1,
+        }
+    }
+
+    fn says_no_stack(outcome: &Outcome, at: Option<usize>) -> bool {
+        let prefix = "can't map the 256 MiB stack a trace session's calls run on: ";
+        matches!(outcome, Outcome::Error { message, at: a, .. } if message.starts_with(prefix) && *a == at)
+    }
+
+    #[test]
+    fn sessions_open_at_once_take_one_stack_between_them() {
+        let _kept = KEPT_STACK.lock().unwrap_or_else(PoisonError::into_inner);
+        let (program, tick) = counter();
+        let mapped = MAPPED.load(Relaxed);
+        let mut sessions: Vec<Session> = (0..100)
+            .map(|_| Session::open(&program, &Options::default()).expect("a session"))
+            .collect();
+        for i in 0..3 {
+            for session in &mut sessions {
+                assert_eq!(session.push(&event(tick, i)), Ok(1));
+            }
+        }
+        // The first call maps one, if none was kept.
+        assert!(MAPPED.load(Relaxed) - mapped <= 1, "the sessions mapped more than a stack");
+    }
+
+    #[test]
+    fn a_call_without_a_stack_is_an_error_that_leaves_the_session_as_it_was() {
+        let _kept = KEPT_STACK.lock().unwrap_or_else(PoisonError::into_inner);
+        let (program, tick) = counter();
+        let options = Options::default();
+        NO_STACK.set(true);
+        let opened = Session::open(&program, &options);
+        NO_STACK.set(false);
+        assert!(says_no_stack(&opened.err().expect("no session"), None));
+
+        let mut session = Session::open(&program, &options).expect("a session");
+        assert_eq!(session.push(&event(tick, 0)), Ok(1));
+        NO_STACK.set(true);
+        let (pushed, behavior) = (session.push(&event(tick, 1)), session.behavior());
+        NO_STACK.set(false);
+        let report = pushed.expect_err("no stack for the push");
+        assert!(says_no_stack(&report.outcome, Some(1)));
+        assert_eq!(report.matched, 1);
+        assert!(says_no_stack(&behavior.expect_err("no stack for the behavior"), None));
+
+        // As it was before the push: it takes the same event now.
+        assert_eq!(session.matched(), 1);
+        assert_eq!(session.push(&event(tick, 1)), Ok(1));
+        assert_eq!(session.behavior().expect("a stack").len(), 2);
     }
 }
