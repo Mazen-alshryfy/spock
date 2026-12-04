@@ -313,12 +313,13 @@ checked chains of `||`, `&&` and `+` up to 2,075 levels deep, of `else if` up to
 nested parentheses up to 2,225, and `0 - (0 - ..)` up to 1,519, and threw a `RangeError` a
 level deeper. The front end grows its stack natively (dec9423), which it can't in wasm, so
 there it limits nesting to 512 levels, with an error the report gives (f5d9673), and each of
-those shapes stops at it. A call still runs out of V8's stack where its caller has used
-most of it: the crate's tests check a spec nested 100 deep from as deep in JavaScript as
-they can go, and some of the calls overflow in the front end's frames. The module's stack
-is 8 MiB (`.cargo/config.toml`), where Rust's default in wasm is 1 MiB, and not the 64 MiB
-first planned: it is part of the module's memory, which a Worker's 128 MB includes. At each
-of the depths above, V8's stack, about 1 MB, ran out first.
+those shapes stops at it. A call still runs out of V8's stack where its caller has used most
+of it: the crate's tests check the most deeply nested spec the module takes, found when they
+run, from as deep in JavaScript as they can go, and some of the calls overflow in the front
+end's frames. The module's stack is 8 MiB (`.cargo/config.toml`), where Rust's default in
+wasm is 1 MiB, and not the 64 MiB first planned: it is part of the module's memory, which a
+Worker's 128 MB includes. At each of the depths above, V8's stack, about 1 MB, ran out
+first.
 
 JavaScriptCore gives a Worker less stack than V8 and SpiderMonkey do (the audit's P2-AZ, in
 WebKit through Playwright: Safari's engine). There calls nested 150 deep ran out of it, as
@@ -349,10 +350,12 @@ loop since 6d37b74, to the same code for every model in `specs/`. Then a fresh W
 out at 450 terms in the front end's `Expr::visit`, which since 946b992 walks an explicit
 stack, as its validator and `Program`'s drop do, so a link costs 1 level again: in WebKit,
 cold and warm, and in Chromium and Firefox, chains of 500 terms check, and of 511 give the
-error at the limit. `else if`, and a block's or a step's lets, still cost 2 levels, so about
-255 of them check, until the compiler and its hoisting take them in a loop too
-(Unresolved). The error says that the limit is the wasm build's, and that the installed
-`spock` allows 12,000 levels (946b992).
+error at the limit. `else if`, and a block's or a step's lets and `require`s, still cost 2
+levels, so about 250 of them check. The engine takes them in a loop too since 071d47d: its
+compiler, its hoisting, the drop of the copies it hoists in (`spock_ir::drop_step`,
+76e4e12), and the naming of a trace's steps, to the same code for every model in `specs/`.
+The error says that the limit is the wasm build's, and that the installed `spock` allows
+12,000 levels (946b992).
 
 A `TraceSession` lives in its instance, so a replacement loses it. wasm-bindgen marks each
 object with the instance it came from, so a lost session's finalizer doesn't free memory in
@@ -528,11 +531,14 @@ Object couldn't validate its steps synchronously, inside its own transaction.
   allocator and checked where `max_distinct` is and as the product grows, would end a check
   with an error that names it before the check outgrows a Worker.
 - **`else if`, and lets, in wasm.** They cost 2 levels of the front end's 512 there, so
-  about 255 check, where a flat chain's links cost 1 (Calls that don't return). A fresh
-  WebKit Worker ran out at 350 `else if`s in the engine's `Compiler::expr`, which recurses
-  into each `else`, and the front end saw `Compiler::expr` run out at about 500 lets, and
-  `Hoist::step` at about 350 of a step's lets (946b992). Taken in a loop, as chains are
-  (6d37b74), they could cost 1.
+  about 250 check, where a flat chain's links cost 1 (Calls that don't return). Built with
+  them at 1, 120 checks of 15 shapes, 200 to 510 levels deep, ran out of a fresh WebKit
+  Worker's stack 10 times, in the engine's `Compiler::expr`, `Compiler::step` and
+  `Hoist::step` and in `spock_ir`'s `Step::visit`, and of a used one's 13 times. Since the
+  engine takes them in a loop (071d47d), they ran out twice, both fresh, at 450 and 500
+  `require`s in one action, in `Step::visit`, which `Program::recursive_action` runs on each
+  action's body; Chromium and Firefox never did. Taken in a loop too, it would let them
+  cost 1.
 - **A session's memory (for Leo).** A session keeps each event's line and states, so a
   Durable Object's session grows with its trace. Natively, `spock trace` on a counter's
   trace, which keeps the same and the trace too, peaks at 19.6 MiB at 10,000 events, 87.5
