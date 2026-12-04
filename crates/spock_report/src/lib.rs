@@ -15,15 +15,18 @@ use spock_ir::Program;
 use spock_syntax::{Diagnostic, Span};
 
 pub use smt::{prove, prove_with_triage, smt_unchecked, symbolic};
+pub use spock_syntax::{Disk, Files};
 pub use trace::{TraceFile, trace};
 
 /// The spec a report is about, and how to print it.
 pub struct Sources<'a> {
-    /// The path of the spec checked, and its text. The files it uses are read when an error
-    /// is in one of them.
+    /// The path of the spec checked, and its text. The files it uses are read through `files`
+    /// when an error is in one of them.
     pub spec: &'a str,
     pub source: &'a str,
     pub program: &'a Program,
+    /// Where used files are read from when rendering an error or span in them.
+    pub files: &'a dyn Files,
     /// Whether errors print in a terminal's colors.
     pub color: bool,
 }
@@ -35,7 +38,7 @@ impl Sources<'_> {
         if path == self.spec {
             return Some((path.clone(), self.source.to_owned()));
         }
-        Some((path.clone(), std::fs::read_to_string(path).ok()?))
+        Some((path.clone(), self.files.read(path).ok()?))
     }
 
     /// `error: {message}`, and where, if `span` says.
@@ -93,11 +96,22 @@ fn render(diagnostic: &Diagnostic, path: &str, source: &str, color: bool) -> Str
 /// The errors of loading a spec, or of reading a trace, at `path`: each in its file, which is
 /// `path` unless it says, and how many when there are several.
 pub fn diagnostics(errors: &[Diagnostic], path: &str, source: &str, color: bool) -> String {
+    diagnostics_with(errors, path, source, color, &Disk)
+}
+
+/// As [`diagnostics`], reading any other file an error points into through `files`.
+pub fn diagnostics_with(
+    errors: &[Diagnostic],
+    path: &str,
+    source: &str,
+    color: bool,
+    files: &dyn Files,
+) -> String {
     let rendered: Vec<String> = errors
         .iter()
         .map(|d| match &d.file {
             Some(file) if file != path => {
-                let text = std::fs::read_to_string(file).unwrap_or_default();
+                let text = files.read(file).unwrap_or_default();
                 render(d, file, &text, color)
             }
             _ => render(d, path, source, color),
@@ -179,4 +193,44 @@ pub fn check(sources: &Sources, report: &Report) -> String {
 /// `1 state`, `5 states`.
 fn states(n: usize) -> String {
     if n == 1 { "1 state".to_owned() } else { format!("{n} states") }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    struct MemFiles(HashMap<&'static str, &'static str>);
+
+    impl Files for MemFiles {
+        fn read(&self, path: &str) -> Result<String, String> {
+            self.0.get(path).map(|s| (*s).to_owned()).ok_or_else(|| format!("missing {path}"))
+        }
+    }
+
+    #[test]
+    fn diagnostics_with_and_sources_read_used_files_from_reader() {
+        let used = "const N: Int = true;\n";
+        let files = MemFiles(HashMap::from([("mem/b.spock", used)]));
+        let diag = Diagnostic::new(Span { lo: 15, hi: 19 }, "expected `Int`, found `Bool`")
+            .in_file("mem/b.spock");
+        let rendered = diagnostics_with(&[diag], "mem/a.spock", "use b;\n", false, &files);
+        assert!(rendered.contains("mem/b.spock:1:16"), "{rendered}");
+        assert!(rendered.contains("const N: Int = true;"), "{rendered}");
+
+        let mut program = Program::default();
+        program.files = vec!["mem/a.spock".into(), "mem/b.spock".into()];
+        let sources = Sources {
+            spec: "mem/a.spock",
+            source: "use b;\n",
+            program: &program,
+            files: &files,
+            color: false,
+        };
+        let span = spock_ir::Span { file: 1, lo: 15, hi: 19 };
+        let (path, text) = sources.source(span).expect("reads used file from MemFiles");
+        assert_eq!(path, "mem/b.spock");
+        assert_eq!(text, used);
+    }
 }

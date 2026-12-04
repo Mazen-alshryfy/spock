@@ -249,7 +249,8 @@ fn check(args: CheckArgs) -> ExitCode {
     let cache = cache.as_deref().and_then(Cache::open);
     let report = run_check(&program, &options, cache.as_ref(), args.gpu);
     let color = in_color(&std::io::stdout());
-    let sources = Sources { spec, source: &source, program: &program, color };
+    let sources =
+        Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
     if args.json {
         let location = match &report.outcome {
             Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),

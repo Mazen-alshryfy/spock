@@ -211,7 +211,8 @@ pub fn check_report(source: &str, options: &CheckOptions) -> String {
     let started = clock::Started::now();
     let mut report = spock_engine::check(&program, &engine);
     report.elapsed = started.elapsed_or(report.elapsed);
-    let sources = Sources { spec: path, source, program: &program, color: false };
+    let sources =
+        Sources { spec: path, source, program: &program, files: &spock_report::Disk, color: false };
     let location = match &report.outcome {
         Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
         _ => None,
@@ -257,7 +258,8 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         }
         _ => None,
     };
-    let sources = Sources { spec: path, source, program: &program, color: false };
+    let sources =
+        Sources { spec: path, source, program: &program, files: &spock_report::Disk, color: false };
     let file = TraceFile { path: trace_path, text, trace: &trace };
     let location = match &report.outcome {
         engine_trace::Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),

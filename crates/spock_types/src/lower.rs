@@ -59,7 +59,17 @@ pub fn lower_with_expect(
     path: &str,
     model: Option<&str>,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
-    lower_files_mode(file, path, model, false)
+    lower_files_mode(file, path, model, false, &spock_syntax::Disk)
+}
+
+/// As [`lower_with_expect`], reading `use`d files through `files`.
+pub fn lower_with_expect_files(
+    file: &ast::File,
+    path: &str,
+    model: Option<&str>,
+    files: &dyn spock_syntax::Files,
+) -> Result<crate::Loaded, Vec<Diagnostic>> {
+    lower_files_mode(file, path, model, false, files)
 }
 
 /// As [`lower`], allowing unbound `type T;` and `const C: Ty;` declarations to stay abstract
@@ -78,7 +88,7 @@ pub fn lower_with_expect_abstract(
     path: &str,
     model: Option<&str>,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
-    lower_files_mode(file, path, model, true)
+    lower_files_mode(file, path, model, true, &spock_syntax::Disk)
 }
 
 fn lower_files_mode(
@@ -86,8 +96,9 @@ fn lower_files_mode(
     path: &str,
     model: Option<&str>,
     allow_abstract: bool,
+    reader: &dyn spock_syntax::Files,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
-    lower_files(file, path, model, allow_abstract).map_err(|errors| {
+    lower_files(file, path, model, allow_abstract, reader).map_err(|errors| {
         // A diagnostic without a file points into the file checked.
         errors
             .into_iter()
@@ -106,10 +117,11 @@ fn lower_files(
     path: &str,
     model: Option<&str>,
     allow_abstract: bool,
+    reader: &dyn spock_syntax::Files,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
     let one = |d: Diagnostic| vec![d];
     let model = resolve_model(file, model).map_err(one)?;
-    let sources = crate::files::read_used(file, path).map_err(one)?;
+    let sources = crate::files::read_used(file, path, reader).map_err(one)?;
     let units = units(file, path, &sources).map_err(one)?;
     let mut files: Vec<String> = Vec::new();
     for unit in &units {

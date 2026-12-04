@@ -94,7 +94,8 @@ pub fn run(args: TraceArgs) -> ExitCode {
     let coverage_errors =
         coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, &args));
     let color = in_color(&std::io::stdout());
-    let sources = Sources { spec, source: &source, program: &program, color };
+    let sources =
+        Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
     let file = TraceFile { path, text: &text, trace: &trace };
     if args.json {
         let location = match &report.outcome {

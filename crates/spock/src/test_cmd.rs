@@ -368,7 +368,13 @@ fn run_task(
             let detail = if passed {
                 None
             } else {
-                let sources = Sources { spec, source, program: &loaded.program, color };
+                let sources = Sources {
+                    spec,
+                    source,
+                    program: &loaded.program,
+                    files: &spock_report::Disk,
+                    color,
+                };
                 Some(spock_report::check(&sources, &report))
             };
             CaseResult {
@@ -414,7 +420,8 @@ fn run_prove_task(
     let detail = if passed {
         None
     } else {
-        let sources = Sources { spec, source, program: &loaded.program, color };
+        let sources =
+            Sources { spec, source, program: &loaded.program, files: &spock_report::Disk, color };
         let mut msg = spock_report::prove(&sources, &report);
         if matches!(report.outcome, ProveOutcome::Proved) && !unchecked.is_empty() {
             msg += &format!(

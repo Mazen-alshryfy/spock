@@ -282,7 +282,13 @@ mod tests {
     #[test]
     fn failed_proof_still_reports_unknown_obligations() {
         let program = empty_program();
-        let sources = Sources { spec: "t.spock", source: "", program: &program, color: false };
+        let sources = Sources {
+            spec: "t.spock",
+            source: "",
+            program: &program,
+            files: &crate::Disk,
+            color: false,
+        };
         let report = ProveReport {
             obligations: 3,
             proved: 1,
@@ -321,7 +327,13 @@ mod tests {
     #[test]
     fn symbolic_unknown_prints_warning_not_error() {
         let program = empty_program();
-        let sources = Sources { spec: "t.spock", source: "", program: &program, color: false };
+        let sources = Sources {
+            spec: "t.spock",
+            source: "",
+            program: &program,
+            files: &crate::Disk,
+            color: false,
+        };
         let report = SymbolicReport {
             depth_checked: 3,
             elapsed: Duration::from_millis(20),
@@ -339,7 +351,13 @@ mod tests {
     #[test]
     fn symbolic_empty_trace_explains_decode_omission() {
         let program = empty_program();
-        let sources = Sources { spec: "t.spock", source: "", program: &program, color: false };
+        let sources = Sources {
+            spec: "t.spock",
+            source: "",
+            program: &program,
+            files: &crate::Disk,
+            color: false,
+        };
         let report = SymbolicReport {
             depth_checked: 1,
             elapsed: Duration::from_millis(5),

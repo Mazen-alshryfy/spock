@@ -99,7 +99,8 @@ pub fn run(args: ProveArgs) -> ExitCode {
         Vec::new()
     };
     let color = in_color(&std::io::stdout());
-    let sources = Sources { spec, source: &source, program: &program, color };
+    let sources =
+        Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
     if args.json {
         let location = match &report.outcome {
             ProveOutcome::Error { span: Some(span), .. } => span_location(&sources, *span),
@@ -121,7 +122,7 @@ pub fn run_symbolic(
 ) -> ExitCode {
     let report = check_symbolic(program, &options);
     let color = in_color(&std::io::stdout());
-    let sources = Sources { spec, source, program, color };
+    let sources = Sources { spec, source, program, files: &spock_report::Disk, color };
     if as_json {
         let location = match &report.outcome {
             SymbolicOutcome::Error { span: Some(span), .. } => span_location(&sources, *span),

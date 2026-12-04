@@ -20,7 +20,7 @@ own tools in the same words.
 ```rust
 let program = spock_types::load(path, &source, Some("two_procs"))?;
 let report = spock_engine::check(&program, &spock_engine::Options::default());
-let sources = spock_report::Sources { spec: path, source: &source, program: &program, color: false };
+let sources = spock_report::Sources { spec: path, source: &source, program: &program, files: &spock_report::Disk, color: false };
 print!("{}", spock_report::check(&sources, &report));
 ```
 

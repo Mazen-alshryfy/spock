@@ -17,7 +17,10 @@ use std::fmt;
 
 use spock_syntax::{Diagnostic, ast};
 
-pub use lower::{lower, lower_abstract, lower_with_expect, lower_with_expect_abstract};
+pub use lower::{
+    lower, lower_abstract, lower_with_expect, lower_with_expect_abstract, lower_with_expect_files,
+};
+pub use spock_syntax::{Disk, Files};
 pub use trace::trace;
 
 #[inline(always)]
@@ -102,7 +105,18 @@ pub fn load_all(
     source: &str,
     model: Option<&str>,
 ) -> Result<spock_ir::Program, Vec<Diagnostic>> {
-    load_with_expect(path, source, model).map(|loaded| loaded.program)
+    load_all_with(path, source, model, &Disk)
+}
+
+/// As [`load_all`], reading files referenced by `use` through `files`.
+pub fn load_all_with(
+    path: &str,
+    source: &str,
+    model: Option<&str>,
+    files: &dyn Files,
+) -> Result<spock_ir::Program, Vec<Diagnostic>> {
+    let file = spock_syntax::parse(source).map_err(|d| vec![d])?;
+    lower_with_expect_files(&file, path, model, files).map(|loaded| loaded.program)
 }
 
 /// As [`load_all`], and also returns what the model's `expect` setting expects of it.

@@ -1350,3 +1350,36 @@ fn deep_type_alias_chain_and_limit() {
         .join()
         .expect("alias chain test completed without stack overflow");
 }
+
+#[test]
+fn load_all_with_reads_used_files_from_memory() {
+    use std::collections::HashMap;
+    struct MemFiles(HashMap<&'static str, &'static str>);
+    impl spock_types::Files for MemFiles {
+        fn read(&self, path: &str) -> Result<String, String> {
+            self.0.get(path).map(|s| (*s).to_owned()).ok_or_else(|| "not given".into())
+        }
+    }
+
+    let c = "const LIMIT: Int = 2;\n";
+    let b = "use c;\nstruct State { x: 0..=c::LIMIT }\nimpl State {\n    action init() -> State { State { x: 0 } }\n    action next(self) -> State { if self.x < c::LIMIT { Self { x: self.x + 1 } } else { self } }\n}\n";
+    let a = "use b;\nmodel m { init = b::State::init; next = b::State::next; }\n";
+    let files = MemFiles(HashMap::from([("mem/b.spock", b), ("mem/c.spock", c)]));
+
+    let program = spock_types::load_all_with("mem/a.spock", a, None, &files)
+        .expect("transitive in-memory use loads cleanly");
+    assert_eq!(program.validate(), Ok(()));
+    assert!(program.files.iter().any(|f| f == "mem/b.spock"));
+    assert!(program.files.iter().any(|f| f == "mem/c.spock"));
+
+    // Missing file produces the expected diagnostic pointing at the using file.
+    let empty = MemFiles(HashMap::new());
+    let errs = spock_types::load_all_with("mem/a.spock", a, None, &empty)
+        .expect_err("missing used file fails");
+    assert_eq!(errs[0].message, "can't read mem/b.spock: not given");
+
+    // Cycle detection still catches mutual use.
+    let cyc = MemFiles(HashMap::from([("mem/b.spock", "use a;\n")]));
+    let errs = spock_types::load_all_with("mem/a.spock", a, None, &cyc).expect_err("cycle fails");
+    assert!(errs[0].message.contains("uses itself"), "{}", errs[0].message);
+}

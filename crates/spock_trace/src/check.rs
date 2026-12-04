@@ -534,7 +534,13 @@ pub fn check_dir(
     let leaf_actions = spock_engine::trace::step_actions(&program);
     let spec_fields = state_field_paths(&program);
 
-    let sources = Sources { spec: &path_str, source: &source, program: &program, color: false };
+    let sources = Sources {
+        spec: &path_str,
+        source: &source,
+        program: &program,
+        files: &spock_report::Disk,
+        color: false,
+    };
     let mut total_lines = 0usize;
     let mut max_most = 0usize;
     let mut total_stutters = 0usize;
@@ -581,7 +587,13 @@ pub fn check_model(
     if matches!(report.outcome, CheckOutcome::Ok) {
         return Ok(report);
     }
-    let sources = Sources { spec: &path_str, source: &source, program: &program, color: false };
+    let sources = Sources {
+        spec: &path_str,
+        source: &source,
+        program: &program,
+        files: &spock_report::Disk,
+        color: false,
+    };
     Err(Rejected::error(spock_report::check(&sources, &report)))
 }
 
@@ -637,7 +649,13 @@ fn check_text(
     let program = spock_types::load_all(&path, &source, model).map_err(|errors| {
         Rejected::error(spock_report::diagnostics(&errors, &path, &source, false))
     })?;
-    let sources = Sources { spec: &path, source: &source, program: &program, color: false };
+    let sources = Sources {
+        spec: &path,
+        source: &source,
+        program: &program,
+        files: &spock_report::Disk,
+        color: false,
+    };
     check_loaded(&sources, trace_label, text)
 }
 
