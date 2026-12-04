@@ -13,7 +13,9 @@
 // re-runs the whole length computation with its error branch and early returns: 15 copies per
 // operation at capacity 15. Binding the length once would leave one copy per operation.
 //
-// Not in regress.py's groups (each Metal run waits out the 20 s deadline); time it with
+// Fixed in 2871dff (a computed length bound once, and no range check or early return after a
+// write value_range proves in range): k1 85 ms, k2 130 ms, k3 208 ms cold on Metal, so it is in
+// regress.py's repros group again. Time it with
 //   gpucheck p2av_seq_push_tail_metal_jit.spock --model k2 --backends packed --max-distinct 200000 --dump-msl /tmp/k2
 //   mslcompile /tmp/k2.6.metal --kernels expand_frontier_flat
 // All models: ok, 9 distinct states (k2_cap7: 6, k2_cap3: 3).

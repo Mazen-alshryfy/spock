@@ -1,0 +1,27 @@
+// P2-AY residual, open at 708e1ac (after 6ebbeb1): every set a loop builds is interned and kept
+// until the evaluation ends, so memory grows by one whole range per iteration with no bound. Each
+// range is under MAX_ELEMENTS, and none is an element of the result: `.len()` and `|` build them as
+// temporaries, fresh each iteration from small inputs.
+//
+// At full size (init `big: 16777216`, and `10` raised to `40`): all_len and comp_len peak at
+// 5.8 GB natively in 4.5 s (ok), union_len at 11.4 GB; in wasm all three trap ("unreachable") at
+// about 4 GB after 2-3 s. Scaled down here (2^21 elements x 13 iterations) so regress.py can run it.
+//
+// Fix ideas: count `(lo..=hi).len()` and `x in lo..=hi` without building the range (the same error
+// past 2^24, as the GPU's fold does since cb0fdc3), and a per-evaluation budget of words built for
+// the rest. control computes the same bounds without building anything.
+struct State { x: 0..=3, big: 0..=1073741823 }
+
+impl State {
+    action init() -> State { State { x: 0, big: 2097152 } }
+    action step(self) -> State { require self.x < 3; Self { ..self, x: self.x + 1 } }
+    fn all_len(self) -> Bool { self.x < 2 || all y in 0..=(self.x + 10) { (y..=(y + self.big - 1)).len() > 0 } }
+    fn comp_len(self) -> Bool { self.x < 2 || ({ (y..=(y + self.big - 1)).len() for y in 0..=(self.x + 10) }).len() > 0 }
+    fn union_len(self) -> Bool { self.x < 2 || ({ ((y..=(y + self.big - 1)) | {0 - 1}).len() for y in 0..=(self.x + 10) }).len() > 0 }
+    fn control(self) -> Bool { self.x < 2 || all y in 0..=(self.x + 10) { y + self.big - 1 >= y } }
+}
+
+model all_len { init = State::init; next = State::step; invariants = [State::all_len]; deadlock = false; }
+model comp_len { init = State::init; next = State::step; invariants = [State::comp_len]; deadlock = false; }
+model union_len { init = State::init; next = State::step; invariants = [State::union_len]; deadlock = false; }
+model control { init = State::init; next = State::step; invariants = [State::control]; deadlock = false; }

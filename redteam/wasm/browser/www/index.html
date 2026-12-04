@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><title>spock_wasm harness</title>
+<script type="module">
+// window.harness: run(source, options, timeoutMs) in a Worker; terminate() and a fresh Worker.
+let worker = null, seq = 0;
+const pending = new Map();
+function fresh() {
+  worker = new Worker("./worker.js", { type: "module" });
+  worker.onmessage = (ev) => { const p = pending.get(ev.data.id); if (p) { pending.delete(ev.data.id); p(ev.data); } };
+  worker.onerror = (ev) => { for (const [id, p] of pending) { pending.delete(id); p({ id, ok: false, error: { name: "WorkerError", message: String(ev.message) } }); } };
+}
+fresh();
+window.harness = {
+  run(source, options = {}, timeoutMs = 60000, op = "check", trace = undefined) {
+    const id = ++seq;
+    return new Promise((resolve) => {
+      const t = setTimeout(() => { pending.delete(id); resolve({ id, ok: false, timeout: true }); }, timeoutMs);
+      pending.set(id, (m) => { clearTimeout(t); resolve(m); });
+      worker.postMessage({ id, op, source, options, trace });
+    });
+  },
+  terminate() { worker.terminate(); for (const [id, p] of pending) { pending.delete(id); p({ id, ok: false, terminated: true }); } fresh(); },
+  async memory() {
+    if (!self.crossOriginIsolated || !performance.measureUserAgentSpecificMemory) return null;
+    const m = await performance.measureUserAgentSpecificMemory(); return m.bytes;
+  },
+  isolated: self.crossOriginIsolated,
+};
+window.harnessReady = true;
+</script>

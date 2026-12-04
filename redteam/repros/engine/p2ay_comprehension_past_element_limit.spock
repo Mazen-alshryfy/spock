@@ -1,0 +1,29 @@
+// P2-AY: the engine refuses to build a range of more than 2^24 elements ("the set 2..=20000000
+// has more elements than spock builds", rt.rs:414 and 431, MAX_ELEMENTS at rt.rs:55, "the most
+// elements a set, map or sequence the runtime builds at once may have"), but a comprehension
+// over the same range builds it: IterRange (compile.rs:1544) walks the domain without that
+// check, and BuildPush and build() (vm.rs:705 and 754) collect any number of elements, on the
+// VM and in machine code alike. So setof and mapof below say ok (20M elements; 473 MB and
+// 1.2 GB, 0.5 s) where range_len errors. With 200,000,000 instead of 20,000,000 the check passes 3 GB in 3.3 s
+// natively, and in wasm (spock.js) it ends as "RuntimeError: unreachable" after 6.3 s and
+// 2.27 GB, where the engine's limit would give its diagnostic at once. Present at 2871dff.
+// Set operations don't check their results either: (0..=10^7) | (10^7+1..=2*10^7) builds
+// 20M elements, though their inputs bound them.
+//
+// Expected: setof and mapof report "more elements than spock builds", as range_len does.
+// Control: within (2^24 - 1 elements) is ok.
+// Fixed in 6ebbeb1 (a comprehension builds at most 2^24 elements, in bounded memory); verified at
+// 708e1ac. What a loop builds and drops is still kept: p2ay_residual_loop_temporaries_kept.
+struct State { x: 0..=3, big: 0..=1073741823 }
+impl State {
+    action init() -> State { State { x: 0, big: 20000000 } }
+    action step(self) -> State { require self.x < 3; Self { ..self, x: self.x + 1 } }
+    fn setof(self) -> Bool { self.x < 2 || ({ y for y in self.x..=self.big }).len() > 0 }
+    fn mapof(self) -> Bool { self.x < 2 || ({ k -> 0 for k in self.x..=self.big }).len() > 0 }
+    fn range_len(self) -> Bool { self.x < 2 || (self.x..=self.big).len() > 0 }
+    fn within(self) -> Bool { self.x < 2 || ({ y for y in self.x..=16777216 }).len() > 0 }
+}
+model setof { init = State::init; next = State::step; invariants = [State::setof]; deadlock = false; }
+model mapof { init = State::init; next = State::step; invariants = [State::mapof]; deadlock = false; }
+model range_len { init = State::init; next = State::step; invariants = [State::range_len]; deadlock = false; }
+model within { init = State::init; next = State::step; invariants = [State::within]; deadlock = false; }

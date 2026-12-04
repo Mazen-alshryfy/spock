@@ -1,0 +1,36 @@
+// P1-AD: Metal loses an evaluation error that every other back end reports. `spock check` says
+// "division by zero" (m: depth 3, 271 distinct states); packed and CUDA report it too, and
+// `spock check --gpu` on CUDA replays it; on Metal, `check --gpu` says "ok, 7,056 distinct
+// states", so nothing is replayed. The fault is set in try_action_N (safe_rem's FLAG_EVAL_ERR;
+// the dumped MSL is right: if `self.me.len() % D` fails the `if` is skipped, the divisor stays 0
+// and safe_div faults again), but with that action inlined into run_actions' loop and switch,
+// AGX's code drops it: the same MSL with `__attribute__((noinline))` on the write action
+// reports eval_error, and a branchless safe_rem doesn't help. Present at 77e3b1f and 2871dff.
+// Found by gpu/write_range_fuzz.py (generator 2), seed 461. Fixed in fbf9ace (every action is
+// outlined on Metal); verified at 2e61f7c.
+// The trigger needs a map's len() (a loop over presence bits) divided by a value read from a
+// map of structs, in a guard `if (M % D) == 0 { 1 } else { M % D }` that is itself a divisor:
+// control c_const_else (the else branch a constant) and a dividend of `self.a + 2` report it.
+// Range checks in the same shape are kept (a payload of 0..=4 gives the invariant at depth 3).
+//
+// Expected: m and c_const_else both "error: computing the successors of a state: division by zero".
+struct Pt { x: -1..=1, y: 0..=1 }
+struct State { a: -1..=2, me: Map<0..=1, Bool>, mp: Map<0..=1, Pt>, t: -3..=4 }
+impl State {
+    action init() -> State { State { a: 0, me: {}, mp: {}, t: 0 } }
+    action set_a(self) -> State { let v = one_of(-1..=2); Self { ..self, a: v } }
+    action put_me(self) -> State { let key = one_of(0..=1); let v = one_of({false, true}); Self { ..self, me: self.me.update(key, v) } }
+    action rm_me(self) -> State { let key = one_of(0..=1); Self { ..self, me: self.me.remove(key) } }
+    action put_mp(self) -> State { let key = one_of(0..=1); let x = one_of(-1..=1); let y = one_of(0..=1); Self { ..self, mp: self.mp.update(key, Pt { x: x, y: y }) } }
+    action rm_mp(self) -> State { let key = one_of(0..=1); Self { ..self, mp: self.mp.remove(key) } }
+    fn d(self) -> Int { if self.mp.contains_key(0) { self.mp[0].x } else { 3 } }
+    fn val(self) -> Int { self.a / (if (self.me.len() % self.d()) == 0 { 1 } else { (self.me.len() % self.d()) }) }
+    fn val_c(self) -> Int { self.a / (if (self.me.len() % self.d()) == 0 { 1 } else { 2 }) }
+    action write(self) -> State { Self { ..self, t: self.val() } }
+    action write_c(self) -> State { Self { ..self, t: self.val_c() } }
+    action next(self) -> State { any { self.set_a(), self.put_me(), self.rm_me(), self.put_mp(), self.rm_mp(), self.write() } }
+    action next_c(self) -> State { any { self.set_a(), self.put_me(), self.rm_me(), self.put_mp(), self.rm_mp(), self.write_c() } }
+    fn inv(self) -> Bool { true }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }
+model c_const_else { init = State::init; next = State::next_c; invariants = [State::inv]; deadlock = false; }

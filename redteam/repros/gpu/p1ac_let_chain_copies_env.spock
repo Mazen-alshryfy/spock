@@ -1,0 +1,54 @@
+// P1-AC: spock_gpu's lowering copies its whole environment at every `let`, so a chain of n
+// `let`s that pass a K-field record along costs memory and time in n^2 * K. lower.rs (2ba44b0):
+// ExprKind::Let (2938) does `env.to_vec()` (2953) before lowering the body, lower_step's
+// Step::Let (1354) does it too (1393), and every Sym is a deep copy; the copies stay alive down
+// the recursion. 500 lets of this 32-field record: 433 MB (`gpucheck --backends lower`), 1,000:
+// 1.68 GB (the CLI, `check --gpu`, the same), 1,900: 6.0 GB and 3.1 s, 2,100: 6.7 GB before the
+// 2,000-level lowering limit gives up; K = 64 at 1,000 lets 3.1 GB, K = 128 6.4 GB. `spock check`
+// takes 0.01 s and 28 MB. A tuple pattern nests the same way: `frontend/deep_nesting.py --gpu
+// --shapes pattern --max-rss-mb 3000` (300 levels pass 4 GB). Scale it with care: K = 512 at
+// 2,000 lets would be about 100 GB. Fixed in 2871dff (environments of Rc<Sym>): 500 lets lower in
+// under 40 MB, 1,900 lets of 32 fields check on the GPU at 73 MB; in regress.py's repros group.
+// Expected: ok, 2 distinct states, depth 2.
+struct R { f0: 0..=1, f1: 0..=1, f2: 0..=1, f3: 0..=1, f4: 0..=1, f5: 0..=1, f6: 0..=1, f7: 0..=1, f8: 0..=1, f9: 0..=1, f10: 0..=1, f11: 0..=1, f12: 0..=1, f13: 0..=1, f14: 0..=1, f15: 0..=1, f16: 0..=1, f17: 0..=1, f18: 0..=1, f19: 0..=1, f20: 0..=1, f21: 0..=1, f22: 0..=1, f23: 0..=1, f24: 0..=1, f25: 0..=1, f26: 0..=1, f27: 0..=1, f28: 0..=1, f29: 0..=1, f30: 0..=1, f31: 0..=1 }
+struct State { x: 0..=1, k: 0..=1 }
+impl State {
+    action init() -> State { State { x: 0, k: 0 } }
+    fn inv(self) -> Bool {
+        let a0 = R { f0: self.x, f1: self.x, f2: self.x, f3: self.x, f4: self.x, f5: self.x, f6: self.x, f7: self.x, f8: self.x, f9: self.x, f10: self.x, f11: self.x, f12: self.x, f13: self.x, f14: self.x, f15: self.x, f16: self.x, f17: self.x, f18: self.x, f19: self.x, f20: self.x, f21: self.x, f22: self.x, f23: self.x, f24: self.x, f25: self.x, f26: self.x, f27: self.x, f28: self.x, f29: self.x, f30: self.x, f31: self.x }; let a1 = a0; let a2 = a1; let a3 = a2; let a4 = a3; let a5 = a4; let a6 = a5; let a7 = a6; let a8 = a7; let a9 = a8; let a10 = a9; let a11 = a10; let a12 = a11; let a13 = a12; let a14 = a13; let a15 = a14;
+        let a16 = a15; let a17 = a16; let a18 = a17; let a19 = a18; let a20 = a19; let a21 = a20; let a22 = a21; let a23 = a22; let a24 = a23; let a25 = a24; let a26 = a25; let a27 = a26; let a28 = a27; let a29 = a28; let a30 = a29; let a31 = a30;
+        let a32 = a31; let a33 = a32; let a34 = a33; let a35 = a34; let a36 = a35; let a37 = a36; let a38 = a37; let a39 = a38; let a40 = a39; let a41 = a40; let a42 = a41; let a43 = a42; let a44 = a43; let a45 = a44; let a46 = a45; let a47 = a46;
+        let a48 = a47; let a49 = a48; let a50 = a49; let a51 = a50; let a52 = a51; let a53 = a52; let a54 = a53; let a55 = a54; let a56 = a55; let a57 = a56; let a58 = a57; let a59 = a58; let a60 = a59; let a61 = a60; let a62 = a61; let a63 = a62;
+        let a64 = a63; let a65 = a64; let a66 = a65; let a67 = a66; let a68 = a67; let a69 = a68; let a70 = a69; let a71 = a70; let a72 = a71; let a73 = a72; let a74 = a73; let a75 = a74; let a76 = a75; let a77 = a76; let a78 = a77; let a79 = a78;
+        let a80 = a79; let a81 = a80; let a82 = a81; let a83 = a82; let a84 = a83; let a85 = a84; let a86 = a85; let a87 = a86; let a88 = a87; let a89 = a88; let a90 = a89; let a91 = a90; let a92 = a91; let a93 = a92; let a94 = a93; let a95 = a94;
+        let a96 = a95; let a97 = a96; let a98 = a97; let a99 = a98; let a100 = a99; let a101 = a100; let a102 = a101; let a103 = a102; let a104 = a103; let a105 = a104; let a106 = a105; let a107 = a106; let a108 = a107; let a109 = a108; let a110 = a109; let a111 = a110;
+        let a112 = a111; let a113 = a112; let a114 = a113; let a115 = a114; let a116 = a115; let a117 = a116; let a118 = a117; let a119 = a118; let a120 = a119; let a121 = a120; let a122 = a121; let a123 = a122; let a124 = a123; let a125 = a124; let a126 = a125; let a127 = a126;
+        let a128 = a127; let a129 = a128; let a130 = a129; let a131 = a130; let a132 = a131; let a133 = a132; let a134 = a133; let a135 = a134; let a136 = a135; let a137 = a136; let a138 = a137; let a139 = a138; let a140 = a139; let a141 = a140; let a142 = a141; let a143 = a142;
+        let a144 = a143; let a145 = a144; let a146 = a145; let a147 = a146; let a148 = a147; let a149 = a148; let a150 = a149; let a151 = a150; let a152 = a151; let a153 = a152; let a154 = a153; let a155 = a154; let a156 = a155; let a157 = a156; let a158 = a157; let a159 = a158;
+        let a160 = a159; let a161 = a160; let a162 = a161; let a163 = a162; let a164 = a163; let a165 = a164; let a166 = a165; let a167 = a166; let a168 = a167; let a169 = a168; let a170 = a169; let a171 = a170; let a172 = a171; let a173 = a172; let a174 = a173; let a175 = a174;
+        let a176 = a175; let a177 = a176; let a178 = a177; let a179 = a178; let a180 = a179; let a181 = a180; let a182 = a181; let a183 = a182; let a184 = a183; let a185 = a184; let a186 = a185; let a187 = a186; let a188 = a187; let a189 = a188; let a190 = a189; let a191 = a190;
+        let a192 = a191; let a193 = a192; let a194 = a193; let a195 = a194; let a196 = a195; let a197 = a196; let a198 = a197; let a199 = a198; let a200 = a199; let a201 = a200; let a202 = a201; let a203 = a202; let a204 = a203; let a205 = a204; let a206 = a205; let a207 = a206;
+        let a208 = a207; let a209 = a208; let a210 = a209; let a211 = a210; let a212 = a211; let a213 = a212; let a214 = a213; let a215 = a214; let a216 = a215; let a217 = a216; let a218 = a217; let a219 = a218; let a220 = a219; let a221 = a220; let a222 = a221; let a223 = a222;
+        let a224 = a223; let a225 = a224; let a226 = a225; let a227 = a226; let a228 = a227; let a229 = a228; let a230 = a229; let a231 = a230; let a232 = a231; let a233 = a232; let a234 = a233; let a235 = a234; let a236 = a235; let a237 = a236; let a238 = a237; let a239 = a238;
+        let a240 = a239; let a241 = a240; let a242 = a241; let a243 = a242; let a244 = a243; let a245 = a244; let a246 = a245; let a247 = a246; let a248 = a247; let a249 = a248; let a250 = a249; let a251 = a250; let a252 = a251; let a253 = a252; let a254 = a253; let a255 = a254;
+        let a256 = a255; let a257 = a256; let a258 = a257; let a259 = a258; let a260 = a259; let a261 = a260; let a262 = a261; let a263 = a262; let a264 = a263; let a265 = a264; let a266 = a265; let a267 = a266; let a268 = a267; let a269 = a268; let a270 = a269; let a271 = a270;
+        let a272 = a271; let a273 = a272; let a274 = a273; let a275 = a274; let a276 = a275; let a277 = a276; let a278 = a277; let a279 = a278; let a280 = a279; let a281 = a280; let a282 = a281; let a283 = a282; let a284 = a283; let a285 = a284; let a286 = a285; let a287 = a286;
+        let a288 = a287; let a289 = a288; let a290 = a289; let a291 = a290; let a292 = a291; let a293 = a292; let a294 = a293; let a295 = a294; let a296 = a295; let a297 = a296; let a298 = a297; let a299 = a298; let a300 = a299; let a301 = a300; let a302 = a301; let a303 = a302;
+        let a304 = a303; let a305 = a304; let a306 = a305; let a307 = a306; let a308 = a307; let a309 = a308; let a310 = a309; let a311 = a310; let a312 = a311; let a313 = a312; let a314 = a313; let a315 = a314; let a316 = a315; let a317 = a316; let a318 = a317; let a319 = a318;
+        let a320 = a319; let a321 = a320; let a322 = a321; let a323 = a322; let a324 = a323; let a325 = a324; let a326 = a325; let a327 = a326; let a328 = a327; let a329 = a328; let a330 = a329; let a331 = a330; let a332 = a331; let a333 = a332; let a334 = a333; let a335 = a334;
+        let a336 = a335; let a337 = a336; let a338 = a337; let a339 = a338; let a340 = a339; let a341 = a340; let a342 = a341; let a343 = a342; let a344 = a343; let a345 = a344; let a346 = a345; let a347 = a346; let a348 = a347; let a349 = a348; let a350 = a349; let a351 = a350;
+        let a352 = a351; let a353 = a352; let a354 = a353; let a355 = a354; let a356 = a355; let a357 = a356; let a358 = a357; let a359 = a358; let a360 = a359; let a361 = a360; let a362 = a361; let a363 = a362; let a364 = a363; let a365 = a364; let a366 = a365; let a367 = a366;
+        let a368 = a367; let a369 = a368; let a370 = a369; let a371 = a370; let a372 = a371; let a373 = a372; let a374 = a373; let a375 = a374; let a376 = a375; let a377 = a376; let a378 = a377; let a379 = a378; let a380 = a379; let a381 = a380; let a382 = a381; let a383 = a382;
+        let a384 = a383; let a385 = a384; let a386 = a385; let a387 = a386; let a388 = a387; let a389 = a388; let a390 = a389; let a391 = a390; let a392 = a391; let a393 = a392; let a394 = a393; let a395 = a394; let a396 = a395; let a397 = a396; let a398 = a397; let a399 = a398;
+        let a400 = a399; let a401 = a400; let a402 = a401; let a403 = a402; let a404 = a403; let a405 = a404; let a406 = a405; let a407 = a406; let a408 = a407; let a409 = a408; let a410 = a409; let a411 = a410; let a412 = a411; let a413 = a412; let a414 = a413; let a415 = a414;
+        let a416 = a415; let a417 = a416; let a418 = a417; let a419 = a418; let a420 = a419; let a421 = a420; let a422 = a421; let a423 = a422; let a424 = a423; let a425 = a424; let a426 = a425; let a427 = a426; let a428 = a427; let a429 = a428; let a430 = a429; let a431 = a430;
+        let a432 = a431; let a433 = a432; let a434 = a433; let a435 = a434; let a436 = a435; let a437 = a436; let a438 = a437; let a439 = a438; let a440 = a439; let a441 = a440; let a442 = a441; let a443 = a442; let a444 = a443; let a445 = a444; let a446 = a445; let a447 = a446;
+        let a448 = a447; let a449 = a448; let a450 = a449; let a451 = a450; let a452 = a451; let a453 = a452; let a454 = a453; let a455 = a454; let a456 = a455; let a457 = a456; let a458 = a457; let a459 = a458; let a460 = a459; let a461 = a460; let a462 = a461; let a463 = a462;
+        let a464 = a463; let a465 = a464; let a466 = a465; let a467 = a466; let a468 = a467; let a469 = a468; let a470 = a469; let a471 = a470; let a472 = a471; let a473 = a472; let a474 = a473; let a475 = a474; let a476 = a475; let a477 = a476; let a478 = a477; let a479 = a478;
+        let a480 = a479; let a481 = a480; let a482 = a481; let a483 = a482; let a484 = a483; let a485 = a484; let a486 = a485; let a487 = a486; let a488 = a487; let a489 = a488; let a490 = a489; let a491 = a490; let a492 = a491; let a493 = a492; let a494 = a493; let a495 = a494;
+        let a496 = a495; let a497 = a496; let a498 = a497; let a499 = a498;
+        a499.f0 >= 0
+    }
+    action b(self) -> State { require self.k < 1; Self { ..self, k: 1 } }
+}
+model m { init = State::init; next = State::b; invariants = [State::inv]; deadlock = false; expect = ok; }

@@ -13,8 +13,9 @@ Groups, under redteam/:
   repros      repros/gpu, repros/engine (but P0-X's 34.6M-state repro, which is in `big`;
               P2-AQ's, which takes minutes on either GPU; and P1-V's and its residual's,
               which exhaust memory: run those by hand, with capped_diff.py; and P1-W's, which keeps
-              one GPU thread busy for minutes: never on Metal; and P2-AV's, whose Metal
-              compiles wait out the 20 s deadline)
+              one GPU thread busy for minutes: never on Metal). P2-AV's and P1-AC's repros
+              are in since 2871dff fixed them: before it, each P2-AV model waits out Metal's 20 s
+              compile deadline, and P1-AC's takes 430 MB to lower)
   probes      gpu/probes/*.spock and the conv52 scale model
   batch_init  gpu/probes/deep_batch, gpu/probes/init_pack
   burst       gpu/probes/burst: levels far past the GPU's growth estimate, on every table
@@ -56,8 +57,7 @@ KNOWN = [
 def groups(big):
     gs = [
         ("repros", ["repros/gpu/*.spock", "repros/engine/*.spock"],
-         ["repros/gpu/p0x_*", "repros/gpu/p2aq_*", "repros/gpu/p1v_*", "repros/gpu/p1w_*",
-          "repros/gpu/p2av_*"], None, False),
+         ["repros/gpu/p0x_*", "repros/gpu/p2aq_*", "repros/gpu/p1v_*", "repros/gpu/p1w_*"], None, False),
         ("probes", ["gpu/probes/*.spock", "gpu/models/conv52.spock"], [], None, False),
         ("batch_init", ["gpu/probes/deep_batch/*.spock", "gpu/probes/init_pack/*.spock"], [], None, False),
         ("burst", ["gpu/probes/burst/*.spock"], [], None, False),

@@ -1,0 +1,28 @@
+// P2-AX: `(lo..=hi).len()` of a range with more elements than the engine builds (2^24 =
+// 16,777,216): `spock check` reports "the set 2..=20000000 has more elements than spock builds"
+// (spock_engine rt.rs:414, 431, exit 150; hoist.rs:173 counts it as an error), and `spock check
+// --gpu` says ok on the GPU: lower.rs's Builtin::Len folds `(lo..=hi).len()` and `(lo..hi).len()`
+// to `hi - lo + 1` (2871dff, lower.rs:3870), constant or not, without the engine's limit. An
+// invariant or guard that reads it only after the initial states is enough (at the initial
+// states spock_engine::seed decides, so the CLI agrees there).
+// Failing: rt_len, rt_len_excl, const_len_late. Controls: at_limit (2^24 elements, ok on both),
+// member (`x in lo..=hi` builds nothing, ok on both), init_len (decided at the initial states).
+// Fixed in cb0fdc3 (the fold raises the engine's error past spock_engine::MAX_ELEMENTS); verified
+// at 708e1ac: the three failing models are eval_error on packed and Metal, as on the CPU.
+struct State { x: 0..=3, big: 0..=1073741823 }
+impl State {
+    action init() -> State { State { x: 0, big: 20000000 } }
+    action step(self) -> State { require self.x < 3; Self { ..self, x: self.x + 1 } }
+    fn rt_len(self) -> Bool { self.x < 2 || (self.x..=self.big).len() > 0 }
+    fn rt_len_excl(self) -> Bool { self.x < 2 || (self.x..self.big).len() > 0 }
+    fn const_len_late(self) -> Bool { self.x < 2 || (0..=20000000).len() > 0 }
+    fn at_limit(self) -> Bool { self.x < 2 || (0..=16777215).len() > 0 }
+    fn member(self) -> Bool { self.x < 2 || self.x in 0..=self.big }
+    fn init_len(self) -> Bool { (0..=self.big).len() > 0 }
+}
+model rt_len { init = State::init; next = State::step; invariants = [State::rt_len]; deadlock = false; }
+model rt_len_excl { init = State::init; next = State::step; invariants = [State::rt_len_excl]; deadlock = false; }
+model const_len_late { init = State::init; next = State::step; invariants = [State::const_len_late]; deadlock = false; }
+model at_limit { init = State::init; next = State::step; invariants = [State::at_limit]; deadlock = false; }
+model member { init = State::init; next = State::step; invariants = [State::member]; deadlock = false; }
+model init_len { init = State::init; next = State::step; invariants = [State::init_len]; deadlock = false; }

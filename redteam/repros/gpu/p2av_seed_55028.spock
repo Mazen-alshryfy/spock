@@ -1,4 +1,4 @@
-// P2-AV: gpu_fuzz seed 55028 (Metal, default focus, 77e3b1f): expand_frontier_flat compiles in 38-46 s cold, past the 20 s deadline, so `spock check --gpu` takes 20.2-20.7 s every time for a model the CPU checks in 0.01 s (ok, 9 distinct states). See p2av_seq_push_tail_metal_jit.spock.
+// P2-AV: gpu_fuzz seed 55028 (Metal, default focus, 77e3b1f): expand_frontier_flat compiles in 38-46 s cold, past the 20 s deadline, so `spock check --gpu` takes 20.2-20.7 s every time for a model the CPU checks in 0.01 s (ok, 9 distinct states). See p2av_seq_push_tail_metal_jit.spock. Since 2871dff it compiles in 0.6 s and checks on the GPU.
 type R1 = 0..=1;
 type R3 = 0..=3;
 type R20 = 0..=20;

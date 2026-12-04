@@ -18,6 +18,9 @@ Rules (only failing seeds are kept, each with its spec):
                            doesn't (spock_gpu::check hides it by replaying on the CPU)
   P2 GPU-RUN-ERROR         Metal fails (MSL compile, pipeline) on a model it lowered
   P3 GPU-DEPTH             both report a violation, at different depths
+  P3 GPU-SLOW-JIT          Metal or CUDA compiled a model for longer than --slow-jit-ms (default
+                           5,000): spock gives up at 20 s and checks on the CPU, so a cold compile
+                           this slow is close to P2-AV (a fresh seed compiles cold; load slows it)
 When the engine and a GPU backend both report a violation but not the same one (kind, property,
 depth), each claimed property is rechecked alone (the spec keeps only that invariant or step
 property, or only deadlock), and those runs go through the same rules: a spurious GPU violation
@@ -854,6 +857,9 @@ def rechecks(rows, backends):
     return out
 
 
+SLOW_JIT_MS = 5000.0
+
+
 def classify(rows, backends):
     """Findings (kind, detail) from gpucheck's JSON rows."""
     by = {r.get("backend"): r for r in rows}
@@ -879,6 +885,9 @@ def classify(rows, backends):
         if go in ("overflow_32", "set_domain", "loop_budget"):
             continue
         gkind = go.split(":")[0].split("@")[0]
+        jit = g.get("compile_ms")
+        if SLOW_JIT_MS and isinstance(jit, (int, float)) and jit > SLOW_JIT_MS:
+            findings.append(("P3 GPU-SLOW-JIT", f"{b}: compile {jit:.0f} ms (over {SLOW_JIT_MS:.0f})"))
         if gkind == "ok":
             if ckind in ("invariant", "property", "deadlock"):
                 findings.append(("P0 GPU-OK-BUT-VIOLATED", f"{b}: ok; cpu: {co}"))
@@ -917,7 +926,10 @@ def main():
                     help="bias generation: `wide` puts a multi-word Set<0..=99|127|200> field in every model; "
                          "`d6` adds runtime Set<Int> literals, runtime ranges, `.flatten()` and dynamic-key "
                          "updates of struct- and tuple-valued maps (spock_gpu d6c7b13)")
+    ap.add_argument("--slow-jit-ms", type=float, default=SLOW_JIT_MS,
+                    help="report a GPU compile slower than this as P3 GPU-SLOW-JIT; 0: never")
     a = ap.parse_args()
+    globals()["SLOW_JIT_MS"] = a.slow_jit_ms
     a.out = common.out_dir("gpu_fuzz", a.out)
     if not os.path.exists(a.gpucheck):
         ap.error(f"no gpucheck at {a.gpucheck}: build it with `cargo gc build --release -p spock_gpu --example gpucheck` "
