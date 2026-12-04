@@ -21,8 +21,8 @@ export { init as default, initSync };
 /**
  * Checks a model of `source`, a `.spock` file's text, and returns the report
  * `spock check --json` prints. `options`: `path`, the spec's path in the report
- * (`spec.spock` unless given), `model`, which a spec with one model needn't name, and
- * `maxDistinct`.
+ * (`spec.spock` unless given), `model`, which a spec with one model needn't name,
+ * `maxDistinct`, and `text`, to add what `spock check` prints to the report as its `text`.
  */
 export function check(source, options = {}) {
   return JSON.parse(guarded(() => checkText(source, JSON.stringify(options))));
@@ -31,7 +31,7 @@ export function check(source, options = {}) {
 /**
  * Checks `trace`, JSON lines as `spock trace` reads them, against a model of `source`
  * (RFD0008), and returns the report `spock trace --json` prints. `options`: `path`,
- * `tracePath` (`trace.jsonl` unless given), `model` and `maxStates`.
+ * `tracePath` (`trace.jsonl` unless given), `model`, `maxStates` and `text`.
  */
 export function trace(source, trace, options = {}) {
   return JSON.parse(guarded(() => traceText(source, trace, JSON.stringify(options))));

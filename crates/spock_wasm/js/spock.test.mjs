@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as bindings from "../pkg/spock_wasm.js";
 import { check, initSync, trace } from "../pkg/spock.js";
-import { chain, dieHard, module, spec, sweep } from "./common.mjs";
+import { chain, dieHard, module, spec, sweep, timeless } from "./common.mjs";
 
 initSync({ module });
 const model = { model: "die_hard" };
@@ -77,11 +77,11 @@ test("calls that run out of V8's stack throw, and every call after them answers 
     const checked = withLittleStack(() => check(spec));
     assert.ok(checked.overflows > 0, "some calls ran out of stack");
     assert.notEqual(instance(), was, "a new instance after them");
-    assert.deepEqual(checked.value, before);
-    assert.deepEqual(check(spec), before);
-    assert.deepEqual(check(dieHard, model), other);
-    assert.deepEqual(withLittleStack(() => trace(spec, open)).value, traced);
-    assert.deepEqual(trace(spec, open), traced);
+    assert.deepEqual(timeless(checked.value), timeless(before));
+    assert.deepEqual(timeless(check(spec)), timeless(before));
+    assert.deepEqual(timeless(check(dieHard, model)), timeless(other));
+    assert.deepEqual(timeless(withLittleStack(() => trace(spec, open)).value), timeless(traced));
+    assert.deepEqual(timeless(trace(spec, open)), timeless(traced));
   }
 });
 
@@ -109,10 +109,26 @@ test("running out of the engine's stack is a RangeError that says so, its error 
   const spec = chain(100);
   const report = check(spec);
   const { value, ended } = sweep(() => check(spec));
-  assert.deepEqual(value, report);
+  assert.deepEqual(timeless(value), timeless(report));
   const said = ended.filter((e) => e instanceof RangeError && e.cause instanceof RangeError);
   assert.ok(said.length > 0, "some calls that ran out of the stack say so");
   assert.ok(ended.every((e) => e instanceof RangeError), "every call that stopped threw one");
+});
+
+test("text adds what the spock command prints, and the time is the host's", () => {
+  const started = performance.now();
+  const report = check(dieHard, { ...model, text: true });
+  const ms = performance.now() - started;
+  assert.ok(report.seconds > 0 && report.seconds * 1000 < ms, `${report.seconds} s of ${ms} ms`);
+  assert.match(report.text, /^error: invariant State::not_solved is violated\n/);
+  const time = `generated in ${report.seconds.toFixed(2)} s`;
+  const summary = `die_hard: 14 distinct states, depth 7 (73 ${time})\n`;
+  assert.ok(report.text.endsWith(`${summary}🖖 "Highly illogical." — Spock\n`), report.text);
+  const { text, ...json } = report;
+  assert.deepEqual(timeless(json), timeless(check(dieHard, model)), "the rest is the report");
+  assert.equal("text" in check(dieHard, model), false, "text only when asked");
+  const traced = trace(spec({ inv: "true" }), open, { text: true });
+  assert.match(traced.text, /^m: ok, a behavior matches all 1 state of trace.jsonl/);
 });
 
 test("options the module can't read throw a SpockError, and the instance stays", () => {
@@ -144,6 +160,6 @@ test("the bindings refuse the call after one that stopped in the module, then ge
     message: /stopped without returning/,
   });
   const was = instance();
-  assert.equal(bindings.check(spec, "{}"), before);
+  assert.deepEqual(timeless(bindings.check(spec, "{}")), timeless(before));
   assert.equal(instance(), was, "the refusal's new instance answers");
 });

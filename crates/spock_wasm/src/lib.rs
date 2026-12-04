@@ -1,10 +1,12 @@
 //! spock in wasm (RFD0011): [`check`] and [`trace`] for JavaScript, in Cloudflare Workers,
 //! Durable Objects and browsers. Each takes a spec's source and options as JSON, and gives the
-//! report `spock check --json` or `spock trace --json` gives, as JSON text, by the same code.
+//! report `spock check --json` or `spock trace --json` gives, as JSON text, by the same code,
+//! and if asked, what `spock check` or `spock trace` prints for it, as the report's `text`.
 //! There is no file system, so a spec that uses another can't be checked yet.
 //!
-//! The engine runs the compiled code with the VM's loop here, on one worker, and takes no time
-//! by its clock: a report's `seconds` is 0.
+//! The engine runs the compiled code with the VM's loop here, on one worker. It has no clock
+//! here, so a report's time is the host's: what JavaScript's `performance.now()` measured
+//! around the engine's work ([`clock`]), which stands still while code runs in Workers.
 //!
 //! A call that stops without returning, at a trap or when V8 runs out of its own stack, leaves
 //! the instance's memory as it was in the middle of the call, and the instance can't be
@@ -13,6 +15,7 @@
 //! finds the last one unfinished ([`allocator`]). The call after either gets a new instance.
 
 mod allocator;
+mod clock;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -39,6 +42,8 @@ pub struct CheckOptions {
     /// Stop with an error once this many distinct states are found, after the level that
     /// finds them, as `--max-distinct` does.
     pub max_distinct: Option<u64>,
+    /// Whether to add `text` to the report: what `spock check` prints for it, without color.
+    pub text: bool,
 }
 
 /// How to check a trace: the options [`trace`] takes, as a JSON object.
@@ -54,11 +59,14 @@ pub struct TraceOptions {
     /// Stop with an error when the run could be in more than this many states at one of the
     /// trace's events, as `--max-states` does: 1,000,000 unless given.
     pub max_states: Option<usize>,
+    /// Whether to add `text` to the report: what `spock trace` prints for it, without color.
+    pub text: bool,
 }
 
 /// Checks a model of `source`, a `.spock` file's text, and returns the report
 /// `spock check --json` prints. `options` is a JSON object of [`CheckOptions`], camel-cased:
-/// `{"model": "small", "maxDistinct": 100000}`. Throws a `SpockError` if `options` isn't one.
+/// `{"model": "small", "maxDistinct": 100000, "text": true}`. Throws a `SpockError` if
+/// `options` isn't one.
 #[wasm_bindgen]
 pub fn check(source: &str, options: &str) -> Result<String, JsValue> {
     let _call = Call::enter().ok_or_else(refused)?;
@@ -161,17 +169,21 @@ pub fn check_report(source: &str, options: &CheckOptions) -> String {
         Ok(program) => program,
         Err(diagnostics) => {
             let (message, location) = first_error(path, source, &diagnostics);
-            return json::spec_error(path, model, message, location);
+            let printed = options.text.then(|| diagnostics_text(&diagnostics, path, source));
+            return with_text(json::spec_error(path, model, message, location), printed);
         }
     };
     let engine = Options { workers: 1, progress: false, max_distinct: options.max_distinct };
-    let report = spock_engine::check(&program, &engine);
+    let started = clock::Started::now();
+    let mut report = spock_engine::check(&program, &engine);
+    report.elapsed = started.elapsed_or(report.elapsed);
     let sources = Sources { spec: path, source, program: &program, color: false };
     let location = match &report.outcome {
         Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
         _ => None,
     };
-    json::report(path, &program, &report, location)
+    let printed = options.text.then(|| spock_report::check(&sources, &report));
+    with_text(json::report(path, &program, &report, location), printed)
 }
 
 /// What [`trace`] returns.
@@ -179,27 +191,32 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
     let path = options.path.as_deref().unwrap_or(SPEC);
     let trace_path = options.trace_path.as_deref().unwrap_or(TRACE);
     let model = options.model.as_deref();
-    let cannot = |message: &str, location: Option<json::Location>| {
-        json::trace_error(path, model, trace_path, message, location)
+    let cannot = |message: &str, location: Option<json::Location>, printed: Option<String>| {
+        with_text(json::trace_error(path, model, trace_path, message, location), printed)
     };
     let program = match spock_types::load_all(path, source, model) {
         Ok(program) => program,
         Err(diagnostics) => {
             let (message, location) = first_error(path, source, &diagnostics);
-            return cannot(message, location);
+            let printed = options.text.then(|| diagnostics_text(&diagnostics, path, source));
+            return cannot(message, location, printed);
         }
     };
     let trace = match spock_types::trace(&program, trace_path, text) {
         Ok(trace) => trace,
         Err(diagnostics) => {
             let first = &diagnostics[0];
-            return cannot(&first.message, Some(location(trace_path, text, first.span)));
+            let location = Some(location(trace_path, text, first.span));
+            let printed = options.text.then(|| diagnostics_text(&diagnostics, trace_path, text));
+            return cannot(&first.message, location, printed);
         }
     };
     let defaults = engine_trace::Options::default();
     let engine =
         engine_trace::Options { max_states: options.max_states.unwrap_or(defaults.max_states) };
-    let report = spock_engine::validate(&program, &trace, &engine);
+    let started = clock::Started::now();
+    let mut report = spock_engine::validate(&program, &trace, &engine);
+    report.elapsed = started.elapsed_or(report.elapsed);
     let coverage = match &report.outcome {
         engine_trace::Outcome::Matches { behavior } => {
             Some(TraceCoverage::of(&program, &trace, behavior))
@@ -216,7 +233,7 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         _ => None,
     };
     let lines: Vec<u32> = trace.events.iter().map(|e| e.line).collect();
-    json::trace_report(
+    let json = json::trace_report(
         path,
         trace_path,
         &program,
@@ -225,7 +242,24 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         location,
         coverage.as_ref(),
         &[],
-    )
+    );
+    with_text(json, options.text.then(|| spock_report::trace(&sources, &file, &report)))
+}
+
+/// What `spock` prints for `diagnostics`, the errors of the file at `path`, without color.
+fn diagnostics_text(diagnostics: &[Diagnostic], path: &str, source: &str) -> String {
+    spock_report::diagnostics(diagnostics, path, source, false)
+}
+
+/// `report`, a JSON object, with `text`, if there is one, as its last field: what the
+/// `spock` command prints for the report.
+fn with_text(report: String, text: Option<String>) -> String {
+    let Some(text) = text else {
+        return report;
+    };
+    let fields = report.trim_end().strip_suffix('}').expect("a report is a JSON object");
+    let text = serde_json::to_string(&text).expect("a string is JSON");
+    format!("{fields},\"text\":{text}}}")
 }
 
 /// A report's error, from the first of `diagnostics`: its message, and where it is.

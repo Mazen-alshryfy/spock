@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as bindings from "../pkg/spock_wasm.js";
-import { chain, dieHard, module, sweep } from "./common.mjs";
+import { chain, dieHard, module, sweep, timeless } from "./common.mjs";
 
 bindings.initSync({ module });
 
@@ -23,7 +23,9 @@ test("the bindings run no call on an instance a call stopped in, however little 
     const { value, ended } = sweep(() => bindings.check(spec, "{}"));
     const traps = ended.filter((e) => e instanceof WebAssembly.RuntimeError);
     assert.deepEqual(traps.map((e) => e.message), [], `chain(${n}): no call traps`);
-    assert.equal(value, report, `chain(${n}): the call that returned answers as before`);
-    assert.equal(bindings.check(dieHard, model), before, "die_hard answers as before");
+    const answer = `chain(${n}): the call that returned answers as before`;
+    assert.deepEqual(timeless(value), timeless(report), answer);
+    const again = timeless(bindings.check(dieHard, model));
+    assert.deepEqual(again, timeless(before), "die_hard answers as before");
   }
 });

@@ -10,6 +10,8 @@ export interface CheckOptions {
   model?: string;
   /** Stop with an error once this many distinct states are found, as `--max-distinct` does. */
   maxDistinct?: number;
+  /** Add `text` to the report: what `spock check` prints for it, without color. */
+  text?: boolean;
 }
 
 export interface TraceOptions {
@@ -21,10 +23,16 @@ export interface TraceOptions {
   model?: string;
   /** Stop with an error when the run could be in more states than this, as `--max-states` does. */
   maxStates?: number;
+  /** Add `text` to the report: what `spock trace` prints for it, without color. */
+  text?: boolean;
 }
 
-/** A report, as `spock check --json` or `spock trace --json` prints it. */
-export type Report = Record<string, unknown>;
+/**
+ * A report, as `spock check --json` or `spock trace --json` prints it. Its `seconds` is what the
+ * host's `performance.now()` measured, which stands still while code runs in Workers. With the
+ * option `text`, its `text` is what `spock check` or `spock trace` prints for it.
+ */
+export type Report = Record<string, unknown> & { seconds: number; text?: string };
 
 /**
  * Checks a model of `source`, a `.spock` file's text. Throws a `SpockError` for options it

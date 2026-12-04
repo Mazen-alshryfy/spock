@@ -3,7 +3,7 @@
 [spock](https://github.com/leostera/spock) in wasm, for Cloudflare Workers, Durable
 Objects and browsers (RFD0011). It checks a spec, or a trace of a system's run against a
 spec, from JavaScript, and returns the report `spock check --json` or `spock trace --json`
-prints, by the same code.
+prints, by the same code, and if asked, what `spock check` or `spock trace` prints.
 
 ```js
 import { initSync, check } from "./pkg/spock.js";
@@ -15,10 +15,17 @@ const report = check(source, { model: "small", maxDistinct: 200_000 });
 
 - **`check(source, options)`:** checks a model of `source`, a `.spock` file's text.
   `options`: `path`, the spec's path in the report (`spec.spock` unless given), `model`,
-  which a spec with one model needn't name, and `maxDistinct`.
+  which a spec with one model needn't name, `maxDistinct`, and `text`.
 - **`trace(source, trace, options)`:** checks `trace`, JSON lines as `spock trace` reads
   them, against a model of `source` (RFD0008). `options`: `path`, `tracePath`
-  (`trace.jsonl` unless given), `model` and `maxStates`.
+  (`trace.jsonl` unless given), `model`, `maxStates` and `text`.
+
+With `text: true`, the report also has a `text`: what `spock check` or `spock trace` prints
+for it, without color, as errors with their source and behaviors with each step's changes.
+JSON gives tuples, sets and sequences all as arrays, and maps as arrays of pairs, so only
+the text tells `{r1 -> Working}` from `[(r1, Working)]`. A report's `seconds` is what the
+host's `performance.now()` measured around the check. Browsers and node advance that clock
+while code runs; Workers don't, so there `seconds` is 0.
 
 Both throw a `SpockError` for options they can't read. Use them from `spock.js`, which
 replaces the module's instance after a call that stops any other way: at a trap, or when

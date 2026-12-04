@@ -10,6 +10,16 @@ export const dieHard = readFileSync(
   "utf8",
 );
 
+/**
+ * `report`, a report or its JSON text, without its time, which differs from call to call, and
+ * without the time in its text.
+ */
+export function timeless(report) {
+  const { seconds, ...rest } = typeof report === "string" ? JSON.parse(report) : report;
+  if (typeof rest.text === "string") rest.text = rest.text.replace(/generated in \S+ s/, "");
+  return rest;
+}
+
 /** A spec of two states, whose step ends in `step` and whose invariant is `inv`. */
 export function spec({ step = "Self { ..self, k: 1 }", inv }) {
   return `struct State { x: 0..=1, k: 0..=1 }
