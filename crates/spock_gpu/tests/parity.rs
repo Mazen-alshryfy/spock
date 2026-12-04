@@ -2368,6 +2368,50 @@ fn assert_gave_up_within(label: &str, elapsed: std::time::Duration, secs: f64) {
     }
 }
 
+/// P2-AX: the engine builds a range to count it, and refuses one of more elements than it
+/// builds (2^24). The lowering folds `(lo..=hi).len()` to `hi - lo + 1` without building
+/// anything, and said ok where the engine reports the error: an invariant that counts such a
+/// range only after the initial states was enough. A range of 2^24 elements is counted, and
+/// membership builds nothing on either.
+#[test]
+fn p2ax_counting_a_range_too_big_to_build_is_an_error() {
+    let src = r#"
+struct State { x: 0..=3, big: 0..=1073741823 }
+impl State {
+    action init() -> State { State { x: 0, big: 20000000 } }
+    action step(self) -> State { require self.x < 3; Self { ..self, x: self.x + 1 } }
+    fn rt_len(self) -> Bool { self.x < 2 || (self.x..=self.big).len() > 0 }
+    fn rt_len_excl(self) -> Bool { self.x < 2 || (self.x..self.big).len() > 0 }
+    fn const_len_late(self) -> Bool { self.x < 2 || (0..=20000000).len() > 0 }
+    fn at_limit(self) -> Bool { self.x < 2 || (0..=16777215).len() > 0 }
+    fn rt_at_limit(self) -> Bool { self.x < 2 || (self.x..=self.big - 3222783).len() > 0 }
+    fn member(self) -> Bool { self.x < 2 || self.x in 0..=self.big }
+}
+model rt_len { init = State::init; next = State::step; invariants = [State::rt_len]; deadlock = false; }
+model rt_len_excl { init = State::init; next = State::step; invariants = [State::rt_len_excl]; deadlock = false; }
+model const_len_late { init = State::init; next = State::step; invariants = [State::const_len_late]; deadlock = false; }
+model at_limit { init = State::init; next = State::step; invariants = [State::at_limit]; deadlock = false; }
+model rt_at_limit { init = State::init; next = State::step; invariants = [State::rt_at_limit]; deadlock = false; }
+model member { init = State::init; next = State::step; invariants = [State::member]; deadlock = false; }
+"#;
+    for model in ["rt_len", "rt_len_excl", "const_len_late"] {
+        let prog = load_src(src, model);
+        let cpu = cpu_check(&prog, &Options::default());
+        assert!(
+            matches!(cpu.outcome, Outcome::Error { .. }),
+            "P2-AX {model}: cpu={:?}",
+            cpu.outcome
+        );
+        assert_parity(&format!("P2-AX {model}"), &prog);
+    }
+    for model in ["at_limit", "rt_at_limit", "member"] {
+        let prog = load_src(src, model);
+        let cpu = cpu_check(&prog, &Options::default());
+        assert_eq!(cpu.outcome, Outcome::Ok, "P2-AX {model}");
+        assert_parity(&format!("P2-AX {model}"), &prog);
+    }
+}
+
 /// P1-W: per-state work is bounded whatever the loop shape: one-word set loops share the trip
 /// budget, unrolled bodies inside a loop count once per trip, and loops in sequence add up.
 /// Lowered only: on Metal, heavy2 alone would hold one dispatch for about 17 s.

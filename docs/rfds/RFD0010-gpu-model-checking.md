@@ -188,6 +188,11 @@ Compiler & codegen highlights:
   `noinline`, the same action reports it, and returning the flags by value doesn't. Outlining
   costs nothing to compile and up to about 15% of BFS time on models of few small actions
   (paxos_commit, lamport_mutex). CUDA still inlines below the outline rule.
+- The engine's limits where the lowering builds nothing (P2-AX). The engine builds a range to
+  count it, and a range of more than 2^24 elements is an error there (RFD0004, Errors). The
+  lowering folds `(lo..=hi).len()` to `hi - lo + 1`, so it now raises the error past
+  `spock_engine::MAX_ELEMENTS`, for constant bounds and at run time, and the CPU's replay
+  reports it. Membership in a range builds nothing on either side.
 - `PreStep::Let` common subexpression elimination, straight-line per-action `run_actions`
   (eliminating `enabled_mask` + `switch(k)` warp divergence), constant-indexed `get_word`/`set_word`
   switches (`w <= 16`) for Apple GPU LLVM SROA register promotion, automatic per-action `noinline`

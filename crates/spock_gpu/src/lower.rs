@@ -3873,16 +3873,19 @@ impl<'a> LowerCtx<'a> {
                     let excl = matches!(rb, Builtin::RangeSetExcl);
                     let lo = self.lower_expr(&rargs[0], env, depth)?;
                     let hi = self.lower_expr(&rargs[1], env, depth)?;
+                    // The engine builds the range to count it, and a range of more elements
+                    // than it builds is an error there, so it is one here (P2-AX).
+                    let most = spock_engine::MAX_ELEMENTS as i64;
                     if let (Sym::Const(Value::Int(a)), Sym::Const(Value::Int(c))) = (&lo, &hi) {
                         let len_i128 = if excl {
                             (i128::from(*c) - i128::from(*a)).max(0)
                         } else {
                             (i128::from(*c) - i128::from(*a) + 1).max(0)
                         };
-                        let Ok(len_i64) = i64::try_from(len_i128) else {
-                            return Err(Ineligible::new("range length exceeds i64"));
-                        };
-                        return Ok(Sym::Const(Value::Int(len_i64)));
+                        if len_i128 > i128::from(most) {
+                            return Ok(Sym::Expr(div_zero(), ret_ty));
+                        }
+                        return Ok(Sym::Const(Value::Int(len_i128 as i64)));
                     }
                     let lo_e = self.sym_to_expr(&lo)?;
                     let hi_e = self.sym_to_expr(&hi)?;
@@ -3898,7 +3901,7 @@ impl<'a> LowerCtx<'a> {
                         lhs: Box::new(PExpr::Var(hv)),
                         rhs: Box::new(PExpr::Var(lv)),
                     };
-                    let non_empty = if excl {
+                    let count = if excl {
                         diff
                     } else {
                         PExpr::Bin {
@@ -3906,6 +3909,20 @@ impl<'a> LowerCtx<'a> {
                             lhs: Box::new(diff),
                             rhs: Box::new(PExpr::Int(1)),
                         }
+                    };
+                    let nv = self.alloc_var();
+                    let non_empty = PExpr::Let {
+                        var: nv,
+                        val: Box::new(count),
+                        body: Box::new(PExpr::If {
+                            cond: Box::new(PExpr::Bin {
+                                op: PBinOp::Gt,
+                                lhs: Box::new(PExpr::Var(nv)),
+                                rhs: Box::new(PExpr::Int(most)),
+                            }),
+                            then: Box::new(div_zero()),
+                            otherwise: Box::new(PExpr::Var(nv)),
+                        }),
                     };
                     let body = PExpr::If {
                         cond: Box::new(empty_cond),
