@@ -234,7 +234,7 @@ and its check takes 7.6 GB natively. In wasm, a vector of its product passes was
 of 2 GiB on one allocation, at 2,368 MiB, and the panic aborts the call, as
 `RuntimeError: unreachable` (Unresolved: a memory budget).
 
-### Calls that don't return (implemented, 66b78bb, c732249)
+### Calls that don't return (implemented, 66b78bb, c732249, 585fa12)
 
 A call into the module can stop without returning: at a trap, a `WebAssembly.RuntimeError`
 to JavaScript, which is what a panic is in wasm, or when V8 runs out of its own stack and
@@ -292,6 +292,16 @@ they can go, and some of the calls overflow in the front end's frames. The modul
 is 8 MiB (`.cargo/config.toml`), where Rust's default in wasm is 1 MiB, and not the 64 MiB
 first planned: it is part of the module's memory, which a Worker's 128 MB includes. At each
 of the depths above, V8's stack, about 1 MB, ran out first.
+
+JavaScriptCore gives a Worker less stack than V8 and SpiderMonkey do (the audit's P2-AZ, in
+WebKit through Playwright: Safari's engine). There calls nested 150 deep ran out of it, as
+did `any` steps 150 deep, `if` steps 250, `elif` steps and parentheses 300, and tuple types
+350, all in the front end: its parser's `postfix`, `list`, `expr`, `binary_inner`, `branch`
+and `type_expr_inner`, and its lowerer's `step` and `step_block`. Which depth passes
+depends on which of JavaScriptCore's tiers runs those functions, and once other checks had
+warmed them up, a `||` of 511 terms ran out too. Chromium and Firefox hold the 512 levels.
+`spock.js` throws such a call as a `RangeError` that says what happened, with the engine's
+error as its cause, and replaces the instance, so the next check gets its report (585fa12).
 
 A `TraceSession` lives in its instance, so a replacement loses it. wasm-bindgen marks each
 object with the instance it came from, so a lost session's finalizer doesn't free memory in
@@ -456,6 +466,10 @@ Object couldn't validate its steps synchronously, inside its own transaction.
   MiB at 100,000, and 756 MiB at 1,000,000. A session that gives out its frontier, the
   states the run could be in, and opens from one, would keep a Durable Object's memory flat
   and outlive an eviction. A refusal would then explain only the steps since it opened.
+- **Nesting in Safari.** The front end's limit of 512 levels holds in V8's and
+  SpiderMonkey's stacks, not in JavaScriptCore's in a Worker (Calls that don't return). A
+  front end that parses and lowers those shapes without recursing, as baa8dad does
+  statements, or that charges each level by the stack it takes, would hold there too.
 - **The session's frontier.** A trace with hidden steps may keep many states between lines.
   `max_states` bounds it, and the right default for a Durable Object is to be measured.
 

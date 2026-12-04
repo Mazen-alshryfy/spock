@@ -28,7 +28,9 @@ instance kept after it could fail, or answer wrong (RFD0011). The bindings in
 `spock_wasm.js` take and give JSON text, and replace nothing themselves: after a call that
 stopped, they refuse each call until wasm-bindgen has made a new instance, which it does as
 a refused call ends, unless V8's stack runs out first. A spec nested deeper than 512 levels
-is an error its report gives.
+is an error its report gives. In Safari's Workers the engine's stack is smaller, and a spec
+nested 150 deep can run out of it: `spock.js` throws that as a `RangeError` that says so,
+with the engine's error as its `cause`.
 
 A Worker can't make code at run time, so the engine runs the compiled code with the VM's
 loop, on one thread. On five of RFD0004's models, one run each in node, a check takes 1.4 to
