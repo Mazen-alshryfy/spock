@@ -287,6 +287,10 @@ events, checking them in-process or writing `<test>.jsonl` files via `SPOCK_TRAC
   [GPU model checking](docs/rfds/RFD0010-gpu-model-checking.md) covers `spock check --gpu`,
   and [WebAssembly & Workers](docs/rfds/RFD0011-wasm-and-workers.md) covers `spock_wasm`
   and the browser playground.
+- The [feature benchmarks](bench/README.md#five-language-features-three-other-checkers) compare finite
+  questions with NuSMV, PRISM and Quint → TLC. The [Node and Bun examples](examples/README.md#check-an-implementation-from-typescript)
+  show how to check an observed run today. Draft designs cover a [shared test assertion](docs/rfds/RFD0013-test-runner-integrations.md),
+  [live telemetry input](docs/rfds/RFD0014-live-telemetry.md), and an [always-on trace monitor](docs/rfds/RFD0015-continuous-trace-monitor.md).
 - `spock skill` prints a skill that teaches coding agents to write, check and trace specs.
   Install it with `mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.md`.
 

@@ -89,7 +89,8 @@ Node 22.18+ on POSIX. Select whole ports or use `--cases` with comma-separated c
 `~/.cache/spock/feature-bench.lock`; never remove a live owner's lock. Don't schedule builds or other
 benchmarks during a run. Checks run at nice +10 with one search worker, a 30 s wall deadline, a
 70,000-state Spock cap, 512 MiB per Java heap and 2 GiB **sampled** process-group RSS (every 200 ms;
-short peaks can be missed). Inputs are deliberately small and fixed. No GPU or network service is timed.
+short peaks can be missed). Inputs are deliberately small and fixed. No GPU or remote service is timed;
+Quint's local translator and its loopback calls are part of the command.
 
 Each case warms each tool once, then rotates Spock JIT, Spock VM and the other checker in each round.
 Round zero, all absolute millisecond samples, tool IDs, the load, input hashes and known state counts are
