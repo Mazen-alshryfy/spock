@@ -32,7 +32,7 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     ops::Range,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -107,6 +107,32 @@ impl Graph {
 
     pub fn states(&self) -> usize {
         self.start.len() - 1
+    }
+
+    /// The non-stuttering successors, for the branching-time check.
+    pub fn successors(&self, s: u32) -> &[u32] {
+        &self.succ[self.edges(s)]
+    }
+
+    /// The same edges, reversed, for the backward CTL searches.
+    pub fn reverse(&self) -> Graph {
+        let n = self.states();
+        let mut start = vec![0; n + 1];
+        for &t in &self.succ {
+            start[t as usize + 1] += 1;
+        }
+        for s in 0..n {
+            start[s + 1] += start[s];
+        }
+        let mut fill = start.clone();
+        let mut succ = vec![0; self.succ.len()];
+        for s in 0..n as u32 {
+            for &t in self.successors(s) {
+                succ[fill[t as usize] as usize] = s;
+                fill[t as usize] += 1;
+            }
+        }
+        Graph { start, succ }
     }
 
     /// The steps of `s`, as indices of `succ`.
@@ -320,6 +346,17 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
     let (formula_states, formula_steps) =
         (formula_states.into_iter().collect(), formula_steps.into_iter().collect());
     Ok(Plan { parts, states, steps, formula_states, formula_steps })
+}
+
+/// A predicate-only plan for CTL. The workers use the same evaluation as for LTL,
+/// but the branching checker reads the resulting state labels instead of a tableau.
+pub(crate) fn branch_plan(predicates: &[(FnId, String)]) -> Plan {
+    let states: Vec<_> = predicates
+        .iter()
+        .map(|(f, what)| (Pred { f: *f, args: Vec::new() }, what.clone()))
+        .collect();
+    let formula_states = (0..states.len() as u32).collect();
+    Plan { parts: Vec::new(), states, steps: Vec::new(), formula_states, formula_steps: Vec::new() }
 }
 
 /// The elements of the set `domain` gives with `args`.
@@ -784,7 +821,7 @@ impl Bits {
 
 /// The values of a plan's predicates on a graph, as the workers find them.
 pub(crate) struct Eval {
-    pub graph: Graph,
+    pub graph: Arc<Graph>,
     states: Vec<Pred>,
     steps: Vec<Pred>,
     /// What each predicate is for, to say where an error is: the states', then the steps'.
@@ -801,7 +838,7 @@ pub(crate) struct Values<'e> {
 }
 
 impl Eval {
-    pub fn new(plan: &Plan, graph: Graph) -> Eval {
+    pub fn new(plan: &Plan, graph: Arc<Graph>) -> Eval {
         let (n, e) = (graph.states(), graph.succ.len());
         let what = plan.states.iter().chain(&plan.steps).map(|(_, what)| what.clone());
         Eval {
@@ -1013,6 +1050,10 @@ impl Run<'_, '_, '_> {
 }
 
 impl Values<'_> {
+    pub fn state(&self, predicate: u32, s: u32) -> bool {
+        self.states[predicate as usize].get(s as usize)
+    }
+
     /// Whether `atom` holds on state `s`, or on its step `e`, which isn't a stutter.
     fn holds(&self, atom: Atom, s: u32, e: u32) -> bool {
         match (atom.step, e) {

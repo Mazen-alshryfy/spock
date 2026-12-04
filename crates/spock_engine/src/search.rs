@@ -28,7 +28,7 @@ use std::{
 use spock_ir::{ActionId, FnId, Program};
 
 use crate::{
-    Backend,
+    Backend, branch,
     clock::Instant,
     code::{Arg, Compiled, Fields, Predicate, Src},
     compile::compile,
@@ -387,9 +387,22 @@ pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> R
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
     let joined = threads::on_big_stack(|| {
-        let lowered = properties::lower(program);
+        let lowered = match properties::lower(program) {
+            Ok(lowered) => lowered,
+            Err(err) => {
+                return Report {
+                    distinct: 0,
+                    generated: 0,
+                    depth: 0,
+                    elapsed: started.elapsed(),
+                    outcome: temporal_error(err),
+                    unchecked: program.model.properties.iter().map(|p| p.name.clone()).collect(),
+                };
+            }
+        };
         let (program, initial) = (&*lowered.program, &lowered.initial[..]);
-        let (mut report, live) = run(program, initial, &lowered.live, options, backend);
+        let (mut report, live) =
+            run(program, initial, &lowered.live, &lowered.branch, options, backend);
         if !live {
             report.unchecked = lowered.unchecked;
         }
@@ -435,7 +448,26 @@ pub(crate) fn seed(program: &Program, options: &Options, backend: Backend) -> Se
 
 fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
     let started = Instant::now();
-    let lowered = properties::lower(program);
+    let rejected = |err| {
+        Seed::Done(Report {
+            distinct: 0,
+            generated: 0,
+            depth: 0,
+            elapsed: started.elapsed(),
+            outcome: temporal_error(err),
+            unchecked: program.model.properties.iter().map(|p| p.name.clone()).collect(),
+        })
+    };
+    let lowered = match properties::lower(program) {
+        Ok(lowered) => lowered,
+        Err(err) => return rejected(err),
+    };
+    if !lowered.branch.formulas.is_empty() {
+        return rejected(
+            Error::new("branching properties require the CPU reachable-graph check")
+                .at(program.model.span),
+        );
+    }
     let (program, initial) = (&*lowered.program, &lowered.initial[..]);
     let unchecked = &lowered.unchecked;
     let workers = threads::workers(options.workers);
@@ -544,11 +576,16 @@ pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     format!("{ENGINE_FAILED}: {why}")
 }
 
-/// The report, and whether the liveness parts of the properties were checked.
+fn temporal_error(err: Error) -> Outcome {
+    Outcome::Error { message: err.message, span: err.span, trace: Vec::new() }
+}
+
+/// The report, and whether the post-search properties were reached.
 fn run(
     program: &Program,
     initial: &[FnId],
     live: &Live,
+    branch: &branch::Properties<'_>,
     options: &Options,
     backend: Backend,
 ) -> (Report, bool) {
@@ -564,7 +601,9 @@ fn run(
         elapsed: started.elapsed(),
         unchecked: Vec::new(),
     };
-    let mut compiled = match compile(program, initial, &live.fns, &mut heap, backend) {
+    let mut fns = live.fns.clone();
+    fns.extend(branch.predicates.iter().map(|&(f, _)| (f, 1, 0)));
+    let mut compiled = match compile(program, initial, &fns, &mut heap, backend) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome =
@@ -598,6 +637,25 @@ fn run(
         };
         return (report(0, 0, 0, outcome), false);
     }
+    if !branch.formulas.is_empty() {
+        let why = if !program.model.symmetry.is_empty() {
+            Some("symmetry")
+        } else if !program.model.fairness.is_empty() {
+            Some("model fairness")
+        } else if !program.model.constraints.is_empty()
+            || !program.model.step_constraints.is_empty()
+        {
+            Some("state or step constraints")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            let err =
+                Error::new(format!("the engine doesn't check branching properties with {why}"))
+                    .at(program.model.span);
+            return (report(0, 0, 0, temporal_error(err)), false);
+        }
+    }
     let vars = compiled.vars;
     // Under a symmetry, an entry is the state and then its key, of the same width.
     let (seen, key_at) = match &compiled.symmetry {
@@ -621,7 +679,7 @@ fn run(
             cv: Condvar::new(),
         },
         done: AtomicBool::new(false),
-        record: !live.properties.is_empty(),
+        record: !live.properties.is_empty() || !branch.formulas.is_empty(),
         key_at,
     };
     std::thread::scope(|s| {
@@ -645,17 +703,20 @@ fn run(
                 Some(stopped) => stopped,
                 None => search.levels(),
             };
-            // Liveness is checked once the safety search finds nothing (RFD0006).
-            if outcome == Outcome::Ok && !live.properties.is_empty() {
-                return (search.liveness(live), depth, true);
+            // Neither LTL nor CTL gets a partial graph (e.g. a state-limit stop).
+            if outcome == Outcome::Ok && shared.record {
+                let (outcome, unchecked) = search.temporal(live, branch);
+                return (outcome, depth, true, unchecked);
             }
-            (outcome, depth, false)
+            (outcome, depth, false, Vec::new())
         }));
         shared.done.store(true, Ordering::Release);
         shared.start.wait();
         match levels {
-            Ok((outcome, depth, live)) => {
-                (report(search.distinct, search.generated, depth, outcome), live)
+            Ok((outcome, depth, live, unchecked)) => {
+                let mut report = report(search.distinct, search.generated, depth, outcome);
+                report.unchecked = unchecked;
+                (report, live)
             }
             Err(panic) => (report(search.distinct, search.generated, 0, failed(&*panic)), false),
         }
@@ -692,7 +753,7 @@ struct Search<'a, 'm> {
     crew: Option<Worker<'a, 'm>>,
     /// Every level's states, in TLC's order.
     frontiers: Vec<Arc<[StateId]>>,
-    /// The steps explored, when recorded for the liveness check.
+    /// The in-model steps, when recorded for the temporal checks.
     steps: Vec<(StateId, StateId)>,
     distinct: usize,
     generated: u64,
@@ -927,12 +988,45 @@ impl Search<'_, '_> {
         }
     }
 
-    /// Checks the liveness parts of the properties on the graph the search found: plans the
-    /// check here, has the workers evaluate its predicates, and searches what they found.
-    fn liveness(&mut self, live: &Live) -> Outcome {
-        let shared = self.shared;
-        let vars = shared.compiled.vars;
+    /// Both post-search checkers consume the same graph and numbering. The roots
+    /// are the entire first frontier; empty Init makes both checks vacuous.
+    fn temporal(&mut self, live: &Live, branch: &branch::Properties<'_>) -> (Outcome, Vec<String>) {
         let ids: Arc<[StateId]> = self.frontiers.iter().flat_map(|f| f.iter().copied()).collect();
+        if ids.is_empty() {
+            return (Outcome::Ok, Vec::new());
+        }
+        let graph = match self.graph(&ids) {
+            Ok(graph) => Arc::new(graph),
+            Err(err) => {
+                let unchecked = live
+                    .properties
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .chain(branch.formulas.iter().map(|(name, _)| (*name).to_owned()))
+                    .collect();
+                return (temporal_error(err), unchecked);
+            }
+        };
+        let initial: Vec<u32> = (0..self.frontiers[0].len() as u32).collect();
+        if !live.properties.is_empty() {
+            let outcome = self.liveness(live, &ids, graph.clone(), &initial);
+            if outcome != Outcome::Ok {
+                let unchecked =
+                    branch.formulas.iter().map(|(name, _)| (*name).to_owned()).collect();
+                return (outcome, unchecked);
+            }
+        }
+        if branch.formulas.is_empty() {
+            (Outcome::Ok, Vec::new())
+        } else {
+            self.branching(branch, &ids, graph, &initial)
+        }
+    }
+
+    fn graph(&mut self, ids: &[StateId]) -> Result<live::Graph, Error> {
+        if ids.len() >= u32::MAX as usize || self.steps.len() >= u32::MAX as usize {
+            return Err(Error::new("too many states or steps for the temporal graph"));
+        }
         let graph = {
             // Each state's number, by the worker that stored it and its place in that worker's
             // arena, which are dense: a table, not a map.
@@ -947,11 +1041,32 @@ impl Search<'_, '_> {
                 }
                 at[id.index()] = n as u32;
             }
-            let of = |id: &StateId| number[id.worker()][id.index()];
+            let of = |id: StateId| {
+                number.get(id.worker())?.get(id.index()).copied().filter(|&n| n != u32::MAX)
+            };
             let steps = std::mem::take(&mut self.steps);
-            let steps: Vec<(u32, u32)> = steps.iter().map(|(s, t)| (of(s), of(t))).collect();
+            let steps = steps
+                .into_iter()
+                .map(|(s, t)| Some((of(s)?, of(t)?)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    Error::new("a temporal graph step is outside the reachable states")
+                })?;
             live::Graph::new(ids.len(), &steps)
         };
+        Ok(graph)
+    }
+
+    /// Plans LTL here, has the workers evaluate its predicates, then searches the product.
+    fn liveness(
+        &mut self,
+        live: &Live,
+        ids: &Arc<[StateId]>,
+        graph: Arc<live::Graph>,
+        initial: &[u32],
+    ) -> Outcome {
+        let shared = self.shared;
+        let vars = shared.compiled.vars;
         // SAFETY: every id here came from this set, and the workers wait.
         let any = as_words(unsafe { shared.seen.get(ids[0]) })[..vars].to_vec();
         let mut env = live::Env {
@@ -961,27 +1076,24 @@ impl Search<'_, '_> {
             vm: &mut self.walk,
             any: &any,
         };
-        let error =
-            |err: Error| Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
         let plan = match live::plan(live, &mut env) {
             Ok(plan) => plan,
-            Err(err) => return error(err),
+            Err(err) => return temporal_error(err),
         };
         let eval = Arc::new(live::Eval::new(&plan, graph));
         if let Some(err) =
-            run_live(shared, self.crew.as_mut(), &eval, &ids, live::Job::formulas(&plan))
+            run_live(shared, self.crew.as_mut(), &eval, ids, live::Job::formulas(&plan))
         {
-            return error(err);
+            return temporal_error(err);
         }
         let values = eval.values();
-        let initial: Vec<u32> = (0..self.frontiers[0].len() as u32).collect();
         let mut found = None;
         for k in 0..plan.parts() {
-            let part = live::PartSearch::new(&plan, k, &values, &initial);
+            let part = live::PartSearch::new(&plan, k, &values, initial);
             if let Some(job) = part.fairness()
-                && let Some(err) = run_live(shared, self.crew.as_mut(), &eval, &ids, job)
+                && let Some(err) = run_live(shared, self.crew.as_mut(), &eval, ids, job)
             {
-                return error(err);
+                return temporal_error(err);
             }
             found = part.finish();
             if found.is_some() {
@@ -1002,6 +1114,52 @@ impl Search<'_, '_> {
             to => Ending::Back { to, step: self.step_into(last, states[to]) },
         };
         Outcome::TemporalViolated { name: lasso.name, trace, ending }
+    }
+
+    fn branching(
+        &mut self,
+        branch: &branch::Properties<'_>,
+        ids: &Arc<[StateId]>,
+        graph: Arc<live::Graph>,
+        initial: &[u32],
+    ) -> (Outcome, Vec<String>) {
+        let plan = live::branch_plan(&branch.predicates);
+        let eval = Arc::new(live::Eval::new(&plan, graph));
+        if let Some(err) =
+            run_live(self.shared, self.crew.as_mut(), &eval, ids, live::Job::formulas(&plan))
+        {
+            let unchecked = branch.formulas.iter().map(|(name, _)| (*name).to_owned()).collect();
+            return (temporal_error(err), unchecked);
+        }
+        let values = eval.values();
+        let check = branch::Check::new(&eval.graph);
+        for (k, (name, formula)) in branch.formulas.iter().enumerate() {
+            let Some(failure) =
+                check.failure(formula, initial, |f, s| values.state(branch.indices[&f], s))
+            else {
+                continue;
+            };
+            let states: Vec<_> = failure.states.iter().map(|&s| ids[s as usize]).collect();
+            let mut trace = vec![self.values(states[0])];
+            for step in states.windows(2) {
+                trace.push(self.step_into(step[0], step[1]));
+            }
+            let ending = match failure.end {
+                branch::End::Diagnostic => Ending::Branch,
+                branch::End::Deadlock => Ending::Stutters,
+                branch::End::Cycle(to) => {
+                    let last = *states.last().expect("a state");
+                    Ending::Back { to, step: self.step_into(last, states[to]) }
+                }
+            };
+            let unchecked =
+                branch.formulas[k + 1..].iter().map(|(name, _)| (*name).to_owned()).collect();
+            return (
+                Outcome::TemporalViolated { name: (*name).to_owned(), trace, ending },
+                unchecked,
+            );
+        }
+        (Outcome::Ok, Vec::new())
     }
 
     fn progress(&mut self, depth: u32) {

@@ -38,6 +38,7 @@ fn step_predicate(span: Span, around: Around) -> R<()> {
     }
 }
 
+mod branching;
 mod make;
 mod refine;
 
@@ -2137,6 +2138,9 @@ impl<'a> Lowerer<'a> {
                 span,
                 "`any { .. }` chooses between steps, in an action; for booleans write `||`",
             ),
+            ExprKind::Within { .. } => {
+                err(span, "within(k) bounds a temporal property, not a value")
+            }
             ExprKind::Closure { .. } => {
                 err(span, "a closure is a predicate of a temporal property or a fairness")
             }
@@ -4331,6 +4335,9 @@ impl<'a> Lowerer<'a> {
                         self.temporal(&mut body, e, ret, 0, Around::Nothing)?,
                     ),
                 };
+                if let ir::Temporal::Branch(tree) = &formula {
+                    tree.check_depth().map_err(|message| Diagnostic::new(e.span, message))?;
+                }
                 m.properties.push(ir::Property {
                     name,
                     locals: body.locals,
@@ -4470,11 +4477,49 @@ impl<'a> Lowerer<'a> {
         depth: u32,
         around: Around,
     ) -> R<ir::Temporal> {
-        use ir::Temporal as T;
+        self.temporal_in(b, e, state, depth, around, None)
+    }
+
+    /// `changes` is the nearest enclosing within(k); named formulas expand in that scope.
+    fn temporal_in(
+        &mut self,
+        b: &mut Body,
+        e: &Expr,
+        state: Ty,
+        depth: u32,
+        around: Around,
+        changes: Option<u32>,
+    ) -> R<ir::Temporal> {
+        if self.depth + COST_EXPR > MAX_EXPR_DEPTH {
+            return err(e.span, too_deep_message());
+        }
+        self.depth += COST_EXPR;
+        let result = crate::grow_stack(|| self.temporal_expr(b, e, state, depth, around, changes));
+        self.depth -= COST_EXPR;
+        result
+    }
+
+    fn temporal_expr(
+        &mut self,
+        b: &mut Body,
+        e: &Expr,
+        state: Ty,
+        depth: u32,
+        around: Around,
+        changes: Option<u32>,
+    ) -> R<ir::Temporal> {
+        use ir::{BranchFormula as B, BranchOp as Op, Temporal as T};
         if depth > 32 {
             return err(e.span, "this formula refers to itself");
         }
         match &e.kind {
+            ExprKind::Within { changes: k, body } => {
+                if !body.stmts.is_empty() {
+                    return err(body.span, "within(k) encloses a formula, not statements");
+                }
+                let p = self.temporal_in(b, &body.tail, state, depth, around, Some(*k))?;
+                Ok(T::Branch(branching::state_formula(p, body.tail.span)?))
+            }
             ExprKind::Call { callee, args } => {
                 let ExprKind::Path(path) = &callee.kind else {
                     return err(e.span, "not a temporal formula");
@@ -4482,13 +4527,47 @@ impl<'a> Lowerer<'a> {
                 let name = path.text();
                 self.positional(args)?;
                 let arg = |this: &mut Self, b: &mut Body, i: usize| {
-                    this.temporal(b, &args[i].value, state, depth, Around::Operator)
+                    this.temporal_in(b, &args[i].value, state, depth, Around::Operator, changes)
                 };
+                if let Some(op) = branching::operator(&name, changes, e.span)? {
+                    if args.len() != 1 {
+                        return err(e.span, format!("{name} takes one formula"));
+                    }
+                    let p = branching::state_formula(arg(self, b, 0)?, args[0].value.span)?;
+                    return Ok(T::Branch(Box::new(B::Paths(op, p))));
+                }
                 match (name.as_str(), args.len()) {
-                    ("always", 1) => Ok(T::Always(Box::new(arg(self, b, 0)?))),
-                    ("eventually", 1) => Ok(T::Eventually(Box::new(arg(self, b, 0)?))),
+                    ("always", 1) => match arg(self, b, 0)? {
+                        T::Branch(p) => Ok(T::Branch(Box::new(B::Paths(Op::Always(None), p)))),
+                        p => Ok(T::Always(Box::new(p))),
+                    },
+                    ("eventually", 1) => {
+                        let p = arg(self, b, 0)?;
+                        if changes.is_some() || matches!(p, T::Branch(_)) {
+                            return err(
+                                e.span,
+                                "eventually is linear-time; use inevitably for all progressing paths, or possibly for some path",
+                            );
+                        }
+                        Ok(T::Eventually(Box::new(p)))
+                    }
                     ("leads_to", 2) => {
-                        Ok(T::LeadsTo(Box::new(arg(self, b, 0)?), Box::new(arg(self, b, 1)?)))
+                        let p = arg(self, b, 0)?;
+                        let q = arg(self, b, 1)?;
+                        if let Some(k) = changes {
+                            // leadsToWithin_iff_dp: the trigger is checked at *every* reachable state.
+                            let p = branching::state_formula(p, args[0].value.span)?;
+                            let q = branching::state_formula(q, args[1].value.span)?;
+                            let af = B::Paths(Op::Inevitably(Some(k)), q);
+                            Ok(T::Branch(Box::new(B::Paths(
+                                Op::Always(None),
+                                Box::new(B::Implies(p, Box::new(af))),
+                            ))))
+                        } else if matches!(p, T::Branch(_)) || matches!(q, T::Branch(_)) {
+                            err(e.span, "leads_to takes linear-time formulas outside within(k)")
+                        } else {
+                            Ok(T::LeadsTo(Box::new(p), Box::new(q)))
+                        }
                     }
                     ("always" | "eventually", _) => {
                         err(e.span, format!("{name} takes one formula"))
@@ -4500,7 +4579,14 @@ impl<'a> Lowerer<'a> {
                             if args.is_empty() =>
                         {
                             self.in_unit(unit, |this| {
-                                this.temporal(b, &item.body.tail, state, depth + 1, around)
+                                this.temporal_in(
+                                    b,
+                                    &item.body.tail,
+                                    state,
+                                    depth + 1,
+                                    around,
+                                    changes,
+                                )
                             })
                         }
                         Some(Callable::Formula { item, fairness: true, unit })
@@ -4515,15 +4601,27 @@ impl<'a> Lowerer<'a> {
                 }
             }
             ExprKind::Unary { op: ast::UnaryOp::Not, operand } => {
-                Ok(T::Not(Box::new(self.temporal(b, operand, state, depth, around)?)))
+                match self.temporal_in(b, operand, state, depth, around, changes)? {
+                    T::Branch(p) => Ok(T::Branch(Box::new(B::Not(p)))),
+                    p => Ok(T::Not(Box::new(p))),
+                }
             }
             ExprKind::Binary {
                 op: op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Implies),
                 lhs,
                 rhs,
             } => {
-                let l = self.temporal(b, lhs, state, depth, around)?;
-                let r = self.temporal(b, rhs, state, depth, around)?;
+                let l = self.temporal_in(b, lhs, state, depth, around, changes)?;
+                let r = self.temporal_in(b, rhs, state, depth, around, changes)?;
+                if matches!(l, T::Branch(_)) || matches!(r, T::Branch(_)) {
+                    let l = branching::state_formula(l, lhs.span)?;
+                    let r = branching::state_formula(r, rhs.span)?;
+                    return Ok(T::Branch(Box::new(match op {
+                        BinaryOp::And => B::And(l, r),
+                        BinaryOp::Or => B::Or(l, r),
+                        _ => B::Implies(l, r),
+                    })));
+                }
                 Ok(match op {
                     BinaryOp::And => T::And(vec![l, r]),
                     BinaryOp::Or => T::Or(vec![l, r]),
@@ -4537,7 +4635,13 @@ impl<'a> Lowerer<'a> {
                 b.enter();
                 let result = (|| {
                     let lowered = self.names(b, binders, "a formula's")?;
-                    let inner = self.temporal(b, &body.tail, state, depth, around)?;
+                    let inner = self.temporal_in(b, &body.tail, state, depth, around, changes)?;
+                    if matches!(inner, T::Branch(_)) {
+                        return err(
+                            e.span,
+                            "a domain quantifier over branching-time formulas isn't supported; quantify inside a state predicate instead",
+                        );
+                    }
                     Ok(lowered.into_iter().rev().fold(
                         inner,
                         |inner, (local, domain)| match quant {
@@ -4550,7 +4654,7 @@ impl<'a> Lowerer<'a> {
                 result
             }
             ExprKind::Block(block) if block.stmts.is_empty() => {
-                self.temporal(b, &block.tail, state, depth, around)
+                self.temporal_in(b, &block.tail, state, depth, around, changes)
             }
             ExprKind::Closure { params, body } => {
                 if params.len() == 2 {
@@ -4580,7 +4684,7 @@ impl<'a> Lowerer<'a> {
                 }
                 Some(Callable::Formula { item, fairness: false, unit }) => self
                     .in_unit(unit, |this| {
-                        this.temporal(b, &item.body.tail, state, depth + 1, around)
+                        this.temporal_in(b, &item.body.tail, state, depth + 1, around, changes)
                     }),
                 Some(Callable::Formula { item, fairness: true, unit }) => {
                     self.in_unit(unit, |this| this.fair(b, &item.body.tail, state, depth + 1))
@@ -5062,7 +5166,7 @@ fn names_in_inner<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
             walk(scrutinee);
             arms.iter().for_each(|a| names_in(&a.body, out));
         }
-        ExprKind::Block(block) => block_names(block, out),
+        ExprKind::Block(block) | ExprKind::Within { body: block, .. } => block_names(block, out),
         ExprKind::Quant { binders, body, .. } => {
             binders.iter().for_each(|bi| binder_names(bi, out));
             block_names(body, out);

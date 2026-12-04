@@ -66,6 +66,7 @@ fn sexp(e: &Expr) -> String {
             format!("(match {} {})", sexp(scrutinee), arms.len())
         }
         ExprKind::Block(b) => block(b),
+        ExprKind::Within { changes, body } => format!("(within {changes} {})", block(body)),
         ExprKind::Quant { quant, binders, body } => format!(
             "({quant:?} {} {})",
             binders.iter().map(binder).collect::<Vec<_>>().join(" "),
@@ -146,6 +147,12 @@ fn precedence_follows_rfd0001() {
     assert_eq!(shape("-x.f[i]"), "(neg ([] (. x f) i))");
     assert_eq!(shape("s ++ [x] == t"), "(== (++ s (seq x)) t)");
     assert_eq!(shape("self.pc[p] == Read"), "(== ([] (. self pc) p) Read)");
+}
+
+#[test]
+fn a_change_bound_scopes_only_its_block() {
+    assert_eq!(shape("within(2) { possibly(a) } && b"), "(&& (within 2 {(call possibly a)}) b)");
+    assert_eq!(shape("within(a)"), "(call within a)");
 }
 
 #[test]

@@ -499,6 +499,15 @@ fn program_may_shrink_maps(program: &Program) -> bool {
             .any(|(i, a)| i != program.model.init.index() && step_may_shrink(&a.body))
 }
 
+/// A branching-time check needs the full successor relation, not just the states the GPU has seen.
+/// Refuse even safety-only lowering: a partial check must not be mistaken for a CTL verdict.
+pub(crate) fn branching_eligibility(program: &Program) -> Result<(), Ineligible> {
+    if program.model.properties.iter().any(|p| matches!(p.formula, spock_ir::Temporal::Branch(_))) {
+        return Err(Ineligible::new("branching-time properties require the CPU reachable graph"));
+    }
+    Ok(())
+}
+
 /// Checks eligibility and lowers `program` to a `PackedProgram` with `int_bits` signed width
 /// and `seq_cap` bounded-sequence capacity.
 pub fn lower(
@@ -509,6 +518,7 @@ pub fn lower(
     seq_cap: u32,
     skip_liveness: bool,
 ) -> Result<PackedProgram, Ineligible> {
+    branching_eligibility(program)?;
     if !skip_liveness && !program.model.properties.is_empty() {
         return Err(Ineligible::new(
             "temporal liveness properties are checked on CPU (pass skip_liveness for safety-only GPU)",

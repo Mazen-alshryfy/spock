@@ -144,15 +144,21 @@ pub fn check(sources: &Sources, report: &Report) -> String {
             sources.error(format!("step property {name} is violated"), sources.function(name))
                 + &behavior("a shortest behavior whose last step violates it", trace)
         }
+        Outcome::TemporalViolated { name, trace, ending: Ending::Branch } => {
+            sources.error(
+                format!("branching-time property {name} is violated"),
+                sources.function(name),
+            ) + &behavior("a path to a state where the branching check fails", trace)
+        }
         Outcome::TemporalViolated { name, trace, ending } => {
             let then = match ending {
-                Ending::Prefix => String::new(),
+                Ending::Branch | Ending::Prefix => String::new(),
                 Ending::Stutters => ", then stutters forever".to_owned(),
                 Ending::Back { to, .. } => format!(", then back to state {} forever", to + 1),
             };
             let back = match ending {
                 Ending::Back { to, step } => show::back(program, *to, step),
-                Ending::Prefix | Ending::Stutters => String::new(),
+                Ending::Branch | Ending::Prefix | Ending::Stutters => String::new(),
             };
             sources.error(format!("temporal property {name} is violated"), sources.function(name))
                 + &format!(

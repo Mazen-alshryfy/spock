@@ -295,6 +295,15 @@ Temporal formulas are built with `always(..)`, `eventually(..)`, `leads_to(a, b)
 `||` and `==>`, over closures of a state, `|s: State| ..`. A closure of a step,
 `|s: State, next: State| ..`, needs `always` or `eventually` around it.
 
+For questions about alternative futures, a branching-time property is checked at **every
+initial state** on the complete graph. `possibly(P)` means some path reaches `P`;
+`inevitably(P)` means every progressing path does. `always(possibly(P))` means recovery
+remains possible at every reachable state, not that every run recovers. `possibly_next(P)`
+requires one step that actually changes the state. `within(2) { inevitably(P) }` allows at
+most two state changes, not two seconds or two checks. A deadlock outside `P` fails even
+with a large bound. Try `spock test specs/recovery_choices.spock`. For the supported
+fragment and restrictions see RFD0012. These operators are on main, not in v0.12.
+
 ## Models
 
 A model picks the values to check with and what must hold. A file may have several.

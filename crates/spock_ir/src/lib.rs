@@ -25,10 +25,12 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub mod bitvec;
+mod branching;
 mod trace;
 mod validate;
 mod value;
 
+pub use branching::{BranchFormula, BranchOp};
 pub use trace::{Event, Seen, Trace};
 pub use validate::Invalid;
 pub use value::{Value, abstract_atom, positional};
@@ -533,6 +535,9 @@ pub enum Temporal {
     /// For every element of a constant domain.
     All(LocalId, Domain, Box<Temporal>),
     Any(LocalId, Domain, Box<Temporal>),
+    /// A state formula of branching time, checked at every initial state. Only at the root:
+    /// its path quantifiers do not range over the enclosing path of an LTL formula.
+    Branch(Box<BranchFormula>),
 }
 
 /// `weakly_fair(..)` or `strongly_fair(..)` of an action, for every combination of the binders'
@@ -864,6 +869,8 @@ impl Program {
 }
 
 enum DropItem {
+    Temporal(Temporal),
+    Branch(BranchFormula),
     Expr(Expr),
     Step(Step),
     Pattern(Pattern),
@@ -1002,6 +1009,9 @@ impl Drop for Program {
         for a in self.actions.drain(..) {
             work.push(DropItem::Step(a.body));
         }
+        for prop in self.model.properties.drain(..) {
+            work.push(DropItem::Temporal(prop.formula));
+        }
         drain(work);
     }
 }
@@ -1018,6 +1028,38 @@ pub fn drop_step(step: Step) {
 fn drain(mut work: Vec<DropItem>) {
     while let Some(item) = work.pop() {
         match item {
+            DropItem::Branch(formula) => match formula {
+                BranchFormula::State(_) => {}
+                BranchFormula::Not(p) | BranchFormula::Paths(_, p) => {
+                    work.push(DropItem::Branch(*p));
+                }
+                BranchFormula::And(p, q)
+                | BranchFormula::Or(p, q)
+                | BranchFormula::Implies(p, q) => {
+                    work.push(DropItem::Branch(*p));
+                    work.push(DropItem::Branch(*q));
+                }
+            },
+            DropItem::Temporal(formula) => match formula {
+                Temporal::Branch(p) => work.push(DropItem::Branch(*p)),
+                Temporal::State(_, args) | Temporal::Step(_, args) => {
+                    work.extend(args.into_iter().map(DropItem::Expr));
+                }
+                Temporal::Not(p) | Temporal::Always(p) | Temporal::Eventually(p) => {
+                    work.push(DropItem::Temporal(*p));
+                }
+                Temporal::Implies(p, q) | Temporal::LeadsTo(p, q) => {
+                    work.push(DropItem::Temporal(*p));
+                    work.push(DropItem::Temporal(*q));
+                }
+                Temporal::And(ps) | Temporal::Or(ps) => {
+                    work.extend(ps.into_iter().map(DropItem::Temporal));
+                }
+                Temporal::All(_, d, p) | Temporal::Any(_, d, p) => {
+                    push_domain(&mut work, d);
+                    work.push(DropItem::Temporal(*p));
+                }
+            },
             DropItem::Expr(e) => drain_ir_expr(&mut work, e.kind),
             DropItem::Step(s) => drain_ir_step(&mut work, s),
             DropItem::Pattern(p) => match p {

@@ -437,7 +437,14 @@ impl Session {
         // A system that keeps many sessions may have no memory left for a new one's store:
         // that is an error, as no stack is.
         let store = Store::try_new(FIRST_LOG2, 1).map_err(|no| error(no.to_string(), None))?;
-        let lowered = properties::lower(program);
+        let lowered = properties::lower(program).map_err(|err| error(err.message, err.span))?;
+        if !lowered.branch.formulas.is_empty() {
+            return Err(error(
+                "trace checking does not check branching properties; run `spock check` instead"
+                    .into(),
+                Some(program.model.span),
+            ));
+        }
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
         let compiled = match compile(&program, &initial, &[], &mut heap, backend) {

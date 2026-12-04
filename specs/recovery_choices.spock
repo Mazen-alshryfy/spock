@@ -1,0 +1,51 @@
+// A recovery can finish or roll back. Both exits must remain possible
+// while pending, but the two possibilities need not be on the same path.
+type Phase = | Pending | Retrying | Settled | Cancelled
+const CAN_CANCEL: Bool;
+
+struct State { phase: Phase }
+
+impl State {
+    action init() -> State { State { phase: Pending } }
+    action next(self) -> State {
+        match self.phase {
+            Pending => any {
+                State { phase: Retrying },
+                State { phase: Settled },
+                { require CAN_CANCEL; State { phase: Cancelled } },
+            },
+            Retrying => State { phase: Pending },
+            _ => self,
+        }
+    }
+
+    fn pending(self) -> Bool { self.phase == Pending }
+    fn settled(self) -> Bool { self.phase == Settled }
+    fn cancelled(self) -> Bool { self.phase == Cancelled }
+
+    fn both_exits() -> Temporal {
+        always(State::pending ==> (possibly(State::settled) && possibly(State::cancelled)))
+    }
+    fn can_settle_in_one() -> Temporal { within(1) { possibly(State::settled) } }
+    fn must_settle() -> Temporal { inevitably(State::settled) }
+}
+
+model recoverable {
+    const CAN_CANCEL = true;
+    init = State::init;
+    next = State::next;
+    properties = [State::both_exits, State::can_settle_in_one];
+    deadlock = false;
+}
+
+model no_rollback {
+    ..recoverable;
+    const CAN_CANCEL = false;
+    expect = property(State::both_exits);
+}
+
+model may_retry_forever {
+    ..recoverable;
+    properties = [State::must_settle];
+    expect = property(State::must_settle);
+}

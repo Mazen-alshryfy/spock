@@ -5,8 +5,8 @@
 use std::{collections::BTreeSet, fmt};
 
 use crate::{
-    Action, ActionId, ConstId, Domain, Expr, ExprKind, FnId, Function, Local, LocalId, PathStep,
-    Pattern, Program, Span, Step, Temporal, Ty, Type, TypeDefKind, TypeId,
+    Action, ActionId, BranchFormula, ConstId, Domain, Expr, ExprKind, FnId, Function, Local,
+    LocalId, PathStep, Pattern, Program, Span, Step, Temporal, Ty, Type, TypeDefKind, TypeId,
 };
 
 /// What is wrong with a program, and where.
@@ -672,7 +672,16 @@ impl<'p> Validator<'p> {
         for property in &m.properties {
             self.locals(&property.locals)?;
             let scope = Scope { locals: &property.locals, what: &property.name };
-            self.temporal(&property.formula, false, property.span, &scope)?;
+            if let Temporal::Branch(tree) = &property.formula {
+                tree.check_depth().map_err(|message| invalid(property.span, message))?;
+                for (node, _) in tree.nodes() {
+                    if let BranchFormula::State(f) = node {
+                        predicate(*f, 1, "branching-time predicate")?;
+                    }
+                }
+            } else {
+                self.temporal(&property.formula, false, property.span, &scope)?;
+            }
         }
         for fairness in &m.fairness {
             self.locals(&fairness.locals)?;
@@ -701,6 +710,9 @@ impl<'p> Validator<'p> {
     fn temporal(&self, formula: &Temporal, timed: bool, span: Span, scope: &Scope) -> Result {
         let go = |f: &Temporal, timed: bool| self.temporal(f, timed, span, scope);
         match formula {
+            Temporal::Branch(_) => {
+                Err(invalid(span, "a branching-time formula must be a whole property"))
+            }
             Temporal::State(f, args) => self.predicate_call(*f, 1, args, span, scope),
             Temporal::Step(f, args) => {
                 self.predicate_call(*f, 2, args, span, scope)?;

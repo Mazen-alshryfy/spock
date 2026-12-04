@@ -330,6 +330,26 @@ fn a_step_predicate_needs_always_or_eventually_around_it() {
 }
 
 #[test]
+fn a_branch_check_validates_the_entire_tree_and_is_not_a_path_formula() {
+    use BranchFormula as B;
+    let branch =
+        |f| Temporal::Branch(Box::new(B::Paths(BranchOp::Possibly(None), Box::new(B::State(f)))));
+    assert!(with_property(branch(FnId(0))).validate().is_ok());
+    for f in [MOVES, FnId(99)] {
+        assert!(with_property(branch(f)).validate().is_err());
+    }
+    assert!(with_property(Temporal::Always(Box::new(branch(FnId(0))))).validate().is_err());
+
+    let mut deep = B::State(FnId(0));
+    for _ in 0..10_000 {
+        deep = B::Not(Box::new(deep));
+    }
+    // Validate *and drop* the malformed tree without using the thread stack.
+    let invalid = with_property(Temporal::Branch(Box::new(deep))).validate().unwrap_err();
+    assert!(invalid.message.contains("nested too deeply"));
+}
+
+#[test]
 fn an_assumption_is_a_function_of_no_state_to_bool() {
     let mut program = lost_update();
     let bool_ty = program.intern(Type::Bool);

@@ -931,7 +931,7 @@ impl Parser {
                     return Err(self.too_deep(self.span(), "expression"));
                 }
                 self.depth += COST_EXPR;
-                expr = self.postfix_step(expr)?;
+                expr = self.postfix_step(expr, r)?;
             }
             Ok(expr)
         })();
@@ -939,7 +939,7 @@ impl Parser {
         res
     }
 
-    fn postfix_step(&mut self, expr: Expr) -> Result<Expr> {
+    fn postfix_step(&mut self, expr: Expr, r: Restrict) -> Result<Expr> {
         let start = expr.span;
         if self.eat(Punct::Dot) {
             if let Tok::Int(index) = self.peek().clone() {
@@ -967,6 +967,33 @@ impl Parser {
         }
         self.bump();
         let args = self.args()?;
+        // Contextual: `within(x)` is still an ordinary call, including in `if within(x) { .. }`.
+        if !r.no_struct
+            && self.at(Punct::LBrace)
+            && matches!(&expr.kind, ExprKind::Path(p) if p.segments.len() == 1 && p.last().text == "within")
+        {
+            let [Arg { name: None, value }] = args.as_slice() else {
+                return Err(Diagnostic::new(
+                    start.to(self.prev_span()),
+                    "within(k) takes one step bound",
+                ));
+            };
+            let changes = match value.kind {
+                ExprKind::Int(n) => u32::try_from(n).ok(),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    value.span,
+                    "within(k) needs an integer literal from 0 to 4294967295",
+                )
+            })?;
+            let body = self.block()?;
+            return Ok(Expr {
+                span: start.to(body.span),
+                kind: ExprKind::Within { changes, body },
+            });
+        }
         Ok(Expr {
             kind: ExprKind::Call { callee: Box::new(expr), args },
             span: start.to(self.prev_span()),

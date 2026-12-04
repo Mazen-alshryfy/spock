@@ -346,6 +346,11 @@ pub enum ExprKind {
         arms: Vec<Arm>,
     },
     Block(Block),
+    /// `within(k) { formula }`: a temporal bound in changes of the user state.
+    Within {
+        changes: u32,
+        body: Block,
+    },
     /// `all binders { body }`, `any binders { body }`, `choose binder { body }`.
     Quant {
         quant: Quant,
@@ -615,7 +620,7 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
                 push_expr(work, arm.body);
             }
         }
-        ExprKind::Block(block) => push_block(work, block),
+        ExprKind::Block(block) | ExprKind::Within { body: block, .. } => push_block(work, block),
         ExprKind::Quant { binders, body, .. } => {
             push_binders(work, binders);
             push_block(work, body);

@@ -143,6 +143,9 @@ pub fn check_with_options(
             "view functions are not yet supported on GPU",
         )));
     }
+    if let Err(why) = lower::branching_eligibility(program) {
+        return Ok(GpuCheckResult::Ineligible(why));
+    }
     let seed = spock_engine::seed(program, options);
     let (consts, init_states, init_generated) = match seed {
         Seed::Done(_) => {

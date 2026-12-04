@@ -105,6 +105,9 @@ pub enum Ending {
     Stutters,
     /// Its last state steps back to `trace[to]`, by `step`, and it loops forever.
     Back { to: usize, step: State },
+    /// A reachable-state diagnostic for a failed branching formula, not a claim that
+    /// one behavior by itself refutes the formula.
+    Branch,
 }
 
 impl Ending {
@@ -112,7 +115,7 @@ impl Ending {
     /// last when it stutters.
     pub fn back_to(&self, len: usize) -> Option<usize> {
         match self {
-            Ending::Prefix => None,
+            Ending::Prefix | Ending::Branch => None,
             Ending::Stutters => Some(len - 1),
             Ending::Back { to, .. } => Some(*to),
         }

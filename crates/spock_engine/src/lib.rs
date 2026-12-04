@@ -9,6 +9,7 @@ pub mod seen;
 pub(crate) mod store;
 pub mod word;
 
+pub(crate) mod branch;
 pub(crate) mod clock;
 pub(crate) mod code;
 pub(crate) mod compile;
