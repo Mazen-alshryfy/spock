@@ -30,6 +30,11 @@ describe('spock.leostera.dev worker', () => {
     expect(txt).toContain('spock skill');
     expect(txt).toContain('spock_trace');
     expect(txt).toContain('vitest-spock');
+    // Agents install or upgrade to the latest release, never keep whatever is installed.
+    expect(txt).toContain('releases/latest');
+    expect(txt).toContain('install.sh | sh');
+    expect(txt).toContain('spock-cli@latest');
+    expect(txt).not.toMatch(/\(v0\.\d+\)/);
   });
 
   test('rejects POST with 405 and delegates static assets to ASSETS', () => {

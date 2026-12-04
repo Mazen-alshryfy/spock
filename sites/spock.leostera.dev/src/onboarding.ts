@@ -7,7 +7,7 @@ export const ORIGIN = 'https://spock.leostera.dev';
 
 export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/llms.txt to set up spock in this project.`;
 
-export const onboarding = `# spock: statically typed, natively compiled model checking and proofs (v0.11)
+export const onboarding = `# spock: statically typed, natively compiled model checking and proofs
 
 spock is a modern, statically typed, natively compiled model checking and proof language
 combining Rust-like syntax with TLA+'s logic of actions. One \`.spock\` spec drives four
@@ -27,22 +27,34 @@ verification modes:
 
 ## Install
 
-First check whether it is installed: \`spock --version\`. If that prints a version, skip to
-Learn the language.
+Always use the latest release: specs and this guide follow it, and \`spock skill\` describes the
+binary that prints it. Compare the installed version with the latest one:
 
-Install a prebuilt binary (macOS arm64/x64, Linux musl x64/arm64):
+\`\`\`sh
+spock --version   # prints e.g. "spock 0.11.0", or fails if spock isn't installed
+curl -fsSL https://api.github.com/repos/leostera/spock/releases/latest | grep '"tag_name"'
+# or: npm view spock-cli version
+\`\`\`
+
+If both name the same version, skip to Learn the language. If spock is missing or older,
+install or upgrade it. The prebuilt binary (macOS arm64/x64, Linux musl x64/arm64) is checked
+against its release's SHA-256 and goes to \`~/.local/bin\`; running it again upgrades:
 
 \`\`\`sh
 curl -fsSL https://spock.leostera.dev/install.sh | sh
 \`\`\`
 
-Or install via Cargo or npm (single bundled package with all 5 platform binaries, zero postinstall):
+If spock came from Cargo or npm, upgrade it the same way, so an old copy doesn't stay first on
+the PATH (npm's package bundles all five platform binaries, with no postinstall):
 
 \`\`\`sh
-cargo install spock-cli
-# or: npm install -g spock-cli
-# or: npx spock-cli check spec.spock
+cargo install --locked --force spock-cli
+# or: npm install -g spock-cli@latest
+# or, without installing: npx spock-cli@latest check spec.spock
 \`\`\`
+
+Then run \`spock --version\` again and check it prints the latest version; if not, \`command -v
+spock\` shows which copy runs.
 
 For \`spock prove\` and \`--symbolic\` beyond the built-in EPR fragment, install Z3 (or cvc5):
 
