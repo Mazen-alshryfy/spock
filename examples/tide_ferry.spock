@@ -1,0 +1,40 @@
+// Must a waiting ferry depart if the tide keeps opening brief windows?
+// The tide can reopen and close the channel indefinitely. Departure is
+// enabled in Open, disabled in Closed, and not needed once Across.
+type Phase = | Closed | Open | Across
+
+struct State { phase: Phase }
+
+impl State {
+    action init() -> State { State { phase: Closed } }
+
+    action turn(self) -> State {
+        require self.phase != Across;
+        State { phase: if self.phase == Closed { Open } else { Closed } }
+    }
+
+    action sail(self) -> State {
+        require self.phase == Open;
+        State { phase: Across }
+    }
+
+    action next(self) -> State { any { self.turn(), self.sail() } }
+
+    fn across(self) -> Bool { self.phase == Across }
+    fn eventually_across() -> Temporal { eventually(State::across) }
+}
+
+model recurring_windows {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::turn), strongly_fair(State::sail)];
+    properties = [State::eventually_across];
+    terminal = State::across;
+}
+
+// Weak fairness for sail is not enough: the tide can always close first.
+model windows_missed {
+    ..recurring_windows;
+    fairness = [weakly_fair(State::turn), weakly_fair(State::sail)];
+    expect = property(State::eventually_across);
+}

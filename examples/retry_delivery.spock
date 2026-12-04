@@ -1,0 +1,40 @@
+// Is repeated transmission enough for almost-sure delivery?
+// A retry can miss or deliver. Both outcomes have positive probability; their
+// weights do not affect this question. Choosing not to retry is a scheduler choice.
+const CAN_REFUSE: Bool;
+
+struct State { delivered: Bool }
+
+impl State {
+    action init() -> State { State { delivered: false } }
+
+    action next(self) -> State {
+        any {
+            {
+                require !self.delivered;
+                random ack in {false, true} { State { delivered: ack } }
+            },
+            { require CAN_REFUSE && !self.delivered; self },
+            { require self.delivered; self },
+        }
+    }
+
+    fn arrived(self) -> Bool { self.delivered }
+    fn delivery_guaranteed() -> Temporal {
+        almost_surely(eventually(State::arrived))
+    }
+}
+
+model fair_coin {
+    const CAN_REFUSE = false;
+    init = State::init;
+    next = State::next;
+    properties = [State::delivery_guaranteed];
+}
+
+// With an always-enabled refusal, a scheduler can avoid the coin forever.
+model scheduler_can_refuse {
+    ..fair_coin;
+    const CAN_REFUSE = true;
+    expect = property(State::delivery_guaranteed);
+}

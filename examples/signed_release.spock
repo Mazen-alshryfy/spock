@@ -1,0 +1,42 @@
+// Can a release be published without a review on its own history?
+// A review is an event, not a flag stored in the publishing state.
+type Stage = | Draft | Reviewed | Queued | Published
+const FAST_TRACK: Bool;
+
+struct State { stage: Stage }
+
+impl State {
+    action init() -> State { State { stage: Draft } }
+    action next(self) -> State {
+        match self.stage {
+            Draft => any {
+                State { stage: Reviewed },
+                { require FAST_TRACK; State { stage: Queued } },
+            },
+            Reviewed => State { stage: Queued },
+            Queued => State { stage: Published },
+            Published => self,
+        }
+    }
+
+    fn reviewed(self) -> Bool { self.stage == Reviewed }
+    fn published(self) -> Bool { self.stage == Published }
+    fn review_precedes_release() -> Temporal {
+        always(State::published ==> once(State::reviewed))
+    }
+}
+
+model reviewed_release {
+    const FAST_TRACK = false;
+    init = State::init;
+    next = State::next;
+    properties = [State::review_precedes_release];
+}
+
+// Both routes reach the same Queued state. A review on the slower route
+// does not justify a publication reached via the fast track.
+model unsigned_release {
+    ..reviewed_release;
+    const FAST_TRACK = true;
+    expect = property(State::review_precedes_release);
+}

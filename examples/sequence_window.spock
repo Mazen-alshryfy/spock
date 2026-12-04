@@ -1,0 +1,36 @@
+// Will retransmission reuse the correct sequence number at the byte boundary?
+// The stream ID is a different, 64-bit field. It must not change at the wrap.
+const CLAMP: Bool;
+struct State { stream: u64, tx: u8, remaining: 0..=2 }
+
+impl State {
+    action init() -> State {
+        State { stream: 18446744073709551615u64, tx: 254u8, remaining: 2 }
+    }
+    action send(self) -> State {
+        require self.remaining > 0;
+        let tx = if CLAMP { self.tx.saturating_add(1u8) } else { self.tx.wrapping_add(1u8) };
+        Self { ..self, tx, remaining: self.remaining - 1 }
+    }
+
+    fn finished(self) -> Bool { self.remaining == 0 }
+
+    fn sequence_advances(self, next: State) -> Bool {
+        next.tx == self.tx.wrapping_add(1u8) && next.stream == self.stream
+    }
+}
+
+model wrap_safe {
+    const CLAMP = false;
+    init = State::init;
+    next = State::send;
+    step_properties = [State::sequence_advances];
+    terminal = State::finished;
+}
+
+// Saturation makes 255 stay 255 instead of becoming 0 on the second send.
+model clamped_sequence {
+    ..wrap_safe;
+    const CLAMP = true;
+    expect = step_property(State::sequence_advances);
+}

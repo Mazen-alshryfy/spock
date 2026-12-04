@@ -1,0 +1,46 @@
+// Can two visitors enter a gallery with just one place left?
+// A successful entry adds exactly one visitor. A duplicate request has no step.
+type Visitor;
+const CHECK_CAPACITY: Bool;
+const CAPACITY: Int;
+
+struct State { inside: Set<Visitor> }
+
+impl State {
+    action init() -> State { State { inside: {} } }
+
+    action enter(self, v: Visitor) -> State {
+        require !(v in self.inside);
+        require !CHECK_CAPACITY || self.inside.len() < CAPACITY;
+        Self { inside: self.inside | {v} }
+    }
+
+    action leave(self, v: Visitor) -> State {
+        require v in self.inside;
+        Self { inside: self.inside - {v} }
+    }
+
+    action next(self) -> State {
+        any v: Visitor { any { self.enter(v), self.leave(v) } }
+    }
+
+    fn fits(self) -> Bool { self.inside.len() <= CAPACITY }
+}
+
+model ticketed_entry {
+    type Visitor = {ada, bea, cy};
+    const CHECK_CAPACITY = true;
+    const CAPACITY = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::fits];
+    // The transitions and capacity rule cannot tell the visitors' names apart.
+    symmetry = [Visitor];
+}
+
+// Removing the guard lets the third visitor in.
+model open_door {
+    ..ticketed_entry;
+    const CHECK_CAPACITY = false;
+    expect = invariant(State::fits);
+}

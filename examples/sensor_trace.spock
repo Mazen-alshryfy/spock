@@ -1,0 +1,44 @@
+// Could the sensor log skip an internal sample and still describe a real run?
+// A sample fills the buffer and publish empties it. The external log sees
+// only published values. Both kinds of step are in Next.
+const START_READY: Bool;
+
+struct State { buffered: Bool, published: 0..=2 }
+
+impl State {
+    action init() -> State {
+        State { buffered: START_READY, published: 0 }
+    }
+
+    action sample(self) -> State {
+        require !self.buffered && self.published < 2;
+        Self { ..self, buffered: true }
+    }
+
+    action publish(self) -> State {
+        require self.buffered && self.published < 2;
+        Self { ..self, buffered: false, published: self.published + 1 }
+    }
+
+    action next(self) -> State { any { self.sample(), self.publish() } }
+
+    fn initially_empty(self) -> Bool { !self.buffered }
+    fn starts_empty() -> Temporal { |s: State| s.initially_empty() }
+    fn finished(self) -> Bool { self.published == 2 }
+}
+
+model hidden_samples {
+    const START_READY = false;
+    init = State::init;
+    next = State::next;
+    hidden = [State::sample];
+    terminal = State::finished;
+}
+
+model stale_at_start {
+    ..hidden_samples;
+    const START_READY = true;
+    // An initial-state-only property: buffering later is allowed.
+    properties = [State::starts_empty];
+    expect = property(State::starts_empty);
+}

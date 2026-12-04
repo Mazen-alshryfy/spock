@@ -1,0 +1,43 @@
+// Can a new booking silently take a seat away from its current owner?
+// The map is keyed by seat. Updating a present key replaces its value.
+type Seat;
+type Guest;
+const ONLY_VACANT: Bool;
+
+struct State { booked: Map<Seat, Guest> }
+
+impl State {
+    action init() -> State { State { booked: {} } }
+
+    action reserve(self, seat: Seat, guest: Guest) -> State {
+        require !ONLY_VACANT || !self.booked.contains_key(seat);
+        Self { booked: self.booked.update(seat, guest) }
+    }
+
+    action next(self) -> State {
+        any seat: Seat, guest: Guest { self.reserve(seat, guest) }
+    }
+
+    fn bookings_kept(self, next: State) -> Bool {
+        all seat in self.booked.keys() {
+            next.booked.contains_key(seat) && next.booked[seat] == self.booked[seat]
+        }
+    }
+}
+
+model first_booking_wins {
+    type Seat = {window, aisle};
+    type Guest = {ada, bea};
+    const ONLY_VACANT = true;
+    init = State::init;
+    next = State::next;
+    step_properties = [State::bookings_kept];
+    deadlock = false;
+}
+
+// A full map can still violate this rule without growing: the value changes.
+model booking_overwritten {
+    ..first_booking_wins;
+    const ONLY_VACANT = false;
+    expect = step_property(State::bookings_kept);
+}

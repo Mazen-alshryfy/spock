@@ -56,6 +56,17 @@ Or from npm / Bun (prebuilt binaries for macOS, Linux and Windows):
 $ bun add -D spock-cli && bun run spock
 ```
 
+## Examples
+
+Start with [a two-place museum](examples/museum_capacity.spock): what happens if someone skips the ticket check?
+The [example catalogue](examples/README.md) pairs each design with a model that is *supposed* to fail. It also
+covers recovery routes, deadlines measured in state changes, review history, random retries and wrapping packet
+numbers. For the full catalogue use a checkout of `main` (the v0.12.0 release predates those five features):
+
+```sh
+cargo run --locked --release -p spock-cli -- test --workers 1 examples/
+```
+
 ## Your first spec
 
 Two processes each add one to a shared counter. Each one reads the counter into a register,

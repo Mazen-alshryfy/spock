@@ -1,0 +1,39 @@
+// When a client asks to release its lease, how many state changes can it wait?
+// The release request happens after startup; the deadline starts at Requested.
+type Phase = | Held | Requested | Draining | Released
+
+struct State { phase: Phase }
+
+impl State {
+    action init() -> State { State { phase: Held } }
+    action next(self) -> State {
+        match self.phase {
+            Held => State { phase: Requested },
+            Requested => any { self, State { phase: Draining } },
+            Draining => State { phase: Released },
+            Released => self,
+        }
+    }
+
+    fn requested(self) -> Bool { self.phase == Requested }
+    fn released(self) -> Bool { self.phase == Released }
+
+    // within takes a literal, not a model constant. Select the bound in the
+    // model by selecting the property.
+    fn respond_in_time() -> Temporal { within(2) { leads_to(State::requested, State::released) } }
+    fn respond_in_one() -> Temporal { within(1) { leads_to(State::requested, State::released) } }
+}
+
+model two_changes {
+    init = State::init;
+    next = State::next;
+    properties = [State::respond_in_time];
+}
+
+// Waiting in Requested leaves the state unchanged and doesn't spend budget.
+// Draining does spend a change; one isn't enough to see Released.
+model one_change {
+    ..two_changes;
+    properties = [State::respond_in_one];
+    expect = property(State::respond_in_one);
+}

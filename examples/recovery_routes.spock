@@ -1,0 +1,43 @@
+// After a regional outage, does each reachable state retain a route to service?
+// The standby route and the original region's restart can both succeed. The
+// operator can also switch between the two recovery plans forever.
+type Route = | PrimaryDown | StandbySync | Serving
+
+struct State { route: Route }
+
+impl State {
+    action init() -> State { State { route: PrimaryDown } }
+    action next(self) -> State {
+        match self.route {
+            PrimaryDown => any { State { route: StandbySync }, State { route: Serving } },
+            StandbySync => any { State { route: PrimaryDown }, State { route: Serving } },
+            Serving => self,
+        }
+    }
+
+    fn serving(self) -> Bool { self.route == Serving }
+    fn offline(self) -> Bool { !self.serving() }
+
+    fn routes_exist() -> Temporal { always_branch(possibly(State::serving)) }
+    fn can_wait() -> Temporal { potentially_always(State::offline) }
+    fn must_recover() -> Temporal { inevitably(State::serving) }
+}
+
+model every_site_recoverable {
+    init = State::init;
+    next = State::next;
+    properties = [State::routes_exist];
+}
+
+model can_wait_forever {
+    ..every_site_recoverable;
+    properties = [State::can_wait];
+}
+
+// Change the question, not the graph: a possible exit does not force progress
+// towards service. Switching plans is a genuine cycle, not a stutter.
+model recovery_not_inevitable {
+    ..every_site_recoverable;
+    properties = [State::must_recover];
+    expect = property(State::must_recover);
+}
