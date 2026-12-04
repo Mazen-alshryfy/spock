@@ -35,19 +35,10 @@ const COST_LIST: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 const COST_LIST: usize = 0;
 
-#[cfg(target_arch = "wasm32")]
-const COST_ELIF: usize = 2;
-#[cfg(not(target_arch = "wasm32"))]
 const COST_ELIF: usize = 1;
 
 const COST_CHAIN: usize = 1;
 
-// On `wasm32`, a cold WebKit Worker overflows `spock_engine::compile::Compiler::expr`
-// around 500 nested `let`s and `Hoist::step` around 350 `Step::Let`s; weight block
-// statements at 2 on `wasm32` so both stay safely under WebKit's cold stack limit.
-#[cfg(target_arch = "wasm32")]
-const COST_STMT: usize = 2;
-#[cfg(not(target_arch = "wasm32"))]
 const COST_STMT: usize = 1;
 
 #[cfg(target_arch = "wasm32")]

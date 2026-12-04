@@ -1110,7 +1110,6 @@ name = "spock_ir"
 version = "0.11.0"
 dependencies = [
  "serde",
- "stacker",
 ]
 
 [[package]]

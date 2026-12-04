@@ -554,37 +554,38 @@ impl Step {
     /// Calls `expr` on every expression in the step, as [`Expr::visit`] does, and `bind` on the
     /// action of every [`Step::Bind`].
     pub fn visit(&self, expr: &mut dyn FnMut(&Expr), bind: &mut dyn FnMut(ActionId)) {
-        grow_stack(|| self.visit_inner(expr, bind));
-    }
-
-    fn visit_inner(&self, expr: &mut dyn FnMut(&Expr), bind: &mut dyn FnMut(ActionId)) {
-        match self {
-            Step::Yield(e) => e.visit(expr),
-            Step::Stop => {}
-            Step::Let { value, then, .. } => {
-                value.visit(expr);
-                then.visit(expr, bind);
-            }
-            Step::OneOf { domain, then, .. } => {
-                if let Domain::Set(set) = domain {
-                    set.visit(expr);
+        // Explicit stack with child steps pushed last-first so pre-order matches recursion
+        // without consuming machine stack on long step chains.
+        let mut todo = vec![self];
+        while let Some(step) = todo.pop() {
+            match step {
+                Step::Yield(e) => e.visit(expr),
+                Step::Stop => {}
+                Step::Let { value, then, .. } => {
+                    value.visit(expr);
+                    todo.push(then);
                 }
-                then.visit(expr, bind);
-            }
-            Step::Any(branches) => branches.iter().for_each(|b| b.visit(expr, bind)),
-            Step::If { cond, then, otherwise } => {
-                cond.visit(expr);
-                then.visit(expr, bind);
-                otherwise.visit(expr, bind);
-            }
-            Step::Match { scrutinee, arms } => {
-                scrutinee.visit(expr);
-                arms.iter().for_each(|(_, s)| s.visit(expr, bind));
-            }
-            Step::Bind { action, args, then, .. } => {
-                bind(*action);
-                args.iter().for_each(|a| a.visit(expr));
-                then.visit(expr, bind);
+                Step::OneOf { domain, then, .. } => {
+                    if let Domain::Set(set) = domain {
+                        set.visit(expr);
+                    }
+                    todo.push(then);
+                }
+                Step::Any(branches) => todo.extend(branches.iter().rev()),
+                Step::If { cond, then, otherwise } => {
+                    cond.visit(expr);
+                    todo.push(otherwise);
+                    todo.push(then);
+                }
+                Step::Match { scrutinee, arms } => {
+                    scrutinee.visit(expr);
+                    todo.extend(arms.iter().rev().map(|(_, s)| s));
+                }
+                Step::Bind { action, args, then, .. } => {
+                    bind(*action);
+                    args.iter().for_each(|a| a.visit(expr));
+                    todo.push(then);
+                }
             }
         }
     }
@@ -684,18 +685,6 @@ impl Expr {
                 f(id);
             }
         });
-    }
-}
-
-#[inline(always)]
-pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        f()
     }
 }
 
@@ -1137,5 +1126,64 @@ mod tests {
             .expect("spawn 64 KiB thread")
             .join()
             .expect("drop a deep step without overflow");
+    }
+
+    #[test]
+    fn step_visit_preserves_preorder_and_uses_no_call_stack() {
+        let tree = Step::If {
+            cond: int_expr(1),
+            then: Box::new(Step::Bind {
+                local: LocalId(0),
+                action: ActionId(10),
+                args: vec![int_expr(2)],
+                then: Box::new(Step::Yield(int_expr(3))),
+            }),
+            otherwise: Box::new(Step::Any(vec![
+                Step::Bind {
+                    local: LocalId(1),
+                    action: ActionId(20),
+                    args: vec![int_expr(4)],
+                    then: Box::new(Step::Stop),
+                },
+                Step::Yield(int_expr(5)),
+            ])),
+        };
+        let mut exprs = Vec::new();
+        let mut binds = Vec::new();
+        tree.visit(
+            &mut |e| {
+                if let ExprKind::Int(n) = e.kind {
+                    exprs.push(n);
+                }
+            },
+            &mut |a| binds.push(a.index()),
+        );
+        assert_eq!(exprs, vec![1, 2, 3, 4, 5]);
+        assert_eq!(binds, vec![10, 20]);
+
+        let deep = (0..100_000i64).rev().fold(Step::Yield(int_expr(100_000)), |then, i| Step::If {
+            cond: int_expr(i),
+            then: Box::new(then),
+            otherwise: Box::new(Step::Stop),
+        });
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let mut last = -1i64;
+                deep.visit(
+                    &mut |e| {
+                        if let ExprKind::Int(n) = e.kind {
+                            assert_eq!(n, last + 1);
+                            last = n;
+                        }
+                    },
+                    &mut |_| {},
+                );
+                assert_eq!(last, 100_000);
+                drop_step(deep);
+            })
+            .expect("spawn 64 KiB thread")
+            .join()
+            .expect("visit 100k step chain without overflow");
     }
 }
