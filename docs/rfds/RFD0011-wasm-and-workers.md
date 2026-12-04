@@ -213,7 +213,7 @@ compute many. Both budgets end the check with an error that names the budget, as
 `--max-distinct` does. A budget is an option that changes the answer, so it is in the
 report's cache key (RFD0002).
 
-### Memory (measured: 8a9a8ca, 54ea5af)
+### Memory (measured: 8a9a8ca, 54ea5af; stopped at 2 GiB: 93d3f60)
 
 A module's memory never shrinks, so its size after a check is what the check needed of a
 Worker's 128 MB. `redteam/wasm/parity.py` measures it on every model (Validation).
@@ -234,11 +234,25 @@ a state takes 100 to 993 bytes, 271 at the median, and the largest check in `spe
 
 `max_distinct` bounds a search's states, not a liveness check's product graph, which grows
 with the states and the property's automaton. bcast_folklore's `four` has 501,552 states,
-and its check takes 7.6 GB natively. In wasm, a vector of its product passes wasm32's limit
-of 2 GiB on one allocation, at 2,368 MiB, and the panic aborts the call, as
+and its check takes 7.6 GB natively. In wasm, a vector of its product passed wasm32's limit
+of 2 GiB on one allocation, at 2,368 MiB, and the panic aborted the call, as
 `RuntimeError: unreachable` (Unresolved: a memory budget).
 
-### Calls that don't return (implemented, 66b78bb, c732249, 585fa12)
+The module's memory stops at 2 GiB (93d3f60), where wasm32 lets it grow to 4 GiB; 2 GiB is
+also the largest allocation Rust makes in wasm32. The audit's sweep of the playground saw a
+Firefox tab crash around a liveness check of 10 million states, which takes 5.1 GB natively
+and ran the module's memory up to 4 GiB before it trapped, after 63 to 92 s in each
+browser. An allocation the module's memory can't hold now throws an error that says
+so, and asks for a new instance, as a refusal does (Calls that don't return); `spock.js`
+makes it a `RangeError`. Before, a null from the allocator made Rust abort with no word of
+why, as `RuntimeError: unreachable`. In node, run side by side, that check stops with the
+error after 12.9 s at 1.95 GB, where it trapped after 77.3 s at 4.08 GB, and in Firefox, on
+the audit's flow, after 12.5 s rather than 87.8 s. The tab didn't crash here on either. The
+audit's liveness check of 2.5 million states peaks at 1.77 GB, and gives the same report.
+bcast_folklore's `four` stops with the error at 1,344 MiB. The cap bounds what a browser's
+tab gives the module; a Worker's isolate is stopped at 128 MB, long before it.
+
+### Calls that don't return (implemented, 66b78bb, c732249, 585fa12, 4d1d18a)
 
 A call into the module can stop without returning: at a trap, a `WebAssembly.RuntimeError`
 to JavaScript, which is what a panic is in wasm, or when V8 runs out of its own stack and
@@ -252,7 +266,7 @@ a later check answer wrong.
 So no call runs on an instance after one that stopped:
 
 - **`spock.js` replaces the instance.** After any exception from the bindings but a
-  `SpockError`, the module's own error for options it can't read, thrown once the call has
+  `SpockError`, the module's own error for arguments it can't read, thrown once the call has
   returned, it makes a new instance of the compiled module with wasm-bindgen's
   `__wbg_reset_state`, and then rethrows. That takes under 0.1 ms at the median in node
   (0.06 to 0.10 ms in four runs of 50), and the old instance's memory goes with it: after
@@ -264,12 +278,12 @@ So no call runs on an instance after one that stopped:
 - **The module refuses every call into an instance that wasn't replaced.** A flag is set as
   a call starts and cleared as it returns, so a call that stopped leaves it set, until the
   instance is replaced. Each call is refused with an error that says why, and asks
-  wasm-bindgen for a new instance after it (`handler::schedule_reinit`). The glue allocates
-  a call's arguments before the call and frees its answer after it, outside the flag, so
-  the allocator has a flag of its own: an allocation that finds the last one unfinished
-  refuses its call the same way (c732249). Code that calls the bindings itself gets a
-  refused call, or several where V8's stack is too short to ask for a new instance, and
-  never an answer from an instance a call stopped in.
+  wasm-bindgen for a new instance after it (`handler::schedule_reinit`). The glue frees a
+  call's answer after the call, outside the flag, and until 4d1d18a it copied a call's
+  arguments in before it, so the allocator has a flag of its own: an allocation that finds
+  the last one unfinished refuses its call the same way (c732249). Code that calls the
+  bindings itself gets a refused call, or several where V8's stack is too short to ask for
+  a new instance, and never an answer from an instance a call stopped in.
 
 The audit found the first version wrong (P2-AW, at 66b78bb). A refusal cleared the flag:
 `then_some(Call)` makes the guard before it asks, and drops it on a refusal. Where V8's
@@ -281,9 +295,18 @@ runs in node 26, as in each of four of ours, on chains 50 to 500 deep. With the 
 runs of 40 rounds at five depths, 70,059 to 80,903 calls a run ended in a `RangeError` and
 67,557 to 77,799 in a refusal, with no trap and no changed report. `spock.js` replaces the
 instance after any exception, so it met neither: in 40 rounds, 162,936 `RangeError`s and no
-changed report. `js/bindings.test.mjs` checks the bindings so, in a process of its own:
-after the thousands of calls of the other tests, the stack's layout no longer shows the
-case.
+changed report. `js/bindings.test.mjs` checked the bindings so, in a process of its own,
+until a chain no longer nested in the engine's frames (6d37b74): its sweeps no longer lose
+the request for a new instance, and the unit tests of `Call` and `Allocating` catch the bug.
+
+The audit's sweep of the playground found a call that stopped another way. The glue copied
+a string argument into the module before the call, and given anything else, a number or an
+object, it took the length as 0 and asked the allocator to grow the dangling pointer that
+gives: dlmalloc read out of bounds, and the call trapped. As the error left, the glue freed
+the source, the allocator found its mark set, and the refusal, which blames JavaScript's
+stack, took the trap's place. `spock.js` always passes strings. The bindings take their
+arguments as JavaScript values and copy them in themselves, inside the call (4d1d18a): one
+that isn't a string is a `SpockError` that names it, and the instance stays.
 
 A deep spec was the audit's way to stop a call so. At dec9423, in node 26, a fresh instance
 checked chains of `||`, `&&` and `+` up to 2,075 levels deep, of `else if` up to 2,074,
@@ -318,31 +341,47 @@ Firefox, all 464 checks of 232 nested specs, run forward and then reversed in on
 gave a report or the error at the limit, and on every model in `specs/` the module still
 gives the native build's report.
 
+The engine's compiler recursed down a chain's left side too, one frame per term. Once the
+front end charged each of a chain's links 2 levels in wasm (2414e02), a fresh WebKit Worker,
+which starts the module in its baseline tier, ran out there on chains of 230 and 250 terms,
+and a used one on chains of 190 and 210, below the limit. The compiler takes a chain in a
+loop since 6d37b74, to the same code for every model in `specs/`. Then a fresh Worker ran
+out at 450 terms in the front end's `Expr::visit`, which since 946b992 walks an explicit
+stack, as its validator and `Program`'s drop do, so a link costs 1 level again: in WebKit,
+cold and warm, and in Chromium and Firefox, chains of 500 terms check, and of 511 give the
+error at the limit. `else if`, and a block's or a step's lets, still cost 2 levels, so about
+255 of them check, until the compiler and its hoisting take them in a loop too
+(Unresolved). The error says that the limit is the wasm build's, and that the installed
+`spock` allows 12,000 levels (946b992).
+
 A `TraceSession` lives in its instance, so a replacement loses it. wasm-bindgen marks each
 object with the instance it came from, so a lost session's finalizer doesn't free memory in
 the new instance. A Durable Object would open a new session on the events it has.
 
-### The crate (in part: 214acd4, 3f3ee09, 66b78bb, 7f7cd57)
+### The crate (in part: 214acd4, 3f3ee09, 66b78bb, 7f7cd57, 4d1d18a)
 
 `crates/spock_wasm` is a `cdylib` built with wasm-bindgen (decided by Leo, 2026-12-03). It
 parses and type-checks a spec with `spock_syntax` and `spock_types`, which read no files,
 and checks it with `spock_engine`. So it can't check a spec that uses another file
-(RFD0005), as 34 of the 184 models in `specs/` do. Its reports are `spock check --json`'s
-and `spock trace --json`'s, written by the same code, `spock_report::json`, which the JSON
-moved to from `crates/spock/src/json.rs` (c6db20f). Its bindings, `check` and `trace`, take
-and give JSON text. `js/spock.js` wraps them for JavaScript: options as an object, the
-report parsed, and a new instance after a call that doesn't return. With the option `text`,
-a report also has as its `text` what `spock check` or `spock trace` prints for it, without
-color, by the same code (7f7cd57). JSON gives tuples, sets and sequences all as arrays, and
-maps as arrays of pairs, so a page that shows a report needs the text to tell `{r1 ->
-Working}` from `[(r1, Working)]`, and people expect errors with their source, and behaviors
-with each step's changes, as `spock` prints them. The text's Spock quote was picked by a
-64-bit hash taken as a `usize`, which is 32 bits in wasm, so the module picked another quote
-than the native build (b13f2d2). A Worker loads the module with Wrangler's static import,
-`import wasm from "./spock_wasm_bg.wasm"`. The `wasm-release` profile builds it: release,
-with fat LTO, and `strip = false`, since stripping drops the `target_features` section
-wasm-bindgen reads. At 7f7cd57 the module is 1.84 MB, and 604 KB gzipped. The text added 232
-KB, and 78 KB gzipped: 138 KB of it is annotate-snippets, which renders `spock`'s errors.
+(RFD0005), as 34 of the 184 models in `specs/` do, and says that the wasm build checks only
+the file it is given (946b992). Its reports are `spock check --json`'s and `spock trace
+--json`'s, written by the same code, `spock_report::json`, which the JSON moved to from
+`crates/spock/src/json.rs` (c6db20f). Its bindings, `check` and `trace`, take and give JSON
+text, and take each argument as a JavaScript value, which must be a string (4d1d18a).
+`js/spock.js` wraps them for JavaScript: options as an object, the report parsed, and a new
+instance after a call that doesn't return. With the option `text`, a report also has as its
+`text` what `spock check` or `spock trace` prints for it, without color, by the same code
+(7f7cd57). JSON gives tuples, sets and sequences all as arrays, and maps as arrays of pairs,
+so a page that shows a report needs the text to tell `{r1 -> Working}` from `[(r1,
+Working)]`, and people expect errors with their source, and behaviors with each step's
+changes, as `spock` prints them. The text's Spock quote was picked by a 64-bit hash taken as
+a `usize`, which is 32 bits in wasm, so the module picked another quote than the native
+build (b13f2d2). A Worker loads the module with Wrangler's static import, `import wasm from
+"./spock_wasm_bg.wasm"`. The `wasm-release` profile builds it: release, with fat LTO, and
+`strip = false`, since stripping drops the `target_features` section wasm-bindgen reads. At
+7f7cd57 the module was 1.84 MB, and 604 KB gzipped. The text added 232 KB, and 78 KB
+gzipped: 138 KB of it is annotate-snippets, which renders `spock`'s errors. At 93d3f60 it is
+1.88 MB, and 614 KB gzipped.
 
 `TraceSession` is RFD0008's validation, a step at a time. The engine's side is
 `trace::Session` (ea0c5fb). `open` compiles the model. `push` takes the next event and
@@ -353,7 +392,7 @@ on a big stack natively, as `validate`'s do, and where they are called in wasm. 
 are planned. A session keeps each event's line and the states the run could be in after
 it, so its memory grows with the trace (Unresolved).
 
-### Validation (in part: 8a9a8ca, 2bf2499)
+### Validation (in part: 8a9a8ca, 2bf2499, e198aa2)
 
 - **Parity in wasm (implemented, 8a9a8ca).** `redteam/wasm/parity.py` runs every model in
   `specs/` with native `spock check --json`, and with the module under node through
@@ -361,9 +400,10 @@ it, so its memory grows with the trace (Unresolved).
   the module's `trace` too, on `redteam/engine/trace_diff.py`'s traces: each counterexample
   as it is, its states alone, its actions alone and reversed, and lines that observe
   nothing. Since 2bf2499 it compares the module's text with what `spock check` and `spock
-  trace` print, too. At 7f7cd57, 149 models and 559 traces give the same reports and the
-  same text, and none differ. 34 models use another file, and bcast_folklore's `four`
-  throws (Memory).
+  trace` print, too. At 93d3f60, 149 models and 559 traces give the same reports and the
+  same text, and none differ. 34 models use another file, which parity tells by the
+  module's error for them (e198aa2), and bcast_folklore's `four` stops with the module's
+  error for running out of memory (Memory).
 - **workerd (planned).** Tests in `workers/` run on `@cloudflare/vitest-pool-workers`: a
   Worker checks specs and compares the reports with native JSON, and a Durable Object
   validates its own transitions and rejects one the spec doesn't allow.
@@ -479,11 +519,20 @@ Object couldn't validate its steps synchronously, inside its own transaction.
 - **The loop's speed in V8.** Under node, at a load of about 11, the module took 2.97 times
   as long as native machine code at the median, and 1.41 to 4.73 times, on the 31 models
   native takes 0.5 s or more for (54ea5af). A measurement on a quiet machine is to come.
-- **The `.wasm`'s size** with `opt-level = "z"`, against release's 1.84 MB.
-- **A memory budget (for Leo).** `max_distinct` doesn't bound a liveness check's product
-  (Memory), and a state takes 100 to 993 bytes. A budget in bytes, counted by the module's
+- **The `.wasm`'s size** with `opt-level = "z"`, against release's 1.88 MB.
+- **A memory budget (for Leo).** The module stops at 2 GiB (Memory), which a browser's tab
+  holds, and a Worker's 128 MB doesn't. `max_distinct` doesn't bound a liveness check's
+  product (Memory), and a state takes 100 to 993 bytes. A comprehension's builder holds up
+  to 256 MB (6ebbeb1), and its elements are interned as they are made, so one of 25 million
+  tuples reaches 1.9 GB before its error. A budget in bytes, counted by the module's
   allocator and checked where `max_distinct` is and as the product grows, would end a check
   with an error that names it before the check outgrows a Worker.
+- **`else if`, and lets, in wasm.** They cost 2 levels of the front end's 512 there, so
+  about 255 check, where a flat chain's links cost 1 (Calls that don't return). A fresh
+  WebKit Worker ran out at 350 `else if`s in the engine's `Compiler::expr`, which recurses
+  into each `else`, and the front end saw `Compiler::expr` run out at about 500 lets, and
+  `Hoist::step` at about 350 of a step's lets (946b992). Taken in a loop, as chains are
+  (6d37b74), they could cost 1.
 - **A session's memory (for Leo).** A session keeps each event's line and states, so a
   Durable Object's session grows with its trace. Natively, `spock trace` on a counter's
   trace, which keeps the same and the trace too, peaks at 19.6 MiB at 10,000 events, 87.5
@@ -500,7 +549,13 @@ Object couldn't validate its steps synchronously, inside its own transaction.
 
 ## Future possibilities
 
-- **A browser playground.** The same module runs in a browser.
+- **A browser playground** now runs the module in a Web Worker, at spock.leostera.dev/try
+  (`sites/spock.leostera.dev`, since 9acccce), and the audit sweeps it as it sweeps the
+  engine.
+- **Several files in wasm.** `use` reads the files a spec names (RFD0005), which the module
+  can't. If `spock_types::load_all` took a reader from its caller, the module could take the
+  files as an option, a page could edit several, and parity could cover the 34 models in
+  `specs/` that use another file.
 - **wasm threads**, where a host has them, through `SharedArrayBuffer`: the search's workers
   as wasm threads. Workers don't have them.
 - **The loop natively** for very small checks, where making machine code takes longer than
