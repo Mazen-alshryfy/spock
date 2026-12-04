@@ -45,16 +45,43 @@ function guarded(call) {
   try {
     return call();
   } catch (error) {
-    if (error?.name !== "SpockError") {
-      stale = true;
-      try {
-        renew();
-      } catch {
-        // Out of stack or memory for a new instance, or not initialized: the next call
-        // tries again before it runs, and throws if it can't.
-      }
+    if (error?.name === "SpockError") throw error;
+    stale = true;
+    try {
+      renew();
+    } catch {
+      // Out of stack or memory for a new instance, or not initialized: the next call
+      // tries again before it runs, and throws if it can't.
     }
-    throw error;
+    throw explained(error);
+  }
+}
+
+/**
+ * What a call that ran out of the JavaScript engine's stack throws. The front end limits
+ * nesting to 512 levels in wasm, which V8's and SpiderMonkey's stacks hold, and
+ * JavaScriptCore's in a Worker doesn't: there calls nested 150 deep, and parentheses 300
+ * deep, run out of it (RFD0011; the audit's P2-AZ).
+ */
+const OUT_OF_STACK =
+  "spock ran out of the JavaScript engine's stack: the spec nests deeper than this engine " +
+  "allows here (Safari's Workers allow less than Chrome's and Firefox's), or the caller had " +
+  "used most of the stack. The module's instance has been replaced, so the next call can run " +
+  "(RFD0011).";
+
+/**
+ * `error`, or for the engine's own for running out of its stack, V8's and JavaScriptCore's
+ * RangeError or SpiderMonkey's InternalError, a RangeError that says what spock was doing,
+ * with `error` as its cause. Near the end of the stack making one can throw too: then `error`.
+ */
+function explained(error) {
+  try {
+    const outOfStack =
+      (error instanceof RangeError || error?.name === "InternalError") &&
+      /call stack|too much recursion/i.test(String(error.message));
+    return outOfStack ? new RangeError(OUT_OF_STACK, { cause: error }) : error;
+  } catch {
+    return error;
   }
 }
 

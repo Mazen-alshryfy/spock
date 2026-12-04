@@ -7,35 +7,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as bindings from "../pkg/spock_wasm.js";
-import { chain, dieHard, module } from "./common.mjs";
+import { chain, dieHard, module, sweep } from "./common.mjs";
 
 bindings.initSync({ module });
-
-/**
- * `call`, made with V8's stack nearly used up: from as deep as JavaScript goes, then with a
- * frame more room each time, until it returns. What it returned, and the exception of each
- * call before it, kept as it is until the sweep is over, since near the end of the stack even
- * `instanceof` or a regular expression throws.
- */
-function sweep(call) {
-  const ended = new Array(100_000).fill(undefined);
-  let n = 0;
-  const down = () => {
-    try {
-      const below = down();
-      if (below !== undefined) return below;
-    } catch {
-      // Out of stack for the next frame, or for keeping a call's exception.
-    }
-    try {
-      return { value: call() };
-    } catch (error) {
-      ended[n++] = error;
-      return undefined;
-    }
-  };
-  return { ...down(), ended: ended.slice(0, n) };
-}
 
 test("the bindings run no call on an instance a call stopped in, however little stack", () => {
   // A refusal used to clear the module's mark, and where V8's stack ran out as it asked for a

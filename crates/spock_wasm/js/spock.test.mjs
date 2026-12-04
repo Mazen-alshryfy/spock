@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as bindings from "../pkg/spock_wasm.js";
 import { check, initSync, trace } from "../pkg/spock.js";
-import { chain, dieHard, module, spec } from "./common.mjs";
+import { chain, dieHard, module, spec, sweep } from "./common.mjs";
 
 initSync({ module });
 const model = { model: "die_hard" };
@@ -83,6 +83,36 @@ test("calls that run out of V8's stack throw, and every call after them answers 
     assert.deepEqual(withLittleStack(() => trace(spec, open)).value, traced);
     assert.deepEqual(trace(spec, open), traced);
   }
+});
+
+test("running out of the engine's stack is a RangeError that says so, its error the cause", () => {
+  // What V8 and JavaScriptCore throw, and SpiderMonkey, from inside the call: `toJSON` runs as
+  // spock.js turns the options into JSON.
+  const throwing = (error) => ({
+    toJSON() {
+      throw error;
+    },
+  });
+  const internal = Object.assign(new Error("too much recursion"), { name: "InternalError" });
+  for (const error of [new RangeError("Maximum call stack size exceeded."), internal]) {
+    assert.throws(
+      () => check(dieHard, throwing(error)),
+      (thrown) =>
+        thrown instanceof RangeError &&
+        thrown.message.startsWith("spock ran out of the JavaScript engine's stack") &&
+        thrown.cause === error,
+    );
+  }
+  const other = new Error("not the stack");
+  assert.throws(() => check(dieHard, throwing(other)), (thrown) => thrown === other);
+  // And in a call into the module that runs out of V8's stack, nested 100 deep.
+  const spec = chain(100);
+  const report = check(spec);
+  const { value, ended } = sweep(() => check(spec));
+  assert.deepEqual(value, report);
+  const said = ended.filter((e) => e instanceof RangeError && e.cause instanceof RangeError);
+  assert.ok(said.length > 0, "some calls that ran out of the stack say so");
+  assert.ok(ended.every((e) => e instanceof RangeError), "every call that stopped threw one");
 });
 
 test("options the module can't read throw a SpockError, and the instance stays", () => {
