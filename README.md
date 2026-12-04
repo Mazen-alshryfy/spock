@@ -34,6 +34,10 @@ the spec in a language that reads like a little Rust. Live long and prosper.
 - **Checks your code against the spec.** `spock trace` reads a log of a real run (from a
   file or stdin `-`), checks conformance and invariants, and enforces action/field/stutter
   coverage gates (`--require-all-actions`, `--require-all-fields`, `--max-stutters`).
+- **Runs in the browser and Workers.** Try spock directly at
+  [spock.leostera.dev/try](https://spock.leostera.dev/try) — `spock_wasm` runs model
+  checking and trace validation locally in WebAssembly across browsers, Node, and
+  Cloudflare Workers (`workerd`).
 - **Ready for CI.** Running `spock` (or `spock test specs/`) checks every model in parallel
   against its `expect` setting (including bug models that must fail), exit codes say what
   was found, and `--json` gives the full report.
@@ -268,8 +272,10 @@ events, checking them in-process or writing `<test>.jsonl` files via `SPOCK_TRAC
   fails. `spock test` exits 0 when every model matches its `expect`, and 1 otherwise.
 - [Trace validation](docs/rfds/RFD0008-trace-validation.md) says how `spock trace` matches
   a run against the spec, [proofs & symbolic checking](docs/rfds/RFD0009-contracts-and-proofs.md)
-  covers `spock prove` and `spock check --symbolic`, and
-  [GPU model checking](docs/rfds/RFD0010-gpu-model-checking.md) covers `spock check --gpu`.
+  covers `spock prove` and `spock check --symbolic`,
+  [GPU model checking](docs/rfds/RFD0010-gpu-model-checking.md) covers `spock check --gpu`,
+  and [WebAssembly & Workers](docs/rfds/RFD0011-wasm-and-workers.md) covers `spock_wasm`
+  and the browser playground.
 - `spock skill` prints a skill that teaches coding agents to write, check and trace specs.
   Install it with `mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.md`.
 

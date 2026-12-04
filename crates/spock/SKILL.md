@@ -446,7 +446,7 @@ initial, hidden and logged state or step along the trace (exiting 12 or 13 on a 
   `--triage-depth N` (default 6; 0 disables) to tell you whether a pre-state is reachable
   (real bug, with witness trace) or unreachable within N steps (strengthen `inductive`).
 
-In a Rust test, with `spock_trace = "0.11"` and `serde_json = "1"`:
+In a Rust test, with `spock_trace = "0.12"` and `serde_json = "1"`:
 
 ```rust
 use serde_json::json;
@@ -521,3 +521,5 @@ and engine, depend on `spock_trace` with `default-features = false`.
   has the grammar and every rule.
 - [Trace validation](https://github.com/leostera/spock/blob/main/docs/rfds/RFD0008-trace-validation.md)
   says how `spock trace` matches a run.
+- [The browser playground](https://spock.leostera.dev/try) runs spock locally in
+  WebAssembly for quick spec experiments and sharing links.
