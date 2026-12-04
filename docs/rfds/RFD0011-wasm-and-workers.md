@@ -303,6 +303,17 @@ warmed them up, a `||` of 511 terms ran out too. Chromium and Firefox hold the 5
 `spock.js` throws such a call as a `RangeError` that says what happened, with the engine's
 error as its cause, and replaces the instance, so the next check gets its report (585fa12).
 
+Since 52db0cf the front end lowers chains of `||`, `&&`, arithmetic and `else if` without
+recursing, and in wasm charges each level of the other shapes by the stack it takes, so the
+same specs check in every browser and in Workers: calls, `any` steps and patterns nested
+under 100 deep, parentheses and tuple types under 200, `if` steps, `!` and nested types
+under 150, `elif` steps and a step's lets under 300, and flat chains about 500. In WebKit,
+463 of 464 checks of 232 nested specs, run forward and then reversed in one Worker, gave a
+report or the error at the limit, as all 464 did in Chromium and Firefox. The other, `any`
+steps 511 deep once JavaScriptCore had optimized the parser, ran out of the stack as the
+parser built that error at its deepest frame (Unresolved). On every model in `specs/` the
+module still gives the native build's report.
+
 A `TraceSession` lives in its instance, so a replacement loses it. wasm-bindgen marks each
 object with the instance it came from, so a lost session's finalizer doesn't free memory in
 the new instance. A Durable Object would open a new session on the events it has.
@@ -466,10 +477,12 @@ Object couldn't validate its steps synchronously, inside its own transaction.
   MiB at 100,000, and 756 MiB at 1,000,000. A session that gives out its frontier, the
   states the run could be in, and opens from one, would keep a Durable Object's memory flat
   and outlive an eviction. A refusal would then explain only the steps since it opened.
-- **Nesting in Safari.** The front end's limit of 512 levels holds in V8's and
-  SpiderMonkey's stacks, not in JavaScriptCore's in a Worker (Calls that don't return). A
-  front end that parses and lowers those shapes without recursing, as baa8dad does
-  statements, or that charges each level by the stack it takes, would hold there too.
+- **Nesting in Safari.** In wasm the front end charges each level by the stack it takes
+  (52db0cf), which holds in JavaScriptCore's Workers except at the limit itself: the parser
+  builds its error at the deepest frame, and that ran out of the stack once, for `any` steps
+  after JavaScriptCore had optimized the parser (Calls that don't return). An error built
+  once the frames unwind would hold there too. Its message counts weighted levels, so a
+  spec of 100 nested calls is "nested deeper than 512 levels".
 - **The session's frontier.** A trace with hidden steps may keep many states between lines.
   `max_states` bounds it, and the right default for a Durable Object is to be measured.
 
