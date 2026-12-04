@@ -38,6 +38,7 @@ pub(crate) fn read_used(file: &ast::File, path: &str) -> Result<Vec<Source>, Dia
     Ok(sources)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(clippy::ptr_arg))]
 fn read_uses(
     file: &ast::File,
     path: &str,
