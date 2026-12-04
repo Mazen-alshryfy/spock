@@ -3,6 +3,7 @@
 // Worker it starts; Cancel terminates the Worker and starts another, which only instantiates.
 // A link carries a spec in its hash, compressed (link.js); the editor keeps a draft in
 // localStorage.
+import { explain } from './fault.js';
 import { pack, unpack } from './link.js';
 
 const $ = (id) => document.getElementById(id);
@@ -158,22 +159,14 @@ function finish(id) {
 }
 
 /**
- * Shows what a check that gave no report threw, and starts a new Worker: the old one's memory
- * goes with it, which after a trap is everything the check had allocated.
+ * Shows how a check that gave no report ended (fault.js), and starts a new Worker: the old
+ * one's memory goes with it, which is everything the check had allocated.
  */
 function crashed({ name, message, ms }) {
-  const trap = name === 'RuntimeError' || /unreachable|out of memory|memory access/i.test(message);
-  const stack = name === 'RangeError' && /JavaScript engine's stack/.test(message);
-  const lines = trap
-    ? [
-        `error: spock stopped with a WebAssembly trap (${message})`,
-        'This usually means the check ran out of memory in this tab: stop at fewer states, or',
-        'install spock and run `spock check`, which has the whole machine.',
-      ]
-    : [`error: ${message}`];
+  const { kind, lines } = explain({ name, message });
   output.innerHTML = paintReport(lines.join('\n'));
-  if (trap) say(`✗ spock ran out of memory in this tab after ${seconds(ms)}`, 'fault');
-  else if (stack) say('✗ the spec nests deeper than this browser can check', 'fault');
+  if (kind === 'memory') say(`✗ spock ran out of memory in this tab after ${seconds(ms)}`, 'fault');
+  else if (kind === 'stack') say('✗ the spec nests deeper than this browser can check', 'fault');
   else say(`✗ spock stopped after ${seconds(ms)}`, 'fault');
   mark(null);
   worker.terminate();
