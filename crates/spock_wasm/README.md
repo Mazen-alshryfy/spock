@@ -27,9 +27,11 @@ the text tells `{r1 -> Working}` from `[(r1, Working)]`. A report's `seconds` is
 host's `performance.now()` measured around the check. Browsers and node advance that clock
 while code runs; Workers don't, so there `seconds` is 0.
 
-Both throw a `SpockError` for options they can't read. Use them from `spock.js`, which
-replaces the module's instance after a call that stops any other way: at a trap, or when
-V8 runs out of its own stack, a `RangeError`, as a call made with little of it left does.
+Both throw a `SpockError` for arguments they can't read: options that aren't JSON of
+those fields, or, to the bindings, an argument that isn't a string. Use them from
+`spock.js`, which replaces the module's instance after a call that stops any other way: at
+a trap, or when V8 runs out of its own stack, a `RangeError`, as a call made with little
+of it left does.
 Such a call leaves the instance's memory as it was in the middle of the call, so an
 instance kept after it could fail, or answer wrong (RFD0011). The bindings in
 `spock_wasm.js` take and give JSON text, and replace nothing themselves: after a call that

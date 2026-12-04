@@ -66,23 +66,57 @@ pub struct TraceOptions {
 /// Checks a model of `source`, a `.spock` file's text, and returns the report
 /// `spock check --json` prints. `options` is a JSON object of [`CheckOptions`], camel-cased:
 /// `{"model": "small", "maxDistinct": 100000, "text": true}`. Throws a `SpockError` if
-/// `options` isn't one.
+/// `options` isn't one, or either isn't a string.
 #[wasm_bindgen]
-pub fn check(source: &str, options: &str) -> Result<String, JsValue> {
+pub fn check(
+    #[wasm_bindgen(unchecked_param_type = "string")] source: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] options: JsValue,
+) -> Result<String, JsValue> {
     let _call = Call::enter().ok_or_else(refused)?;
-    let options = options_of(options).map_err(|message| spock_error(&message))?;
-    Ok(check_report(source, &options))
+    let source = string(&source, "the source")?;
+    let options = options_of(&string(&options, "the options")?).map_err(|m| spock_error(&m))?;
+    Ok(check_report(&source, &options))
 }
 
 /// Checks `trace`, a trace of a system's run as `spock trace` reads one (JSON lines, or a
 /// behavior as `--json` prints one), against a model of `source` (RFD0008), and returns the
 /// report `spock trace --json` prints. `options` is a JSON object of [`TraceOptions`],
-/// camel-cased. Throws a `SpockError` if `options` isn't one.
+/// camel-cased. Throws a `SpockError` if `options` isn't one, or any of the three isn't a
+/// string.
 #[wasm_bindgen]
-pub fn trace(source: &str, trace: &str, options: &str) -> Result<String, JsValue> {
+pub fn trace(
+    #[wasm_bindgen(unchecked_param_type = "string")] source: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] trace: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] options: JsValue,
+) -> Result<String, JsValue> {
     let _call = Call::enter().ok_or_else(refused)?;
-    let options = options_of(options).map_err(|message| spock_error(&message))?;
-    Ok(trace_report(source, trace, &options))
+    let source = string(&source, "the source")?;
+    let trace = string(&trace, "the trace")?;
+    let options = options_of(&string(&options, "the options")?).map_err(|m| spock_error(&m))?;
+    Ok(trace_report(&source, &trace, &options))
+}
+
+/// The string `value` is, or a `SpockError` that says `what` must be one. The module takes
+/// its arguments as JavaScript values and copies them in itself, inside the call: wasm-bindgen's
+/// glue copies a string argument in before the call, and given anything else, a number or an
+/// object, it asks the allocator to grow a block it never allocated, and the call traps, as
+/// the audit found.
+fn string(value: &JsValue, what: &str) -> Result<String, JsValue> {
+    let not = || spock_error(&format!("{what} must be a string, not {}", kind(value)));
+    value.as_string().ok_or_else(not)
+}
+
+/// What `value` is, as JavaScript's `typeof` names it, for an error: "a number", "an object".
+fn kind(value: &JsValue) -> String {
+    if value.is_null() {
+        return "null".to_owned();
+    }
+    match value.js_typeof().as_string().as_deref() {
+        Some("undefined") => "undefined".to_owned(),
+        Some("object") => "an object".to_owned(),
+        Some(kind) => format!("a {kind}"),
+        None => "something else".to_owned(),
+    }
 }
 
 /// Whether a call into the module is under way: set as one starts and cleared as it returns,
@@ -132,7 +166,7 @@ fn refused() -> JsValue {
 }
 
 /// The error the module throws for a call it refuses having run as it should, so its
-/// instance is as sound as before: for options it can't read. Its name is `SpockError`;
+/// instance is as sound as before: for arguments it can't read. Its name is `SpockError`;
 /// `js/spock.js` keeps the instance after one, and replaces it after any other exception.
 fn spock_error(message: &str) -> JsValue {
     let error = js::Error::new(message);

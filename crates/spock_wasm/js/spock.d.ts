@@ -35,7 +35,7 @@ export interface TraceOptions {
 export type Report = Record<string, unknown> & { seconds: number; text?: string };
 
 /**
- * Checks a model of `source`, a `.spock` file's text. Throws a `SpockError` for options it
+ * Checks a model of `source`, a `.spock` file's text. Throws a `SpockError` for arguments it
  * can't read, and keeps the instance. After any other exception, the next call gets a new one.
  * One that ran out of the JavaScript engine's stack is a `RangeError` that says so, with the
  * engine's own as its `cause`: a spec nested deep can, in Safari's Workers.

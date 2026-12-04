@@ -33,3 +33,24 @@ test("the bindings run no call on an instance a call stopped in, however little 
     assert.deepEqual(again, timeless(before), "die_hard answers as before");
   }
 });
+
+test("the bindings take strings, and for an argument that isn't one, a SpockError says which", () => {
+  const model = JSON.stringify({ model: "die_hard" });
+  const before = timeless(JSON.parse(bindings.check(dieHard, model)));
+  const instance = bindings.initSync({ module });
+  // Copied in by the glue, each of these made the call trap in the allocator, and the error
+  // was a refusal that blamed JavaScript's stack.
+  const says = (message) => (e) => e.name === "SpockError" && e.message === message;
+  const options = "the options must be a string";
+  assert.throws(() => bindings.check(dieHard, 42), says(`${options}, not a number`));
+  assert.throws(() => bindings.check(dieHard, { model: "x" }), says(`${options}, not an object`));
+  assert.throws(() => bindings.check(dieHard, true), says(`${options}, not a boolean`));
+  assert.throws(() => bindings.check(dieHard), says(`${options}, not undefined`));
+  const source = "the source must be a string";
+  assert.throws(() => bindings.check(42, model), says(`${source}, not a number`));
+  const trace = () => bindings.trace(dieHard, null, "{}");
+  assert.throws(trace, says("the trace must be a string, not null"));
+  assert.equal(bindings.initSync({ module }), instance, "the instance stays");
+  const again = timeless(JSON.parse(bindings.check(dieHard, model)));
+  assert.deepEqual(again, before, "die_hard answers as before");
+});
