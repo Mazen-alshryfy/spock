@@ -17,6 +17,8 @@ A match says that some model behavior explains the observations, with the safety
 
 ## Guide
 
+For executable **current-CLI** examples, run the [Node and Bun recipe](../../examples/README.md#check-an-implementation-from-typescript). It uses the existing subprocess contract and does not implement the strict helper below.
+
 These are **proposed** calls. Relative imports below stand for workspace source or a local test harness; they are not new published package names. A small warehouse test could share this fixture across runners (the app's synchronous `snapshot()` returns its observed state):
 
 ```ts

@@ -46,3 +46,16 @@ spock trace examples/sensor_trace.spock sensor.jsonl --model hidden_samples
 ```
 
 The trace matches with a hidden `sample` before each `publish`. Change the last reported value to `1` to see a divergence: a line naming `publish` requires that action, not an unchanged observation. The `expect` on `stale_at_start` is about model checking, not this trace.
+
+## Check an implementation from TypeScript
+
+The [test-runner recipe](test-runners/stock-ledger.mts) sends snapshots from a fresh warehouse to `spock trace --json`, using the `conserved` model in [stock_ledger.spock](stock_ledger.spock). Both tests should pass: returning the unit matches, and losing it must exit `14` with a divergence on line 3, the cancellation. No npm dependencies are needed.
+
+From the repository root, with `spock` on `PATH` or `SPOCK_BIN` set to a binary (for example, `./target/release/spock`):
+
+```sh
+# Node.js 22.18+ (built-in TypeScript stripping)
+node --test examples/test-runners/node.test.mts
+# Bun
+bun test ./examples/test-runners/bun.test.mts
+```
