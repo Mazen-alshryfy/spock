@@ -459,6 +459,16 @@ const COST_STEP_STMT: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
 const COST_STEP_STMT: usize = 1;
 
+#[cfg(target_arch = "wasm32")]
+const COST_ELIF: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_ELIF: usize = 1;
+
+#[cfg(target_arch = "wasm32")]
+const COST_CHAIN: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_CHAIN: usize = 1;
+
 fn too_deep_message() -> String {
     #[cfg(target_arch = "wasm32")]
     {
@@ -2628,7 +2638,8 @@ impl<'a> Lowerer<'a> {
         self.mk(ir::ExprKind::Update { base: Box::new(base), updates: all }, ty, span)
     }
 
-    /// Lowers a left-associated `&&` or `||` chain iteratively so long chains use O(1) stack.
+    /// Lowers a left-associated `&&` or `||` chain iteratively so long chains use O(1) stack
+    /// while charging exact IR depth to the leftmost operand and every RHS.
     fn bool_chain(
         &mut self,
         b: &mut Body,
@@ -2644,21 +2655,29 @@ impl<'a> Lowerer<'a> {
         while let ExprKind::Binary { op: op2, lhs: l2, rhs: r2 } = &cur.kind
             && *op2 == op
         {
-            if self.depth + tail.len() >= MAX_EXPR_DEPTH {
+            if self.depth + tail.len() * COST_CHAIN >= MAX_EXPR_DEPTH {
                 return err(cur.span, too_deep_message());
             }
             tail.push((r2, cur.span));
             cur = l2;
         }
-        let mut acc = self.expr(b, cur, Some(bool_ty))?;
-        for (r, s) in tail.into_iter().rev() {
-            let r = self.expr(b, r, Some(bool_ty))?;
-            acc = self.mk(ir::ExprKind::Binary(ir_op, Box::new(acc), Box::new(r)), bool_ty, s);
-        }
-        Ok(acc)
+        let saved = self.depth;
+        self.depth += tail.len() * COST_CHAIN;
+        let res = (|| {
+            let mut acc = self.expr(b, cur, Some(bool_ty))?;
+            for (r, s) in tail.into_iter().rev() {
+                self.depth -= COST_CHAIN;
+                let r = self.expr(b, r, Some(bool_ty))?;
+                acc = self.mk(ir::ExprKind::Binary(ir_op, Box::new(acc), Box::new(r)), bool_ty, s);
+            }
+            Ok(acc)
+        })();
+        self.depth = saved;
+        res
     }
 
-    /// Lowers a left-associated `+`/`*`/`/`/`%` chain iteratively so long chains use O(1) stack.
+    /// Lowers a left-associated `+`/`*`/`/`/`%` chain iteratively so long chains use O(1) stack
+    /// while charging exact IR depth to the leftmost operand and every RHS.
     fn int_chain(
         &mut self,
         b: &mut Body,
@@ -2679,21 +2698,29 @@ impl<'a> Lowerer<'a> {
         while let ExprKind::Binary { op: op2, lhs: l2, rhs: r2 } = &cur.kind
             && *op2 == op
         {
-            if self.depth + tail.len() >= MAX_EXPR_DEPTH {
+            if self.depth + tail.len() * COST_CHAIN >= MAX_EXPR_DEPTH {
                 return err(cur.span, too_deep_message());
             }
             tail.push((r2, cur.span));
             cur = l2;
         }
-        let mut acc = self.expr(b, cur, Some(int))?;
-        for (r, s) in tail.into_iter().rev() {
-            let r = self.expr(b, r, Some(int))?;
-            acc = self.mk(ir::ExprKind::Binary(ir_op, Box::new(acc), Box::new(r)), int, s);
-        }
-        Ok(acc)
+        let saved = self.depth;
+        self.depth += tail.len() * COST_CHAIN;
+        let res = (|| {
+            let mut acc = self.expr(b, cur, Some(int))?;
+            for (r, s) in tail.into_iter().rev() {
+                self.depth -= COST_CHAIN;
+                let r = self.expr(b, r, Some(int))?;
+                acc = self.mk(ir::ExprKind::Binary(ir_op, Box::new(acc), Box::new(r)), int, s);
+            }
+            Ok(acc)
+        })();
+        self.depth = saved;
+        res
     }
 
-    /// Lowers an `if ... else if ... else ...` expression chain iteratively.
+    /// Lowers an `if ... else if ... else ...` expression chain iteratively, preserving
+    /// exact IR depth accounting, branch type soundness, and left-to-right error order.
     fn if_expr(&mut self, b: &mut Body, root: &Expr, want: Option<Ty>) -> R<ir::Expr> {
         let bool_ty = self.bool_ty();
         let mut branches: Vec<(&Expr, &ast::Block, Span)> = Vec::new();
@@ -2702,7 +2729,7 @@ impl<'a> Lowerer<'a> {
             let ExprKind::If { cond, then, otherwise } = &cur.kind else {
                 break cur;
             };
-            if self.depth + branches.len() >= MAX_EXPR_DEPTH {
+            if self.depth + (branches.len() + 1) * COST_ELIF > MAX_EXPR_DEPTH {
                 return err(cur.span, too_deep_message());
             }
             let Some(otherwise) = otherwise else {
@@ -2711,38 +2738,62 @@ impl<'a> Lowerer<'a> {
             branches.push((cond, then, cur.span));
             cur = otherwise;
         };
-        let mut conds = Vec::with_capacity(branches.len());
-        for (cond, _, _) in &branches {
-            conds.push(self.expr(b, cond, Some(bool_ty))?);
-        }
-        // Pick the first branch whose type doesn't depend on context (e.g. `None` vs `Some(x)`).
+        let saved = self.depth;
+        let res = self.lower_if_branches(b, &branches, final_else, want, bool_ty);
+        self.depth = saved;
+        res
+    }
+
+    fn lower_if_branches(
+        &mut self,
+        b: &mut Body,
+        branches: &[(&Expr, &ast::Block, Span)],
+        final_else: &Expr,
+        want: Option<Ty>,
+        bool_ty: Ty,
+    ) -> R<ir::Expr> {
+        let saved = self.depth;
+        // When `want` is unknown and the first branch needs context (e.g. `if c { None } else
+        // { Some(x) }`), peek ahead to the first self-typed branch so every branch gets `ty`.
         let mut ty = want;
         let mut lowered_then: Vec<Option<ir::Expr>> = vec![None; branches.len()];
         let mut lowered_else: Option<ir::Expr> = None;
-        if ty.is_none() {
+        if ty.is_none() && self.needs_context(b, &branches[0].1.tail) {
             if let Some(i) = branches.iter().position(|(_, bl, _)| !self.needs_context(b, &bl.tail))
             {
+                self.depth = saved + (i + 1) * COST_ELIF;
                 let e = self.block(b, branches[i].1, None)?;
                 ty = Some(e.ty);
                 lowered_then[i] = Some(e);
             } else if !self.needs_context(b, final_else) {
+                self.depth = saved + branches.len() * COST_ELIF;
                 let e = self.expr(b, final_else, None)?;
                 ty = Some(e.ty);
                 lowered_else = Some(e);
             }
         }
-        for (i, (_, bl, _)) in branches.iter().enumerate() {
+        let mut conds = Vec::with_capacity(branches.len());
+        for (i, (cond, bl, _)) in branches.iter().enumerate() {
+            self.depth = saved + (i + 1) * COST_ELIF;
+            conds.push(self.expr(b, cond, Some(bool_ty))?);
             if lowered_then[i].is_none() {
                 let e = self.block(b, bl, ty)?;
                 ty = ty.or(Some(e.ty));
                 lowered_then[i] = Some(e);
             }
         }
+        self.depth = saved + branches.len() * COST_ELIF;
         let mut acc = match lowered_else {
             Some(e) => e,
             None => self.expr(b, final_else, ty)?,
         };
-        let out_ty = acc.ty;
+        let mut out_ty = lowered_then[0].as_ref().expect("branch").ty;
+        let int = self.int_ty();
+        for branch in lowered_then.iter().flatten().chain(std::iter::once(&acc)) {
+            if branch.ty != out_ty && self.is_int(out_ty) && self.is_int(branch.ty) {
+                out_ty = int;
+            }
+        }
         for ((cond, then), (_, _, span)) in conds.into_iter().zip(lowered_then).zip(branches).rev()
         {
             let then = then.expect("lowered branch");
@@ -2753,7 +2804,7 @@ impl<'a> Lowerer<'a> {
                     otherwise: Box::new(acc),
                 },
                 out_ty,
-                span,
+                *span,
             );
         }
         Ok(acc)
@@ -3571,34 +3622,40 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lowers an `if ... else if ... else ...` step chain iteratively so long `else if`
-    /// chains use O(1) stack.
+    /// chains use O(1) stack while propagating exact IR depth to nested blocks and `else`.
     fn if_step(&mut self, b: &mut Body, root: &Expr, state: Ty) -> R<ir::Step> {
         let bool_ty = self.bool_ty();
-        let mut branches: Vec<(ir::Expr, ir::Step)> = Vec::new();
-        let mut cur = root;
-        let final_else = loop {
-            let ExprKind::If { cond, then, otherwise } = &cur.kind else {
-                break cur;
+        let saved = self.depth;
+        let res = (|| {
+            let mut branches: Vec<(ir::Expr, ir::Step)> = Vec::new();
+            let mut cur = root;
+            let final_else = loop {
+                let ExprKind::If { cond, then, otherwise } = &cur.kind else {
+                    break cur;
+                };
+                if self.depth + COST_ELIF > MAX_EXPR_DEPTH {
+                    return err(cur.span, too_deep_message());
+                }
+                self.depth += COST_ELIF;
+                let cond = self.expr(b, cond, Some(bool_ty))?;
+                let then = self.step_block(b, then, state)?;
+                let Some(otherwise) = otherwise else {
+                    return err(
+                        cur.span,
+                        "an action's `if` needs an `else`; for a guard, write `require`",
+                    );
+                };
+                branches.push((cond, then));
+                cur = otherwise;
             };
-            if self.depth + branches.len() >= MAX_EXPR_DEPTH {
-                return err(cur.span, too_deep_message());
+            let mut acc = self.step_branch(b, final_else, state)?;
+            for (cond, then) in branches.into_iter().rev() {
+                acc = ir::Step::If { cond, then: Box::new(then), otherwise: Box::new(acc) };
             }
-            let cond = self.expr(b, cond, Some(bool_ty))?;
-            let then = self.step_block(b, then, state)?;
-            let Some(otherwise) = otherwise else {
-                return err(
-                    cur.span,
-                    "an action's `if` needs an `else`; for a guard, write `require`",
-                );
-            };
-            branches.push((cond, then));
-            cur = otherwise;
-        };
-        let mut acc = self.step_branch(b, final_else, state)?;
-        for (cond, then) in branches.into_iter().rev() {
-            acc = ir::Step::If { cond, then: Box::new(then), otherwise: Box::new(acc) };
-        }
-        Ok(acc)
+            Ok(acc)
+        })();
+        self.depth = saved;
+        res
     }
 
     fn step_inner(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {

@@ -41,6 +41,11 @@ const COST_ELIF: usize = 2;
 const COST_ELIF: usize = 1;
 
 #[cfg(target_arch = "wasm32")]
+const COST_CHAIN: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_CHAIN: usize = 1;
+
+#[cfg(target_arch = "wasm32")]
 const COST_BLOCK: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
 const COST_BLOCK: usize = 0;
@@ -789,46 +794,57 @@ impl Parser {
     }
 
     fn block_body(&mut self, start: Span) -> Result<Block> {
-        let mut stmts = Vec::new();
-        loop {
-            if self.depth + stmts.len() >= MAX_EXPR_DEPTH {
-                return Err(self.too_deep(self.span(), "expression"));
-            }
-            if self.at_kw(Keyword::Let) {
-                let let_start = self.bump().span;
-                let pattern = self.pattern()?;
-                let ty = if self.eat(Punct::Colon) { Some(self.type_expr()?) } else { None };
-                self.expect(Punct::Eq)?;
-                let value = self.expr()?;
-                let end = self.expect(Punct::Semi)?;
-                stmts.push(Stmt::Let { pattern, ty, value, span: let_start.to(end) });
-            } else if self.at_kw(Keyword::Require) {
-                let req_start = self.bump().span;
-                if self.eat_kw(Keyword::Let) {
+        let saved_depth = self.depth;
+        let res = (|| {
+            let mut stmts = Vec::new();
+            loop {
+                if self.at_kw(Keyword::Let) {
+                    if self.depth + 1 > MAX_EXPR_DEPTH {
+                        return Err(self.too_deep(self.span(), "expression"));
+                    }
+                    let let_start = self.bump().span;
                     let pattern = self.pattern()?;
+                    let ty = if self.eat(Punct::Colon) { Some(self.type_expr()?) } else { None };
                     self.expect(Punct::Eq)?;
                     let value = self.expr()?;
                     let end = self.expect(Punct::Semi)?;
-                    stmts.push(Stmt::RequireLet { pattern, value, span: req_start.to(end) });
-                    continue;
+                    stmts.push(Stmt::Let { pattern, ty, value, span: let_start.to(end) });
+                    self.depth += 1;
+                } else if self.at_kw(Keyword::Require) {
+                    if self.depth + 1 > MAX_EXPR_DEPTH {
+                        return Err(self.too_deep(self.span(), "expression"));
+                    }
+                    let req_start = self.bump().span;
+                    if self.eat_kw(Keyword::Let) {
+                        let pattern = self.pattern()?;
+                        self.expect(Punct::Eq)?;
+                        let value = self.expr()?;
+                        let end = self.expect(Punct::Semi)?;
+                        stmts.push(Stmt::RequireLet { pattern, value, span: req_start.to(end) });
+                        self.depth += 1;
+                        continue;
+                    }
+                    let cond = self.expr()?;
+                    let end = self.expect(Punct::Semi)?;
+                    stmts.push(Stmt::Require { cond, span: req_start.to(end) });
+                    self.depth += 1;
+                } else if self.at(Punct::RBrace) {
+                    return Err(Diagnostic::new(self.span(), "a block ends with its value"));
+                } else {
+                    let tail = self.expr()?;
+                    if self.at(Punct::Semi) {
+                        return Err(Diagnostic::new(
+                            self.span(),
+                            "only `let` and `require` end with `;`: a block ends with its value",
+                        ));
+                    }
+                    let end = self.expect(Punct::RBrace).map_err(|_| self.unexpected("`}`"))?;
+                    return Ok(Block { stmts, tail: Box::new(tail), span: start.to(end) });
                 }
-                let cond = self.expr()?;
-                let end = self.expect(Punct::Semi)?;
-                stmts.push(Stmt::Require { cond, span: req_start.to(end) });
-            } else if self.at(Punct::RBrace) {
-                return Err(Diagnostic::new(self.span(), "a block ends with its value"));
-            } else {
-                let tail = self.expr()?;
-                if self.at(Punct::Semi) {
-                    return Err(Diagnostic::new(
-                        self.span(),
-                        "only `let` and `require` end with `;`: a block ends with its value",
-                    ));
-                }
-                let end = self.expect(Punct::RBrace).map_err(|_| self.unexpected("`}`"))?;
-                return Ok(Block { stmts, tail: Box::new(tail), span: start.to(end) });
             }
-        }
+        })();
+        self.depth = saved_depth;
+        res
     }
 
     // Expressions.
@@ -848,40 +864,44 @@ impl Parser {
     }
 
     fn binary_inner(&mut self, min_level: u8, r: Restrict) -> Result<Expr> {
-        let mut lhs = self.prefix(r)?;
-        let mut last_level = None;
-        let mut chain = 0usize;
-        while let Some((op, level, assoc)) = infix(self.peek()) {
-            if level < min_level {
-                break;
-            }
-            chain += 1;
-            if self.depth + chain > MAX_EXPR_DEPTH {
-                return Err(self.too_deep(self.span(), "expression"));
-            }
-            if assoc == Assoc::None && last_level == Some(level) {
-                let what = if level == 4 { "comparisons" } else { "ranges" };
-                return Err(Diagnostic::new(
-                    self.span(),
-                    format!("{what} don't chain: add parentheses"),
-                ));
-            }
-            self.bump();
-            let next = if assoc == Assoc::Right { level } else { level + 1 };
-            let rhs = self.binary(next, r)?;
-            let span = lhs.span.to(rhs.span);
-            let kind = match op {
-                Infix::Binary(op) => {
-                    ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }
+        let saved_depth = self.depth;
+        let res = (|| {
+            let mut lhs = self.prefix(r)?;
+            let mut last_level = None;
+            while let Some((op, level, assoc)) = infix(self.peek()) {
+                if level < min_level {
+                    break;
                 }
-                Infix::Range { inclusive } => {
-                    ExprKind::Range { lo: Box::new(lhs), hi: Box::new(rhs), inclusive }
+                if self.depth + COST_CHAIN > MAX_EXPR_DEPTH {
+                    return Err(self.too_deep(self.span(), "expression"));
                 }
-            };
-            lhs = Expr { kind, span };
-            last_level = Some(level);
-        }
-        Ok(lhs)
+                if assoc == Assoc::None && last_level == Some(level) {
+                    let what = if level == 4 { "comparisons" } else { "ranges" };
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        format!("{what} don't chain: add parentheses"),
+                    ));
+                }
+                self.bump();
+                self.depth += COST_CHAIN;
+                let next = if assoc == Assoc::Right { level } else { level + 1 };
+                let rhs = self.binary(next, r)?;
+                let span = lhs.span.to(rhs.span);
+                let kind = match op {
+                    Infix::Binary(op) => {
+                        ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }
+                    }
+                    Infix::Range { inclusive } => {
+                        ExprKind::Range { lo: Box::new(lhs), hi: Box::new(rhs), inclusive }
+                    }
+                };
+                lhs = Expr { kind, span };
+                last_level = Some(level);
+            }
+            Ok(lhs)
+        })();
+        self.depth = saved_depth;
+        res
     }
 
     fn prefix(&mut self, r: Restrict) -> Result<Expr> {
@@ -1187,33 +1207,39 @@ impl Parser {
     }
 
     fn if_expr(&mut self) -> Result<Expr> {
-        let mut branches = Vec::new();
-        let mut acc: Option<Expr> = None;
-        loop {
-            if self.depth + branches.len() * COST_ELIF >= MAX_EXPR_DEPTH {
-                return Err(self.too_deep(self.span(), "expression"));
+        let saved_depth = self.depth;
+        let res = (|| {
+            let mut branches = Vec::new();
+            let mut acc: Option<Expr> = None;
+            loop {
+                if self.depth + COST_ELIF > MAX_EXPR_DEPTH {
+                    return Err(self.too_deep(self.span(), "expression"));
+                }
+                self.depth += COST_ELIF;
+                let start = self.expect_kw(Keyword::If)?;
+                let cond = self.expr_restricted(NO_STRUCT)?;
+                let then = self.block()?;
+                branches.push((start, cond, then));
+                if !self.eat_kw(Keyword::Else) {
+                    break;
+                }
+                if !self.at_kw(Keyword::If) {
+                    let block = self.block()?;
+                    acc = Some(Expr { span: block.span, kind: ExprKind::Block(block) });
+                    break;
+                }
             }
-            let start = self.expect_kw(Keyword::If)?;
-            let cond = self.expr_restricted(NO_STRUCT)?;
-            let then = self.block()?;
-            branches.push((start, cond, then));
-            if !self.eat_kw(Keyword::Else) {
-                break;
+            for (start, cond, then) in branches.into_iter().rev() {
+                let end = acc.as_ref().map_or(then.span, |e| e.span);
+                acc = Some(Expr {
+                    kind: ExprKind::If { cond: Box::new(cond), then, otherwise: acc.map(Box::new) },
+                    span: start.to(end),
+                });
             }
-            if !self.at_kw(Keyword::If) {
-                let block = self.block()?;
-                acc = Some(Expr { span: block.span, kind: ExprKind::Block(block) });
-                break;
-            }
-        }
-        for (start, cond, then) in branches.into_iter().rev() {
-            let end = acc.as_ref().map_or(then.span, |e| e.span);
-            acc = Some(Expr {
-                kind: ExprKind::If { cond: Box::new(cond), then, otherwise: acc.map(Box::new) },
-                span: start.to(end),
-            });
-        }
-        Ok(acc.expect("at least one if branch"))
+            Ok(acc.expect("at least one if branch"))
+        })();
+        self.depth = saved_depth;
+        res
     }
 
     fn match_expr(&mut self) -> Result<Expr> {

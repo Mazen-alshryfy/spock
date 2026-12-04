@@ -1182,3 +1182,63 @@ model m {{ init = State::init; next = State::b; invariants = [State::inv]; deadl
         .join()
         .expect("no stack overflow");
 }
+
+#[test]
+fn stacked_chains_respect_depth_limit_and_if_widens_int_ranges() {
+    // P1-AE: stacked `else if` chains and `(else-if) || ...` chains cannot bypass MAX_EXPR_DEPTH.
+    let chain = |n: usize, tail: &str| {
+        let mut s = String::new();
+        for _ in 0..n {
+            s.push_str("if self.x == 2 { false } else ");
+        }
+        s.push_str("{ ");
+        s.push_str(tail);
+        s.push_str(" }");
+        s
+    };
+    let stacked = chain(6_500, &chain(6_500, "true"));
+    let spec_stacked = format!(
+        "struct State {{ x: 0..=1 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0 }} }}
+    action step(self) -> State {{ self }}
+    fn inv(self) -> Bool {{ {stacked} }}
+}}
+model m {{ init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }}"
+    );
+    let err = load("stacked.spock", &spec_stacked, None).expect_err("must hit depth limit");
+    assert!(err.message.contains("nested deeper than"), "{}", err.message);
+
+    let ifor = format!("({}) || {}", chain(6_500, "true"), vec!["self.x == 0"; 6_500].join(" || "));
+    let spec_ifor = format!(
+        "struct State {{ x: 0..=1 }}
+impl State {{
+    action init() -> State {{ State {{ x: 0 }} }}
+    action step(self) -> State {{ self }}
+    fn inv(self) -> Bool {{ {ifor} }}
+}}
+model m {{ init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }}"
+    );
+    let err = load("ifor.spock", &spec_ifor, None).expect_err("must hit depth limit");
+    assert!(err.message.contains("nested deeper than"), "{}", err.message);
+
+    // Mixing a range branch (`0..=3`) and an `Int` branch widens the `if` expression's IR type
+    // to `Int` regardless of branch order.
+    let ifty = "struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { self }
+    fn a(self) -> Set<Int> { { if self.x > 1 { self.x } else { 5 } } }
+    fn b(self) -> Set<Int> { { if self.x > 1 { 5 } else { self.x } } }
+    fn inv(self) -> Bool { 5 in self.a() && 5 in self.b() }
+}
+model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }";
+    let p = load("ifty.spock", ifty, None).expect("ifty loads");
+    assert_eq!(p.validate(), Ok(()));
+    for f in &p.functions {
+        if f.name == "State::a" || f.name == "State::b" {
+            let spock_ir::ExprKind::Set(items) = &f.body.kind else { panic!("expected set") };
+            assert_eq!(p.ty(items[0].ty), &spock_ir::Type::Int, "{} must widen to Int", f.name);
+        }
+    }
+}
