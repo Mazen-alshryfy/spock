@@ -38,9 +38,9 @@ instance kept after it could fail, or answer wrong (RFD0011). The bindings in
 stopped, they refuse each call until wasm-bindgen has made a new instance, which it does as
 a refused call ends, unless V8's stack runs out first. The front end limits nesting to 512
 levels, a level costing in wasm what it takes of the stack of a WebKit Worker, which has the
-least, so the same specs check in every browser and Worker: calls, sets in sets and
-quantifiers in quantifiers nest 55 deep, parentheses 99, and flat `||` chains take about
-490 terms.
+least, so the same specs check in every browser and Worker: calls nest 35 deep, sets in
+sets and quantifiers in quantifiers 54 or 55, parentheses 99, and flat `||` chains take
+about 490 terms.
 Deeper is an error its report gives. Where an engine's stack runs out anyway, `spock.js`
 throws a `RangeError` that says so, with the engine's error as its `cause`.
 
