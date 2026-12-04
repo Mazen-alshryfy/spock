@@ -30,6 +30,7 @@ use crate::{
     rt::{Error, Heap},
     search::{failing, panic_message},
     store::{FIRST_LOG2, Store},
+    threads::BigStack,
     vm::Vm,
     word::Word,
 };
@@ -290,8 +291,8 @@ fn run(
         return error("the trace has no events".into(), None);
     }
     // `validate` runs this on a big stack already.
-    let Session { model, progress } = &mut match Session::open_here(program, options, backend) {
-        Ok(session) => session,
+    let (model, progress) = &mut match Session::open_here(program, options, backend) {
+        Ok(opened) => opened,
         Err(outcome) => return failure(started, outcome),
     };
     // One heap and one pair of machines for the whole trace, where a session's `push` makes
@@ -318,13 +319,14 @@ fn run(
 /// events so far. An event it refuses leaves it as it was, so the system can refuse the step
 /// too. [`validate`] checks a whole trace on one.
 ///
-/// Its calls run on a thread with a big stack, as [`validate`] does, since matching an event
-/// recurses once per level of the spec; without threads (wasm), where they are called. A
-/// panic, a bug in the engine, is resumed on the caller, where [`validate`] reports it as an
-/// error, and leaves the session of no use.
+/// Its calls run on a big stack of its own, made when it opens, as [`validate`] runs on a
+/// thread with one: matching an event recurses once per level of the spec (P1-AA, P1-AB). In
+/// wasm they run on the caller's stack. A panic, a bug in the engine, is resumed on the
+/// caller, where [`validate`] reports it as an error, and leaves the session of no use.
 pub struct Session {
     model: Model,
     progress: Progress,
+    stack: BigStack,
 }
 
 /// What a session checks events against: the model, compiled.
@@ -413,15 +415,17 @@ impl Session {
         options: &Options,
         backend: Backend,
     ) -> Result<Session, Outcome> {
-        on_big_stack(|| Session::open_here(program, options, backend))
+        let mut stack = BigStack::new();
+        let (model, progress) = stack.run(|| Session::open_here(program, options, backend))?;
+        Ok(Session { model, progress, stack })
     }
 
-    /// [`Session::open_on`], on the caller's stack.
+    /// [`Session::open_on`]'s model and progress, on the caller's stack.
     fn open_here(
         program: &Program,
         options: &Options,
         backend: Backend,
-    ) -> Result<Session, Outcome> {
+    ) -> Result<(Model, Progress), Outcome> {
         let error = |message: String, span: Option<Span>| Outcome::Error {
             message,
             span,
@@ -481,15 +485,15 @@ impl Session {
             most: 0,
         };
         let model = Model { program, store, compiled, steps, hidden, any_hidden, max_states };
-        Ok(Session { model, progress })
+        Ok((model, progress))
     }
 
     /// Takes `event`, the trace's next, if some behavior of the model matches the events so
     /// far and it: then the number of states the run could be in after it. Otherwise the
     /// report of why not, its `at` the event's index, and the session is as it was before.
     pub fn push(&mut self, event: &Event) -> Result<usize, Report> {
-        let Session { model, progress } = self;
-        on_big_stack(|| progress.push(model, &mut Machines::new(model), event))
+        let Session { model, progress, stack } = self;
+        stack.run(|| progress.push(model, &mut Machines::new(model), event))
     }
 
     /// How many events a behavior matches: every one pushed.
@@ -500,15 +504,9 @@ impl Session {
     /// A behavior that matches the events so far, from its initial state to the state after
     /// the last, hidden steps included. Empty before the first event.
     pub fn behavior(&mut self) -> Vec<Matched> {
-        let Session { model, progress } = self;
-        on_big_stack(|| progress.behavior(model))
+        let Session { model, progress, stack } = self;
+        stack.run(|| progress.behavior(model))
     }
-}
-
-/// Runs `f` on a big stack, as [`validate`] does (P1-AA, P1-AB), and resumes a panic on the
-/// caller.
-fn on_big_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    crate::threads::on_big_stack(f).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 impl Progress {

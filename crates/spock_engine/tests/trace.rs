@@ -1250,10 +1250,9 @@ fn an_event_a_session_refuses_leaves_it_as_it_was() {
     assert_eq!(session.matched(), 3);
 }
 
-#[test]
-fn a_session_on_a_spec_nested_deep_runs_on_a_big_stack() {
-    // An invariant nested 5,000 deep: compiling it, and checking a state against it, recurse
-    // deeper than a test's thread has stack for.
+/// A model whose invariant is nested 5,000 deep: compiling it, and checking a state against
+/// it, recurse deeper than a test's thread has stack for.
+fn nested_deep() -> Program {
     let inv: Vec<String> = (0..5_000).map(|i| format!("self.x == {}", i % 2)).collect();
     let source = format!(
         "struct State {{ x: 0..=1, k: 0..=1 }}
@@ -1265,11 +1264,48 @@ impl State {{
 model m {{ init = State::init; next = State::b; invariants = [State::inv]; deadlock = false; }}",
         inv.join(" || ")
     );
-    let program = load(&source, "m");
-    let mut session = Session::open(&program, &Options::default()).expect("it compiles");
+    load(&source, "m")
+}
+
+#[test]
+fn a_session_on_a_spec_nested_deep_runs_on_a_big_stack() {
+    let mut session = Session::open(&nested_deep(), &Options::default()).expect("it compiles");
     assert_eq!(session.push(&open(1)), Ok(1));
     // A stutter, or the step to k = 1.
     assert_eq!(session.push(&open(2)), Ok(2));
+    assert_eq!(session.behavior().len(), 2);
+}
+
+#[test]
+fn a_session_runs_on_its_own_stack_whatever_stack_its_caller_has() {
+    // A caller with 64 KiB of stack, which the spec's recursion would overflow at once: the
+    // session's calls run on the stack it made when it opened.
+    let program = nested_deep();
+    std::thread::Builder::new()
+        .stack_size(64 << 10)
+        .spawn(move || {
+            let mut session = Session::open(&program, &Options::default()).expect("it compiles");
+            assert_eq!(session.push(&open(1)), Ok(1));
+            assert_eq!(session.push(&open(2)), Ok(2));
+            assert_eq!(session.behavior().len(), 2);
+        })
+        .expect("a thread")
+        .join()
+        .expect("the session's calls ran on its own stack");
+}
+
+#[test]
+fn a_session_takes_its_stack_from_thread_to_thread() {
+    // Opened on one thread, pushed on another, and asked for its behavior on the first: its
+    // stack is the session's, not a thread's.
+    let mut session = Session::open(&nested_deep(), &Options::default()).expect("it compiles");
+    assert_eq!(session.push(&open(1)), Ok(1));
+    let mut session = std::thread::spawn(move || {
+        assert_eq!(session.push(&open(2)), Ok(2));
+        session
+    })
+    .join()
+    .expect("a push on another thread");
     assert_eq!(session.behavior().len(), 2);
 }
 

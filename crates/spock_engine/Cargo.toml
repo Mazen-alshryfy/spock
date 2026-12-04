@@ -22,6 +22,9 @@ cranelift-frontend = { workspace = true }
 cranelift-jit = { workspace = true }
 cranelift-module = { workspace = true }
 cranelift-native = { workspace = true }
+# The big stack a trace session's calls run on, made once and switched to for each event pushed,
+# where a thread for each push took 25 µs (P3). In wasm they run on the caller's stack.
+corosensei = { workspace = true }
 
 [dev-dependencies]
 # The tests check the ports in specs/, lowered by the front end.
@@ -40,3 +43,8 @@ path = "bench/lamport_native.rs"
 [[example]]
 name = "trace_speed"
 path = "bench/trace_speed.rs"
+
+# How long a trace session takes to push an event (RFD0008, RFD0011). The data is next to it.
+[[example]]
+name = "session_push"
+path = "bench/session_push.rs"
