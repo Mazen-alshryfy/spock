@@ -62,7 +62,8 @@ const SHAPES = {
 
 const tooDeep = (outcome) => outcome.kind === "error" && /nested deeper/.test(outcome.message);
 
-/** The largest `n` whose `make(n)` the module takes. */
+/** The largest `n` whose `make(n)` the module takes, if `1 < n < 1023`: then a probe took
+ * `n` and one refused `n + 1`. How deep that is is the front end's choice, by its weights. */
 function deepest(make) {
   let [ok, over] = [1, 1024];
   while (over - ok > 1) {
@@ -76,7 +77,7 @@ function deepest(make) {
 test("the most deeply nested specs the module takes check in a Worker", async () => {
   for (const [shape, make] of Object.entries(SHAPES)) {
     const n = deepest(make);
-    assert.ok(n > 50 && n < 1023, `${shape}: the module takes ${n}`);
+    assert.ok(n > 1 && n < 1023, `${shape}: the module takes ${n}`);
     const response = await server.getWorker().fetch("/check", {
       method: "POST",
       body: JSON.stringify({ source: make(n) }),
