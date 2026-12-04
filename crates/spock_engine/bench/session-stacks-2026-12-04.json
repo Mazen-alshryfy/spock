@@ -1,0 +1,471 @@
+{
+ "schemaVersion": 1,
+ "what": "Trace sessions' pushes, and sessions open at once: cargo gc run --release -p spock_engine --example session_push -- counter 100000 1000, -- invariant 100000 1000 (an invariant of 1,000 terms), and -- sessions 1000, which opens 1,000 counters' sessions, pushes three events to each, and reads the process's address space (vsz) and resident memory (rss) from ps before and after: each is their growth divided by the sessions.",
+ "question": "Does keeping one stack for the next call of any session, instead of a stack in each session (8fd33a5), stop sessions open at once from holding 256 MiB of address space each (the audit's P3), without slowing a push?",
+ "baseline": "94a29c8 (main then), each session holding a 256 MiB stack from open to drop (8fd33a5), with bench/session_push.rs from the bench commit after 0089973 added to its tree",
+ "candidate": "dc17a88 (the fix's tree 4bf04642), rebased on 296ec5e as 0089973, with the bench commit's bench/session_push.rs",
+ "method": "Pairs: for each repeat and workload, the baseline and the candidate one after the other, the order flipped each repeat, so a change in the machine's load touches both. load_before is the load average as each run started.",
+ "machine": "Apple M4 Pro, 8 performance and 4 efficiency cores, 48 GiB, macOS 26.7.3; one core",
+ "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+ "load": "load averages 6.9 to 7.1, from other work on the machine: not a quiet window",
+ "date": "2026-12-04",
+ "notes": "Correctness: answered_one_state counts the pushes that answered one state, as every push of a counter's trace should, and matched the events matched at the end: 101,000 in each push run, and 3,000 across the sessions of each sessions run. macOS's clock ticks every 41.7 ns, so a p50 of 0.417 or 0.458 us is one tick either way. A session's 8.3 MiB of address space in the candidate is its store's first tables, which it doesn't touch.",
+ "runs": [
+  {
+   "build": "baseline",
+   "commit": "94a29c8",
+   "repeat": 0,
+   "load_before": [
+    6.85,
+    8.29,
+    9.72
+   ],
+   "workload": "counter",
+   "terms": 0,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.05216,
+   "pushes_per_s": 1917173,
+   "us": {
+    "mean": 0.467,
+    "p50": 0.417,
+    "p95": 0.542,
+    "p99": 1.375,
+    "max": 195.458
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "candidate",
+   "commit": "dc17a88",
+   "repeat": 0,
+   "load_before": [
+    6.85,
+    8.29,
+    9.72
+   ],
+   "workload": "counter",
+   "terms": 0,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.05629,
+   "pushes_per_s": 1776508,
+   "us": {
+    "mean": 0.508,
+    "p50": 0.458,
+    "p95": 0.625,
+    "p99": 1.417,
+    "max": 163.417
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "baseline",
+   "commit": "94a29c8",
+   "repeat": 0,
+   "load_before": [
+    6.85,
+    8.29,
+    9.72
+   ],
+   "workload": "invariant",
+   "terms": 1000,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.43998,
+   "pushes_per_s": 227283,
+   "us": {
+    "mean": 4.339,
+    "p50": 4.083,
+    "p95": 4.833,
+    "p99": 7.25,
+    "max": 1601.708
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "candidate",
+   "commit": "dc17a88",
+   "repeat": 0,
+   "load_before": [
+    6.85,
+    8.29,
+    9.72
+   ],
+   "workload": "invariant",
+   "terms": 1000,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.442912,
+   "pushes_per_s": 225779,
+   "us": {
+    "mean": 4.37,
+    "p50": 4.084,
+    "p95": 4.625,
+    "p99": 6.875,
+    "max": 1395.541
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "baseline",
+   "commit": "94a29c8",
+   "repeat": 0,
+   "load_before": [
+    6.85,
+    8.29,
+    9.72
+   ],
+   "workload": "sessions",
+   "sessions": 1000,
+   "events_each": 3,
+   "open_ms": 0.259,
+   "vsz_kib": {
+    "before": 435304448,
+    "open": 705692672,
+    "each": 270388.2
+   },
+   "rss_kib": {
+    "before": 2448,
+    "open": 108208,
+    "each": 105.8
+   },
+   "answered_one_state": 3000,
+   "matched": 3000
+  },
+  {
+   "build": "candidate",
+   "commit": "dc17a88",
+   "repeat": 0,
+   "load_before": [
+    6.85,
+    8.29,
+    9.72
+   ],
+   "workload": "sessions",
+   "sessions": 1000,
+   "events_each": 3,
+   "open_ms": 0.246,
+   "vsz_kib": {
+    "before": 435303664,
+    "open": 443793792,
+    "each": 8490.1
+   },
+   "rss_kib": {
+    "before": 2416,
+    "open": 60176,
+    "each": 57.8
+   },
+   "answered_one_state": 3000,
+   "matched": 3000
+  },
+  {
+   "build": "candidate",
+   "commit": "dc17a88",
+   "repeat": 1,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "counter",
+   "terms": 0,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.055005,
+   "pushes_per_s": 1818008,
+   "us": {
+    "mean": 0.497,
+    "p50": 0.458,
+    "p95": 0.583,
+    "p99": 1.375,
+    "max": 171.458
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "baseline",
+   "commit": "94a29c8",
+   "repeat": 1,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "counter",
+   "terms": 0,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.053062,
+   "pushes_per_s": 1884582,
+   "us": {
+    "mean": 0.477,
+    "p50": 0.458,
+    "p95": 0.542,
+    "p99": 1.375,
+    "max": 168.958
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "candidate",
+   "commit": "dc17a88",
+   "repeat": 1,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "invariant",
+   "terms": 1000,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.438733,
+   "pushes_per_s": 227929,
+   "us": {
+    "mean": 4.331,
+    "p50": 4.084,
+    "p95": 4.666,
+    "p99": 6.875,
+    "max": 508.666
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "baseline",
+   "commit": "94a29c8",
+   "repeat": 1,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "invariant",
+   "terms": 1000,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.442458,
+   "pushes_per_s": 226010,
+   "us": {
+    "mean": 4.364,
+    "p50": 4.083,
+    "p95": 4.709,
+    "p99": 6.834,
+    "max": 1172.833
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "candidate",
+   "commit": "dc17a88",
+   "repeat": 1,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "sessions",
+   "sessions": 1000,
+   "events_each": 3,
+   "open_ms": 0.241,
+   "vsz_kib": {
+    "before": 435303648,
+    "open": 443793776,
+    "each": 8490.1
+   },
+   "rss_kib": {
+    "before": 2416,
+    "open": 60112,
+    "each": 57.7
+   },
+   "answered_one_state": 3000,
+   "matched": 3000
+  },
+  {
+   "build": "baseline",
+   "commit": "94a29c8",
+   "repeat": 1,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "sessions",
+   "sessions": 1000,
+   "events_each": 3,
+   "open_ms": 0.27,
+   "vsz_kib": {
+    "before": 435304384,
+    "open": 705692608,
+    "each": 270388.2
+   },
+   "rss_kib": {
+    "before": 2448,
+    "open": 108224,
+    "each": 105.8
+   },
+   "answered_one_state": 3000,
+   "matched": 3000
+  },
+  {
+   "build": "baseline",
+   "commit": "94a29c8",
+   "repeat": 2,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "counter",
+   "terms": 0,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.053699,
+   "pushes_per_s": 1862244,
+   "us": {
+    "mean": 0.481,
+    "p50": 0.417,
+    "p95": 0.583,
+    "p99": 1.334,
+    "max": 287.167
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "candidate",
+   "commit": "dc17a88",
+   "repeat": 2,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "counter",
+   "terms": 0,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.054552,
+   "pushes_per_s": 1833125,
+   "us": {
+    "mean": 0.492,
+    "p50": 0.458,
+    "p95": 0.583,
+    "p99": 1.416,
+    "max": 193.75
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "baseline",
+   "commit": "94a29c8",
+   "repeat": 2,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "invariant",
+   "terms": 1000,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.434673,
+   "pushes_per_s": 230058,
+   "us": {
+    "mean": 4.288,
+    "p50": 4.042,
+    "p95": 4.541,
+    "p99": 6.708,
+    "max": 923.583
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "candidate",
+   "commit": "dc17a88",
+   "repeat": 2,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "invariant",
+   "terms": 1000,
+   "warmup": 1000,
+   "events": 100000,
+   "seconds": 0.436839,
+   "pushes_per_s": 228918,
+   "us": {
+    "mean": 4.31,
+    "p50": 4.125,
+    "p95": 4.5,
+    "p99": 6.625,
+    "max": 385.167
+   },
+   "answered_one_state": 101000,
+   "matched": 101000
+  },
+  {
+   "build": "baseline",
+   "commit": "94a29c8",
+   "repeat": 2,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "sessions",
+   "sessions": 1000,
+   "events_each": 3,
+   "open_ms": 0.256,
+   "vsz_kib": {
+    "before": 435304032,
+    "open": 705692256,
+    "each": 270388.2
+   },
+   "rss_kib": {
+    "before": 2448,
+    "open": 108160,
+    "each": 105.7
+   },
+   "answered_one_state": 3000,
+   "matched": 3000
+  },
+  {
+   "build": "candidate",
+   "commit": "dc17a88",
+   "repeat": 2,
+   "load_before": [
+    7.1,
+    8.32,
+    9.73
+   ],
+   "workload": "sessions",
+   "sessions": 1000,
+   "events_each": 3,
+   "open_ms": 0.255,
+   "vsz_kib": {
+    "before": 435304480,
+    "open": 443794608,
+    "each": 8490.1
+   },
+   "rss_kib": {
+    "before": 2416,
+    "open": 59984,
+    "each": 57.6
+   },
+   "answered_one_state": 3000,
+   "matched": 3000
+  }
+ ]
+}

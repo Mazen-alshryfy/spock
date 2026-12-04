@@ -9,12 +9,17 @@
 //! latency's p50, p95, p99 and max in microseconds, and two correctness counters, the pushes
 //! that answered one state as they should, and the events the session matched.
 //!
+//! In `sessions`, as a system that keeps a session for each of many objects does, a run opens
+//! `SESSIONS` counters' sessions, pushes three events to each, and prints how long an open
+//! took, and the process's address space and resident memory before and after, from `ps`.
+//!
 //! usage: session_push counter|invariant [EVENTS] [WARMUP]
+//!        session_push sessions [SESSIONS]
 
 use std::time::Instant;
 
 use spock_engine::trace::{Options, Session};
-use spock_ir::{ActionId, Event, Seen, Value};
+use spock_ir::{ActionId, Event, Program, Seen, Value};
 
 /// The counter, with `terms` terms in its invariant: all false but the last, so a check reads
 /// every one.
@@ -49,6 +54,41 @@ fn event(tick: ActionId, i: u32) -> Event {
     }
 }
 
+/// The process's address space and resident memory, in KiB, from `ps`.
+fn memory() -> (u64, u64) {
+    let pid = std::process::id().to_string();
+    let ps = std::process::Command::new("ps").args(["-o", "vsz=,rss=", "-p", &pid]).output();
+    let text = String::from_utf8(ps.expect("ps").stdout).expect("ps's output");
+    let mut sizes = text.split_whitespace().map(|size| size.parse().expect("a size in KiB"));
+    (sizes.next().expect("vsz"), sizes.next().expect("rss"))
+}
+
+/// The `sessions` workload: `n` sessions open at once.
+fn sessions(program: &Program, tick: ActionId, n: u32) {
+    let (vsz, rss) = memory();
+    let started = Instant::now();
+    let mut sessions: Vec<Session> =
+        (0..n).map(|_| Session::open(program, &Options::default()).expect("a session")).collect();
+    let open_ms = started.elapsed().as_secs_f64() * 1e3 / f64::from(n);
+    let mut answered = 0u32;
+    for i in 0..3 {
+        for session in &mut sessions {
+            answered += u32::from(session.push(&event(tick, i)) == Ok(1));
+        }
+    }
+    let (vsz_open, rss_open) = memory();
+    let matched: usize = sessions.iter().map(Session::matched).sum();
+    let each = |before: u64, after: u64| after.saturating_sub(before) as f64 / f64::from(n);
+    println!(
+        "{{\"workload\":\"sessions\",\"sessions\":{n},\"events_each\":3,\"open_ms\":{open_ms:.3},\
+\"vsz_kib\":{{\"before\":{vsz},\"open\":{vsz_open},\"each\":{:.1}}},\
+\"rss_kib\":{{\"before\":{rss},\"open\":{rss_open},\"each\":{:.1}}},\
+\"answered_one_state\":{answered},\"matched\":{matched}}}",
+        each(vsz, vsz_open),
+        each(rss, rss_open),
+    );
+}
+
 /// The `q`th quantile of `sorted`.
 fn quantile(sorted: &[f64], q: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * q).round() as usize]
@@ -60,13 +100,17 @@ fn main() {
     let events: u32 = args.get(1).map_or(100_000, |a| a.parse().expect("EVENTS"));
     let warmup: u32 = args.get(2).map_or(1_000, |a| a.parse().expect("WARMUP"));
     let terms = match workload {
-        "counter" => 0,
+        "counter" | "sessions" => 0,
         "invariant" => 1_000,
-        other => panic!("no workload {other}: counter or invariant"),
+        other => panic!("no workload {other}: counter, invariant or sessions"),
     };
     let program = spock_types::load("counter.spock", &spec(terms), Some("m")).expect("the spec");
     let found = program.actions.iter().position(|a| a.name == "State::tick");
     let tick = ActionId(found.expect("State::tick") as u32);
+    if workload == "sessions" {
+        let n = args.get(1).map_or(1_000, |a| a.parse().expect("SESSIONS"));
+        return sessions(&program, tick, n);
+    }
     let mut session = Session::open(&program, &Options::default()).expect("a session");
     let mut answered = 0u32;
     for i in 0..warmup {
