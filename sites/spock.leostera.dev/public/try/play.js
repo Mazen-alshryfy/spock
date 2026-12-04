@@ -22,15 +22,21 @@ const modelSelect = $('model');
 const limitSelect = $('limit');
 const fileName = $('file');
 const blurb = $('blurb');
+const keptButton = $('kept');
 
 const EXAMPLES = JSON.parse($('examples').textContent);
 const WASM = '/try/pkg/spock_wasm_bg.wasm';
 const DRAFT = 'spock-try-draft';
+/** The draft a link's spec took the editor from, until it is asked for back. */
+const KEPT = 'spock-try-draft-kept';
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 $('run-key').textContent = MAC ? '⌘ ↵' : 'Ctrl ↵';
 
 /** The spec in the editor: which file it is and the example it started as, if any. */
 let current = { file: EXAMPLES[0].file, example: EXAMPLES[0] };
+
+/** The text of the spec a link put in the editor, or that Share made a link of. */
+let linked = null;
 
 // ── The checker ─────────────────────────────────────────────────────────────────────────────
 
@@ -111,8 +117,13 @@ async function check() {
   w.onmessage = ({ data }) => {
     if (data.id !== id || running?.id !== id) return;
     finish(id);
-    if (data.type === 'report') show(data.report, data.ms, text);
-    else crashed(data);
+    if (data.type !== 'report') return crashed(data);
+    try {
+      show(data.report, data.ms, text);
+    } catch (error) {
+      // The check is over either way: never leave the page saying it is checking.
+      crashed({ name: 'Error', message: `the report couldn’t be shown: ${error.message}`, ms: data.ms });
+    }
   };
   w.onerror = (event) => {
     event.preventDefault();
@@ -171,11 +182,13 @@ function crashed({ name, message, ms }) {
 
 // ── Reports ─────────────────────────────────────────────────────────────────────────────────
 
-/** Shows a report: what `spock check` prints, from spock itself where it says, else from the JSON. */
+/**
+ * Shows a report as the Worker posts it (report.js's `brief`): what `spock check` prints, from
+ * spock itself, with the middle of a very long behavior left out.
+ */
 function show(report, ms, checked) {
-  let text = typeof report.text === 'string' ? report.text : printed(report, checked, ms);
-  if (!report.seconds) text = text.replace(/ generated in [0-9.]+ s\)/, ` generated in ${seconds(ms)})`);
-  output.innerHTML = paintReport(text.trimEnd());
+  const text = report.text;
+  output.innerHTML = paintReport(text);
   output.scrollTop = 0;
   const kind = report.outcome?.kind;
   const states = `${count(report.distinct)} distinct state${report.distinct === 1 ? '' : 's'}`;
@@ -199,123 +212,6 @@ function headline({ outcome }) {
   }
 }
 
-/**
- * What `spock check` prints for `report`, as near as its JSON allows (spock_report's `check`),
- * for a build of spock that doesn't say it: the JSON doesn't tell a set or a sequence from a
- * tuple, or the name of the initial action.
- */
-function printed(report, text, ms) {
-  const { outcome } = report;
-  const out = [];
-  const states = (n) => `${n} state${n === 1 ? '' : 's'}`;
-  const behavior = (what) => {
-    out.push(`${what}, ${states(report.trace.length)}:`);
-    out.push(...steps(report.trace));
-  };
-  if (outcome.kind === 'error') {
-    out.push(`error: ${outcome.message}`, ...snippet(text, outcome.location));
-    if (report.trace.length) behavior('while exploring the last state of');
-  } else if (outcome.kind !== 'ok') {
-    out.push(`error: ${headline(report)}`, ...snippet(text, functionAt(text, outcome.name)));
-    if (outcome.kind === 'invariant') behavior('a shortest behavior to a state that violates it');
-    if (outcome.kind === 'step_property') behavior('a shortest behavior whose last step violates it');
-    if (outcome.kind === 'deadlock') behavior('a shortest behavior to a state with no successor');
-    if (outcome.kind === 'property') {
-      const n = report.trace.length;
-      const then = report.back_to != null ? `, then back to state ${report.back_to + 1} forever` : '';
-      out.push(`a behavior that violates it, ${states(n)}${then}:`, ...steps(report.trace));
-      if (report.back_to != null) {
-        const step = report.back_step ? call(report.back_step) : 'a stutter';
-        out.push(`  back to ${report.back_to + 1}: ${step}`);
-      }
-    }
-  }
-  if (report.model && (outcome.kind !== 'error' || report.generated > 0)) {
-    const ok = outcome.kind === 'ok' ? 'ok, ' : '';
-    out.push(
-      `${report.model}: ${ok}${count(report.distinct)} distinct states, depth ${report.depth} ` +
-        `(${count(report.generated)} generated in ${seconds(ms)})${ok ? ' 🖖' : ''}`,
-    );
-  }
-  if (report.unchecked?.length)
-    out.push(`warning: the check stopped before liveness, so it didn't check all of ${report.unchecked.join(', ')}`);
-  return out.join('\n');
-}
-
-/** A behavior's states: the first whole, then what each step changes. */
-function steps(trace) {
-  const out = [];
-  const width = String(trace.length).length;
-  trace.forEach((step, i) => {
-    out.push(`  ${String(i + 1).padStart(width)}  ${step.action ? call(step) : 'init'}`);
-    const before = i > 0 ? trace[i - 1].state : null;
-    for (const [field, value] of Object.entries(step.state)) {
-      for (const line of changes(field, before?.[field], value, before === null))
-        out.push(`${' '.repeat(width + 6)}${line}`);
-    }
-  });
-  return out;
-}
-
-function changes(field, was, now, whole) {
-  if (whole) return [`${field} = ${value(now)}`];
-  if (JSON.stringify(was) === JSON.stringify(now)) return [];
-  if (pairs(was) && pairs(now) && was.length === now.length && was.every((p, i) => same(p[0], now[i][0])))
-    return now.flatMap(([k, v], i) => (same(was[i][1], v) ? [] : [`${field}[${value(k)}] = ${value(v)}`]));
-  return [`${field} = ${value(now)}`];
-}
-
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const call = ({ action, args }) => (args.length ? `${action}(${args.map(value).join(', ')})` : action);
-
-/** Whether a JSON value is a map's: pairs whose keys are plain and differ. */
-function pairs(v) {
-  if (!Array.isArray(v) || v.length === 0) return false;
-  if (!v.every((p) => Array.isArray(p) && p.length === 2 && (p[0] === null || typeof p[0] !== 'object'))) return false;
-  return new Set(v.map((p) => JSON.stringify(p[0]))).size === v.length;
-}
-
-function value(v) {
-  if (v === null) return 'null';
-  if (typeof v !== 'object') return String(v);
-  if (Array.isArray(v)) {
-    if (pairs(v)) return `{${v.map(([k, x]) => `${value(k)} -> ${value(x)}`).join(', ')}}`;
-    return `[${v.map(value).join(', ')}]`;
-  }
-  const keys = Object.keys(v);
-  if (keys.length === 1 && /^[A-Z]/.test(keys[0])) {
-    const inner = v[keys[0]];
-    if (Array.isArray(inner)) return `${keys[0]}(${inner.map(value).join(', ')})`;
-    if (inner && typeof inner === 'object') return `${keys[0]} ${value(inner)}`;
-    return `${keys[0]}(${value(inner)})`;
-  }
-  return `{ ${keys.map((k) => `${k}: ${value(v[k])}`).join(', ')} }`;
-}
-
-/** Where `fn name` is in `text`, for a property named `Type::name`. */
-function functionAt(text, name = '') {
-  const short = name.split('::').pop();
-  const lines = text.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const at = lines[i].search(new RegExp(`\\bfn\\s+${short}\\b`));
-    if (at >= 0) return { file: current.file, line: i + 1, column: lines[i].indexOf(short, at) + 1 };
-  }
-  return null;
-}
-
-/** The lines `spock check` shows the source at a location with. */
-function snippet(text, at) {
-  if (!at) return [];
-  const line = text.split('\n')[at.line - 1] ?? '';
-  const pad = ' '.repeat(String(at.line).length);
-  return [
-    `${pad}--> ${at.file}:${at.line}:${at.column}`,
-    `${pad} |`,
-    `${at.line} | ${line}`,
-    `${pad} | ${' '.repeat(Math.max(0, at.column - 1))}^`,
-  ];
-}
-
 /** A report's text, highlighted as the landing page's terminals are, with its locations as links. */
 function paintReport(text) {
   return text
@@ -330,6 +226,7 @@ function paintReport(text) {
       if (line.startsWith('🖖 "')) return `<span class="q">${e}</span>`;
       if (line.includes(' 🖖')) return `<span class="ok">${e}</span>`;
       if (/^\s*(\||[0-9]+ \|)/.test(line) || /^\s+\^+$/.test(line)) return `<span class="d">${e}</span>`;
+      if (line.startsWith('  … ')) return `<span class="n">${e}</span>`;
       if (/^\s+[0-9]+ {2}\S/.test(line) || /^\s+back to /.test(line)) return `<span class="st">${e}</span>`;
       return e;
     })
@@ -441,6 +338,9 @@ source.addEventListener('scroll', scrolled);
 
 let edited = 0;
 source.addEventListener('input', () => {
+  // The link in the address is of the spec before this edit: a reload would bring that back
+  // over the draft. Without it, a reload brings the draft.
+  if (location.hash.length > 1) history.replaceState(null, '', location.pathname);
   marked = null;
   repaint();
   clearTimeout(edited);
@@ -477,18 +377,26 @@ function load({ text, file, model, example }) {
   source.scrollLeft = 0;
   fileName.textContent = file;
   blurb.textContent = example?.blurb ?? '';
-  if (example) exampleSelect.value = example.id;
+  exampleSelect.value = example?.id ?? '';
+  linked = null;
   marked = null;
   repaint();
   models(model);
 }
 
-const editedFromExample = () => current.example && source.value !== current.example.source;
+/**
+ * Whether the editor holds a spec that is nowhere else: not an example's text, nor a link's.
+ * Replacing one asks first.
+ */
+function unsaved() {
+  const text = source.value;
+  return text.trim() !== '' && text !== linked && !EXAMPLES.some((e) => e.source === text);
+}
 
 exampleSelect.addEventListener('change', () => {
   const example = EXAMPLES.find((e) => e.id === exampleSelect.value);
-  if (editedFromExample() && !confirm(`Replace your edits with the ${example.title} example?`)) {
-    exampleSelect.value = current.example.id;
+  if (!example || (unsaved() && !confirm(`Replace your spec with the ${example.title} example?`))) {
+    exampleSelect.value = current.example?.id ?? '';
     return;
   }
   load({ text: example.source, file: example.file, model: example.model, example });
@@ -511,17 +419,62 @@ function save() {
   }
 }
 
-function restore() {
+/** The draft stored under `key`, if there is one. */
+function stored(key) {
   try {
-    const draft = JSON.parse(localStorage.getItem(DRAFT) ?? 'null');
-    if (!draft || typeof draft.text !== 'string') return false;
-    const example = EXAMPLES.find((e) => e.id === draft.example);
-    load({ text: draft.text, file: draft.file || 'spec.spock', model: draft.model, example });
-    return true;
+    const draft = JSON.parse(localStorage.getItem(key) ?? 'null');
+    return draft && typeof draft.text === 'string' ? draft : null;
   } catch {
-    return false;
+    return null;
   }
 }
+
+/** Puts a stored draft in the editor. */
+function openDraft(draft) {
+  const example = EXAMPLES.find((e) => e.id === draft.example);
+  const file = /^[\w.-]{1,64}\.spock$/.test(draft.file ?? '') ? draft.file : 'spec.spock';
+  load({ text: draft.text, file, model: draft.model, example });
+}
+
+function restore() {
+  const draft = stored(DRAFT);
+  if (draft) openDraft(draft);
+  return draft !== null;
+}
+
+/**
+ * Keeps the stored draft that a link's spec, now in the editor, is about to take the place of:
+ * the first edit of the link's spec saves over it. Not one that is an example's text or the
+ * link's own, which lose nothing.
+ */
+function keep() {
+  const draft = stored(DRAFT);
+  if (!draft || draft.text.trim() === '' || draft.text === source.value) return;
+  if (EXAMPLES.some((e) => e.source === draft.text)) return;
+  try {
+    localStorage.setItem(KEPT, JSON.stringify(draft));
+  } catch {
+    // As in save.
+  }
+}
+
+keptButton.addEventListener('click', () => {
+  const draft = stored(KEPT);
+  if (draft && unsaved() && !confirm('Replace this spec with your draft?')) return;
+  keptButton.hidden = true;
+  if (!draft) return;
+  openDraft(draft);
+  blurb.textContent = 'Your draft.';
+  try {
+    localStorage.removeItem(KEPT);
+  } catch {
+    // As in save.
+  }
+  save();
+  history.replaceState(null, '', location.pathname);
+  output.innerHTML = '';
+  if (!running) say(`Your draft. ${MAC ? '⌘' : 'Ctrl'} ↵ checks ${modelSelect.value || 'it'}.`);
+});
 
 /**
  * A link to the spec as it is: an example by name, or the text compressed into the hash. None
@@ -554,6 +507,7 @@ async function fromLink() {
     const text = await unpack(spec);
     const file = /^[\w.-]{1,64}\.spock$/.test(params.get('file') ?? '') ? params.get('file') : 'spec.spock';
     load({ text, file, model: params.get('model') ?? undefined, example: null });
+    linked = text;
     blurb.textContent = 'From a shared link.';
     return true;
   } catch {
@@ -570,6 +524,7 @@ shareButton.addEventListener('click', async () => {
     return;
   }
   history.replaceState(null, '', url);
+  linked = source.value;
   let copied = false;
   try {
     await navigator.clipboard.writeText(url);
@@ -583,6 +538,12 @@ shareButton.addEventListener('click', async () => {
 
 // Another link opened in this tab: its spec replaces this one, and this one's report goes.
 window.addEventListener('hashchange', async () => {
+  if (location.hash.length < 2) return;
+  if (unsaved() && !confirm('Replace your spec with the one from the link?')) {
+    // The address would name a spec the editor doesn't hold.
+    history.replaceState(null, '', location.pathname);
+    return;
+  }
   if (!(await fromLink())) return;
   output.innerHTML = '';
   if (!running) say(`Loaded from the link. ${MAC ? '⌘' : 'Ctrl'} ↵ checks ${modelSelect.value || 'it'}.`);
@@ -616,12 +577,12 @@ function esc(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-if (!(await fromLink())) {
-  if (!restore()) {
-    repaint();
-    models(EXAMPLES[0].model);
-  }
+if (await fromLink()) keep();
+else if (!restore()) {
+  repaint();
+  models(EXAMPLES[0].model);
 }
+keptButton.hidden = stored(KEPT) === null;
 
 fetch('/try/pkg/build.json')
   .then((r) => (r.ok ? r.json() : null))

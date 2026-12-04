@@ -2,7 +2,7 @@
 // and a hash from anyone can't make the page allocate without end.
 import { describe, expect, test } from 'bun:test';
 
-import { MAX_PACKED, MAX_SPEC, pack, unpack } from '../public/try/link.js';
+import { MAX_LINES, MAX_PACKED, MAX_SPEC, pack, unpack } from '../public/try/link.js';
 import { EXAMPLES } from '../src/try/examples.ts';
 
 const base64url = (bytes) =>
@@ -50,6 +50,17 @@ describe('a spec in a link', () => {
     await expect(unpack(over)).rejects.toThrow('too long');
     await expect(unpack(`r${base64url(new Uint8Array(MAX_SPEC + 1).fill(0x61))}`)).rejects.toThrow('too long');
     await expect(unpack(`d${'A'.repeat(MAX_PACKED)}`)).rejects.toThrow('too long');
+  });
+
+  test('has at most MAX_LINES lines, both ways: the editor paints each', async () => {
+    const most = 'x\n'.repeat(MAX_LINES - 1) + 'x';
+    expect(await unpack(await pack(most))).toBe(most);
+    expect(await pack(`${most}\n`)).toBeNull();
+    // 2M newlines deflate to 2 KB: under every limit on bytes.
+    const newlines = `d${base64url(await deflate(new Uint8Array(MAX_SPEC).fill(0x0a)))}`;
+    expect(newlines.length).toBeLessThan(4096);
+    await expect(unpack(newlines)).rejects.toThrow('too many lines');
+    await expect(unpack(`d${base64url(await deflate(new TextEncoder().encode(`${most}\n`)))}`)).rejects.toThrow('too many lines');
   });
 
   test('is refused when it is not one', async () => {

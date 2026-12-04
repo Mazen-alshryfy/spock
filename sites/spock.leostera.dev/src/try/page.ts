@@ -19,9 +19,11 @@ const scriptJson = (value: unknown): string => JSON.stringify(value).replace(/</
 
 export function playground(): string {
   const first = EXAMPLES[0]!;
-  const options = EXAMPLES.map(
-    (e) => `<option value="${esc(e.id)}"${e === first ? ' selected' : ''}>${esc(e.title)}</option>`,
-  ).join('');
+  // The last option is what the picker shows for a spec that is no example: a draft, a link's.
+  const options =
+    EXAMPLES.map(
+      (e) => `<option value="${esc(e.id)}"${e === first ? ' selected' : ''}>${esc(e.title)}</option>`,
+    ).join('') + '<option value="">Your spec</option>';
   const limits = LIMITS.map(
     ([n, label, on]) => `<option value="${n}"${on ? ' selected' : ''}>${label}</option>`,
   ).join('');
@@ -57,7 +59,7 @@ export function playground(): string {
 </header>
 <main class="panes">
   <section class="pane spec" aria-labelledby="file">
-    <div class="pane-head"><h1 id="file">${esc(first.file)}</h1><p id="blurb">${esc(first.blurb)}</p></div>
+    <div class="pane-head"><h1 id="file">${esc(first.file)}</h1><p id="blurb">${esc(first.blurb)}</p><button id="kept" class="quiet" type="button" hidden>Back to my draft</button></div>
     <div class="code">
       <div class="gutter" aria-hidden="true"></div>
       <pre class="paint" aria-hidden="true"><code></code></pre>

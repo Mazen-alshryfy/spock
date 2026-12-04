@@ -6,10 +6,11 @@
 //   worker → page  { type: 'ready' } or { type: 'failed', message }
 //   page → worker  { type: 'check', id, source, options }
 //   worker → page  { type: 'report', id, report, ms } or { type: 'error', id, name, message, ms }
+//
+// The report posted is report.js's `brief`: the verdict, the counts and the clipped text. The
+// trace as JSON stays here.
 import init, { check, initSync } from './pkg/spock.js';
-
-/** Whether spock takes the playground's `text` option: unknown until a check says. */
-let text = true;
+import { brief } from './report.js';
 
 self.onmessage = async ({ data }) => {
   if (data.type === 'init') {
@@ -25,7 +26,7 @@ self.onmessage = async ({ data }) => {
   if (data.type !== 'check') return;
   const started = performance.now();
   try {
-    const report = run(data.source, data.options);
+    const report = brief(check(data.source, { ...data.options, text: true }));
     self.postMessage({ type: 'report', id: data.id, report, ms: performance.now() - started });
   } catch (error) {
     self.postMessage({
@@ -38,16 +39,3 @@ self.onmessage = async ({ data }) => {
   }
 };
 
-/** The report, with what `spock check` prints as `text` where this build of spock can say it. */
-function run(source, options) {
-  if (text) {
-    try {
-      return check(source, { ...options, text: true });
-    } catch (error) {
-      // A build without the option refuses it as an unknown field, and keeps its instance.
-      if (error?.name !== 'SpockError' || !/unknown field `text`/.test(error.message)) throw error;
-      text = false;
-    }
-  }
-  return check(source, options);
-}

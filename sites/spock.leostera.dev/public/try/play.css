@@ -84,7 +84,8 @@ body.play {
 .pane-head h1 { flex: none; margin: 0; font: 600 13px/1.3 'SFMono-Regular', ui-monospace, Menlo, monospace; letter-spacing: 0; }
 .pane-head p { min-width: 0; margin: 0; font-size: 13px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .spec .pane-head { background: var(--editor-chrome); }
-.spec .pane-head p { color: var(--ink-3); }
+.spec .pane-head p { flex: 1; color: var(--ink-3); }
+.spec .pane-head .quiet { flex: none; padding: 4px 9px; font-size: 12.5px; }
 
 /* The editor: a textarea over the same text painted, with line numbers beside both. */
 .code {
@@ -163,6 +164,7 @@ body.play {
 #output .ok { color: var(--term-pass); }
 #output .q, #output .d { color: var(--term-dim); }
 #output .st { color: var(--term-prompt); }
+#output .n { color: var(--term-triage); }
 #output .loc { color: var(--term-prompt); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--term-prompt) 45%, transparent); }
 #output .loc:hover { text-decoration-color: var(--term-prompt); }
 

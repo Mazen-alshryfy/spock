@@ -8,13 +8,19 @@
 /** The most bytes of UTF-8 a spec in a link may have: 1 MiB. The examples are under 16 KiB. */
 export const MAX_SPEC = 1 << 20;
 
+/**
+ * The most lines of one. The editor paints every line and its number, so its time goes with
+ * the lines: a third of a second for these, and over a minute in Safari for 1 MiB of newlines.
+ */
+export const MAX_LINES = 20_000;
+
 /** The most characters of a packed spec: base64 of MAX_SPEC bytes, and its prefix. */
 export const MAX_PACKED = Math.ceil((MAX_SPEC * 4) / 3) + 4;
 
 /** `text` packed for a link, or null if it is more than a link carries. */
 export async function pack(text) {
   const bytes = new TextEncoder().encode(text);
-  if (bytes.length > MAX_SPEC) return null;
+  if (bytes.length > MAX_SPEC || tooManyLines(text)) return null;
   if (typeof CompressionStream !== 'function') return `r${base64(bytes)}`;
   const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
   return `d${base64(new Uint8Array(await new Response(stream).arrayBuffer()))}`;
@@ -51,7 +57,17 @@ function decode(chunks, size) {
     at += chunk.length;
   }
   // Not UTF-8 is not a spec: a link someone made by hand, or cut short.
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  if (tooManyLines(text)) throw new Error('the spec has too many lines');
+  return text;
+}
+
+function tooManyLines(text) {
+  let lines = 1;
+  for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) {
+    if (++lines > MAX_LINES) return true;
+  }
+  return false;
 }
 
 function base64(bytes) {
