@@ -16,6 +16,45 @@ const MAX_EXPR_DEPTH: usize = 512;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_EXPR_DEPTH: usize = 12_000;
 
+// On `wasm32`, WebKit's Worker stack is ~512 KiB (half of V8's), and recursive parser
+// constructs take multiple wasm frames per level (e.g. `postfix -> list -> expr -> binary`
+// for calls and `any` steps). Weight each recursive frame on `wasm32` by its stack cost
+// while keeping flat iterative chains (`||`, `&&`, `+`, `let`, `else if`) at cost 1.
+#[cfg(target_arch = "wasm32")]
+const COST_EXPR: usize = 3;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_EXPR: usize = 1;
+
+#[cfg(target_arch = "wasm32")]
+const COST_PREFIX: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_PREFIX: usize = 1;
+
+#[cfg(target_arch = "wasm32")]
+const COST_LIST: usize = 3;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_LIST: usize = 0;
+
+#[cfg(target_arch = "wasm32")]
+const COST_ELIF: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_ELIF: usize = 1;
+
+#[cfg(target_arch = "wasm32")]
+const COST_BLOCK: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_BLOCK: usize = 0;
+
+#[cfg(target_arch = "wasm32")]
+const COST_TYPE: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_TYPE: usize = 1;
+
+#[cfg(target_arch = "wasm32")]
+const COST_PATTERN: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_PATTERN: usize = 1;
+
 /// Parses a whole file.
 pub fn parse(source: &str) -> Result<File> {
     let mut parser = Parser::new(lex(source)?);
@@ -80,14 +119,15 @@ impl Parser {
         &mut self,
         span: Span,
         what: &str,
+        cost: usize,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        if self.depth >= MAX_EXPR_DEPTH {
+        if self.depth + cost > MAX_EXPR_DEPTH {
             return Err(self.too_deep(span, what));
         }
-        self.depth += 1;
+        self.depth += cost;
         let res = grow_stack(|| f(self));
-        self.depth -= 1;
+        self.depth -= cost;
         res
     }
 }
@@ -261,17 +301,22 @@ impl Parser {
         close: Punct,
         mut item: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<Vec<T>> {
-        let mut items = Vec::new();
-        while !self.eat(close) {
-            items.push(item(self)?);
-            if !self.eat(sep) {
-                self.expect(close).map_err(|_| {
-                    self.unexpected(&format!("`{}` or `{}`", sep.text(), close.text()))
-                })?;
-                break;
+        self.depth += COST_LIST;
+        let res = (|| {
+            let mut items = Vec::new();
+            while !self.eat(close) {
+                items.push(item(self)?);
+                if !self.eat(sep) {
+                    self.expect(close).map_err(|_| {
+                        self.unexpected(&format!("`{}` or `{}`", sep.text(), close.text()))
+                    })?;
+                    break;
+                }
             }
-        }
-        Ok(items)
+            Ok(items)
+        })();
+        self.depth -= COST_LIST;
+        res
     }
 
     // Items.
@@ -574,11 +619,11 @@ impl Parser {
 
     fn type_expr(&mut self) -> Result<TypeExpr> {
         let span = self.span();
-        self.with_depth(span, "type", |p| p.type_expr_inner())
+        self.with_depth(span, "type", COST_TYPE, |p| p.type_expr_inner())
     }
 
     fn type_expr_inner(&mut self) -> Result<TypeExpr> {
-        if let Some(range) = self.try_range_type() {
+        if let Some(range) = self.try_range_type()? {
             return Ok(range);
         }
         let start = self.span();
@@ -648,15 +693,22 @@ impl Parser {
     }
 
     /// `lo..hi` or `lo..=hi` in a type, if that's what comes next.
-    fn try_range_type(&mut self) -> Option<TypeExpr> {
+    fn try_range_type(&mut self) -> Result<Option<TypeExpr>> {
         if !matches!(
             self.peek(),
             Tok::Int(_) | Tok::Ident(_) | Tok::Punct(Punct::Minus | Punct::LParen)
         ) {
-            return None;
+            return Ok(None);
         }
         if matches!(self.peek(), Tok::Punct(Punct::LParen)) && !self.looks_like_paren_range() {
-            return None;
+            return Ok(None);
+        }
+        // Only a range type starts with an integer literal or `-`; if we're out of depth budget,
+        // surface the nesting error instead of falling through to `expected a type`.
+        if matches!(self.peek(), Tok::Int(_) | Tok::Punct(Punct::Minus))
+            && self.depth + COST_EXPR > MAX_EXPR_DEPTH
+        {
+            return Err(self.too_deep(self.span(), "type"));
         }
         let save = self.pos;
         let attempt = (|| {
@@ -677,7 +729,7 @@ impl Parser {
         if attempt.is_none() {
             self.pos = save;
         }
-        attempt
+        Ok(attempt)
     }
 
     // Blocks and statements.
@@ -689,6 +741,13 @@ impl Parser {
 
     /// A block after its `{`.
     fn block_rest(&mut self, start: Span) -> Result<Block> {
+        self.depth += COST_BLOCK;
+        let res = self.block_body(start);
+        self.depth -= COST_BLOCK;
+        res
+    }
+
+    fn block_body(&mut self, start: Span) -> Result<Block> {
         let mut stmts = Vec::new();
         loop {
             if self.depth + stmts.len() >= MAX_EXPR_DEPTH {
@@ -744,7 +803,7 @@ impl Parser {
     /// An expression whose operators are all at `min_level` or tighter.
     fn binary(&mut self, min_level: u8, r: Restrict) -> Result<Expr> {
         let span = self.span();
-        self.with_depth(span, "expression", |p| p.binary_inner(min_level, r))
+        self.with_depth(span, "expression", COST_EXPR, |p| p.binary_inner(min_level, r))
     }
 
     fn binary_inner(&mut self, min_level: u8, r: Restrict) -> Result<Expr> {
@@ -795,7 +854,7 @@ impl Parser {
             let end = self.bump().span;
             return Ok(Expr { kind: ExprKind::Int(i64::MIN), span: start.to(end) });
         }
-        self.with_depth(start, "expression", |p| {
+        self.with_depth(start, "expression", COST_PREFIX, |p| {
             let operand = p.binary_inner(PREFIX_LEVEL, r)?;
             Ok(Expr {
                 span: start.to(operand.span),
@@ -1090,7 +1149,7 @@ impl Parser {
         let mut branches = Vec::new();
         let mut acc: Option<Expr> = None;
         loop {
-            if self.depth + branches.len() >= MAX_EXPR_DEPTH {
+            if self.depth + branches.len() * COST_ELIF >= MAX_EXPR_DEPTH {
                 return Err(self.too_deep(self.span(), "expression"));
             }
             let start = self.expect_kw(Keyword::If)?;
@@ -1176,7 +1235,7 @@ impl Parser {
     /// A pattern, with alternatives: `A | B`.
     fn pattern(&mut self) -> Result<Pattern> {
         let span = self.span();
-        self.with_depth(span, "pattern", |p| p.pattern_inner())
+        self.with_depth(span, "pattern", COST_PATTERN, |p| p.pattern_inner())
     }
 
     fn pattern_inner(&mut self) -> Result<Pattern> {

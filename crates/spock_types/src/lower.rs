@@ -451,6 +451,14 @@ const MAX_EXPR_DEPTH: usize = 512;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_EXPR_DEPTH: usize = 12_000;
 
+// On `wasm32`, WebKit's Worker stack (~512 KiB) overflows in `spock_engine::compile::Compiler::step`
+// around ~320 nested `ir::Step` nodes after JSC warms up; weight step statements at 2 on `wasm32`
+// so `steplets` cap cleanly at ~255 before reaching the engine.
+#[cfg(target_arch = "wasm32")]
+const COST_STEP_STMT: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const COST_STEP_STMT: usize = 1;
+
 /// What a body is: what it may contain and what `self` is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ctx {
@@ -1963,35 +1971,7 @@ impl<'a> Lowerer<'a> {
                 let ty = self.intern(Type::Set(int));
                 Ok(self.mk(K::Builtin(builtin, vec![lo, hi]), ty, span))
             }
-            ExprKind::If { cond, then, otherwise } => {
-                let bool_ty = self.bool_ty();
-                let cond = self.expr(b, cond, Some(bool_ty))?;
-                let Some(otherwise) = otherwise else {
-                    return err(span, "an `if` that has a value needs an `else`");
-                };
-                // `if c { None } else { Some(x) }` takes its type from the `else`.
-                let (then, otherwise) = if want.is_none()
-                    && self.needs_context(b, &then.tail)
-                    && !self.needs_context(b, otherwise)
-                {
-                    let otherwise = self.expr(b, otherwise, None)?;
-                    (self.block(b, then, Some(otherwise.ty))?, otherwise)
-                } else {
-                    let then = self.block(b, then, want)?;
-                    let otherwise = self.expr(b, otherwise, Some(want.unwrap_or(then.ty)))?;
-                    (then, otherwise)
-                };
-                let ty = then.ty;
-                Ok(self.mk(
-                    K::If {
-                        cond: Box::new(cond),
-                        then: Box::new(then),
-                        otherwise: Box::new(otherwise),
-                    },
-                    ty,
-                    span,
-                ))
-            }
+            ExprKind::If { .. } => self.if_expr(b, e, want),
             ExprKind::Match { scrutinee, arms } => {
                 let scrutinee = self.expr(b, scrutinee, None)?;
                 let mut lowered = Vec::new();
@@ -2637,6 +2617,146 @@ impl<'a> Lowerer<'a> {
         self.mk(ir::ExprKind::Update { base: Box::new(base), updates: all }, ty, span)
     }
 
+    /// Lowers a left-associated `&&` or `||` chain iteratively so long chains use O(1) stack.
+    fn bool_chain(
+        &mut self,
+        b: &mut Body,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> R<ir::Expr> {
+        let bool_ty = self.bool_ty();
+        let ir_op = if op == BinaryOp::And { ir::BinOp::And } else { ir::BinOp::Or };
+        let mut tail = vec![(rhs, span)];
+        let mut cur = lhs;
+        while let ExprKind::Binary { op: op2, lhs: l2, rhs: r2 } = &cur.kind
+            && *op2 == op
+        {
+            if self.depth + tail.len() >= MAX_EXPR_DEPTH {
+                return err(
+                    cur.span,
+                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
+                );
+            }
+            tail.push((r2, cur.span));
+            cur = l2;
+        }
+        let mut acc = self.expr(b, cur, Some(bool_ty))?;
+        for (r, s) in tail.into_iter().rev() {
+            let r = self.expr(b, r, Some(bool_ty))?;
+            acc = self.mk(ir::ExprKind::Binary(ir_op, Box::new(acc), Box::new(r)), bool_ty, s);
+        }
+        Ok(acc)
+    }
+
+    /// Lowers a left-associated `+`/`*`/`/`/`%` chain iteratively so long chains use O(1) stack.
+    fn int_chain(
+        &mut self,
+        b: &mut Body,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> R<ir::Expr> {
+        let int = self.int_ty();
+        let ir_op = match op {
+            BinaryOp::Add => ir::BinOp::Add,
+            BinaryOp::Mul => ir::BinOp::Mul,
+            BinaryOp::Div => ir::BinOp::Div,
+            _ => ir::BinOp::Rem,
+        };
+        let mut tail = vec![(rhs, span)];
+        let mut cur = lhs;
+        while let ExprKind::Binary { op: op2, lhs: l2, rhs: r2 } = &cur.kind
+            && *op2 == op
+        {
+            if self.depth + tail.len() >= MAX_EXPR_DEPTH {
+                return err(
+                    cur.span,
+                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
+                );
+            }
+            tail.push((r2, cur.span));
+            cur = l2;
+        }
+        let mut acc = self.expr(b, cur, Some(int))?;
+        for (r, s) in tail.into_iter().rev() {
+            let r = self.expr(b, r, Some(int))?;
+            acc = self.mk(ir::ExprKind::Binary(ir_op, Box::new(acc), Box::new(r)), int, s);
+        }
+        Ok(acc)
+    }
+
+    /// Lowers an `if ... else if ... else ...` expression chain iteratively.
+    fn if_expr(&mut self, b: &mut Body, root: &Expr, want: Option<Ty>) -> R<ir::Expr> {
+        let bool_ty = self.bool_ty();
+        let mut branches: Vec<(&Expr, &ast::Block, Span)> = Vec::new();
+        let mut cur = root;
+        let final_else = loop {
+            let ExprKind::If { cond, then, otherwise } = &cur.kind else {
+                break cur;
+            };
+            if self.depth + branches.len() >= MAX_EXPR_DEPTH {
+                return err(
+                    cur.span,
+                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
+                );
+            }
+            let Some(otherwise) = otherwise else {
+                return err(cur.span, "an `if` that has a value needs an `else`");
+            };
+            branches.push((cond, then, cur.span));
+            cur = otherwise;
+        };
+        let mut conds = Vec::with_capacity(branches.len());
+        for (cond, _, _) in &branches {
+            conds.push(self.expr(b, cond, Some(bool_ty))?);
+        }
+        // Pick the first branch whose type doesn't depend on context (e.g. `None` vs `Some(x)`).
+        let mut ty = want;
+        let mut lowered_then: Vec<Option<ir::Expr>> = vec![None; branches.len()];
+        let mut lowered_else: Option<ir::Expr> = None;
+        if ty.is_none() {
+            if let Some(i) = branches.iter().position(|(_, bl, _)| !self.needs_context(b, &bl.tail))
+            {
+                let e = self.block(b, branches[i].1, None)?;
+                ty = Some(e.ty);
+                lowered_then[i] = Some(e);
+            } else if !self.needs_context(b, final_else) {
+                let e = self.expr(b, final_else, None)?;
+                ty = Some(e.ty);
+                lowered_else = Some(e);
+            }
+        }
+        for (i, (_, bl, _)) in branches.iter().enumerate() {
+            if lowered_then[i].is_none() {
+                let e = self.block(b, bl, ty)?;
+                ty = ty.or(Some(e.ty));
+                lowered_then[i] = Some(e);
+            }
+        }
+        let mut acc = match lowered_else {
+            Some(e) => e,
+            None => self.expr(b, final_else, ty)?,
+        };
+        let out_ty = acc.ty;
+        for ((cond, then), (_, _, span)) in conds.into_iter().zip(lowered_then).zip(branches).rev()
+        {
+            let then = then.expect("lowered branch");
+            acc = self.mk(
+                ir::ExprKind::If {
+                    cond: Box::new(cond),
+                    then: Box::new(then),
+                    otherwise: Box::new(acc),
+                },
+                out_ty,
+                span,
+            );
+        }
+        Ok(acc)
+    }
+
     fn binary(
         &mut self,
         b: &mut Body,
@@ -2653,15 +2773,14 @@ impl<'a> Lowerer<'a> {
             this.mk(K::Binary(op, Box::new(l), Box::new(r)), ty, span)
         };
         match op {
-            BinaryOp::And | BinaryOp::Or | BinaryOp::Implies => {
+            BinaryOp::And | BinaryOp::Or => self.bool_chain(b, op, lhs, rhs, span),
+            BinaryOp::Add | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem if matches!(&lhs.kind, ExprKind::Binary { op: op2, .. } if *op2 == op) => {
+                self.int_chain(b, op, lhs, rhs, span)
+            }
+            BinaryOp::Implies => {
                 let l = self.expr(b, lhs, Some(bool_ty))?;
                 let r = self.expr(b, rhs, Some(bool_ty))?;
-                let op = match op {
-                    BinaryOp::And => O::And,
-                    BinaryOp::Or => O::Or,
-                    _ => O::Implies,
-                };
-                Ok(mk(self, op, l, r, bool_ty))
+                Ok(mk(self, O::Implies, l, r, bool_ty))
             }
             BinaryOp::In => {
                 let (l, r) = if self.needs_context(b, rhs) {
@@ -3358,7 +3477,7 @@ impl<'a> Lowerer<'a> {
         let mut prefixes = Vec::new();
         for stmt in stmts {
             let span = stmt_span(stmt);
-            if self.depth + prefixes.len() >= MAX_EXPR_DEPTH {
+            if self.depth + prefixes.len() * COST_STEP_STMT >= MAX_EXPR_DEPTH {
                 return err(
                     span,
                     format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
@@ -3366,7 +3485,7 @@ impl<'a> Lowerer<'a> {
             }
             self.lower_step_stmt(b, stmt, &mut prefixes)?;
         }
-        let added = prefixes.len();
+        let added = prefixes.len() * COST_STEP_STMT;
         self.depth += added;
         let then = self.step(b, tail, state);
         self.depth -= added;
@@ -3458,6 +3577,40 @@ impl<'a> Lowerer<'a> {
         res
     }
 
+    /// Lowers an `if ... else if ... else ...` step chain iteratively so long `else if`
+    /// chains use O(1) stack.
+    fn if_step(&mut self, b: &mut Body, root: &Expr, state: Ty) -> R<ir::Step> {
+        let bool_ty = self.bool_ty();
+        let mut branches: Vec<(ir::Expr, ir::Step)> = Vec::new();
+        let mut cur = root;
+        let final_else = loop {
+            let ExprKind::If { cond, then, otherwise } = &cur.kind else {
+                break cur;
+            };
+            if self.depth + branches.len() >= MAX_EXPR_DEPTH {
+                return err(
+                    cur.span,
+                    format!("expression is nested deeper than {MAX_EXPR_DEPTH} levels"),
+                );
+            }
+            let cond = self.expr(b, cond, Some(bool_ty))?;
+            let then = self.step_block(b, then, state)?;
+            let Some(otherwise) = otherwise else {
+                return err(
+                    cur.span,
+                    "an action's `if` needs an `else`; for a guard, write `require`",
+                );
+            };
+            branches.push((cond, then));
+            cur = otherwise;
+        };
+        let mut acc = self.step_branch(b, final_else, state)?;
+        for (cond, then) in branches.into_iter().rev() {
+            acc = ir::Step::If { cond, then: Box::new(then), otherwise: Box::new(acc) };
+        }
+        Ok(acc)
+    }
+
     fn step_inner(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {
         match &e.kind {
             ExprKind::AnyOf(branches) => Ok(ir::Step::Any(
@@ -3478,19 +3631,7 @@ impl<'a> Lowerer<'a> {
                 b.leave();
                 result
             }
-            ExprKind::If { cond, then, otherwise } => {
-                let bool_ty = self.bool_ty();
-                let cond = self.expr(b, cond, Some(bool_ty))?;
-                let then = self.step_block(b, then, state)?;
-                let Some(otherwise) = otherwise else {
-                    return err(
-                        e.span,
-                        "an action's `if` needs an `else`; for a guard, write `require`",
-                    );
-                };
-                let otherwise = self.step_branch(b, otherwise, state)?;
-                Ok(ir::Step::If { cond, then: Box::new(then), otherwise: Box::new(otherwise) })
-            }
+            ExprKind::If { .. } => self.if_step(b, e, state),
             ExprKind::Match { scrutinee, arms } => {
                 let scrutinee = self.expr(b, scrutinee, None)?;
                 let mut lowered = Vec::new();
