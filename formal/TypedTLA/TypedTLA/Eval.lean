@@ -231,6 +231,71 @@ def evalBvCmpVal (strict : Bool) (s : Signedness) {w : IntWidth}
   if strict then decide (bvToIntVal s a < bvToIntVal s b)
   else decide (bvToIntVal s a ≤ bvToIntVal s b)
 
+/-- Build a canonical finite integer interval set `[lo..hi]` (`[]` when `hi < lo`). -/
+def makeRangeSet (lo hi : Int) : List Val :=
+  if hi < lo then []
+  else canonSet ((List.range (hi - lo + 1).toNat).map fun (i : Nat) => Val.int (lo + (i : Int)))
+
+/-- Canonical map update: insert/replace `(k, v)`, sorted by key under `Val.lt`. -/
+def insertSortedEntry (kv : Val × Val) : List (Val × Val) → List (Val × Val)
+  | [] => [kv]
+  | p :: ps => if Val.lt kv.1 p.1 then kv :: p :: ps else p :: insertSortedEntry kv ps
+
+def sortEntries : List (Val × Val) → List (Val × Val)
+  | [] => []
+  | p :: ps => insertSortedEntry p (sortEntries ps)
+
+def updateMapEntries (es : List (Val × Val)) (k v : Val) : List (Val × Val) :=
+  sortEntries ((k, v) :: es.filter fun p => decide (p.1 ≠ k))
+
+theorem mem_insertSortedEntry {kv q : Val × Val} {ps : List (Val × Val)} :
+    q ∈ insertSortedEntry kv ps ↔ q = kv ∨ q ∈ ps := by
+  induction ps with
+  | nil => simp [insertSortedEntry]
+  | cons p ps ih =>
+    simp only [insertSortedEntry]
+    by_cases h : Val.lt kv.1 p.1
+    · simp [h, List.mem_cons]
+    · simp only [h, ↓reduceIte, List.mem_cons, ih]
+      exact ⟨fun h' => by rcases h' with rfl | rfl | hm <;> simp_all,
+             fun h' => by rcases h' with rfl | rfl | hm <;> simp_all⟩
+
+theorem mem_sortEntries {q : Val × Val} {ps : List (Val × Val)} :
+    q ∈ sortEntries ps ↔ q ∈ ps := by
+  induction ps with
+  | nil => simp [sortEntries]
+  | cons p ps ih => simp [sortEntries, mem_insertSortedEntry, ih]
+
+theorem mem_updateMapEntries {q : Val × Val} {es : List (Val × Val)} {k v : Val} :
+    q ∈ updateMapEntries es k v ↔ q = (k, v) ∨ (q ∈ es ∧ q.1 ≠ k) := by
+  simp [updateMapEntries, mem_sortEntries, List.mem_filter]
+
+/-- Lookup read-over-write law on `updateMapEntries` (`mapLookup (m.update(k, v)) k'`). -/
+theorem mapLookup_updateMapEntries_same (es : List (Val × Val)) (k v : Val) :
+    mapLookup (updateMapEntries es k v) k = some v := by
+  suffices ∀ ps : List (Val × Val), (k, v) ∈ ps →
+      (∀ p ∈ ps, p.1 = k → p.2 = v) → mapLookup ps k = some v by
+    apply this
+    · exact mem_updateMapEntries.2 (Or.inl rfl)
+    · intro p hp hpk
+      rcases mem_updateMapEntries.1 hp with rfl | ⟨_, hne⟩
+      · rfl
+      · exact False.elim (hne hpk)
+  intro ps
+  induction ps with
+  | nil => intro h; cases h
+  | cons p ps ih =>
+    rintro hmem hall
+    rcases p with ⟨pk, pv⟩
+    simp only [mapLookup]
+    by_cases hpk : pk = k
+    · have hpv : pv = v := hall (pk, pv) List.mem_cons_self hpk
+      subst hpk; subst hpv; simp
+    · simp only [hpk, ↓reduceIte]
+      rcases List.mem_cons.1 hmem with heq | htl
+      · injection heq with hk _; exact False.elim (hpk hk.symm)
+      · exact ih htl fun q hq => hall q (List.mem_cons_of_mem _ hq)
+
 /-- Dispatch a homogeneous binary fixed-width operation on runtime `Val`s. -/
 def evalBvBin (f : (s : Signedness) → (w : IntWidth) → BitVec w.bits → BitVec w.bits → EvalRes) :
     Val → Val → EvalRes
@@ -289,10 +354,31 @@ def eval (ρ : ValEnv) : Expr → EvalRes
       match eval ρ e₁, eval ρ e₂ with
       | .ok (.int a), .ok (.int b) => .ok (.int (a + b))
       | _, _ => .err
+  | .sub e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok (.int a), .ok (.int b) => .ok (.int (a - b))
+      | _, _ => .err
+  | .mul e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok (.int a), .ok (.int b) => .ok (.int (a * b))
+      | _, _ => .err
   | .div e₁ e₂ =>
       match eval ρ e₁, eval ρ e₂ with
       | .ok (.int a), .ok (.int b) =>
           if b = 0 then .err else .ok (.int (Int.tdiv a b))
+      | _, _ => .err
+  | .mod e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok (.int a), .ok (.int b) =>
+          if b = 0 then .err else .ok (.int (Int.tmod a b))
+      | _, _ => .err
+  | .lt e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok (.int a), .ok (.int b) => .ok (.bool (decide (a < b)))
+      | _, _ => .err
+  | .le e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok (.int a), .ok (.int b) => .ok (.bool (decide (a ≤ b)))
       | _, _ => .err
   | .bvArith mode op e₁ e₂ =>
       match eval ρ e₁, eval ρ e₂ with
@@ -343,10 +429,47 @@ def eval (ρ : ValEnv) : Expr → EvalRes
       match eval ρ e with
       | .ok (.pair _ v₂) => .ok v₂
       | _ => .err
+  | .inl e =>
+      match eval ρ e with
+      | .ok v => .ok (.inl v)
+      | .err => .err
+  | .inr e =>
+      match eval ρ e with
+      | .ok v => .ok (.inr v)
+      | .err => .err
+  | .matchSum scrut x eL y eR =>
+      match eval ρ scrut with
+      | .ok (.inl v) => eval (ρ.extend x v) eL
+      | .ok (.inr v) => eval (ρ.extend y v) eR
+      | _ => .err
+  | .setEmpty => .ok (.set [])
+  | .setInsert e es =>
+      match eval ρ e, eval ρ es with
+      | .ok v, .ok (.set xs) => .ok (.set (canonSet (v :: xs)))
+      | _, _ => .err
+  | .rangeSet lo hi =>
+      match eval ρ lo, eval ρ hi with
+      | .ok (.int a), .ok (.int b) => .ok (.set (makeRangeSet a b))
+      | _, _ => .err
   | .mem e₁ e₂ =>
       match eval ρ e₁, eval ρ e₂ with
       | .ok v, .ok (.set xs) => .ok (.bool (decide (v ∈ xs)))
       | _, _ => .err
+  | .setUnion e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok (.set xs), .ok (.set ys) => .ok (.set (canonSet (xs ++ ys)))
+      | _, _ => .err
+  | .setInter e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok (.set xs), .ok (.set ys) =>
+          .ok (.set (canonSet (xs.filter fun x => decide (x ∈ ys))))
+      | _, _ => .err
+  | .setDiff e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok (.set xs), .ok (.set ys) =>
+          .ok (.set (canonSet (xs.filter fun x => decide (x ∉ ys))))
+      | _, _ => .err
+  | .mapEmpty => .ok (.map [])
   | .mapIdx em ek =>
       match eval ρ em, eval ρ ek with
       | .ok (.map es), .ok k =>
@@ -354,6 +477,15 @@ def eval (ρ : ValEnv) : Expr → EvalRes
           | some v => .ok v
           | none => .err
       | _, _ => .err
+  | .mapUpdate em ek ev =>
+      match eval ρ em, eval ρ ek, eval ρ ev with
+      | .ok (.map es), .ok k, .ok v => .ok (.map (updateMapEntries es k v))
+      | _, _, _ => .err
+  | .mapDom em =>
+      match eval ρ em with
+      | .ok (.map es) => .ok (.set (canonSet (mapDomain es)))
+      | _ => .err
+  | .seqEmpty => .ok (.seq [])
   | .head e =>
       match eval ρ e with
       | .ok (.seq (x :: _)) => .ok x
@@ -362,6 +494,21 @@ def eval (ρ : ValEnv) : Expr → EvalRes
       match eval ρ e with
       | .ok (.seq (_ :: xs)) => .ok (.seq xs)
       | _ => .err
+  | .seqAppend e₁ e₂ =>
+      match eval ρ e₁, eval ρ e₂ with
+      | .ok (.seq xs), .ok (.seq ys) => .ok (.seq (xs ++ ys))
+      | _, _ => .err
+  | .seqLen e =>
+      match eval ρ e with
+      | .ok (.seq xs) => .ok (.int (xs.length : Int))
+      | _ => .err
+  | .seqIdx es ei =>
+      match eval ρ es, eval ρ ei with
+      | .ok (.seq xs), .ok (.int i) =>
+          if h : 0 ≤ i ∧ i.toNat < xs.length then
+            .ok (xs[i.toNat]'h.2)
+          else .err
+      | _, _ => .err
   | .forallIn x dom body =>
       match eval ρ dom with
       | .ok (.set xs) => evalForallList (fun v => eval (ρ.extend x v) body) (sortVals xs)
@@ -566,7 +713,7 @@ theorem type_soundness {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv} {v : Val}
     · cases hev
     · cases hev
     · cases hev
-  | add _ _ _ _ =>
+  | add _ _ _ _ | subOp _ _ _ _ | mul _ _ _ _ =>
     simp only [eval] at hev
     cases h1 : eval ρ _ with
     | err => rw [h1] at hev; cases hev
@@ -578,7 +725,19 @@ theorem type_soundness {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv} {v : Val}
         rw [h2] at hev
         cases v1 <;> cases v2 <;> simp at hev
         subst hev; trivial
-  | div _ _ _ _ =>
+  | lt _ _ _ _ | le _ _ _ _ =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases v1 <;> cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        cases v1 <;> cases v2 <;> simp at hev
+        subst hev; trivial
+  | div _ _ _ _ | mod _ _ _ _ =>
     simp only [eval] at hev
     cases h1 : eval ρ _ with
     | err => rw [h1] at hev; cases hev
@@ -717,6 +876,65 @@ theorem type_soundness {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv} {v : Val}
         cases hev
         exact (ih hEnv h1).2
       | _ => cases hev
+  | inl _ ih =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok r => rw [h1] at hev; cases hev; exact ih hEnv h1
+  | inr _ ih =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok r => rw [h1] at hev; cases hev; exact ih hEnv h1
+  | matchSum _ _ _ ihs ihl ihr =>
+    simp only [eval] at hev
+    cases hs : eval ρ _ with
+    | err => rw [hs] at hev; cases hev
+    | ok rs =>
+      rw [hs] at hev
+      have hts := ihs hEnv hs
+      cases rs with
+      | inl vl => exact ihl (hEnv.extend hts) hev
+      | inr vr => exact ihr (hEnv.extend hts) hev
+      | _ => exact False.elim hts
+  | setEmpty =>
+    cases hev; intro _ hx; cases hx
+  | setInsert _ _ ihe ihs =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        cases v2 with
+        | set xs =>
+          cases hev
+          intro y hy
+          rcases List.mem_cons.1 (mem_canonSet.1 hy) with rfl | htl
+          · exact ihe hEnv h1
+          · exact ihs hEnv h2 y htl
+        | _ => cases hev
+  | rangeSet _ _ _ _ =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases v1 <;> cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        cases v1 <;> cases v2 <;> simp at hev
+        subst hev
+        intro y hy
+        simp only [makeRangeSet] at hy
+        split at hy
+        · cases hy
+        · rcases List.mem_map.1 (mem_canonSet.1 hy) with ⟨_, _, rfl⟩
+          trivial
   | mem _ _ _ _ =>
     simp only [eval] at hev
     cases h1 : eval ρ _ <;> cases h2 : eval ρ _ <;> rw [h1, h2] at hev
@@ -726,6 +944,67 @@ theorem type_soundness {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv} {v : Val}
     · cases hev
     · cases hev
     · cases hev
+  | setUnion _ _ ih1 ih2 =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases v1 <;> cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        cases v1 with
+        | set xs =>
+          cases v2 with
+          | set ys =>
+            cases hev
+            intro y hy
+            rcases List.mem_append.1 (mem_canonSet.1 hy) with hx | hy'
+            · exact ih1 hEnv h1 y hx
+            · exact ih2 hEnv h2 y hy'
+          | _ => cases hev
+        | _ => cases hev
+  | setInter _ _ ih1 _ =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases v1 <;> cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        cases v1 with
+        | set xs =>
+          cases v2 with
+          | set ys =>
+            cases hev
+            intro y hy
+            exact ih1 hEnv h1 y (List.mem_filter.1 (mem_canonSet.1 hy)).1
+          | _ => cases hev
+        | _ => cases hev
+  | setDiff _ _ ih1 _ =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases v1 <;> cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        cases v1 with
+        | set xs =>
+          cases v2 with
+          | set ys =>
+            cases hev
+            intro y hy
+            exact ih1 hEnv h1 y (List.mem_filter.1 (mem_canonSet.1 hy)).1
+          | _ => cases hev
+        | _ => cases hev
+  | mapEmpty =>
+    cases hev; intro _ hp; cases hp
   | mapIdx _ _ ihm _ =>
     simp only [eval] at hev
     cases hm : eval ρ _ with
@@ -747,6 +1026,43 @@ theorem type_soundness {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv} {v : Val}
             have hmt := ihm hEnv hm
             exact (hmt (vk, _) (mapLookup_some_mem hl)).2
         | _ => cases hev
+  | mapUpdate _ _ _ ihm ihk ihv =>
+    simp only [eval] at hev
+    cases hm : eval ρ _ with
+    | err => rw [hm] at hev; cases hev
+    | ok vm =>
+      rw [hm] at hev
+      cases hk : eval ρ _ with
+      | err => rw [hk] at hev; cases vm <;> cases hev
+      | ok vk =>
+        rw [hk] at hev
+        cases hv : eval ρ _ with
+        | err => rw [hv] at hev; cases vm <;> cases hev
+        | ok vv =>
+          rw [hv] at hev
+          cases vm with
+          | map es =>
+            cases hev
+            intro p hp
+            rcases mem_updateMapEntries.1 hp with rfl | ⟨hpes, _⟩
+            · exact ⟨ihk hEnv hk, ihv hEnv hv⟩
+            · exact ihm hEnv hm p hpes
+          | _ => cases hev
+  | mapDom _ ihm =>
+    simp only [eval] at hev
+    cases hm : eval ρ _ with
+    | err => rw [hm] at hev; cases hev
+    | ok vm =>
+      rw [hm] at hev
+      cases vm with
+      | map es =>
+        cases hev
+        intro k hk
+        rcases List.mem_map.1 (mem_canonSet.1 hk) with ⟨p, hp, rfl⟩
+        exact (ihm hEnv hm p hp).1
+      | _ => cases hev
+  | seqEmpty =>
+    cases hev; intro _ hx; cases hx
   | head _ ih =>
     simp only [eval] at hev
     cases h1 : eval ρ _ with
@@ -776,6 +1092,56 @@ theorem type_soundness {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv} {v : Val}
           intro y hy
           exact ih hEnv h1 y (List.mem_cons_of_mem _ hy)
       | _ => cases hev
+  | seqAppend _ _ ih1 ih2 =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases v1 <;> cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        cases v1 with
+        | seq xs =>
+          cases v2 with
+          | seq ys =>
+            cases hev
+            intro y hy
+            rcases List.mem_append.1 hy with hx | hy'
+            · exact ih1 hEnv h1 y hx
+            · exact ih2 hEnv h2 y hy'
+          | _ => cases hev
+        | _ => cases hev
+  | seqLen _ _ =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases v1 <;> simp at hev
+      subst hev; trivial
+  | seqIdx _ _ ihs _ =>
+    simp only [eval] at hev
+    cases h1 : eval ρ _ with
+    | err => rw [h1] at hev; cases hev
+    | ok v1 =>
+      rw [h1] at hev
+      cases h2 : eval ρ _ with
+      | err => rw [h2] at hev; cases v1 <;> cases hev
+      | ok v2 =>
+        rw [h2] at hev
+        cases v1 with
+        | seq xs =>
+          cases v2 with
+          | int i =>
+            simp only at hev
+            split at hev
+            · cases hev
+              exact ihs hEnv h1 _ (List.getElem_mem _)
+            · cases hev
+          | _ => cases hev
+        | _ => cases hev
   | forallIn _ _ _ _ =>
     simp only [eval] at hev
     cases hd : eval ρ _ with

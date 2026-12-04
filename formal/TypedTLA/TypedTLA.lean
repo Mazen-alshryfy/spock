@@ -31,6 +31,7 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.comprehension_filter_counterexample
 #print axioms TypedTLA.short_circuit_choose_example
 #print axioms TypedTLA.tdiv_neg_example
+#print axioms TypedTLA.mapLookup_updateMapEntries_same
 #print axioms TypedTLA.stuttering_invariance
 #print axioms TypedTLA.alwaysStep_false_iff
 #print axioms TypedTLA.eventuallyStep_true_iff

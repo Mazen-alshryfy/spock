@@ -18,7 +18,7 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 | Strict total order `≺_τ` & `DecidableEq Val` | `TypedTLA/Order.lean` | `Val.cmp_eq_iff`, `Val.cmp_swap`, `Val.cmp_lt_trans`, `Val.lt_trichotomy` |
 | Prop. 3.1 (Well-Ordering of Finite Subsets) | `TypedTLA/Order.lean` | `well_order_fin`, `chooseMin_ext` |
 | Prop. 3.2 (Order Independence of Well-Defined Quantifiers) | `TypedTLA/Order.lean` | `forall_order_indep` |
-| Thm. 3.3 (Static Type Soundness) | `TypedTLA/Eval.lean` | `type_soundness` |
+| Thm. 3.3 (Static Type Soundness across Full Expression Algebra: Int, BitVec, Sums/`match`, Sets, Maps, Seqs, Quantifiers, `choose`) | `TypedTLA/Eval.lean` | `type_soundness`, `mapLookup_updateMapEntries_same` |
 | Remark 4.1 (Comprehension Filter Counterexample) | `TypedTLA/Eval.lean` | `comprehension_filter_counterexample` |
 | Thm. 3.4 (Stuttering Invariance: `□`, `◇`, `⇝`, `WF`, `SF`, and step predicates under `□` and `◇`) | `TypedTLA/Temporal.lean` | `stuttering_invariance` |
 | Step predicates: `□([A]_v ∨ ψ)` and `◇(⟨A⟩_v ∧ ψ)` are each other's negation, and are TLA's `□[A]_v` and `◇⟨A⟩_v` | `TypedTLA/Temporal.lean` | `neg_alwaysStep`, `neg_eventuallyStep`, `alwaysStep_false_iff`, `eventuallyStep_true_iff` |
@@ -52,11 +52,7 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 
 ## Not mechanized
 
-What spock implements and this development doesn't yet prove anything about. Each is tested
-against TLC and against spock's other engines; a change to any of them comes with its
-statement and proof here.
+What spock implements and this development doesn't yet prove anything about:
 
-- The operators beyond the expression core of `Syntax.lean`: subtraction, multiplication and
-  comparison, set union and difference, map update, sequences beyond `head` and `tail`,
-  structs, variants and `match`.
-- EPR decidability (the paper's Prop. 8.5), a classical argument proved on paper.
+- EPR decidability (the paper's Prop. 8.5), a classical Herbrand-universe argument proved on paper.
+- Surface-syntax desugaring of named `struct` fields and multi-arm `enum` variants into binary products and sums (`pair` / `sum`).

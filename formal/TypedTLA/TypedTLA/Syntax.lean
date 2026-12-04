@@ -228,7 +228,12 @@ inductive Expr where
   | ite (c t e : Expr) : Expr
   | eq (e₁ e₂ : Expr) : Expr
   | add (e₁ e₂ : Expr) : Expr
+  | sub (e₁ e₂ : Expr) : Expr
+  | mul (e₁ e₂ : Expr) : Expr
   | div (e₁ e₂ : Expr) : Expr
+  | mod (e₁ e₂ : Expr) : Expr
+  | lt (e₁ e₂ : Expr) : Expr
+  | le (e₁ e₂ : Expr) : Expr
   | bvArith (mode : ArithMode) (op : BvArithOp) (e₁ e₂ : Expr) : Expr
   | bvDivRem (isRem : Bool) (e₁ e₂ : Expr) : Expr
   | bvBitwise (op : BvBitOp) (e₁ e₂ : Expr) : Expr
@@ -238,10 +243,26 @@ inductive Expr where
   | pair (e₁ e₂ : Expr) : Expr
   | fst (e : Expr) : Expr
   | snd (e : Expr) : Expr
+  | inl (e : Expr) : Expr
+  | inr (e : Expr) : Expr
+  | matchSum (scrut : Expr) (x : Var) (eL : Expr) (y : Var) (eR : Expr) : Expr
+  | setEmpty : Expr
+  | setInsert (e es : Expr) : Expr
+  | rangeSet (lo hi : Expr) : Expr
   | mem (e₁ e₂ : Expr) : Expr
+  | setUnion (e₁ e₂ : Expr) : Expr
+  | setInter (e₁ e₂ : Expr) : Expr
+  | setDiff (e₁ e₂ : Expr) : Expr
+  | mapEmpty : Expr
   | mapIdx (em ek : Expr) : Expr
+  | mapUpdate (em ek ev : Expr) : Expr
+  | mapDom (em : Expr) : Expr
+  | seqEmpty : Expr
   | head (e : Expr) : Expr
   | tail (e : Expr) : Expr
+  | seqAppend (e₁ e₂ : Expr) : Expr
+  | seqLen (e : Expr) : Expr
+  | seqIdx (es ei : Expr) : Expr
   | forallIn (x : Var) (dom body : Expr) : Expr
   | existsIn (x : Var) (dom body : Expr) : Expr
   | comp (x : Var) (dom pred body : Expr) : Expr
@@ -292,7 +313,12 @@ inductive HasType : TyEnv → Expr → Ty → Prop where
   | ite {Γ c t e τ} : HasType Γ c .bool → HasType Γ t τ → HasType Γ e τ → HasType Γ (.ite c t e) τ
   | eq {Γ e₁ e₂ τ} : HasType Γ e₁ τ → HasType Γ e₂ τ → HasType Γ (.eq e₁ e₂) .bool
   | add {Γ e₁ e₂} : HasType Γ e₁ .int → HasType Γ e₂ .int → HasType Γ (.add e₁ e₂) .int
+  | subOp {Γ e₁ e₂} : HasType Γ e₁ .int → HasType Γ e₂ .int → HasType Γ (.sub e₁ e₂) .int
+  | mul {Γ e₁ e₂} : HasType Γ e₁ .int → HasType Γ e₂ .int → HasType Γ (.mul e₁ e₂) .int
   | div {Γ e₁ e₂} : HasType Γ e₁ .int → HasType Γ e₂ .int → HasType Γ (.div e₁ e₂) .int
+  | mod {Γ e₁ e₂} : HasType Γ e₁ .int → HasType Γ e₂ .int → HasType Γ (.mod e₁ e₂) .int
+  | lt {Γ e₁ e₂} : HasType Γ e₁ .int → HasType Γ e₂ .int → HasType Γ (.lt e₁ e₂) .bool
+  | le {Γ e₁ e₂} : HasType Γ e₁ .int → HasType Γ e₂ .int → HasType Γ (.le e₁ e₂) .bool
   | bvArith {Γ mode op e₁ e₂ s w} :
       HasType Γ e₁ (.bv s w) → HasType Γ e₂ (.bv s w) →
       HasType Γ (.bvArith mode op e₁ e₂) (.bv s w)
@@ -313,11 +339,41 @@ inductive HasType : TyEnv → Expr → Ty → Prop where
       HasType Γ e₁ t₁ → HasType Γ e₂ t₂ → HasType Γ (.pair e₁ e₂) (.pair t₁ t₂)
   | fst {Γ e t₁ t₂} : HasType Γ e (.pair t₁ t₂) → HasType Γ (.fst e) t₁
   | snd {Γ e t₁ t₂} : HasType Γ e (.pair t₁ t₂) → HasType Γ (.snd e) t₂
+  | inl {Γ e t₁ t₂} : HasType Γ e t₁ → HasType Γ (.inl e) (.sum t₁ t₂)
+  | inr {Γ e t₁ t₂} : HasType Γ e t₂ → HasType Γ (.inr e) (.sum t₁ t₂)
+  | matchSum {Γ scrut x eL y eR t₁ t₂ τ} :
+      HasType Γ scrut (.sum t₁ t₂) →
+      HasType (Γ.extend x t₁) eL τ →
+      HasType (Γ.extend y t₂) eR τ →
+      HasType Γ (.matchSum scrut x eL y eR) τ
+  | setEmpty {Γ τ} : HasType Γ .setEmpty (.set τ)
+  | setInsert {Γ e es τ} :
+      HasType Γ e τ → HasType Γ es (.set τ) → HasType Γ (.setInsert e es) (.set τ)
+  | rangeSet {Γ lo hi} :
+      HasType Γ lo .int → HasType Γ hi .int → HasType Γ (.rangeSet lo hi) (.set .int)
   | mem {Γ e₁ e₂ τ} : HasType Γ e₁ τ → HasType Γ e₂ (.set τ) → HasType Γ (.mem e₁ e₂) .bool
+  | setUnion {Γ e₁ e₂ τ} :
+      HasType Γ e₁ (.set τ) → HasType Γ e₂ (.set τ) → HasType Γ (.setUnion e₁ e₂) (.set τ)
+  | setInter {Γ e₁ e₂ τ} :
+      HasType Γ e₁ (.set τ) → HasType Γ e₂ (.set τ) → HasType Γ (.setInter e₁ e₂) (.set τ)
+  | setDiff {Γ e₁ e₂ τ} :
+      HasType Γ e₁ (.set τ) → HasType Γ e₂ (.set τ) → HasType Γ (.setDiff e₁ e₂) (.set τ)
+  | mapEmpty {Γ tk tv} : HasType Γ .mapEmpty (.map tk tv)
   | mapIdx {Γ em ek tk tv} :
       HasType Γ em (.map tk tv) → HasType Γ ek tk → HasType Γ (.mapIdx em ek) tv
+  | mapUpdate {Γ em ek ev tk tv} :
+      HasType Γ em (.map tk tv) → HasType Γ ek tk → HasType Γ ev tv →
+      HasType Γ (.mapUpdate em ek ev) (.map tk tv)
+  | mapDom {Γ em tk tv} :
+      HasType Γ em (.map tk tv) → HasType Γ (.mapDom em) (.set tk)
+  | seqEmpty {Γ τ} : HasType Γ .seqEmpty (.seq τ)
   | head {Γ e τ} : HasType Γ e (.seq τ) → HasType Γ (.head e) τ
   | tail {Γ e τ} : HasType Γ e (.seq τ) → HasType Γ (.tail e) (.seq τ)
+  | seqAppend {Γ e₁ e₂ τ} :
+      HasType Γ e₁ (.seq τ) → HasType Γ e₂ (.seq τ) → HasType Γ (.seqAppend e₁ e₂) (.seq τ)
+  | seqLen {Γ e τ} : HasType Γ e (.seq τ) → HasType Γ (.seqLen e) .int
+  | seqIdx {Γ es ei τ} :
+      HasType Γ es (.seq τ) → HasType Γ ei .int → HasType Γ (.seqIdx es ei) τ
   | forallIn {Γ x dom body τ} :
       HasType Γ dom (.set τ) → HasType (Γ.extend x τ) body .bool →
       HasType Γ (.forallIn x dom body) .bool

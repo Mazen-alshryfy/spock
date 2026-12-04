@@ -46,10 +46,30 @@ noncomputable def sem (ρ : ValEnv) : Expr → Val
       match sem ρ e₁, sem ρ e₂ with
       | .int a, .int b => .int (a + b)
       | _, _ => .int 0
+  | .sub e₁ e₂ =>
+      match sem ρ e₁, sem ρ e₂ with
+      | .int a, .int b => .int (a - b)
+      | _, _ => .int 0
+  | .mul e₁ e₂ =>
+      match sem ρ e₁, sem ρ e₂ with
+      | .int a, .int b => .int (a * b)
+      | _, _ => .int 0
   | .div e₁ e₂ =>
       match sem ρ e₁, sem ρ e₂ with
       | .int a, .int b => if b = 0 then .int 0 else .int (Int.tdiv a b)
       | _, _ => .int 0
+  | .mod e₁ e₂ =>
+      match sem ρ e₁, sem ρ e₂ with
+      | .int a, .int b => if b = 0 then .int 0 else .int (Int.tmod a b)
+      | _, _ => .int 0
+  | .lt e₁ e₂ =>
+      match sem ρ e₁, sem ρ e₂ with
+      | .int a, .int b => .bool (decide (a < b))
+      | _, _ => .bool false
+  | .le e₁ e₂ =>
+      match sem ρ e₁, sem ρ e₂ with
+      | .int a, .int b => .bool (decide (a ≤ b))
+      | _, _ => .bool false
   | .bvArith mode op e₁ e₂ =>
       match evalBvBin (fun s w a b =>
         match evalBvArithVal mode op s w a b with
@@ -90,10 +110,39 @@ noncomputable def sem (ρ : ValEnv) : Expr → Val
       match sem ρ e with
       | .pair _ v₂ => v₂
       | _ => .bool false
+  | .inl e => .inl (sem ρ e)
+  | .inr e => .inr (sem ρ e)
+  | .matchSum scrut x eL y eR =>
+      match sem ρ scrut with
+      | .inl v => sem (ρ.extend x v) eL
+      | .inr v => sem (ρ.extend y v) eR
+      | _ => .bool false
+  | .setEmpty => .set []
+  | .setInsert e es =>
+      match sem ρ es with
+      | .set xs => .set (canonSet (sem ρ e :: xs))
+      | _ => .set []
+  | .rangeSet lo hi =>
+      match sem ρ lo, sem ρ hi with
+      | .int a, .int b => .set (makeRangeSet a b)
+      | _, _ => .set []
   | .mem e₁ e₂ =>
       match sem ρ e₂ with
       | .set xs => .bool (decide (sem ρ e₁ ∈ xs))
       | _ => .bool false
+  | .setUnion e₁ e₂ =>
+      match sem ρ e₁, sem ρ e₂ with
+      | .set xs, .set ys => .set (canonSet (xs ++ ys))
+      | _, _ => .set []
+  | .setInter e₁ e₂ =>
+      match sem ρ e₁, sem ρ e₂ with
+      | .set xs, .set ys => .set (canonSet (xs.filter fun x => decide (x ∈ ys)))
+      | _, _ => .set []
+  | .setDiff e₁ e₂ =>
+      match sem ρ e₁, sem ρ e₂ with
+      | .set xs, .set ys => .set (canonSet (xs.filter fun x => decide (x ∉ ys)))
+      | _, _ => .set []
+  | .mapEmpty => .map []
   | .mapIdx em ek =>
       match sem ρ em with
       | .map es =>
@@ -101,6 +150,15 @@ noncomputable def sem (ρ : ValEnv) : Expr → Val
           | some v => v
           | none => .bool false
       | _ => .bool false
+  | .mapUpdate em ek ev =>
+      match sem ρ em with
+      | .map es => .map (updateMapEntries es (sem ρ ek) (sem ρ ev))
+      | _ => .map []
+  | .mapDom em =>
+      match sem ρ em with
+      | .map es => .set (canonSet (mapDomain es))
+      | _ => .set []
+  | .seqEmpty => .seq []
   | .head e =>
       match sem ρ e with
       | .seq (x :: _) => x
@@ -109,6 +167,20 @@ noncomputable def sem (ρ : ValEnv) : Expr → Val
       match sem ρ e with
       | .seq (_ :: xs) => .seq xs
       | _ => .seq []
+  | .seqAppend e₁ e₂ =>
+      match sem ρ e₁, sem ρ e₂ with
+      | .seq xs, .seq ys => .seq (xs ++ ys)
+      | _, _ => .seq []
+  | .seqLen e =>
+      match sem ρ e with
+      | .seq xs => .int (xs.length : Int)
+      | _ => .int 0
+  | .seqIdx es ei =>
+      match sem ρ es, sem ρ ei with
+      | .seq xs, .int i =>
+          if h : 0 ≤ i ∧ i.toNat < xs.length then xs[i.toNat]'h.2
+          else .bool false
+      | _, _ => .bool false
   | .forallIn x dom body =>
       match sem ρ dom with
       | .set xs =>
@@ -148,8 +220,8 @@ def wd (ρ : ValEnv) : Expr → Prop
       (valAsBool (sem ρ c) = true → wd ρ t) ∧
       (valAsBool (sem ρ c) = false → wd ρ e)
   | .eq e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
-  | .add e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
-  | .div e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂ ∧ sem ρ e₂ ≠ .int 0
+  | .add e₁ e₂ | .sub e₁ e₂ | .mul e₁ e₂ | .lt e₁ e₂ | .le e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
+  | .div e₁ e₂ | .mod e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂ ∧ sem ρ e₂ ≠ .int 0
   | .bvArith mode op e₁ e₂ =>
       wd ρ e₁ ∧ wd ρ e₂ ∧
       match mode with
@@ -181,16 +253,33 @@ def wd (ρ : ValEnv) : Expr → Prop
   | .pair e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
   | .fst e => wd ρ e
   | .snd e => wd ρ e
-  | .mem e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
+  | .inl e | .inr e => wd ρ e
+  | .matchSum scrut x eL y eR =>
+      wd ρ scrut ∧
+      (∀ v, sem ρ scrut = .inl v → wd (ρ.extend x v) eL) ∧
+      (∀ v, sem ρ scrut = .inr v → wd (ρ.extend y v) eR)
+  | .setEmpty | .mapEmpty | .seqEmpty => True
+  | .setInsert e es => wd ρ e ∧ wd ρ es
+  | .rangeSet lo hi => wd ρ lo ∧ wd ρ hi
+  | .mem e₁ e₂ | .setUnion e₁ e₂ | .setInter e₁ e₂ | .setDiff e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
   | .mapIdx em ek =>
       wd ρ em ∧ wd ρ ek ∧
       match sem ρ em with
       | .map es => sem ρ ek ∈ mapDomain es
       | _ => False
+  | .mapUpdate em ek ev => wd ρ em ∧ wd ρ ek ∧ wd ρ ev
+  | .mapDom em => wd ρ em
   | .head e =>
       wd ρ e ∧ match sem ρ e with | .seq (_ :: _) => True | _ => False
   | .tail e =>
       wd ρ e ∧ match sem ρ e with | .seq (_ :: _) => True | _ => False
+  | .seqAppend e₁ e₂ => wd ρ e₁ ∧ wd ρ e₂
+  | .seqLen e => wd ρ e
+  | .seqIdx es ei =>
+      wd ρ es ∧ wd ρ ei ∧
+      match sem ρ es, sem ρ ei with
+      | .seq xs, .int i => 0 ≤ i ∧ i.toNat < xs.length
+      | _, _ => False
   | .forallIn x dom body =>
       wd ρ dom ∧
       match sem ρ dom with
@@ -329,6 +418,12 @@ private theorem val_of_pair {v : Val} {a b : Ty} (h : HasValType v (.pair a b)) 
   cases v <;> try (exact False.elim h)
   exact ⟨_, _, rfl⟩
 
+private theorem val_of_sum {v : Val} {a b : Ty} (h : HasValType v (.sum a b)) :
+    (∃ v₁, v = .inl v₁ ∧ HasValType v₁ a) ∨ (∃ v₂, v = .inr v₂ ∧ HasValType v₂ b) := by
+  cases v <;> try (exact False.elim h)
+  · exact Or.inl ⟨_, rfl, h⟩
+  · exact Or.inr ⟨_, rfl, h⟩
+
 private theorem val_of_set {v : Val} {t : Ty} (h : HasValType v (.set t)) :
     ∃ xs, v = .set xs := by
   cases v <;> try (exact False.elim h)
@@ -410,14 +505,15 @@ theorem wd_adequacy {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv}
   | eq h1 h2 ih1 ih2 =>
     rcases hwd with ⟨hwd1, hwd2⟩
     simp [eval, sem, ih1 hEnv hwd1, ih2 hEnv hwd2]
-  | add h1 h2 ih1 ih2 =>
+  | add h1 h2 ih1 ih2 | subOp h1 h2 ih1 ih2 | mul h1 h2 ih1 ih2
+  | lt h1 h2 ih1 ih2 | le h1 h2 ih1 ih2 =>
     rcases hwd with ⟨hwd1, hwd2⟩
     have he1 := ih1 hEnv hwd1
     have he2 := ih2 hEnv hwd2
     rcases val_of_int (type_soundness h1 hEnv he1) with ⟨a, ha⟩
     rcases val_of_int (type_soundness h2 hEnv he2) with ⟨b, hb⟩
     simp [eval, sem, he1, he2, ha, hb]
-  | div h1 h2 ih1 ih2 =>
+  | div h1 h2 ih1 ih2 | mod h1 h2 ih1 ih2 =>
     rcases hwd with ⟨hwd1, hwd2, hnz⟩
     have he1 := ih1 hEnv hwd1
     have he2 := ih2 hEnv hwd2
@@ -496,12 +592,45 @@ theorem wd_adequacy {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv}
     have he1 := ih hEnv hwd
     rcases val_of_pair (type_soundness h1 hEnv he1) with ⟨v1, v2, hp⟩
     simp [eval, sem, he1, hp]
+  | inl _ ih =>
+    simp [eval, sem, ih hEnv hwd]
+  | inr _ ih =>
+    simp [eval, sem, ih hEnv hwd]
+  | matchSum hs _ _ ihs ihl ihr =>
+    rcases hwd with ⟨hwds, hwdL, hwdR⟩
+    have hes := ihs hEnv hwds
+    rcases val_of_sum (type_soundness hs hEnv hes) with ⟨vl, hvl, htl⟩ | ⟨vr, hvr, htr⟩
+    · have heL := ihl (hEnv.extend htl) (hwdL vl hvl)
+      simp [eval, sem, hes, hvl, heL]
+    · have heR := ihr (hEnv.extend htr) (hwdR vr hvr)
+      simp [eval, sem, hes, hvr, heR]
+  | setEmpty | mapEmpty | seqEmpty => rfl
+  | setInsert _ h2 ihe ihs =>
+    rcases hwd with ⟨hwd1, hwd2⟩
+    have he1 := ihe hEnv hwd1
+    have he2 := ihs hEnv hwd2
+    rcases val_of_set (type_soundness h2 hEnv he2) with ⟨xs, hxs⟩
+    simp [eval, sem, he1, he2, hxs]
+  | rangeSet h1 h2 ih1 ih2 =>
+    rcases hwd with ⟨hwd1, hwd2⟩
+    have he1 := ih1 hEnv hwd1
+    have he2 := ih2 hEnv hwd2
+    rcases val_of_int (type_soundness h1 hEnv he1) with ⟨a, ha⟩
+    rcases val_of_int (type_soundness h2 hEnv he2) with ⟨b, hb⟩
+    simp [eval, sem, he1, he2, ha, hb]
   | mem h1 h2 ih1 ih2 =>
     rcases hwd with ⟨hwd1, hwd2⟩
     have he1 := ih1 hEnv hwd1
     have he2 := ih2 hEnv hwd2
     rcases val_of_set (type_soundness h2 hEnv he2) with ⟨xs, hxs⟩
     simp [eval, sem, he1, he2, hxs]
+  | setUnion h1 h2 ih1 ih2 | setInter h1 h2 ih1 ih2 | setDiff h1 h2 ih1 ih2 =>
+    rcases hwd with ⟨hwd1, hwd2⟩
+    have he1 := ih1 hEnv hwd1
+    have he2 := ih2 hEnv hwd2
+    rcases val_of_set (type_soundness h1 hEnv he1) with ⟨xs, hxs⟩
+    rcases val_of_set (type_soundness h2 hEnv he2) with ⟨ys, hys⟩
+    simp [eval, sem, he1, he2, hxs, hys]
   | mapIdx hm hk ihm ihk =>
     rcases hwd with ⟨hwdm, hwdk, hdom⟩
     have hem := ihm hEnv hwdm
@@ -510,6 +639,17 @@ theorem wd_adequacy {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv}
     simp only [hes] at hdom
     rcases mem_mapDomain_iff.1 hdom with ⟨rv, hrv⟩
     simp [eval, sem, hem, hek, hes, hrv]
+  | mapUpdate hm _ _ ihm ihk ihv =>
+    rcases hwd with ⟨hwdm, hwdk, hwdv⟩
+    have hem := ihm hEnv hwdm
+    have hek := ihk hEnv hwdk
+    have hev := ihv hEnv hwdv
+    rcases val_of_map (type_soundness hm hEnv hem) with ⟨es, hes⟩
+    simp [eval, sem, hem, hek, hev, hes]
+  | mapDom hm ihm =>
+    have hem := ihm hEnv hwd
+    rcases val_of_map (type_soundness hm hEnv hem) with ⟨es, hes⟩
+    simp [eval, sem, hem, hes]
   | head h1 ih =>
     rcases hwd with ⟨hwd1, hne⟩
     have he1 := ih hEnv hwd1
@@ -526,6 +666,25 @@ theorem wd_adequacy {Γ : TyEnv} {e : Expr} {τ : Ty} {ρ : ValEnv}
     cases xs with
     | nil => exact False.elim hne
     | cons x xs' => simp [eval, sem, he1, hxs]
+  | seqAppend h1 h2 ih1 ih2 =>
+    rcases hwd with ⟨hwd1, hwd2⟩
+    have he1 := ih1 hEnv hwd1
+    have he2 := ih2 hEnv hwd2
+    rcases val_of_seq (type_soundness h1 hEnv he1) with ⟨xs, hxs⟩
+    rcases val_of_seq (type_soundness h2 hEnv he2) with ⟨ys, hys⟩
+    simp [eval, sem, he1, he2, hxs, hys]
+  | seqLen h1 ih =>
+    have he1 := ih hEnv hwd
+    rcases val_of_seq (type_soundness h1 hEnv he1) with ⟨xs, hxs⟩
+    simp [eval, sem, he1, hxs]
+  | seqIdx hs hi ihs ihi =>
+    rcases hwd with ⟨hwds, hwdi, hbounds⟩
+    have hes := ihs hEnv hwds
+    have hei := ihi hEnv hwdi
+    rcases val_of_seq (type_soundness hs hEnv hes) with ⟨xs, hxs⟩
+    rcases val_of_int (type_soundness hi hEnv hei) with ⟨i, hiEq⟩
+    simp only [hxs, hiEq] at hbounds
+    simp [eval, sem, hes, hei, hxs, hiEq, hbounds]
   | @forallIn _ x _ body _ hd hb ihd ihb =>
     rcases hwd with ⟨hwdd, hdom⟩
     have hed := ihd hEnv hwdd
