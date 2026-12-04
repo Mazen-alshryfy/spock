@@ -44,6 +44,11 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 | Infinite-Trace `StepFair` Soundness & Exact `Nat` Cylinder Convergence / Trap Lower Bounds | `TypedTLA/Probability.lean` | `almostSurely_sound_stepFair`, `almostSurely_cylinder_bound`, `not_almostSurely_cylinder_lower_bound` |
 | Fixed-Width Integers (`u8..u64`, `i8..i64`): Range Round-Trip & Signedness-Aware `≺_τ` | `TypedTLA/BitVec.lean`, `TypedTLA/Order.lean` | `bvToIntVal_inBounds`, `bvToIntVal_ofInt_eq`, `bv_valLt_iff`, `i8_signed_order_witness` |
 | Fixed-Width Checked vs Wrapping vs Saturating Equivalence, Totality, Shift Guard & Litmus Witnesses | `TypedTLA/BitVec.lean`, `TypedTLA/Eval.lean`, `TypedTLA/Inductive.lean` | `type_soundness`, `wd_adequacy`, `wrapping_arith_total`, `saturating_arith_total`, `bitwise_total`, `checked_wrapping_saturating_agree`, `checked_overflow_iff_err`, `shift_guard_iff_nonneg_lt_width`, `i8_min_div_neg_one_err`, `u8_checked_shl_vs_wrapping_shl`, `i8_ashr_vs_u8_lshr`, `u8_three_modes_witness`, `math_int_refines_bv` |
+| Nondeterministic Action Evaluation (`require`, `any`, `one_of`), Soundness & `wdAction` Adequacy | `TypedTLA/Actions.lean` | `action_type_soundness`, `wd_action_adequacy`, `disabled_require_short_circuits` |
+| Stuttering Refinement Mappings (`refines .. via`, RFD0005): Safety, Temporal Pullback & Composition | `TypedTLA/Refinement.lean` | `RefinementMapping.comp`, `refinement_preserves_nextOrStutter`, `refinement_safety`, `refinement_temporal` |
+| Symmetry Reduction & Canonical Orbit Quotients (`choose` Non-Equivariance, RFD0007) | `TypedTLA/Symmetry.lean` | `symmetry_quotient_sound_and_complete`, `choose_breaks_symmetry_counterexample` |
+| State and Step Constraints (`CONSTRAINT` / `ACTION_CONSTRAINT` Boundary vs Naive Pre-Filtering) | `TypedTLA/Constraints.lean` | `constrained_sound`, `constrained_iff_interior_prefix`, `naive_prefilter_unsound_witness` |
+| Finite-Graph Fair-Cycle Search Soundness & Completeness under `WF` and `SF` (RFD0006) | `TypedTLA/FairCycle.lean` | `fairBuchi_iff_fairCycleWitness` |
 
 ## Not mechanized
 
@@ -51,12 +56,7 @@ What spock implements and this development doesn't yet prove anything about. Eac
 against TLC and against spock's other engines; a change to any of them comes with its
 statement and proof here.
 
-- The evaluation of actions (`require`, `any`, `one_of`): the transition relation is abstract.
-- Refinement mappings (`refines .. via`, RFD0005).
-- Symmetry reduction (RFD0007).
-- State and step constraints.
-- The search for fair cycles that decides a temporal property on a finite graph (RFD0006).
 - The operators beyond the expression core of `Syntax.lean`: subtraction, multiplication and
   comparison, set union and difference, map update, sequences beyond `head` and `tail`,
   structs, variants and `match`.
-- EPR decidability (the paper's Prop. 4.5), a classical argument proved on paper.
+- EPR decidability (the paper's Prop. 8.5), a classical argument proved on paper.

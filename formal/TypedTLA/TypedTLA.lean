@@ -10,6 +10,11 @@ import TypedTLA.Past
 import TypedTLA.Bounded
 import TypedTLA.Probability
 import TypedTLA.BitVec
+import TypedTLA.Actions
+import TypedTLA.Refinement
+import TypedTLA.Symmetry
+import TypedTLA.Constraints
+import TypedTLA.FairCycle
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -96,3 +101,17 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.i8_ashr_vs_u8_lshr
 #print axioms TypedTLA.u8_three_modes_witness
 #print axioms TypedTLA.math_int_refines_bv
+-- Actions, Refinement mappings, Symmetry reduction, Constraints, and Fair-Cycle search
+#print axioms TypedTLA.action_type_soundness
+#print axioms TypedTLA.wd_action_adequacy
+#print axioms TypedTLA.disabled_require_short_circuits
+#print axioms TypedTLA.RefinementMapping.comp
+#print axioms TypedTLA.refinement_preserves_nextOrStutter
+#print axioms TypedTLA.refinement_safety
+#print axioms TypedTLA.refinement_temporal
+#print axioms TypedTLA.symmetry_quotient_sound_and_complete
+#print axioms TypedTLA.choose_breaks_symmetry_counterexample
+#print axioms TypedTLA.constrained_sound
+#print axioms TypedTLA.constrained_iff_interior_prefix
+#print axioms TypedTLA.naive_prefilter_unsound_witness
+#print axioms TypedTLA.fairBuchi_iff_fairCycleWitness
