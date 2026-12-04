@@ -15,6 +15,9 @@ import TypedTLA.Refinement
 import TypedTLA.Symmetry
 import TypedTLA.Constraints
 import TypedTLA.FairCycle
+import TypedTLA.EPR
+import TypedTLA.Tableau
+import TypedTLA.Structs
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -116,3 +119,19 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.constrained_iff_interior_prefix
 #print axioms TypedTLA.naive_prefilter_unsound_witness
 #print axioms TypedTLA.fairBuchi_iff_fairCycleWitness
+-- EPR Decidability (Proposition 8.5)
+#print axioms TypedTLA.decideEPR_iff_satisfiable
+#print axioms TypedTLA.epr_satisfiable_decidable
+#print axioms TypedTLA.epr_validVC_decidable
+#print axioms TypedTLA.epr_solver_litmus
+-- LTL-to-Büchi Tableau & End-to-End Finite-State Liveness (RFD0006)
+#print axioms TypedTLA.satisfiesNNF_toNNF
+#print axioms TypedTLA.tableau_sound_and_complete
+#print axioms TypedTLA.ltl_violation_iff_product_fairCycle
+-- Named `struct` records & multi-arm `enum` variants lowering
+#print axioms TypedTLA.projFieldExpr_hasType
+#print axioms TypedTLA.eval_projFieldExpr
+#print axioms TypedTLA.eval_rebuildSub
+#print axioms TypedTLA.injectVariantExpr_hasType
+#print axioms TypedTLA.eval_injectVariantExpr
+#print axioms TypedTLA.eval_matchArmsExpr

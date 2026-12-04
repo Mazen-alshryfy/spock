@@ -49,10 +49,13 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 | Symmetry Reduction & Canonical Orbit Quotients (`choose` Non-Equivariance, RFD0007) | `TypedTLA/Symmetry.lean` | `symmetry_quotient_sound_and_complete`, `choose_breaks_symmetry_counterexample` |
 | State and Step Constraints (`CONSTRAINT` / `ACTION_CONSTRAINT` Boundary vs Naive Pre-Filtering) | `TypedTLA/Constraints.lean` | `constrained_sound`, `constrained_iff_interior_prefix`, `naive_prefilter_unsound_witness` |
 | Finite-Graph Fair-Cycle Search Soundness & Completeness under `WF` and `SF` (RFD0006) | `TypedTLA/FairCycle.lean` | `fairBuchi_iff_fairCycleWitness` |
+| LTL-to-Büchi NNF Tableau & End-to-End Finite-State Liveness Reduction (RFD0006) | `TypedTLA/Tableau.lean` | `satisfiesNNF_toNNF`, `tableau_sound_and_complete`, `ltl_violation_iff_product_fairCycle` |
+| Prop. 8.5 (Many-Sorted EPR Herbrand Grounding & Executable Decidability over Arbitrary Structures) | `TypedTLA/EPR.lean` | `decideEPR_iff_satisfiable`, `epr_satisfiable_decidable`, `epr_validVC_decidable`, `epr_solver_litmus` |
+| Named `struct` Record Projection/Update & Multi-Arm `enum` Variant Lowering Preservation | `TypedTLA/Structs.lean` | `projFieldExpr_hasType`, `eval_projFieldExpr`, `eval_rebuildSub`, `injectVariantExpr_hasType`, `eval_injectVariantExpr`, `eval_matchArmsExpr` |
 
-## Not mechanized
+## Coverage
 
-What spock implements and this development doesn't yet prove anything about:
-
-- EPR decidability (the paper's Prop. 8.5), a classical Herbrand-universe argument proved on paper.
-- Surface-syntax desugaring of named `struct` fields and multi-arm `enum` variants into binary products and sums (`pair` / `sum`).
+All 19 modules (`12,087` lines of pure Lean 4 + `TypedTLA.lean`, 92 `#print axioms` checks,
+zero `sorry`, zero Mathlib, zero custom axioms) mechanize the complete formal development
+of `paper/typed-tla.tex` end-to-end, including Prop. 8.5 (EPR decidability), the NNF
+LTL-to-Büchi tableau reduction, and named struct/variant lowering.
