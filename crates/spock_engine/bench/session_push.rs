@@ -10,8 +10,9 @@
 //! that answered one state as they should, and the events the session matched.
 //!
 //! In `sessions`, as a system that keeps a session for each of many objects does, a run opens
-//! `SESSIONS` counters' sessions, pushes three events to each, and prints how long an open
-//! took, and the process's address space and resident memory before and after, from `ps`.
+//! `SESSIONS` counters' sessions, pushes three events to each, drops them, and prints how long
+//! an open and a drop took, and the process's address space and resident memory before, with
+//! the sessions open, and after they were dropped, from `ps`: each, per session, from before.
 //!
 //! usage: session_push counter|invariant [EVENTS] [WARMUP]
 //!        session_push sessions [SESSIONS]
@@ -78,14 +79,23 @@ fn sessions(program: &Program, tick: ActionId, n: u32) {
     }
     let (vsz_open, rss_open) = memory();
     let matched: usize = sessions.iter().map(Session::matched).sum();
-    let each = |before: u64, after: u64| after.saturating_sub(before) as f64 / f64::from(n);
+    let started = Instant::now();
+    drop(sessions);
+    let drop_ms = started.elapsed().as_secs_f64() * 1e3 / f64::from(n);
+    let (vsz_dropped, rss_dropped) = memory();
+    let each = |before: u64, after: u64| (after as f64 - before as f64) / f64::from(n);
     println!(
         "{{\"workload\":\"sessions\",\"sessions\":{n},\"events_each\":3,\"open_ms\":{open_ms:.3},\
-\"vsz_kib\":{{\"before\":{vsz},\"open\":{vsz_open},\"each\":{:.1}}},\
-\"rss_kib\":{{\"before\":{rss},\"open\":{rss_open},\"each\":{:.1}}},\
+\"drop_ms\":{drop_ms:.3},\
+\"vsz_kib\":{{\"before\":{vsz},\"open\":{vsz_open},\"dropped\":{vsz_dropped},\"each\":{:.1},\
+\"each_dropped\":{:.1}}},\
+\"rss_kib\":{{\"before\":{rss},\"open\":{rss_open},\"dropped\":{rss_dropped},\"each\":{:.1},\
+\"each_dropped\":{:.1}}},\
 \"answered_one_state\":{answered},\"matched\":{matched}}}",
         each(vsz, vsz_open),
+        each(vsz, vsz_dropped),
         each(rss, rss_open),
+        each(rss, rss_dropped),
     );
 }
 
