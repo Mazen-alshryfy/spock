@@ -101,6 +101,8 @@ impl<'p> Hoist<'p> {
             Step::Let { .. } | Step::If { .. } => unreachable!("`step` takes lets and ifs"),
             Step::Yield(e) => Step::Yield(e.clone()),
             Step::Stop => Step::Stop,
+            // Preserve one terminal yield site per random arm.
+            Step::Random { .. } => step.clone(),
             Step::OneOf { local, domain, then } => {
                 let body = self.step(then);
                 self.out_of(*local, domain, body)

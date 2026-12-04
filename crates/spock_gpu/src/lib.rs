@@ -131,6 +131,9 @@ pub fn check_with_options(
     backend: Backend,
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
+    if let Err(why) = lower::probability_eligibility(program) {
+        return Ok(GpuCheckResult::Ineligible(why));
+    }
     // Reject obvious GPU-ineligible models before seeding (P2-AP: avoids silently bypassing
     // liveness/unchecked handling or reporting "checked on GPU" for models that never ran there).
     if !program.model.symmetry.is_empty() {

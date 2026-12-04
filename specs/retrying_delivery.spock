@@ -1,0 +1,56 @@
+// Retransmission may fail on any attempt. If the scheduler can park forever,
+// the positive chance in the retry arm does not force it to choose that arm.
+type Status = | Waiting | Delivered | Lost
+const CAN_PARK: Bool;
+const CAN_LOSE: Bool;
+
+struct State { status: Status }
+
+impl State {
+    action init() -> State { State { status: Waiting } }
+    action next(self) -> State {
+        any {
+            {
+                require self.status == Waiting;
+                random ack in {false, true} {
+                    if ack { State { status: Delivered } } else { self }
+                }
+            },
+            { require CAN_PARK && self.status == Waiting; self },
+            {
+                require CAN_LOSE && self.status == Waiting;
+                random ack in {false, true} {
+                    State { status: if ack { Delivered } else { Lost } }
+                }
+            },
+        }
+    }
+
+    fn delivered(self) -> Bool { self.status == Delivered }
+    fn arrives() -> Temporal { almost_surely(eventually(State::delivered)) }
+    fn has_a_chance() -> Temporal { positively_all(eventually(State::delivered)) }
+    fn can_arrive() -> Temporal { positively_exists(eventually(State::delivered)) }
+}
+
+model retry {
+    const CAN_PARK = false;
+    const CAN_LOSE = false;
+    init = State::init;
+    next = State::next;
+    properties = [State::arrives, State::has_a_chance];
+    deadlock = false;
+}
+
+model may_park {
+    ..retry;
+    const CAN_PARK = true;
+    properties = [State::can_arrive, State::has_a_chance];
+    expect = property(State::has_a_chance);
+}
+
+model may_lose {
+    ..retry;
+    const CAN_LOSE = true;
+    properties = [State::has_a_chance, State::arrives];
+    expect = property(State::arrives);
+}

@@ -317,6 +317,10 @@ fn step_inner(s: &mut Step, new: &[ConstId]) {
             domain(d, new);
             step(then, new);
         }
+        Step::Random { domain: d, outcome, .. } => {
+            domain(d, new);
+            expr(outcome, new);
+        }
         Step::Any(branches) => branches.iter_mut().for_each(|b| step(b, new)),
         Step::If { cond, then, otherwise } => {
             expr(cond, new);
@@ -340,8 +344,8 @@ fn temporal(t: &mut Temporal, new: &[ConstId]) {
 
 fn temporal_inner(t: &mut Temporal, new: &[ConstId]) {
     match t {
-        // Both trees refer to functions, not directly to constant IDs.
-        Temporal::Branch(_) | Temporal::Past(_) => {}
+        // These formulas refer to functions, not directly to constant IDs.
+        Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(..) => {}
         Temporal::State(_, args) | Temporal::Step(_, args) => {
             args.iter_mut().for_each(|a| expr(a, new))
         }

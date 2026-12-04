@@ -271,6 +271,11 @@ impl<'p> Validator<'p> {
         while let Some(step) = todo.pop() {
             match step {
                 Step::Yield(state) => self.expr(state, scope)?,
+                Step::Random { local, domain, outcome } => {
+                    self.local(*local, outcome.span, scope)?;
+                    self.domain(domain, outcome.span, scope)?;
+                    self.expr(outcome, scope)?;
+                }
                 Step::Stop => {}
                 Step::Let { local, value, then } => {
                     self.local(*local, value.span, scope)?;
@@ -669,10 +674,13 @@ impl<'p> Validator<'p> {
                 ));
             }
         }
+        p.probability_model().map_err(|message| invalid(m.span, message))?;
         for property in &m.properties {
             self.locals(&property.locals)?;
             let scope = Scope { locals: &property.locals, what: &property.name };
-            if let Temporal::Branch(tree) = &property.formula {
+            if let Temporal::Probability(_, target) = &property.formula {
+                predicate(*target, 1, "probability target")?;
+            } else if let Temporal::Branch(tree) = &property.formula {
                 tree.check_depth().map_err(|message| invalid(property.span, message))?;
                 for (node, _) in tree.nodes() {
                     if let BranchFormula::State(f) = node {
@@ -719,6 +727,9 @@ impl<'p> Validator<'p> {
         match formula {
             Temporal::Branch(_) => {
                 Err(invalid(span, "a branching-time formula must be a whole property"))
+            }
+            Temporal::Probability(..) => {
+                Err(invalid(span, "a probability question must be a whole property"))
             }
             Temporal::Past(_) => Err(invalid(
                 span,

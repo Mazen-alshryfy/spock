@@ -309,6 +309,12 @@ must have happened on the very path that shipped the item. `since(P, Q)` starts 
 `previously(P)` is initially false and counts even a stutter, while `prev_distinct(P)`
 reads the preceding different state run. See `specs/shipping_history.spock`.
 
+For a finite random choice, write `random x in SET { STATE_EXPR }` in a direct arm of
+`next`. A scheduler picks an arm of `any`; it does not pick the outcome of a draw.
+Ask `almost_surely(eventually(State::delivered))` about every scheduler, or
+`positively_all` / `positively_exists` about a positive chance. No weights or sampling:
+`spock test specs/retrying_delivery.spock` contrasts retry, parking, and permanent loss.
+
 ## Models
 
 A model picks the values to check with and what must hold. A file may have several.

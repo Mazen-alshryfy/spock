@@ -67,6 +67,9 @@ fn sexp(e: &Expr) -> String {
         }
         ExprKind::Block(b) => block(b),
         ExprKind::Within { changes, body } => format!("(within {changes} {})", block(body)),
+        ExprKind::Random { name, set, outcome } => {
+            format!("(random {} {} {})", name.text, sexp(set), block(outcome))
+        }
         ExprKind::Quant { quant, binders, body } => format!(
             "({quant:?} {} {})",
             binders.iter().map(binder).collect::<Vec<_>>().join(" "),

@@ -27,6 +27,8 @@ use std::{
 
 use spock_ir::{ActionId, Program};
 
+mod probability_check;
+
 use crate::{
     Backend, branch,
     clock::Instant,
@@ -387,7 +389,11 @@ pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> R
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
     let joined = threads::on_big_stack(|| {
-        let lowered = match properties::lower(program) {
+        let lowered = match program
+            .probability_model()
+            .map_err(|message| Error::new(message).at(program.model.span))
+            .and_then(|_| properties::lower(program))
+        {
             Ok(lowered) => lowered,
             Err(err) => {
                 return Report {
@@ -462,6 +468,16 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             unchecked: program.model.properties.iter().map(|p| p.name.clone()).collect(),
         })
     };
+    match program.probability_model() {
+        Ok(false) => {}
+        Ok(true) => {
+            return rejected(
+                Error::new("random models require the CPU reachable-graph check")
+                    .at(program.model.span),
+            );
+        }
+        Err(message) => return rejected(Error::new(message).at(program.model.span)),
+    }
     let lowered = match properties::lower(program) {
         Ok(lowered) => lowered,
         Err(err) => return rejected(err),
@@ -611,7 +627,9 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
     {
         return (report(0, 0, 0, temporal_error(err)), false);
     }
+    let probability = &lowered.probability;
     let mut fns = live.fns.clone();
+    fns.extend(probability.iter().map(|&(_, _, f)| (f, 1, 0)));
     fns.extend(branch.predicates.iter().chain(&past.predicates).map(|&(f, _)| (f, 1, 0)));
     let mut compiled = match compile(program, initial, &fns, &mut heap, backend) {
         Ok(compiled) => compiled,
@@ -714,9 +732,15 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
                 None => search.levels(),
             };
             // No graph check gets a partial graph (e.g. a state-limit stop).
-            if outcome == Outcome::Ok && shared.record {
-                let (outcome, unchecked) = search.temporal(live, branch, past);
-                return (outcome, depth, true, unchecked);
+            if outcome == Outcome::Ok {
+                if !probability.is_empty() {
+                    let (outcome, unchecked) = search.probability(probability);
+                    return (outcome, depth, true, unchecked);
+                }
+                if shared.record {
+                    let (outcome, unchecked) = search.temporal(live, branch, past);
+                    return (outcome, depth, true, unchecked);
+                }
             }
             (outcome, depth, false, Vec::new())
         }));

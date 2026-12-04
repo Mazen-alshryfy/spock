@@ -47,7 +47,9 @@ pub(crate) enum EprStatus {
 /// Attempts to prove `program`'s model completely in-process via EPR + CDCL + RUP.
 pub(crate) fn try_prove(program: &Program, check_vacuity: bool) -> EprStatus {
     // Temporal properties (liveness/refinement lowering) fall back to SMT for now.
-    if !program.model.properties.is_empty() {
+    if !program.model.properties.is_empty()
+        || crate::encode::probability_eligibility(program).is_err()
+    {
         return EprStatus::Fallback;
     }
 
@@ -433,6 +435,7 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             return false;
         }
         match step {
+            Step::Random { .. } => false,
             Step::Stop => true,
             Step::Yield(e) => expr_ok(program, e, proved, state_params, depth),
             Step::Let { local, value, then } => {
@@ -687,6 +690,7 @@ fn key_ty_in_epr(program: &Program, ty: Ty, visiting: &mut FxHashSet<TypeId>) ->
 
 fn step_in_epr(program: &Program, step: &Step) -> bool {
     match step {
+        Step::Random { .. } => false,
         Step::Stop => true,
         Step::Yield(e) => expr_in_epr(program, e),
         Step::Let { value, then, .. } => expr_in_epr(program, value) && step_in_epr(program, then),
@@ -855,6 +859,7 @@ fn expand_step(
         return None;
     }
     match step {
+        Step::Random { .. } => None,
         Step::Stop => Some(()),
         Step::Yield(e) => {
             out.push(ActionBranch { ops, yield_expr: e.clone() });

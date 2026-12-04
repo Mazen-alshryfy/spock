@@ -290,6 +290,37 @@ fn with_property(formula: Temporal) -> Program {
 }
 
 #[test]
+fn probability_validates_the_draw_and_its_target_before_execution() {
+    let question = || Temporal::Probability(ProbabilityOp::AlmostSurely, FnId(0));
+    let mut p = with_property(question());
+    assert!(p.probability_model().unwrap_err().contains("explicit random draw"));
+    let state = p.intern(Type::Def(STATE));
+    let boolean = p.intern(Type::Bool);
+    let set = p.intern(Type::Set(boolean));
+    let expr = |ty, kind| Expr { ty, kind, span: Span::default() };
+    let next = p.model.next.index();
+    let action = &mut p.actions[next];
+    let draw = LocalId(action.locals.len() as u32);
+    action.locals.push(Local { name: "draw".into(), ty: boolean, span: Span::default() });
+    action.body = Step::Random {
+        local: draw,
+        domain: Domain::Set(expr(set, ExprKind::Set(vec![expr(boolean, ExprKind::Bool(true))]))),
+        outcome: expr(state, ExprKind::Local(LocalId(0))),
+    };
+    assert_eq!(p.validate(), Ok(()));
+    for target in [MOVES, FnId(u32::MAX)] {
+        p.model.properties[0].formula = Temporal::Probability(ProbabilityOp::AlmostSurely, target);
+        assert!(p.probability_model().unwrap_err().contains("fn(State) -> Bool"));
+    }
+    p.model.properties[0].formula = Temporal::Always(Box::new(question()));
+    assert!(p.probability_model().unwrap_err().contains("whole property"));
+    p.model.properties[0].formula = question();
+    let Step::Random { local, .. } = &mut p.actions[next].body else { unreachable!() };
+    *local = LocalId(0); // A draw may not overwrite the state parameter.
+    assert!(p.validate().unwrap_err().message.contains("binder"));
+}
+
+#[test]
 fn a_step_predicate_needs_always_or_eventually_around_it() {
     use Temporal::*;
     let moves = || Step(MOVES, vec![]);

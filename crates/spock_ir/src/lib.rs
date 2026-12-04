@@ -27,12 +27,14 @@ use serde::{Deserialize, Serialize};
 pub mod bitvec;
 mod branching;
 mod past;
+mod probability;
 mod trace;
 mod validate;
 mod value;
 
 pub use branching::{BranchFormula, BranchOp};
 pub use past::PastFormula;
+pub use probability::ProbabilityOp;
 pub use trace::{Event, Seen, Trace};
 pub use validate::Invalid;
 pub use value::{Value, abstract_atom, positional};
@@ -254,6 +256,14 @@ pub enum Step {
         action: ActionId,
         args: Vec<Expr>,
         then: Box<Step>,
+    },
+    /// One choice with a positive-probability outcome for each element of the set.
+    /// An empty set disables the choice. The result is a state, not a continuation
+    /// that can discard outcomes or introduce another scheduler decision.
+    Random {
+        local: LocalId,
+        domain: Domain,
+        outcome: Expr,
     },
 }
 
@@ -543,6 +553,8 @@ pub enum Temporal {
     /// A closed history predicate. Currently supported only directly under a whole-property
     /// `Always`. It is not a state predicate: the same state can have different histories.
     Past(Box<PastFormula>),
+    /// A whole-property question about reaching a closed state predicate on the MDP.
+    Probability(ProbabilityOp, FnId),
 }
 
 /// `weakly_fair(..)` or `strongly_fair(..)` of an action, for every combination of the binders'
@@ -562,40 +574,48 @@ pub struct Fairness {
 }
 
 impl Step {
-    /// Calls `expr` on every expression in the step, as [`Expr::visit`] does, and `bind` on the
-    /// action of every [`Step::Bind`].
-    pub fn visit(&self, expr: &mut dyn FnMut(&Expr), bind: &mut dyn FnMut(ActionId)) {
-        // Explicit stack with child steps pushed last-first so pre-order matches recursion
-        // without consuming machine stack on long step chains.
+    /// Preorder, without recursing even on long chains of action statements.
+    pub fn nodes(&self) -> impl Iterator<Item = &Step> {
         let mut todo = vec![self];
-        while let Some(step) = todo.pop() {
+        std::iter::from_fn(move || {
+            let step = todo.pop()?;
             match step {
-                Step::Yield(e) => e.visit(expr),
-                Step::Stop => {}
-                Step::Let { value, then, .. } => {
-                    value.visit(expr);
+                Step::Let { then, .. } | Step::OneOf { then, .. } | Step::Bind { then, .. } => {
                     todo.push(then);
                 }
-                Step::OneOf { domain, then, .. } => {
-                    if let Domain::Set(set) = domain {
-                        set.visit(expr);
-                    }
-                    todo.push(then);
-                }
-                Step::Any(branches) => todo.extend(branches.iter().rev()),
-                Step::If { cond, then, otherwise } => {
-                    cond.visit(expr);
+                Step::Any(arms) => todo.extend(arms.iter().rev()),
+                Step::Match { arms, .. } => todo.extend(arms.iter().rev().map(|(_, arm)| arm)),
+                Step::If { then, otherwise, .. } => {
                     todo.push(otherwise);
                     todo.push(then);
                 }
-                Step::Match { scrutinee, arms } => {
-                    scrutinee.visit(expr);
-                    todo.extend(arms.iter().rev().map(|(_, s)| s));
+                Step::Random { .. } | Step::Stop | Step::Yield(_) => {}
+            }
+            Some(step)
+        })
+    }
+
+    /// Calls `expr` on every expression in the step, as [`Expr::visit`] does, and `bind` on the
+    /// action of every [`Step::Bind`].
+    pub fn visit(&self, expr: &mut dyn FnMut(&Expr), bind: &mut dyn FnMut(ActionId)) {
+        for step in self.nodes() {
+            match step {
+                Step::Yield(e) => e.visit(expr),
+                Step::Stop | Step::Any(_) => {}
+                Step::Let { value, .. } => value.visit(expr),
+                Step::OneOf { domain, .. } | Step::Random { domain, .. } => {
+                    if let Domain::Set(set) = domain {
+                        set.visit(expr);
+                    }
+                    if let Step::Random { outcome, .. } = step {
+                        outcome.visit(expr);
+                    }
                 }
-                Step::Bind { action, args, then, .. } => {
+                Step::If { cond, .. } => cond.visit(expr),
+                Step::Match { scrutinee, .. } => scrutinee.visit(expr),
+                Step::Bind { action, args, .. } => {
                     bind(*action);
                     args.iter().for_each(|a| a.visit(expr));
-                    todo.push(then);
                 }
             }
         }
@@ -970,6 +990,10 @@ fn drain_ir_expr(work: &mut Vec<DropItem>, kind: ExprKind) {
 fn drain_ir_step(work: &mut Vec<DropItem>, step: Step) {
     match step {
         Step::Yield(e) => work.push(DropItem::Expr(e)),
+        Step::Random { domain, outcome, .. } => {
+            push_domain(work, domain);
+            work.push(DropItem::Expr(outcome));
+        }
         Step::Stop => {}
         Step::Let { value, then, .. } => {
             work.push(DropItem::Expr(value));
@@ -1050,6 +1074,7 @@ fn drain(mut work: Vec<DropItem>) {
             DropItem::Temporal(formula) => match formula {
                 Temporal::Branch(p) => work.push(DropItem::Branch(*p)),
                 Temporal::Past(p) => work.push(DropItem::Past(*p)),
+                Temporal::Probability(..) => {}
                 Temporal::State(_, args) | Temporal::Step(_, args) => {
                     work.extend(args.into_iter().map(DropItem::Expr));
                 }

@@ -171,7 +171,7 @@ pub fn step_actions(program: &Program) -> Vec<String> {
         let mut todo = vec![(step, self_locals.to_vec())];
         while let Some((step, mut self_locals)) = todo.pop() {
             match step {
-                Step::Yield(_) => {
+                Step::Yield(_) | Step::Random { .. } => {
                     if !out.contains(&namer) {
                         out.push(namer);
                     }
@@ -434,6 +434,15 @@ impl Session {
             at: None,
             behavior: Vec::new(),
         };
+        if program
+            .probability_model()
+            .map_err(|message| error(message, Some(program.model.span)))?
+        {
+            return Err(error(
+                "trace checking does not support random models; run `spock check` instead".into(),
+                Some(program.model.span),
+            ));
+        }
         // A system that keeps many sessions may have no memory left for a new one's store:
         // that is an error, as no stack is.
         let store = Store::try_new(FIRST_LOG2, 1).map_err(|no| error(no.to_string(), None))?;

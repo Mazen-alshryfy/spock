@@ -108,6 +108,8 @@ pub enum Ending {
     /// A reachable-state diagnostic for a failed branching formula, not a claim that
     /// one behavior by itself refutes the formula.
     Branch,
+    /// An initial state that fails a probability property, not a counterexample run.
+    Probability,
 }
 
 impl Ending {
@@ -115,7 +117,7 @@ impl Ending {
     /// last when it stutters.
     pub fn back_to(&self, len: usize) -> Option<usize> {
         match self {
-            Ending::Prefix | Ending::Branch => None,
+            Ending::Prefix | Ending::Branch | Ending::Probability => None,
             Ending::Stutters => Some(len - 1),
             Ending::Back { to, .. } => Some(*to),
         }

@@ -735,6 +735,18 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     Ok(())
                 })
             }
+            Step::Random { local, domain, outcome } => {
+                let it = self.code.iters;
+                self.each(domain, scope, |c, scope, elem| {
+                    c.loops.push(it);
+                    scope.set_at(*local, Bind::Reg(elem), c.loops.len() as u32);
+                    // The loop body is compiled once and allocates one Emitted.site.
+                    // Replay uses this site for the arm, not the enclosing action ID.
+                    c.yield_state(outcome, scope, y)?;
+                    c.loops.pop();
+                    Ok(())
+                })
+            }
             Step::Any(branches) => {
                 for b in branches {
                     self.step(b, scope, y)?;
@@ -802,6 +814,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             match step {
                 Step::Yield(_) | Step::Stop => {}
                 Step::OneOf { .. } => return true,
+                Step::Random { .. } => {} // Valid only in next, which is not split.
                 Step::Let { then, .. } => todo.push(then),
                 Step::Any(branches) => todo.extend(branches),
                 Step::If { then, otherwise, .. } => todo.extend([&**then, &**otherwise]),

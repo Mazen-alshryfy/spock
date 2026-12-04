@@ -41,6 +41,7 @@ pub(crate) struct Lowered<'p> {
     pub live: Live,
     pub branch: branch::Properties<'p>,
     pub past: past::Properties,
+    pub probability: Vec<(&'p str, spock_ir::ProbabilityOp, FnId)>,
 }
 
 /// What the liveness check runs (RFD0006).
@@ -132,6 +133,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             live: Live::default(),
             branch: branch::Properties::default(),
             past: past::Properties::default(),
+            probability: Vec::new(),
         });
     }
     let past = past::Properties::lower(program)?;
@@ -143,7 +145,13 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
     let mut initial = Vec::new();
     let mut unchecked = Vec::new();
     let mut live = Live::default();
+    let mut probability = Vec::new();
     for property in properties {
+        if let Temporal::Probability(op, f) = property.formula {
+            probability.push((property.name.as_str(), op, f));
+            unchecked.push(property.name.clone());
+            continue;
+        }
         if matches!(property.formula, Temporal::Branch(_))
             || property.formula.past_safety().is_some()
         {
@@ -193,7 +201,15 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             live.fairness.push(fair);
         }
     }
-    Ok(Lowered { program: Cow::Owned(lowered), initial, unchecked, live, branch, past })
+    Ok(Lowered {
+        program: Cow::Owned(lowered),
+        initial,
+        unchecked,
+        live,
+        branch,
+        past,
+        probability,
+    })
 }
 
 /// Builds a liveness part's formula, adding its predicates and domains to the program.
@@ -237,7 +253,7 @@ impl<'a> Template<'a> {
                 Formula::Quant { exists, local: *local, domain, body }
             }
             Temporal::State(..) | Temporal::Step(..) => unreachable!("a predicate has no level"),
-            Temporal::Branch(_) | Temporal::Past(_) => {
+            Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(..) => {
                 unreachable!("graph properties are checked separately")
             }
         }
@@ -403,7 +419,7 @@ fn level(formula: &Temporal) -> Level {
     match formula {
         Temporal::State(..) => Level::State,
         Temporal::Step(..) => Level::Step,
-        Temporal::Branch(_) | Temporal::Past(_) => {
+        Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(..) => {
             unreachable!("graph properties are checked separately")
         }
         Temporal::Always(_) | Temporal::Eventually(_) | Temporal::LeadsTo(..) => Level::Temporal,
@@ -489,7 +505,8 @@ impl Build {
             | Temporal::Eventually(_)
             | Temporal::LeadsTo(..)
             | Temporal::Branch(_)
-            | Temporal::Past(_) => {
+            | Temporal::Past(_)
+            | Temporal::Probability(..) => {
                 unreachable!("a part checked as safety has no temporal operator inside")
             }
         }

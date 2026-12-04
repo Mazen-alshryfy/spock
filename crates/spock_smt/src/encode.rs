@@ -270,8 +270,27 @@ impl Encoded<'_> {
 /// When targeting `cvc5`, avoids Z3-only extensions (`(_ map ...)` and `(lambda ...)`) by
 /// emitting standard SMT-LIB2 Skolem arrays with pointwise `forall` axioms.
 pub fn encode_for(program: &Program, solver: crate::Solver) -> Result<Encoded<'_>, EncodeError> {
+    probability_eligibility(program)?;
     let enc = Encoder::new(program, matches!(solver, crate::Solver::Cvc5));
     enc.run()
+}
+
+const RANDOM_UNSUPPORTED: &str =
+    "SMT does not support random models or qualitative probability properties";
+
+pub(crate) fn probability_eligibility(program: &Program) -> Result<(), EncodeError> {
+    let reason = match program.probability_model() {
+        Ok(false) => return Ok(()),
+        Ok(true) => RANDOM_UNSUPPORTED.to_owned(),
+        Err(message) => message,
+    };
+    let message = if program.model.properties.is_empty() {
+        reason
+    } else {
+        let names = program.model.properties.iter().map(|p| p.name.as_str()).collect::<Vec<_>>();
+        format!("{reason}; unchecked properties: {}", names.join(", "))
+    };
+    Err(EncodeError::new(message, Some(program.model.span)))
 }
 
 struct Encoder<'p> {
@@ -1627,6 +1646,9 @@ impl<'p> Encoder<'p> {
     ) -> Result<(), EncodeError> {
         let locals = &self.p.actions[cur_action.index()].locals;
         match step {
+            Step::Random { outcome, .. } => {
+                Err(EncodeError::new(RANDOM_UNSUPPORTED, Some(outcome.span)))
+            }
             Step::Stop => Ok(()),
             Step::Yield(expr) => {
                 let mut ctx = ExprCtx::with_typeok(

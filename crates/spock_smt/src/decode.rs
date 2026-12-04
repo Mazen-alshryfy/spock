@@ -1172,6 +1172,12 @@ fn collect_step_ints(s: &spock_ir::Step, out: &mut Vec<i64>) {
     match s {
         Step::Stop => {}
         Step::Yield(e) => collect_expr_ints(e, out),
+        Step::Random { domain, outcome, .. } => {
+            if let Domain::Set(e) = domain {
+                collect_expr_ints(e, out);
+            }
+            collect_expr_ints(outcome, out);
+        }
         Step::Let { value, then, .. } => {
             collect_expr_ints(value, out);
             collect_step_ints(then, out);

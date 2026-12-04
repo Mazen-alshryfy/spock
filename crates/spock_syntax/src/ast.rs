@@ -359,6 +359,12 @@ pub enum ExprKind {
     },
     /// `any { a, b }`: every branch's successors.
     AnyOf(Vec<Expr>),
+    /// `random x in set { state }`: one draw with a pure outcome per element.
+    Random {
+        name: Ident,
+        set: Box<Expr>,
+        outcome: Block,
+    },
     /// `|s: State, t: State| body`.
     Closure {
         params: Vec<Param>,
@@ -621,6 +627,10 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
             }
         }
         ExprKind::Block(block) | ExprKind::Within { body: block, .. } => push_block(work, block),
+        ExprKind::Random { set, outcome, .. } => {
+            push_expr(work, *set);
+            push_block(work, outcome);
+        }
         ExprKind::Quant { binders, body, .. } => {
             push_binders(work, binders);
             push_block(work, body);

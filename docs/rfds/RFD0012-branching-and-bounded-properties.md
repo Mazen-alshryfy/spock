@@ -135,11 +135,57 @@ lift it into `invariants = [...]`. Symmetry, view, constraints, fairness and tra
 are not supported with these properties. GPU and SMT follow the same fallback/unchecked
 policy as branching questions.
 
-## Other v0.13 work
+## When retries are random
 
-[`Probability.lean`](../../formal/TypedTLA/TypedTLA/Probability.lean) and
-[`BitVec.lean`](../../formal/TypedTLA/TypedTLA/BitVec.lean) give separate contracts.
-The finite MDP solver distinguishes a scheduler's choice from the positive support of
-that choice. The numeric kernel preserves the width and signedness even for values
-above the largest `Int`. Neither a graph API nor an arithmetic kernel on its own adds
-`random` or fixed-width types to a `.spock` file.
+In [a retransmitting sender](../../specs/retrying_delivery.spock), every attempt has a
+positive chance of delivery and a positive chance of returning to the waiting state.
+If retrying is the only choice and each attempt uses the same distribution, delivery
+is almost sure. If the scheduler can instead **choose to park**, it can keep parking
+forever: delivery is still possible but not guaranteed even to have positive probability.
+
+```rust
+random ack in {false, true} {
+    if ack { State { status: Delivered } } else { self }
+}
+```
+
+`any { ... }` offers its enabled arms to the scheduler. Within the chosen arm,
+`random x in SET { STATE_EXPR }` gives each member of a finite set strictly positive
+probability; an empty set disables the arm. A repeated or self outcome stays in the
+same support. The checker neither samples nor attaches probabilities to ordinary
+`any` choices. At a deadlock with no enabled choices, the state stays put. The
+ordinary deadlock check is independent.
+
+| Whole property (P is a closed state predicate) | Meaning at **each** initial state |
+|---|---|
+| `almost_surely(eventually(P))` | Every scheduler reaches P with probability one. |
+| `positively_all(eventually(P))` | Every scheduler reaches P with positive probability. |
+| `positively_exists(eventually(P))` | At least one scheduler reaches P with positive probability. |
+
+In this first fragment `next` is one arm or a top-level `any` of arms, at least one
+with a draw. Each arm has optional pure lets and guards, then one state or one draw
+returning a pure state. Use a pure conditional *inside* the outcome to compute a state;
+post-draw guards, action calls, nested choices and draws in `init` are not supported.
+Ordinary state and step safety still run first. We do not combine model fairness,
+views, symmetry, constraints or unrelated temporal properties with a random model.
+Packed GPU checks fall back to CPU; SMT and trace checking explicitly refuse these models.
+
+The contract is [`Probability.lean`](../../formal/TypedTLA/TypedTLA/Probability.lean):
+`positivelyExists_iff_supportReach` and `almostSurely_iff_no_trap_before_target`.
+After a complete safety search, replay the compiled action once per state. Each arm
+has a single emission site, so independent arms stay separate, including explicit
+self outcomes. Do **not** reuse the union of unlabeled graph edges or add a scheduler
+choice to stutter. A finite attractor identifies the states from which every choice
+has a positive route to P. Its complement is a trap. Almost-sure reachability fails
+if some path can enter that trap before it hits P. No floating-point calculation is
+needed. Replay stops with an error past 2²⁴ outcome incidences on native or 2²⁰ in
+wasm. A failed property identifies a losing initial state (JSON
+`trace_kind: "probability_initial"`), **not** a single run of nonzero probability
+or an extracted adversarial strategy. Numerical probabilities and scheduler witnesses
+are not produced by this fragment.
+
+## Fixed-width work
+
+[`BitVec.lean`](../../formal/TypedTLA/TypedTLA/BitVec.lean) gives a separate numeric
+contract. The arithmetic kernel preserves width and signedness even above the largest
+`Int`; a kernel alone does not add fixed-width types to a `.spock` file.

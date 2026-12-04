@@ -144,6 +144,12 @@ pub fn check(sources: &Sources, report: &Report) -> String {
             sources.error(format!("step property {name} is violated"), sources.function(name))
                 + &behavior("a shortest behavior whose last step violates it", trace)
         }
+        Outcome::TemporalViolated { name, trace, ending: Ending::Probability } => {
+            sources.error(
+                format!("qualitative probability property {name} is violated"),
+                sources.function(name),
+            ) + &behavior("an initial state outside its probability region", trace)
+        }
         Outcome::TemporalViolated { name, trace, ending: Ending::Branch } => {
             sources.error(
                 format!("branching-time property {name} is violated"),
@@ -152,13 +158,15 @@ pub fn check(sources: &Sources, report: &Report) -> String {
         }
         Outcome::TemporalViolated { name, trace, ending } => {
             let then = match ending {
-                Ending::Branch | Ending::Prefix => String::new(),
+                Ending::Probability | Ending::Branch | Ending::Prefix => String::new(),
                 Ending::Stutters => ", then stutters forever".to_owned(),
                 Ending::Back { to, .. } => format!(", then back to state {} forever", to + 1),
             };
             let back = match ending {
                 Ending::Back { to, step } => show::back(program, *to, step),
-                Ending::Branch | Ending::Prefix | Ending::Stutters => String::new(),
+                Ending::Probability | Ending::Branch | Ending::Prefix | Ending::Stutters => {
+                    String::new()
+                }
             };
             sources.error(format!("temporal property {name} is violated"), sources.function(name))
                 + &format!(
@@ -185,10 +193,25 @@ pub fn check(sources: &Sources, report: &Report) -> String {
         out += &format!("{model}: {}\n", show::summary(report));
     }
     if !report.unchecked.is_empty() {
-        out += &format!(
-            "warning: the check stopped before liveness, so it didn't check all of {}\n",
-            report.unchecked.join(", ")
-        );
+        let unchecked = report.unchecked.join(", ");
+        if program.model.properties.iter().any(|p| {
+            p.formula.subformulas().any(|q| {
+                matches!(
+                    q,
+                    spock_ir::Temporal::Branch(_)
+                        | spock_ir::Temporal::Past(_)
+                        | spock_ir::Temporal::Probability(..)
+                )
+            })
+        }) {
+            out += &format!(
+                "warning: the following temporal properties were not fully checked: {unchecked}\n"
+            );
+        } else {
+            out += &format!(
+                "warning: the check stopped before liveness, so it didn't check all of {unchecked}\n"
+            );
+        }
     }
     if let Some(q) = quote::for_check(model, &report.outcome) {
         out += &q;

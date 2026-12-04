@@ -1058,6 +1058,14 @@ impl Parser {
             Tok::Keyword(Keyword::False) => Ok(expr(ExprKind::Bool(false), self.bump().span)),
             Tok::Keyword(Keyword::SelfValue) => Ok(expr(ExprKind::SelfValue, self.bump().span)),
             Tok::Punct(Punct::Underscore) => Ok(expr(ExprKind::Hole, self.bump().span)),
+            Tok::Ident(ref name)
+                if name == "random"
+                    && matches!(self.peek_at(1), Tok::Ident(_))
+                    && *self.peek_at(2) == Tok::Keyword(Keyword::In) =>
+            {
+                self.bump();
+                self.random(start)
+            }
             Tok::Ident(_) => {
                 let path = self.path("a name")?;
                 if self.at(Punct::LBrace) && !r.no_struct {
@@ -1300,6 +1308,14 @@ impl Parser {
             kind: ExprKind::Match { scrutinee: Box::new(scrutinee), arms },
             span: start.to(self.prev_span()),
         })
+    }
+
+    fn random(&mut self, start: Span) -> Result<Expr> {
+        let name = self.ident("a random draw binder")?;
+        self.expect_kw(Keyword::In)?;
+        let set = Box::new(self.binary(DOMAIN_LEVEL, NO_STRUCT)?);
+        let outcome = self.block()?;
+        Ok(Expr { span: start.to(outcome.span), kind: ExprKind::Random { name, set, outcome } })
     }
 
     fn quant(&mut self, quant: Quant, start: Span) -> Result<Expr> {

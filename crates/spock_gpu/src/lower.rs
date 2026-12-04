@@ -474,6 +474,9 @@ fn program_may_shrink_maps(program: &Program) -> bool {
     fn step_may_shrink(s: &Step) -> bool {
         match s {
             Step::Yield(e) => expr_may_shrink(e),
+            Step::Random { domain, outcome, .. } => {
+                matches!(domain, Domain::Set(e) if expr_may_shrink(e)) || expr_may_shrink(outcome)
+            }
             Step::Stop => false,
             Step::Let { value, then, .. } => expr_may_shrink(value) || step_may_shrink(then),
             Step::OneOf { domain, then, .. } => {
@@ -511,6 +514,15 @@ pub(crate) fn branching_eligibility(program: &Program) -> Result<(), Ineligible>
     Ok(())
 }
 
+const RANDOM_REQUIRES_CPU: &str = "random models require the CPU probability check";
+
+pub(crate) fn probability_eligibility(program: &Program) -> Result<(), Ineligible> {
+    if program.probability_model().map_err(Ineligible::new)? {
+        return Err(Ineligible::new(RANDOM_REQUIRES_CPU));
+    }
+    Ok(())
+}
+
 /// Checks eligibility and lowers `program` to a `PackedProgram` with `int_bits` signed width
 /// and `seq_cap` bounded-sequence capacity.
 pub fn lower(
@@ -521,6 +533,7 @@ pub fn lower(
     seq_cap: u32,
     skip_liveness: bool,
 ) -> Result<PackedProgram, Ineligible> {
+    probability_eligibility(program)?;
     branching_eligibility(program)?;
     if !skip_liveness && !program.model.properties.is_empty() {
         return Err(Ineligible::new(
@@ -1349,6 +1362,7 @@ impl<'a> LowerCtx<'a> {
             )));
         }
         match step {
+            Step::Random { .. } => Err(Ineligible::new(RANDOM_REQUIRES_CPU)),
             Step::Stop => {
                 emit_dead_end_if_fallible(guards, action_name, out);
                 Ok(())
@@ -7006,6 +7020,7 @@ impl<'a> LowerCtx<'a> {
             return Err(Ineligible::new("non-tail bind exceeded MAX_FLAT_ACTIONS"));
         }
         match step {
+            Step::Random { .. } => Err(Ineligible::new(RANDOM_REQUIRES_CPU)),
             Step::Stop => {
                 yield_dead_end_if_fallible(guards, out);
                 Ok(())
@@ -7506,6 +7521,10 @@ pub fn program_prefers_unsigned3(program: &Program, init_states: &[Vec<Value>]) 
         match s {
             Step::Stop => false,
             Step::Yield(e) => expr_has_neg_or_sub(e),
+            Step::Random { domain, outcome, .. } => {
+                matches!(domain, Domain::Set(e) if expr_has_neg_or_sub(e))
+                    || expr_has_neg_or_sub(outcome)
+            }
             Step::Any(bs) => bs.iter().any(step_has_neg_or_sub),
             Step::If { cond, then, otherwise } => {
                 expr_has_neg_or_sub(cond)

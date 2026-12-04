@@ -185,7 +185,7 @@ struct Json<'a> {
     seconds: f64,
     unchecked: &'a [String],
     trace: Vec<Step<'a>>,
-    /// A finite diagnostic for a branching-time property is not, by itself, a violating run.
+    /// A branching prefix or an initial state outside a probability region is not a violating run.
     #[serde(skip_serializing_if = "Option::is_none")]
     trace_kind: Option<&'static str>,
     /// For a temporal property's violation by a behavior: the index in `trace` of the state
@@ -242,7 +242,7 @@ pub fn report(
         Outcome::TemporalViolated { trace, ending, .. } => {
             let step = match ending {
                 Ending::Back { step, .. } => Some(BackStep { program, state: step }),
-                Ending::Branch | Ending::Prefix | Ending::Stutters => None,
+                Ending::Branch | Ending::Probability | Ending::Prefix | Ending::Stutters => None,
             };
             (ending.back_to(trace.len()), step)
         }
@@ -259,11 +259,13 @@ pub fn report(
         seconds: report.elapsed.as_secs_f64(),
         unchecked: &report.unchecked,
         trace: report.outcome.trace().iter().map(|state| Step { program, state }).collect(),
-        trace_kind: matches!(
-            report.outcome,
-            Outcome::TemporalViolated { ending: Ending::Branch, .. }
-        )
-        .then_some("branching_prefix"),
+        trace_kind: match report.outcome {
+            Outcome::TemporalViolated { ending: Ending::Branch, .. } => Some("branching_prefix"),
+            Outcome::TemporalViolated { ending: Ending::Probability, .. } => {
+                Some("probability_initial")
+            }
+            _ => None,
+        },
         back_to,
         back_step,
     };

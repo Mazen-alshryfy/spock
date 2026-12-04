@@ -82,23 +82,6 @@ impl Temporal {
 
     /// A history predicate at any level of the temporal tree (including invalid placements).
     pub fn contains_past(&self) -> bool {
-        let mut todo = vec![self];
-        while let Some(formula) = todo.pop() {
-            match formula {
-                Self::Past(_) => return true,
-                Self::Always(p)
-                | Self::Eventually(p)
-                | Self::Not(p)
-                | Self::Any(_, _, p)
-                | Self::All(_, _, p) => todo.push(p),
-                Self::Implies(p, q) | Self::LeadsTo(p, q) => {
-                    todo.push(q);
-                    todo.push(p);
-                }
-                Self::And(ps) | Self::Or(ps) => todo.extend(ps),
-                Self::State(..) | Self::Step(..) | Self::Branch(_) => {}
-            }
-        }
-        false
+        self.subformulas().any(|p| matches!(p, Self::Past(_)))
     }
 }

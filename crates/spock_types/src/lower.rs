@@ -41,6 +41,7 @@ fn step_predicate(span: Span, around: Around) -> R<()> {
 mod branching;
 mod history;
 mod make;
+mod probability;
 mod refine;
 
 /// Lowers `model` (or the file's only model) and everything it uses to a program, or gives
@@ -161,6 +162,14 @@ fn lower_files(
     };
     lowerer.run()?;
     let program = &mut lowerer.program;
+    if let Err(message) = program.probability_model() {
+        let span = program.model.span;
+        let mut diagnostic = Diagnostic::new(Span { lo: span.lo, hi: span.hi }, message);
+        if let Some(path) = program.files.get(span.file as usize) {
+            diagnostic = diagnostic.in_file(path);
+        }
+        return Err(one(diagnostic));
+    }
     crate::order::order_consts(program).map_err(one)?;
     if let Err(invalid) = program.validate() {
         let span = Span { lo: invalid.span.lo, hi: invalid.span.hi };
@@ -2139,6 +2148,10 @@ impl<'a> Lowerer<'a> {
                 span,
                 "`any { .. }` chooses between steps, in an action; for booleans write `||`",
             ),
+            ExprKind::Random { .. } => err(
+                e.span,
+                "`random` is a terminal step of the model's next action, not a pure expression",
+            ),
             ExprKind::Within { .. } => {
                 err(span, "within(k) bounds a temporal property, not a value")
             }
@@ -3236,17 +3249,7 @@ impl<'a> Lowerer<'a> {
         elem_want: Option<Ty>,
     ) -> R<(ir::Domain, Ty)> {
         match domain {
-            ast::Domain::In(set) => {
-                let set_want = elem_want.map(|t| self.intern(Type::Set(t)));
-                let set = self.expr(b, set, set_want)?;
-                let Type::Set(elem) = *self.program.ty(set.ty) else {
-                    return err(
-                        set.span.into_syntax(),
-                        format!("`in` takes a set, not a {}", self.show(set.ty)),
-                    );
-                };
-                Ok((ir::Domain::Set(set), elem))
-            }
+            ast::Domain::In(set) => self.set_domain(b, set, elem_want),
             ast::Domain::Type(t) => {
                 let ty = self.ty(t)?;
                 if !self.program.finite(ty) {
@@ -3261,6 +3264,21 @@ impl<'a> Lowerer<'a> {
                 Ok((ir::Domain::Type(ty), ty))
             }
         }
+    }
+
+    fn set_domain(
+        &mut self,
+        b: &mut Body,
+        set: &Expr,
+        elem_want: Option<Ty>,
+    ) -> R<(ir::Domain, Ty)> {
+        let set_want = elem_want.map(|t| self.intern(Type::Set(t)));
+        let span = set.span;
+        let set = self.expr(b, set, set_want)?;
+        let Type::Set(elem) = *self.program.ty(set.ty) else {
+            return err(span, format!("`in` takes a set, not a {}", self.show(set.ty)));
+        };
+        Ok((ir::Domain::Set(set), elem))
     }
 
     /// Binders, each in scope for the next: call inside `enter` and `leave`. A binder that
@@ -3819,6 +3837,9 @@ impl<'a> Lowerer<'a> {
 
     fn step_inner(&mut self, b: &mut Body, e: &Expr, state: Ty) -> R<ir::Step> {
         match &e.kind {
+            ExprKind::Random { name, set, outcome } => {
+                self.random_step(b, name, set, outcome, state)
+            }
             ExprKind::AnyOf(branches) => Ok(ir::Step::Any(
                 branches.iter().map(|br| self.step_branch(b, br, state)).collect::<R<_>>()?,
             )),
@@ -4336,6 +4357,7 @@ impl<'a> Lowerer<'a> {
                         self.temporal(&mut body, e, ret, 0, Around::Nothing)?,
                     ),
                 };
+                probability::check_root(&formula, e.span)?;
                 if let ir::Temporal::Branch(tree) = &formula {
                     tree.check_depth().map_err(|message| Diagnostic::new(e.span, message))?;
                 } else if let Some(tree) = formula.past_safety() {
@@ -4537,6 +4559,18 @@ impl<'a> Lowerer<'a> {
                 let arg = |this: &mut Self, b: &mut Body, i: usize| {
                     this.temporal_in(b, &args[i].value, state, depth, Around::Operator, changes)
                 };
+                if let Some(op) = probability::operator(&name)
+                    && !(args.is_empty()
+                        && matches!(
+                            self.callables.get(&self.qualify(path)),
+                            Some(Callable::Formula { .. })
+                        ))
+                {
+                    if changes.is_some() {
+                        return err(e.span, "within(k) does not bound probability properties");
+                    }
+                    return self.probability_property(b, op, args, state, depth, e.span);
+                }
                 if let Some(op) = history::operator(&name) {
                     if changes.is_some() {
                         return err(
@@ -5208,6 +5242,10 @@ fn names_in_inner<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
             arms.iter().for_each(|a| names_in(&a.body, out));
         }
         ExprKind::Block(block) | ExprKind::Within { body: block, .. } => block_names(block, out),
+        ExprKind::Random { set, outcome, .. } => {
+            walk(set);
+            block_names(outcome, out);
+        }
         ExprKind::Quant { binders, body, .. } => {
             binders.iter().for_each(|bi| binder_names(bi, out));
             block_names(body, out);
