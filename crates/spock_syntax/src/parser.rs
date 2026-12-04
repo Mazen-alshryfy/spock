@@ -799,7 +799,7 @@ impl Parser {
             let mut stmts = Vec::new();
             loop {
                 if self.at_kw(Keyword::Let) {
-                    if self.depth + 1 > MAX_EXPR_DEPTH {
+                    if self.depth + COST_PATTERN > MAX_EXPR_DEPTH {
                         return Err(self.too_deep(self.span(), "expression"));
                     }
                     let let_start = self.bump().span;
@@ -811,7 +811,7 @@ impl Parser {
                     stmts.push(Stmt::Let { pattern, ty, value, span: let_start.to(end) });
                     self.depth += 1;
                 } else if self.at_kw(Keyword::Require) {
-                    if self.depth + 1 > MAX_EXPR_DEPTH {
+                    if self.depth + COST_PATTERN > MAX_EXPR_DEPTH {
                         return Err(self.too_deep(self.span(), "expression"));
                     }
                     let req_start = self.bump().span;

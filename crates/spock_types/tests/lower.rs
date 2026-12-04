@@ -1235,7 +1235,7 @@ impl State {
 model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }";
     let p = load("ifty.spock", ifty, None).expect("ifty loads");
     assert_eq!(p.validate(), Ok(()));
-    for f in &p.functions {
+    for f in &p.fns {
         if f.name == "State::a" || f.name == "State::b" {
             let spock_ir::ExprKind::Set(items) = &f.body.kind else { panic!("expected set") };
             assert_eq!(p.ty(items[0].ty), &spock_ir::Type::Int, "{} must widen to Int", f.name);
