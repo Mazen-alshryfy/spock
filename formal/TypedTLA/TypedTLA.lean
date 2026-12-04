@@ -4,6 +4,10 @@ import TypedTLA.Eval
 import TypedTLA.Temporal
 import TypedTLA.Inductive
 import TypedTLA.Trace
+import TypedTLA.Fixpoint
+import TypedTLA.Branching
+import TypedTLA.Past
+import TypedTLA.Bounded
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -35,3 +39,32 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.frontier_sound_and_complete
 #print axioms TypedTLA.frontier_empty_monotone
 #print axioms TypedTLA.unenabled_label_cannot_step
+-- v0.13: Fixed points, Branching-time (CTL), Past-time, and Bounded `within(k)`
+#print axioms TypedTLA.iterate_stabilizes
+#print axioms TypedTLA.lfp_fixed
+#print axioms TypedTLA.lfp_least
+#print axioms TypedTLA.unfair_inevitably_degenerate
+#print axioms TypedTLA.deadlock_blocks_inevitably
+#print axioms TypedTLA.possibly_iff_lfp
+#print axioms TypedTLA.alwaysPossibly_iff_reachable_lfp
+#print axioms TypedTLA.alwaysImpPossibly_iff_reachable_lfp
+#print axioms TypedTLA.inevitably_iff_lfp
+#print axioms TypedTLA.potentiallyAlways_iff_not_lfp
+#print axioms TypedTLA.possiblyFair_iff_lfp
+#print axioms TypedTLA.sameNonStutter_holds_iff
+#print axioms TypedTLA.rawEX_not_selfLoop_invariant
+#print axioms TypedTLA.stutterBisim_holds_iff
+#print axioms TypedTLA.possiblyNext_not_stutterBisim_invariant
+#print axioms TypedTLA.pastOnly_prefix_local
+#print axioms TypedTLA.stutterEquiv_past_invariance
+#print axioms TypedTLA.previously_not_stutter_invariant
+#print axioms TypedTLA.pastMonitor_sound
+#print axioms TypedTLA.pastMonitor_stutter_idempotent
+#print axioms TypedTLA.stutterRefines_changesBetween
+#print axioms TypedTLA.rawWithinEventually_not_stutter_invariant
+#print axioms TypedTLA.rawWithinEventually_trivializes_on_fair_tla
+#print axioms TypedTLA.stutterEquiv_bounded_invariance
+#print axioms TypedTLA.possiblyWithin_iff_bfs
+#print axioms TypedTLA.possiblyWithin_iff_raw_steps
+#print axioms TypedTLA.inevitablyWithin_iff_dp
+#print axioms TypedTLA.leadsToWithin_iff_dp

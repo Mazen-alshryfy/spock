@@ -31,6 +31,14 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 | Thm. 5.1 (Soundness & Completeness of Frontier Conformance) | `TypedTLA/Trace.lean` | `frontier_sound_and_complete` |
 | Monotonicity of Frontier Emptiness | `TypedTLA/Trace.lean` | `frontier_empty_monotone` |
 | Unenabled Action Label Discipline | `TypedTLA/Trace.lean` | `unenabled_label_cannot_step` |
+| Finite-State Least Fixed Points & Stabilization | `TypedTLA/Fixpoint.lean` | `iterate_stabilizes`, `lfp_fixed`, `lfp_least` |
+| CTL Progress Semantics (`WeakFair Next`) & Deadlock Sensitivity | `TypedTLA/Branching.lean` | `unfair_inevitably_degenerate`, `deadlock_blocks_inevitably` |
+| Finite-Graph CTL Fixed Points (`EF`, `AG EF`, `AG (e → EF q)`, `AF`, `EG`, `E_fair F`) | `TypedTLA/Branching.lean` | `possibly_iff_lfp`, `alwaysPossibly_iff_reachable_lfp`, `alwaysImpPossibly_iff_reachable_lfp`, `inevitably_iff_lfp`, `potentiallyAlways_iff_not_lfp`, `possiblyFair_iff_lfp` |
+| CTL Stuttering Invariance (`CTL \ X` under `StutterBisim`, `EX_⟨Next⟩` self-loop invariance & sharpness) | `TypedTLA/Branching.lean` | `sameNonStutter_holds_iff`, `rawEX_not_selfLoop_invariant`, `stutterBisim_holds_iff`, `possiblyNext_not_stutterBisim_invariant` |
+| Past-Time Locality, Recurrences, and LTL+Past Stuttering Invariance (`once`, `historically`, `since`, `prevDistinct` vs `previously`) | `TypedTLA/Past.lean` | `pastOnly_prefix_local`, `once_recurrence`, `historically_recurrence`, `since_recurrence`, `stutterEquiv_past_invariance`, `previously_not_stutter_invariant` |
+| Soundness & Bitwise Stutter-Idempotence of Finite-Bitmask Past Monitor | `TypedTLA/Past.lean` | `pastMonitor_sound`, `pastMonitor_stutter_idempotent` |
+| Bounded `within(k)` Non-Stuttering Step Counting vs Raw Index Trivialization | `TypedTLA/Bounded.lean` | `stutterRefines_changesBetween`, `rawWithinEventually_not_stutter_invariant`, `rawWithinEventually_trivializes_on_fair_tla`, `stutterEquiv_bounded_invariance` |
+| Bounded BFS & `k`-Round DP Decision Procedures (`EF_{≤k}`, `AF_{≤k}`, `⇝_{≤k}`) | `TypedTLA/Bounded.lean` | `possiblyWithin_iff_bfs`, `possiblyWithin_iff_raw_steps`, `inevitablyWithin_iff_dp`, `leadsToWithin_iff_dp` |
 
 ## Not mechanized
 
