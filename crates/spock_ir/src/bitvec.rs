@@ -6,6 +6,9 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+mod codec;
+pub use codec::ParseBitVecError;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntWidth {
     W8,
