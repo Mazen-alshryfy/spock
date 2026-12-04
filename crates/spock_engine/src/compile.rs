@@ -127,6 +127,49 @@ fn only_element(e: &Expr) -> Option<&Expr> {
     }
 }
 
+/// What a binary operation does once its left operand is in a register.
+enum AfterLeft<'e> {
+    /// `a && b`, `a || b` and `a ==> b`: `right` unless `a` is `when`, and then `value`.
+    Short { when: bool, value: bool, right: &'e Expr },
+    /// `op` of `a` and `right`.
+    Op2 { op: Op2, right: &'e Expr },
+}
+
+/// What `a op b` does once `a` is in a register, if it compiles `a` before anything else, as
+/// all but `x in s` and `{x} | s` do.
+fn after_left<'e>(op: BinOp, a: &'e Expr, b: &'e Expr) -> Option<AfterLeft<'e>> {
+    let short = |when, value| Some(AfterLeft::Short { when, value, right: b });
+    let op = match op {
+        BinOp::And => return short(false, false),
+        BinOp::Or => return short(true, true),
+        BinOp::Implies => return short(false, true),
+        BinOp::In => return None,
+        // A set with one element more or less, without building `{x}`.
+        BinOp::Union | BinOp::Diff if let Some(x) = only_element(b) => {
+            let op = if op == BinOp::Union { Op2::With } else { Op2::Without };
+            return Some(AfterLeft::Op2 { op, right: x });
+        }
+        BinOp::Union if only_element(a).is_some() => return None,
+        BinOp::Eq => Op2::Eq,
+        BinOp::Ne => Op2::Ne,
+        BinOp::Lt => Op2::Lt,
+        BinOp::Le => Op2::Le,
+        BinOp::Gt => Op2::Gt,
+        BinOp::Ge => Op2::Ge,
+        BinOp::Add => Op2::Add,
+        BinOp::Sub => Op2::Sub,
+        BinOp::Mul => Op2::Mul,
+        BinOp::Div => Op2::Div,
+        BinOp::Rem => Op2::Rem,
+        BinOp::Union => Op2::Union,
+        BinOp::Intersect => Op2::Intersect,
+        BinOp::Diff => Op2::Diff,
+        BinOp::Subset => Op2::Subset,
+        BinOp::Concat => Op2::Concat,
+    };
+    Some(AfterLeft::Op2 { op, right: b })
+}
+
 /// Whether `e` loops or calls, so that computing it once is worth a cache.
 fn costly(e: &Expr) -> bool {
     let mut costly = false;
@@ -1213,23 +1256,35 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// The integer `e` is, if it is a literal, a constant, or arithmetic on them that doesn't
     /// fail: what `Heap::arith` would give.
     fn known_int(&self, e: &Expr) -> Option<i64> {
-        match &e.kind {
-            ExprKind::Int(n) => Some(*n),
-            ExprKind::Const(id) => self.consts.get(id.index())?.as_small(),
-            ExprKind::Unary(UnOp::Neg, a) => self.known_int(a)?.checked_neg(),
-            ExprKind::Binary(op, a, b) => {
-                let (x, y) = (self.known_int(a)?, self.known_int(b)?);
-                match op {
-                    BinOp::Add => x.checked_add(y),
-                    BinOp::Sub => x.checked_sub(y),
-                    BinOp::Mul => x.checked_mul(y),
-                    BinOp::Div => x.checked_div(y),
-                    BinOp::Rem => x.checked_rem(y),
-                    _ => None,
-                }
+        // `a + b + c` nests down its left side as deep as it is long, so down that side in a
+        // loop (RFD0011). Each right operand on the way, so that a chain of unknowns, as
+        // `self.x + self.y + ..`, gives up at its top.
+        let mut rights = Vec::new();
+        let mut left = e;
+        while let ExprKind::Binary(op, a, b) = &left.kind {
+            if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) {
+                return None;
             }
-            _ => None,
+            rights.push((*op, self.known_int(b)?));
+            left = a;
         }
+        let mut x = match &left.kind {
+            ExprKind::Int(n) => *n,
+            ExprKind::Const(id) => self.consts.get(id.index())?.as_small()?,
+            ExprKind::Unary(UnOp::Neg, a) => self.known_int(a)?.checked_neg()?,
+            _ => return None,
+        };
+        for (op, y) in rights.into_iter().rev() {
+            x = match op {
+                BinOp::Add => x.checked_add(y),
+                BinOp::Sub => x.checked_sub(y),
+                BinOp::Mul => x.checked_mul(y),
+                BinOp::Div => x.checked_div(y),
+                BinOp::Rem => x.checked_rem(y),
+                _ => unreachable!("arithmetic"),
+            }?;
+        }
+        Some(x)
     }
 
     /// The value of `e`, a leaf or one for which `is_literal` holds.
@@ -1297,61 +1352,52 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     fn binary(&mut self, op: BinOp, a: &Expr, b: &Expr, scope: &mut Scope) -> R<Reg> {
-        let short = match op {
-            BinOp::And => Some((false, false)),
-            BinOp::Or => Some((true, true)),
-            BinOp::Implies => Some((false, true)),
-            _ => None,
-        };
-        if let Some((when, value)) = short {
-            // `a` decides it when `a == when`, and then the result is `value`.
-            let x = self.expr(a, scope)?;
-            let dst = self.fresh(Word::bool(value));
-            let end = self.label();
-            self.emit(Inst::Test { cond: x, when, to: end });
-            let y = self.expr(b, scope)?;
-            self.emit(Inst::Move { dst, src: y });
-            self.place(end);
-            return Ok(dst);
-        }
-        if op == BinOp::In {
-            return self.membership(a, b, scope);
-        }
-        // A set with one element more or less, without building `{x}`: operands are still
-        // evaluated in order.
-        match (op, only_element(a), only_element(b)) {
-            (BinOp::Union | BinOp::Diff, _, Some(e)) => {
-                let (s, x) = (self.expr(a, scope)?, self.expr(e, scope)?);
-                let op = if op == BinOp::Union { Op2::With } else { Op2::Without };
-                return Ok(self.op2(op, s, x));
+        let Some(then) = after_left(op, a, b) else {
+            if op == BinOp::In {
+                return self.membership(a, b, scope);
             }
-            (BinOp::Union, Some(e), None) => {
-                let (x, s) = (self.expr(e, scope)?, self.expr(b, scope)?);
-                return Ok(self.op2(Op2::With, s, x));
-            }
-            _ => {}
-        }
-        let (x, y) = (self.expr(a, scope)?, self.expr(b, scope)?);
-        let op = match op {
-            BinOp::Eq => Op2::Eq,
-            BinOp::Ne => Op2::Ne,
-            BinOp::Lt => Op2::Lt,
-            BinOp::Le => Op2::Le,
-            BinOp::Gt => Op2::Gt,
-            BinOp::Ge => Op2::Ge,
-            BinOp::Add => Op2::Add,
-            BinOp::Sub => Op2::Sub,
-            BinOp::Mul => Op2::Mul,
-            BinOp::Div => Op2::Div,
-            BinOp::Rem => Op2::Rem,
-            BinOp::Union => Op2::Union,
-            BinOp::Intersect => Op2::Intersect,
-            BinOp::Diff => Op2::Diff,
-            BinOp::Subset => Op2::Subset,
-            BinOp::Concat => Op2::Concat,
-            BinOp::And | BinOp::Or | BinOp::Implies | BinOp::In => unreachable!("handled above"),
+            // `{x} | s`, without building `{x}`: `x` first, so operands are evaluated in order.
+            let x = only_element(a).expect("`{x} | s`");
+            let (x, s) = (self.expr(x, scope)?, self.expr(b, scope)?);
+            return Ok(self.op2(Op2::With, s, x));
         };
-        Ok(self.op2(op, x, y))
+        // A chain such as `a || b || c` or `a + b + c` nests down its left side as deep as it
+        // is long, deeper than wasm's stack holds in some engines (RFD0011). So down that side
+        // in a loop, while each level compiles its left operand first, and then each level's
+        // own code, the deepest's first: the code the recursion would emit, at each level's
+        // span.
+        let mut levels = vec![(self.span, then)];
+        let mut left = a;
+        while let ExprKind::Binary(op, a, b) = &left.kind
+            && !self.is_literal(left)
+            && let Some(then) = after_left(*op, a, b)
+        {
+            levels.push((left.span, then));
+            left = a;
+        }
+        let span = self.span;
+        let mut x = self.expr(left, scope)?;
+        for (at, then) in levels.into_iter().rev() {
+            self.span = at;
+            x = match then {
+                AfterLeft::Short { when, value, right } => {
+                    // `x` decides it when `x == when`, and then the result is `value`.
+                    let dst = self.fresh(Word::bool(value));
+                    let end = self.label();
+                    self.emit(Inst::Test { cond: x, when, to: end });
+                    let y = self.expr(right, scope)?;
+                    self.emit(Inst::Move { dst, src: y });
+                    self.place(end);
+                    dst
+                }
+                AfterLeft::Op2 { op, right } => {
+                    let y = self.expr(right, scope)?;
+                    self.op2(op, x, y)
+                }
+            };
+        }
+        self.span = span;
+        Ok(x)
     }
 
     /// `x in s`, without building `s` when it is a range or the subsets of a set.
@@ -1897,6 +1943,42 @@ mod tests {
         assert!(!builds("t: (N, [2, 1])"));
         assert!(!builds("b: Blue in {Red, Blue}"));
         assert!(!builds("z: (0..=4095).len()"));
+    }
+
+    #[test]
+    fn long_chains_compile_in_a_small_stack() {
+        // `a || b || ..` and `a + b + ..` nest down their left side as deep as they are long.
+        // In wasm the compiler runs on the JavaScript engine's stack, which in Safari's Workers
+        // ran out in chains of 230 terms (RFD0011). They compile in a loop, so a stack the
+        // recursion would need many times over holds chains of 3,000 terms.
+        let chain = |term: &str, op: &str| vec![term; 3000].join(op);
+        let source = format!(
+            "struct State {{ x: 0..=1 }}
+            impl State {{
+                action init() -> State {{ State {{ x: 0 }} }}
+                action next(self) -> State {{ Self {{ x: 1 - self.x }} }}
+                fn one_holds(self) -> Bool {{ {} }}
+                fn all_hold(self) -> Bool {{ {} }}
+                fn sum_fits(self) -> Bool {{ {} >= 0 }}
+            }}
+            model m {{
+                init = State::init;
+                next = State::next;
+                invariants = [State::one_holds, State::all_hold, State::sum_fits];
+            }}",
+            chain("self.x == 0", " || "),
+            chain("self.x <= 1", " && "),
+            chain("self.x", " + "),
+        );
+        let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
+        let compiles = || {
+            let store = Store::new(12, 1);
+            let mut heap = Heap::new(store.writer(0));
+            compile(&program, &[], &[], &mut heap, Backend::default()).is_ok()
+        };
+        let small = std::thread::Builder::new().stack_size(256 * 1024);
+        let compiled = std::thread::scope(|s| small.spawn_scoped(s, compiles).map(|t| t.join()));
+        assert!(matches!(compiled, Ok(Ok(true))), "the spec compiles");
     }
 
     #[test]

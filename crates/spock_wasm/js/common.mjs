@@ -32,9 +32,33 @@ model m { init = State::init; next = State::b; invariants = [State::inv]; deadlo
 `;
 }
 
-/** A spec whose invariant is a `||` of `n` terms, which the module's frames nest `n` deep. */
+/**
+ * A spec whose invariant is a `||` of `n` terms, which the front end and the engine take in a
+ * loop.
+ */
 export const chain = (n) =>
   spec({ inv: Array.from({ length: n }, (_, i) => `self.x == ${i % 2}`).join(" || ") });
+
+/** A spec whose invariant is `if`s nested `n` deep, which the module's frames nest `n` deep. */
+export const nested = (n) =>
+  spec({ inv: `${"if true { ".repeat(n)}self.x <= 1${" } else { false }".repeat(n)}` });
+
+/**
+ * `nested(n)` for the largest `n` the module takes, asking `check` for each report: the most of
+ * the stack a spec this small needs. Calls made with V8's stack nearly used up then run out of
+ * it in the module's frames, not only in the bindings' JavaScript, even once V8 has optimized
+ * the module and its frames take less: `nested(50)` stops none in the module then.
+ */
+export function deepest(check) {
+  const tooDeep = (n) => /nested deeper/.test(String(check(nested(n)).outcome.message ?? ""));
+  let [ok, over] = [1, 512];
+  while (over - ok > 1) {
+    const n = (ok + over) >> 1;
+    if (tooDeep(n)) over = n;
+    else ok = n;
+  }
+  return nested(ok);
+}
 
 /**
  * `call`, made with the engine's stack nearly used up: from as deep as JavaScript goes, then
@@ -60,4 +84,30 @@ export function sweep(call) {
     }
   };
   return { ...down(), ended: ended.slice(0, n) };
+}
+
+/**
+ * `call`, made with V8's stack nearly used up: from as deep as JavaScript goes, then with a
+ * frame more room each time, until it returns. The calls before it throw RangeError, in the
+ * bindings' JavaScript or in the module's frames, which is the case that leaves the module's
+ * memory as it was in the middle of the call. What it returned, and how many threw.
+ */
+export function withLittleStack(call) {
+  let overflows = 0;
+  const down = () => {
+    try {
+      const below = down();
+      if (below !== undefined) return below;
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+    try {
+      return { value: call() };
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      overflows++;
+      return undefined;
+    }
+  };
+  return { ...down(), overflows };
 }

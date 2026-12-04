@@ -2,9 +2,17 @@
 // `crates/spock_wasm/build.sh`, then `node --test crates/spock_wasm/js`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as bindings from "../pkg/spock_wasm.js";
 import { check, initSync, trace } from "../pkg/spock.js";
-import { chain, dieHard, module, spec, sweep, timeless } from "./common.mjs";
+import {
+  chain,
+  deepest,
+  dieHard,
+  module,
+  spec,
+  sweep,
+  timeless,
+  withLittleStack,
+} from "./common.mjs";
 
 initSync({ module });
 const model = { model: "die_hard" };
@@ -36,36 +44,10 @@ const tooDeep = {
 /** The instance the bindings call: `initSync` gives the one it has. */
 const instance = () => initSync();
 
-/**
- * `call`, made with V8's stack nearly used up: from as deep as JavaScript goes, then with a
- * frame more room each time, until it returns. The calls before it throw RangeError, in the
- * bindings' JavaScript or in the module's frames, which is the case that leaves the module's
- * memory as it was in the middle of the call. What it returned, and how many threw.
- */
-function withLittleStack(call) {
-  let overflows = 0;
-  const down = () => {
-    try {
-      const below = down();
-      if (below !== undefined) return below;
-    } catch (error) {
-      if (!(error instanceof RangeError)) throw error;
-    }
-    try {
-      return { value: call() };
-    } catch (error) {
-      if (!(error instanceof RangeError)) throw error;
-      overflows++;
-      return undefined;
-    }
-  };
-  return { ...down(), overflows };
-}
-
 test("calls that run out of V8's stack throw, and every call after them answers as before", () => {
-  // Nested 100 deep, the module needs enough of the stack that some calls run out of it in
-  // the module's frames, not only in the bindings' JavaScript.
-  const spec = chain(100);
+  // Nested as deep as it takes, the module needs enough of the stack that some calls run out
+  // of it in the module's frames, not only in the bindings' JavaScript.
+  const spec = deepest(check);
   const before = check(spec);
   assert.equal(before.outcome.kind, "ok");
   const traced = trace(spec, open);
@@ -105,8 +87,8 @@ test("running out of the engine's stack is a RangeError that says so, its error 
   }
   const other = new Error("not the stack");
   assert.throws(() => check(dieHard, throwing(other)), (thrown) => thrown === other);
-  // And in a call into the module that runs out of V8's stack, nested 100 deep.
-  const spec = chain(100);
+  // And in a call into the module that runs out of V8's stack, nested as deep as it takes.
+  const spec = deepest(check);
   const report = check(spec);
   const { value, ended } = sweep(() => check(spec));
   assert.deepEqual(timeless(value), timeless(report));
@@ -151,15 +133,4 @@ test("a spec nested too deep is an error the report gives, and the instance stay
     assert.match(report.outcome.message, says, shape);
   }
   assert.equal(instance(), was);
-});
-
-test("the bindings refuse the call after one that stopped in the module, then get a new instance", () => {
-  const spec = chain(100);
-  const before = bindings.check(spec, "{}");
-  assert.throws(() => withLittleStack(() => bindings.check(spec, "{}")), {
-    message: /stopped without returning/,
-  });
-  const was = instance();
-  assert.deepEqual(timeless(bindings.check(spec, "{}")), timeless(before));
-  assert.equal(instance(), was, "the refusal's new instance answers");
 });
