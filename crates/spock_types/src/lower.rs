@@ -2754,6 +2754,10 @@ impl<'a> Lowerer<'a> {
         want: Option<Ty>,
         bool_ty: Ty,
     ) -> R<ir::Expr> {
+        let final_else = match &final_else.kind {
+            ExprKind::Block(bl) if bl.stmts.is_empty() => &bl.tail,
+            _ => final_else,
+        };
         let saved = self.depth;
         // When `want` is unknown and the first branch needs context (e.g. `if c { None } else
         // { Some(x) }`), peek ahead to the first self-typed branch so every branch gets `ty`.

@@ -923,51 +923,54 @@ impl Parser {
     }
 
     fn postfix(&mut self, r: Restrict) -> Result<Expr> {
-        let mut expr = self.primary(r)?;
-        loop {
-            let start = expr.span;
-            if self.eat(Punct::Dot) {
-                match self.peek().clone() {
-                    Tok::Int(index) => {
-                        let index_span = self.bump().span;
-                        let index = fit_u32(index, index_span)?;
-                        let kind = ExprKind::Component { base: Box::new(expr), index, index_span };
-                        expr = Expr { kind, span: start.to(index_span) };
-                    }
-                    _ => {
-                        let name = self.ident("a field or a method")?;
-                        if self.eat(Punct::LParen) {
-                            let args = self.args()?;
-                            let kind =
-                                ExprKind::Method { receiver: Box::new(expr), method: name, args };
-                            expr = Expr { kind, span: start.to(self.prev_span()) };
-                        } else {
-                            let span = start.to(name.span);
-                            expr = Expr {
-                                kind: ExprKind::Field { base: Box::new(expr), field: name },
-                                span,
-                            };
-                        }
-                    }
+        let saved_depth = self.depth;
+        let res = (|| {
+            let mut expr = self.primary(r)?;
+            while self.at(Punct::Dot) || self.at(Punct::LBracket) || self.at(Punct::LParen) {
+                if self.depth + COST_EXPR > MAX_EXPR_DEPTH {
+                    return Err(self.too_deep(self.span(), "expression"));
                 }
-            } else if self.eat(Punct::LBracket) {
-                let index = self.expr()?;
-                let end = self.expect(Punct::RBracket)?;
-                expr = Expr {
-                    kind: ExprKind::Index { base: Box::new(expr), index: Box::new(index) },
-                    span: start.to(end),
-                };
-            } else if self.at(Punct::LParen) {
-                self.bump();
-                let args = self.args()?;
-                expr = Expr {
-                    kind: ExprKind::Call { callee: Box::new(expr), args },
-                    span: start.to(self.prev_span()),
-                };
-            } else {
-                return Ok(expr);
+                self.depth += COST_EXPR;
+                expr = self.postfix_step(expr)?;
             }
+            Ok(expr)
+        })();
+        self.depth = saved_depth;
+        res
+    }
+
+    fn postfix_step(&mut self, expr: Expr) -> Result<Expr> {
+        let start = expr.span;
+        if self.eat(Punct::Dot) {
+            if let Tok::Int(index) = self.peek().clone() {
+                let index_span = self.bump().span;
+                let index = fit_u32(index, index_span)?;
+                let kind = ExprKind::Component { base: Box::new(expr), index, index_span };
+                return Ok(Expr { kind, span: start.to(index_span) });
+            }
+            let name = self.ident("a field or a method")?;
+            if self.eat(Punct::LParen) {
+                let args = self.args()?;
+                let kind = ExprKind::Method { receiver: Box::new(expr), method: name, args };
+                return Ok(Expr { kind, span: start.to(self.prev_span()) });
+            }
+            let span = start.to(name.span);
+            return Ok(Expr { kind: ExprKind::Field { base: Box::new(expr), field: name }, span });
         }
+        if self.eat(Punct::LBracket) {
+            let index = self.expr()?;
+            let end = self.expect(Punct::RBracket)?;
+            return Ok(Expr {
+                kind: ExprKind::Index { base: Box::new(expr), index: Box::new(index) },
+                span: start.to(end),
+            });
+        }
+        self.bump();
+        let args = self.args()?;
+        Ok(Expr {
+            kind: ExprKind::Call { callee: Box::new(expr), args },
+            span: start.to(self.prev_span()),
+        })
     }
 
     /// Call arguments after `(`: `e` or `name: e`.
@@ -1251,18 +1254,21 @@ impl Parser {
         let start = self.expect_kw(Keyword::Match)?;
         let scrutinee = self.expr_restricted(NO_STRUCT)?;
         self.expect(Punct::LBrace)?;
-        let mut arms = Vec::new();
-        while !self.eat(Punct::RBrace) {
-            let pattern = self.pattern()?;
-            self.expect(Punct::FatArrow)?;
-            let block_body = self.at(Punct::LBrace);
-            let body = self.branch()?;
-            let span = pattern.span.to(body.span);
-            arms.push(Arm { pattern, body, span });
-            if !self.eat(Punct::Comma) && !block_body && !self.at(Punct::RBrace) {
-                return Err(self.unexpected("`,` or `}`"));
+        let arms = self.with_depth(start, "expression", COST_BLOCK, |p| {
+            let mut arms = Vec::new();
+            while !p.eat(Punct::RBrace) {
+                let pattern = p.pattern()?;
+                p.expect(Punct::FatArrow)?;
+                let block_body = p.at(Punct::LBrace);
+                let body = p.branch()?;
+                let span = pattern.span.to(body.span);
+                arms.push(Arm { pattern, body, span });
+                if !p.eat(Punct::Comma) && !block_body && !p.at(Punct::RBrace) {
+                    return Err(p.unexpected("`,` or `}`"));
+                }
             }
-        }
+            Ok(arms)
+        })?;
         Ok(Expr {
             kind: ExprKind::Match { scrutinee: Box::new(scrutinee), arms },
             span: start.to(self.prev_span()),
