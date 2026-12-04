@@ -128,6 +128,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 Some("false") => Ok(Value::Bool(false)),
                 _ => Err(format!("expected Bool from solver, got {sexp:?}")),
             },
+            Type::BitVec(_) => Err("SMT does not support fixed-width integers".into()),
             Type::Int | Type::Range { .. } => Ok(Value::Int(parse_int(sexp)?)),
             Type::Def(id) => self.decode_def(sexp, *id, smt_path),
             Type::Tuple(elems) => {
@@ -694,7 +695,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
     fn ty_has_int(&self, ty: Ty) -> bool {
         match &self.program().tys[ty.index()] {
             Type::Int | Type::Range { .. } => true,
-            Type::Bool => false,
+            Type::Bool | Type::BitVec(_) => false,
             Type::Tuple(elems) => elems.iter().any(|&t| self.ty_has_int(t)),
             Type::Set(e) | Type::Seq(e) => self.ty_has_int(*e),
             Type::Map(k, v) => self.ty_has_int(*k) || self.ty_has_int(*v),
@@ -972,7 +973,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
                         .collect(),
                 )
             }
-            Type::Int | Type::Set(_) | Type::Map(_, _) | Type::Seq(_) => None,
+            Type::Int | Type::BitVec(_) | Type::Set(_) | Type::Map(_, _) | Type::Seq(_) => None,
         }
     }
 
@@ -1087,6 +1088,7 @@ fn collect_expr_ints(e: &spock_ir::Expr, out: &mut Vec<i64>) {
     use spock_ir::{Domain, ExprKind, PathStep};
     match &e.kind {
         ExprKind::Int(n) => out.push(*n),
+        ExprKind::BitVec(_) => {}
         ExprKind::Bool(_) | ExprKind::Atom(..) | ExprKind::Const(_) | ExprKind::Local(_) => {}
         ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
             collect_expr_ints(x, out);
@@ -1243,11 +1245,15 @@ fn cmp_value(a: &Value, b: &Value) -> std::cmp::Ordering {
             Value::Set(_) => 6,
             Value::Seq(_) => 7,
             Value::Map(_) => 8,
+            Value::BitVec(_) => 9,
         }
     };
     match (a, b) {
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::BitVec(x), Value::BitVec(y)) => {
+            x.ty().cmp(&y.ty()).then_with(|| x.to_int().cmp(&y.to_int()))
+        }
         (Value::Atom(t1, i1), Value::Atom(t2, i2)) => (t1, i1).cmp(&(t2, i2)),
         (Value::Struct(t1, f1), Value::Struct(t2, f2)) => {
             t1.cmp(t2).then_with(|| cmp_slice(f1, f2))

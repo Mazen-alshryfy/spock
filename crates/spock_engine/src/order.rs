@@ -45,6 +45,9 @@ pub(crate) fn cmp(store: &Store, a: Word, b: Word) -> Ordering {
             let ((ca, fa), (cb, fb)) = (data_of(store, a), data_of(store, b));
             ca.raw().cmp(&cb.raw()).then_with(|| cmp_all(store, fa, fb))
         }
+        (Tag::BitVec, Tag::BitVec) => {
+            crate::bitvec::read(store, a).cmp(&crate::bitvec::read(store, b))
+        }
         (Tag::Tuple, Tag::Tuple) => cmp_all(store, store.words(a), store.words(b)),
         (Tag::Set, Tag::Set) | (Tag::Seq, Tag::Seq) | (Tag::Map, Tag::Map) => {
             let (x, y) = (store.words(a), store.words(b));

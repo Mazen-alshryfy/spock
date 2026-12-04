@@ -1630,7 +1630,7 @@ fn collect_max_abstract_atom(
 ) {
     use spock_ir::Value;
     match val {
-        Value::Bool(_) | Value::Int(_) => {}
+        Value::Bool(_) | Value::Int(_) | Value::BitVec(_) => {}
         Value::Atom(tid, idx) => {
             if abstract_sorts.contains(&tid.index()) {
                 *max_atom = Some(max_atom.map_or(*idx, |cur| cur.max(*idx)));

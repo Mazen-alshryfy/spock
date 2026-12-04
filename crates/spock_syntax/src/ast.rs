@@ -264,6 +264,7 @@ pub struct Expr {
 pub enum ExprKind {
     Bool(bool),
     Int(i64),
+    BitVec(String),
     /// A name: a local, a constant, a function, a constructor, `State::init`.
     Path(Path),
     SelfValue,
@@ -435,6 +436,7 @@ pub enum PatternKind {
     /// A name: a binding, or a constructor or atom without a payload. The checker decides.
     Path(Path),
     Int(i64),
+    BitVec(String),
     Bool(bool),
     /// `Some(p)`.
     Positional(Path, Vec<Pattern>),
@@ -468,6 +470,9 @@ pub enum BinaryOp {
     In,
     Union,
     Intersect,
+    Xor,
+    Shl,
+    Shr,
     Add,
     Sub,
     Concat,
@@ -491,6 +496,9 @@ impl BinaryOp {
             BinaryOp::In => "in",
             BinaryOp::Union => "|",
             BinaryOp::Intersect => "&",
+            BinaryOp::Xor => "^",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
             BinaryOp::Add => "+",
             BinaryOp::Sub => "-",
             BinaryOp::Concat => "++",
@@ -571,6 +579,7 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
     match kind {
         ExprKind::Bool(_)
         | ExprKind::Int(_)
+        | ExprKind::BitVec(_)
         | ExprKind::Path(_)
         | ExprKind::SelfValue
         | ExprKind::Hole => {}
@@ -664,6 +673,7 @@ fn drop_iter(first: DropNode) {
                 PatternKind::Wild
                 | PatternKind::Path(_)
                 | PatternKind::Int(_)
+                | PatternKind::BitVec(_)
                 | PatternKind::Bool(_) => {}
                 PatternKind::Positional(_, pats)
                 | PatternKind::Tuple(pats)
@@ -690,6 +700,7 @@ impl Drop for Expr {
             self.kind,
             ExprKind::Bool(_)
                 | ExprKind::Int(_)
+                | ExprKind::BitVec(_)
                 | ExprKind::Path(_)
                 | ExprKind::SelfValue
                 | ExprKind::Hole
@@ -718,7 +729,11 @@ impl Drop for Pattern {
     fn drop(&mut self) {
         if !matches!(
             self.kind,
-            PatternKind::Wild | PatternKind::Path(_) | PatternKind::Int(_) | PatternKind::Bool(_)
+            PatternKind::Wild
+                | PatternKind::Path(_)
+                | PatternKind::Int(_)
+                | PatternKind::BitVec(_)
+                | PatternKind::Bool(_)
         ) {
             drop_iter(DropNode::Pattern(std::mem::replace(&mut self.kind, PatternKind::Wild)));
         }

@@ -131,6 +131,9 @@ pub fn check_with_options(
     backend: Backend,
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
+    if let Err(why) = lower::bitvec_eligibility(program) {
+        return Ok(GpuCheckResult::Ineligible(why));
+    }
     if let Err(why) = lower::probability_eligibility(program) {
         return Ok(GpuCheckResult::Ineligible(why));
     }

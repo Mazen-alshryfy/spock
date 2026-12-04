@@ -38,6 +38,7 @@ fn step_predicate(span: Span, around: Around) -> R<()> {
     }
 }
 
+mod bitvec;
 mod branching;
 mod history;
 mod make;
@@ -1118,7 +1119,8 @@ impl<'a> Lowerer<'a> {
         if matches!(
             name.text.as_str(),
             "Bool" | "Int" | "Set" | "Seq" | "Option" | "Map" | "Temporal" | "Fairness"
-        ) {
+        ) || name.text.parse::<ir::bitvec::BitVecType>().is_ok()
+        {
             return None;
         }
         Some((self.q(&name.text), name.clone()))
@@ -1166,6 +1168,10 @@ impl<'a> Lowerer<'a> {
                         err(t.span, format!("{} takes {n} type arguments", name.text))
                     }
                 };
+                if let Ok(fixed) = name.text.parse::<ir::bitvec::BitVecType>() {
+                    arity(0)?;
+                    return Ok(self.intern(Type::BitVec(fixed)));
+                }
                 match name.text.as_str() {
                     "Bool" => arity(0).map(|_| self.bool_ty()),
                     "Int" => arity(0).map(|_| self.int_ty()),
@@ -1281,7 +1287,7 @@ impl<'a> Lowerer<'a> {
                 }
                 None => ty,
             },
-            Type::Bool | Type::Int => ty,
+            Type::Bool | Type::Int | Type::BitVec(_) => ty,
             Type::Set(t) => {
                 let t = self.erase(t);
                 self.intern(Type::Set(t))
@@ -1900,6 +1906,11 @@ impl<'a> Lowerer<'a> {
                 let ty = self.int_ty();
                 Ok(self.mk(K::Int(*n), ty, span))
             }
+            ExprKind::BitVec(raw) => {
+                let value = bitvec::literal(raw, span)?;
+                let ty = self.intern(Type::BitVec(value.ty()));
+                Ok(self.mk(K::BitVec(value), ty, span))
+            }
             ExprKind::Hole => {
                 err(span, "`_` isn't a value: it stands for one a trace doesn't know, in traces")
             }
@@ -2064,7 +2075,18 @@ impl<'a> Lowerer<'a> {
                     ast::UnaryOp::Not => (ir::UnOp::Not, self.bool_ty()),
                     ast::UnaryOp::Neg => (ir::UnOp::Neg, self.int_ty()),
                 };
-                let operand = self.expr(b, operand, Some(ty))?;
+                let operand_span = operand.span;
+                let operand = self.expr(b, operand, None)?;
+                if matches!(self.program.ty(operand.ty), Type::BitVec(_)) {
+                    let kind = match op {
+                        ir::UnOp::Not => ir::bitvec::BvOp::Not,
+                        ir::UnOp::Neg => ir::bitvec::BvOp::Neg,
+                    };
+                    let ty = operand.ty;
+                    return Ok(self.bv(kind, vec![operand], ty, span));
+                }
+                self.expect_ty(operand.ty, ty, operand_span)?;
+                let operand = self.coerce_expr(b, operand, ty);
                 Ok(self.mk(K::Unary(op, Box::new(operand)), ty, span))
             }
             ExprKind::Binary { op, lhs, rhs } => self.binary(b, *op, lhs, rhs, want, span),
@@ -2643,6 +2665,9 @@ impl<'a> Lowerer<'a> {
         let int = self.int_ty();
         let bool_ty = self.bool_ty();
         let recv_ty = recv.ty;
+        if let Some((op, ret, rhs)) = self.bitvec_method(recv_ty, method)? {
+            return builtin(self, b, B::BitVec(op), rhs.as_slice(), ret, recv);
+        }
         match (self.program.ty(recv_ty).clone(), name) {
             (Type::Set(_) | Type::Map(..) | Type::Seq(_), "len") => {
                 builtin(self, b, B::Len, &[], int, recv)
@@ -2787,12 +2812,6 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> R<ir::Expr> {
         let int = self.int_ty();
-        let ir_op = match op {
-            BinaryOp::Add => ir::BinOp::Add,
-            BinaryOp::Mul => ir::BinOp::Mul,
-            BinaryOp::Div => ir::BinOp::Div,
-            _ => ir::BinOp::Rem,
-        };
         let mut tail = vec![(rhs, span)];
         let mut cur = lhs;
         while let ExprKind::Binary { op: op2, lhs: l2, rhs: r2 } = &cur.kind
@@ -2807,11 +2826,17 @@ impl<'a> Lowerer<'a> {
         let saved = self.depth;
         self.depth += tail.len() * COST_CHAIN;
         let res = (|| {
-            let mut acc = self.expr(b, cur, Some(int))?;
+            let mut acc = self.expr(b, cur, None)?;
+            let operand = if matches!(self.program.ty(acc.ty), Type::BitVec(_)) {
+                acc.ty
+            } else {
+                self.expect_ty(acc.ty, int, cur.span)?;
+                int
+            };
             for (r, s) in tail.into_iter().rev() {
                 self.depth -= COST_CHAIN;
-                let r = self.expr(b, r, Some(int))?;
-                acc = self.mk(ir::ExprKind::Binary(ir_op, Box::new(acc), Box::new(r)), int, s);
+                let r = self.expr(b, r, Some(operand))?;
+                acc = self.binary_values(op, acc, r, s)?;
             }
             Ok(acc)
         })();
@@ -2973,8 +2998,7 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.pair(b, lhs, rhs)?
                 };
-                let (op, ty) = self.resolve_binary_op(op, l.ty, span)?;
-                Ok(mk(self, op, l, r, ty))
+                self.binary_values(op, l, r, span)
             }
         }
     }
@@ -3013,9 +3037,7 @@ impl<'a> Lowerer<'a> {
             } else {
                 self.pair(b, cur, first_rhs)?
             };
-            let (ir_op, ty) = self.resolve_binary_op(op, l.ty, first_span)?;
-            let mut acc =
-                self.mk(ir::ExprKind::Binary(ir_op, Box::new(l), Box::new(r)), ty, first_span);
+            let mut acc = self.binary_values(op, l, r, first_span)?;
             for (r_ast, link_span) in tail.into_iter().rev() {
                 self.depth -= COST_CHAIN;
                 let (l, r) = if keeps {
@@ -3024,13 +3046,23 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.pair_rhs(b, acc, r_ast)?
                 };
-                let (ir_op, ty) = self.resolve_binary_op(op, l.ty, link_span)?;
-                acc = self.mk(ir::ExprKind::Binary(ir_op, Box::new(l), Box::new(r)), ty, link_span);
+                acc = self.binary_values(op, l, r, link_span)?;
             }
             Ok(acc)
         })();
         self.depth = saved;
         res
+    }
+
+    fn binary_values(&mut self, op: BinaryOp, l: ir::Expr, r: ir::Expr, span: Span) -> R<ir::Expr> {
+        if matches!(self.program.ty(l.ty), Type::BitVec(_))
+            && let Some((op, comparison)) = bitvec::binary(op)
+        {
+            let ty = if comparison { self.bool_ty() } else { l.ty };
+            return Ok(self.bv(op, vec![l, r], ty, span));
+        }
+        let (op, ty) = self.resolve_binary_op(op, l.ty, span)?;
+        Ok(self.mk(ir::ExprKind::Binary(op, Box::new(l), Box::new(r)), ty, span))
     }
 
     fn resolve_binary_op(&mut self, op: BinaryOp, lty: Ty, span: Span) -> R<(ir::BinOp, Ty)> {
@@ -3252,6 +3284,12 @@ impl<'a> Lowerer<'a> {
             ast::Domain::In(set) => self.set_domain(b, set, elem_want),
             ast::Domain::Type(t) => {
                 let ty = self.ty(t)?;
+                if matches!(self.program.ty(ty), Type::BitVec(_)) {
+                    return err(
+                        t.span,
+                        "cannot enumerate the full fixed-width type; supply a finite set with `x in s`",
+                    );
+                }
                 if !self.program.finite(ty) {
                     return err(
                         t.span,
@@ -3448,6 +3486,12 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 Ok(ir::Pattern::Int(*n))
+            }
+            PatternKind::BitVec(raw) => {
+                let value = bitvec::literal(raw, span)?;
+                let literal_ty = self.intern(Type::BitVec(value.ty()));
+                self.expect_ty(literal_ty, ty, span)?;
+                Ok(ir::Pattern::BitVec(value))
             }
             PatternKind::Bool(v) => {
                 let bool_ty = self.bool_ty();
@@ -5178,7 +5222,11 @@ fn names_in_inner<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
                 out.insert(&p.segments[0].text);
             }
         }
-        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::SelfValue | ExprKind::Hole => {}
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::BitVec(_)
+        | ExprKind::SelfValue
+        | ExprKind::Hole => {}
         ExprKind::Tuple(items)
         | ExprKind::Set(items)
         | ExprKind::Seq(items)
@@ -5308,6 +5356,7 @@ fn strip_expr_spans_inner(e: &mut ir::Expr) {
     match &mut e.kind {
         ir::ExprKind::Bool(_)
         | ir::ExprKind::Int(_)
+        | ir::ExprKind::BitVec(_)
         | ir::ExprKind::Atom(_, _)
         | ir::ExprKind::Const(_)
         | ir::ExprKind::Local(_) => {}

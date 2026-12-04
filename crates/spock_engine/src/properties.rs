@@ -539,7 +539,11 @@ fn shift(expr: &mut Expr, by: u32) {
         }
     };
     match &mut expr.kind {
-        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Atom(..) | ExprKind::Const(_) => {}
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::BitVec(_)
+        | ExprKind::Atom(..)
+        | ExprKind::Const(_) => {}
         ExprKind::Local(l) => local(l),
         ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => shift(a, by),
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
@@ -623,6 +627,10 @@ fn shift_pattern(pattern: &mut Pattern, by: u32) {
         Pattern::Ctor(_, _, patterns) | Pattern::Tuple(patterns) | Pattern::Or(patterns) => {
             patterns.iter_mut().for_each(|pattern| shift_pattern(pattern, by));
         }
-        Pattern::Wild | Pattern::Bool(_) | Pattern::Int(_) | Pattern::Atom(..) => {}
+        Pattern::Wild
+        | Pattern::Bool(_)
+        | Pattern::Int(_)
+        | Pattern::BitVec(_)
+        | Pattern::Atom(..) => {}
     }
 }

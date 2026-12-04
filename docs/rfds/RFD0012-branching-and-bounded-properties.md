@@ -186,6 +186,8 @@ are not produced by this fragment.
 
 ## Fixed-width work
 
-[`BitVec.lean`](../../formal/TypedTLA/TypedTLA/BitVec.lean) gives a separate numeric
-contract. The arithmetic kernel preserves width and signedness even above the largest
-`Int`; a kernel alone does not add fixed-width types to a `.spock` file.
+Fixed-width types are specified in [RFD0001](RFD0001-spock-language.md#types),
+separately from these temporal questions. [The packet sequence
+model](../../specs/packet_sequence.spock) exercises checked and wrapping arithmetic
+in source; [`BitVec.lean`](../../formal/TypedTLA/TypedTLA/BitVec.lean) gives its
+numeric contract.

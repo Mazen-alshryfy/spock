@@ -1024,6 +1024,9 @@ impl Gen<'_, '_> {
             Inst::Op3 { op, dst, a, b, c } => {
                 self.fallible(H::Op3, &[op as i64, r(dst), r(a), r(b), r(c), at]);
             }
+            Inst::BitVec { .. } => {
+                self.fallible(H::BitVec, &[at]);
+            }
             Inst::Field { dst, src, index } => {
                 let t = self.reg(src);
                 let w = self.entry_word(t, index + 1);
@@ -1447,6 +1450,7 @@ enum H {
     RetFn,
     StackMark,
     StackReset,
+    BitVec,
 }
 
 type Helper = (&'static str, *const u8, usize);
@@ -1476,6 +1480,7 @@ const HELPERS: &[Helper] = &[
     ("spock_ret_fn", h_ret_fn as *const u8, 1),
     ("spock_stack_mark", h_stack_mark as *const u8, 1),
     ("spock_stack_reset", h_stack_reset as *const u8, 1),
+    ("spock_bitvec", h_bitvec as *const u8, 1),
 ];
 
 /// A run's state, as a helper sees it.
@@ -1739,6 +1744,19 @@ extern "C" fn h_op2(ctx: *mut Ctx, op: i64, dst: i64, a: i64, b: i64, at: i64) -
     })
 }
 
+extern "C" fn h_bitvec(ctx: *mut Ctx, at: i64) -> i64 {
+    helper(ctx, |r| {
+        // The PC identifies the instruction in the same Code used by the VM,
+        // including any type embedded in a checked cast.
+        let Inst::BitVec { op, dst, a, b } = r.vm.code.insts[at as usize] else {
+            unreachable!("the bitvec helper is called only for a bitvec instruction");
+        };
+        let (a, b) = (r.reg(a.into()), b.map(|b| r.reg(b.into())));
+        let value = crate::bitvec::eval(r.heap, op, a, b);
+        r.tri(value, dst.into(), at)
+    })
+}
+
 const OP3S: [Op3; 3] = [Op3::Put, Op3::SetIndex, Op3::Slice];
 
 extern "C" fn h_op3(ctx: *mut Ctx, op: i64, dst: i64, a: i64, b: i64, c: i64, at: i64) -> i64 {
@@ -1806,6 +1824,7 @@ mod tests {
         assert!(OP2S.iter().enumerate().all(|(i, op)| *op as usize == i));
         assert!(OP3S.iter().enumerate().all(|(i, op)| *op as usize == i));
         assert!(BUILDS.iter().enumerate().all(|(i, b)| *b as usize == i));
-        assert_eq!(HELPERS.len(), H::StackReset as usize + 1);
+        assert_eq!(HELPERS[H::BitVec as usize], ("spock_bitvec", h_bitvec as *const u8, 1));
+        assert_eq!(HELPERS.len(), H::BitVec as usize + 1);
     }
 }

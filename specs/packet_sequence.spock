@@ -1,0 +1,34 @@
+// An 8-bit packet sequence wraps; the 64-bit stream ID must survive the wrap exactly.
+struct State {
+    number: u8,
+    sent: 0..=2,
+    stream: u64,
+}
+
+impl State {
+    action init() -> State {
+        State { number: 254u8, sent: 0, stream: 18446744073709551615u64 }
+    }
+    action send(self) -> State {
+        require self.sent < 2;
+        Self { ..self, number: self.number.wrapping_add(1u8), sent: self.sent + 1 }
+    }
+    fn header_ok(self) -> Bool {
+        self.stream == 18446744073709551615u64 &&
+            self.number == (if self.sent == 2 { 0u8 } else { 254u8 + self.sent.to_u8() })
+    }
+    fn never_zero(self) -> Bool { self.number != 0u8 }
+}
+
+model wrapped {
+    init = State::init;
+    next = State::send;
+    invariants = [State::header_ok];
+    deadlock = false;
+}
+
+model no_reuse {
+    ..wrapped;
+    invariants = [State::header_ok, State::never_zero];
+    expect = invariant(State::never_zero);
+}

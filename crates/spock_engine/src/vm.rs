@@ -782,6 +782,11 @@ impl<'c, 's> Vm<'c, 's> {
                         (self.regs[a as usize], self.regs[b as usize], self.regs[c as usize]);
                     self.regs[dst as usize] = tri!(op3(heap, op, a, b, c));
                 }
+                Inst::BitVec { op, dst, a, b } => {
+                    let a = self.regs[a as usize];
+                    let b = b.map(|r| self.regs[r as usize]);
+                    self.regs[dst as usize] = tri!(crate::bitvec::eval(heap, op, a, b));
+                }
                 Inst::Field { dst, src, index } => {
                     self.regs[dst as usize] = heap.field(self.regs[src as usize], index);
                 }

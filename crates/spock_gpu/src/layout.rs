@@ -12,6 +12,8 @@ use spock_ir::{ConstId, Program, Ty, Type, TypeDefKind, TypeId, Value};
 /// Maximum universe size for a finite `Set<T>` bitset or finite `Map<K, V>` key domain.
 pub const MAX_BITSET_ELEMS: usize = 512;
 
+pub(crate) const BITVEC_REQUIRES_CPU: &str = "fixed-width integers require the CPU check";
+
 /// Spock's canonical total order on `Value` (matches `spock_engine::order::cmp`, RFD0001):
 /// `false < true`; integers by value; atoms/ctors by index then fields; structs/tuples field by
 /// field; sets, seqs, and maps shorter-first then element-by-element.
@@ -27,6 +29,7 @@ pub fn cmp_value(a: &Value, b: &Value) -> Ordering {
             Value::Set(_) => 6,
             Value::Seq(_) => 7,
             Value::Map(_) => 8,
+            Value::BitVec(_) => 9,
         }
     };
     let cmp_slice = |xs: &[Value], ys: &[Value]| -> Ordering {
@@ -41,6 +44,9 @@ pub fn cmp_value(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::BitVec(x), Value::BitVec(y)) => {
+            x.ty().cmp(&y.ty()).then_with(|| x.to_int().cmp(&y.to_int()))
+        }
         (Value::Atom(_, x), Value::Atom(_, y)) => x.cmp(y),
         (Value::Ctor(_, cx, fx), Value::Ctor(_, cy, fy)) => {
             cx.cmp(cy).then_with(|| cmp_slice(fx, fy))
@@ -481,6 +487,7 @@ pub fn plan_ty(
 ) -> Result<PackedTy, Ineligible> {
     match program.ty(ty) {
         Type::Bool => Ok(PackedTy::Bool),
+        Type::BitVec(_) => Err(Ineligible::new(BITVEC_REQUIRES_CPU)),
         Type::Int => {
             *has_unbounded_int = true;
             Ok(match hint {

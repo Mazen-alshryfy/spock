@@ -278,6 +278,12 @@ pub(crate) enum Inst {
         b: Reg,
         c: Reg,
     },
+    BitVec {
+        op: spock_ir::bitvec::BvOp,
+        dst: Reg,
+        a: Reg,
+        b: Option<Reg>,
+    },
     /// A struct's or a tuple's field.
     Field {
         dst: Reg,
@@ -340,6 +346,7 @@ impl Inst {
             | Inst::Op1 { dst, .. }
             | Inst::Op2 { dst, .. }
             | Inst::Op3 { dst, .. }
+            | Inst::BitVec { dst, .. }
             | Inst::Field { dst, .. }
             | Inst::SetField { dst, .. }
             | Inst::Payload { dst, .. }

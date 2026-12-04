@@ -179,6 +179,7 @@ What to notice:
 | `Bool` | `true`, `false` |
 | `Int` | 64-bit signed integers; overflow is an error in `spock check` (`spock prove` and `--symbolic` use unbounded integers, RFD0009) |
 | `lo..hi`, `lo..=hi` | integers in a range, with constant bounds |
+| `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64` | fixed-width unsigned or signed integers, with checked arithmetic by default |
 | `Set<T>` | finite sets |
 | `Map<K, V>` | finite maps: a set of keys and a value for each |
 | `Seq<T>` | finite sequences, indexed from 0 |
@@ -199,6 +200,32 @@ Each field of the state whose type has a range anywhere in it (`pc: 0..3`,
 and its type, as declared: `State.pc: 0..=2`. These come before the model's invariants, in
 field order, so a state whose `pc` holds `4` violates `State.pc: 0..=2`. Elsewhere, in
 parameters, results and `let`, a range is an `Int`.
+
+**Fixed-width integers** are different from ranges. In [the packet sequence
+model](../../specs/packet_sequence.spock), an 8-bit counter goes from 255 to 0 on
+`self.number.wrapping_add(1u8)`; ordinary `255u8 + 1u8` is an evaluation error.
+`255u8.saturating_add(1u8)` stays at 255. A literal's suffix gives its exact type,
+including `-128i8` and `18446744073709551615u64`. There is no implicit widening to
+`Int`, or from a smaller width: use a checked conversion such as `n.to_i16()`
+or `n.to_int()`. Conversion to `Int` fails above its signed 64-bit maximum.
+
+Two operands of fixed-width arithmetic or comparison must have the same type.
+`+`, `-` and `*` check overflow; `.wrapping_*` reduces modulo 2ⁿ and
+`.saturating_*` clamps to the type's bounds. Division truncates toward zero.
+Division and remainder both fail on zero or signed MIN / −1. On these types
+`!` complements the bits; `&`, `|`, `^`, `<<` and `>>` preserve their width.
+Shifts check the count (even with a signed operand); use `.wrapping_shl` or
+`.wrapping_shr` for a count modulo the width. Signed right shift extends the
+sign. Set and map keys and `choose` use mathematical order, so −1i8 precedes 1i8.
+Use explicit sets for domains; full-type enumeration is not implemented.
+
+The [contract](../../formal/TypedTLA/TypedTLA/BitVec.lean) covers the
+representable values, overflow, shifts and ordering. Both compiled CPU backends
+use the same exact arithmetic kernel and intern a scalar by **both** its type and
+raw bits, not by an `i64` conversion. GPU and SMT explicitly decline these models
+rather than approximate them. A JSON report or log writes the full scalar as
+`{"type":"u64","value":"18446744073709551615"}`, including in map keys;
+JSON numbers are not a second spelling of fixed-width values.
 
 ### Constants
 

@@ -108,7 +108,7 @@ impl<'p> Validator<'p> {
     fn type_ids(&self, ty: &Type) -> Result {
         let span = Span::default();
         match ty {
-            Type::Bool | Type::Int => Ok(()),
+            Type::Bool | Type::Int | Type::BitVec(_) => Ok(()),
             Type::Range { lo, hi } => {
                 self.const_id(*lo, span)?;
                 self.const_id(*hi, span).map(drop)
@@ -248,9 +248,14 @@ impl<'p> Validator<'p> {
                     Err(invalid(
                         span,
                         format!(
-                            "{} ranges over {}, which has infinitely many values",
+                            "{} ranges over {}, {}",
                             scope.what,
-                            self.program.show(*ty)
+                            self.program.show(*ty),
+                            if self.program.tys.iter().any(|t| matches!(t, Type::BitVec(_))) {
+                                "which this checker cannot enumerate; supply a finite set"
+                            } else {
+                                "which has infinitely many values"
+                            }
                         ),
                     ))
                 }
@@ -296,7 +301,7 @@ impl<'p> Validator<'p> {
                 Step::Match { scrutinee, arms } => {
                     self.expr(scrutinee, scope)?;
                     for (pattern, _) in arms {
-                        self.pattern(pattern, scrutinee.span, scope)?;
+                        self.pattern(pattern, scrutinee.ty, scrutinee.span, scope)?;
                     }
                     todo.extend(arms.iter().rev().map(|(_, arm)| arm));
                 }
@@ -346,19 +351,50 @@ impl<'p> Validator<'p> {
         args.iter().try_for_each(|a| self.expr(a, scope))
     }
 
-    fn pattern(&self, pattern: &Pattern, span: Span, scope: &Scope) -> Result {
-        match pattern {
-            Pattern::Wild | Pattern::Bool(_) | Pattern::Int(_) => Ok(()),
-            Pattern::Bind(local) => self.local(*local, span, scope),
-            Pattern::Atom(ty, atom) => self.atom(*ty, *atom, span),
-            Pattern::Ctor(ty, ctor, fields) => {
-                self.ctor(*ty, *ctor, fields.len(), span)?;
-                fields.iter().try_for_each(|f| self.pattern(f, span, scope))
-            }
-            Pattern::Tuple(items) | Pattern::Or(items) => {
-                items.iter().try_for_each(|p| self.pattern(p, span, scope))
+    fn pattern(&self, pattern: &Pattern, ty: Ty, span: Span, scope: &Scope) -> Result {
+        let p = self.program;
+        let mut todo = vec![(pattern, p.tys.get(ty.index()))];
+        while let Some((pat, expected)) = todo.pop() {
+            match pat {
+                Pattern::BitVec(n) if expected != Some(&Type::BitVec(n.ty())) => {
+                    return Err(invalid(
+                        span,
+                        "fixed-width pattern must match the scrutinee's width and signedness",
+                    ));
+                }
+                Pattern::Int(_) if matches!(expected, Some(Type::BitVec(_))) => {
+                    return Err(invalid(span, "a fixed-width pattern requires a suffixed literal"));
+                }
+                Pattern::Wild | Pattern::Bool(_) | Pattern::Int(_) | Pattern::BitVec(_) => {}
+                Pattern::Bind(id) => self.local(*id, span, scope)?,
+                Pattern::Atom(ty, atom) => self.atom(*ty, *atom, span)?,
+                Pattern::Ctor(ty, ctor, ps) => {
+                    self.ctor(*ty, *ctor, ps.len(), span)?;
+                    let TypeDefKind::Variant(cs) = &p.def(*ty).kind else { unreachable!() };
+                    let fields = &cs[*ctor as usize].fields;
+                    todo.extend(
+                        ps.iter()
+                            .zip(fields)
+                            .rev()
+                            .map(|(pat, field)| (pat, p.tys.get(field.ty.index()))),
+                    );
+                }
+                Pattern::Tuple(ps) => {
+                    let tys = match expected {
+                        Some(Type::Tuple(ts)) => ts.as_slice(),
+                        _ => &[],
+                    };
+                    todo.extend(
+                        ps.iter()
+                            .enumerate()
+                            .rev()
+                            .map(|(i, pat)| (pat, tys.get(i).and_then(|t| p.tys.get(t.index())))),
+                    );
+                }
+                Pattern::Or(ps) => todo.extend(ps.iter().rev().map(|pat| (pat, expected))),
             }
         }
+        Ok(())
     }
 
     fn atom(&self, ty: TypeId, atom: u32, span: Span) -> Result {
@@ -430,6 +466,20 @@ impl<'p> Validator<'p> {
         self.ty(expr.ty, span)?;
         match &expr.kind {
             ExprKind::Bool(_) | ExprKind::Int(_) => Ok(()),
+            ExprKind::BitVec(n) => {
+                if self.program.ty(expr.ty) != &Type::BitVec(n.ty()) {
+                    return Err(invalid(
+                        span,
+                        "fixed-width literal has a different type from its expression",
+                    ));
+                }
+                Ok(())
+            }
+            ExprKind::Builtin(crate::Builtin::BitVec(op), args) => {
+                op.check_types(self.program, args, expr.ty).map_err(|why| invalid(span, why))?;
+                todo.extend(args.iter().rev());
+                Ok(())
+            }
             ExprKind::Atom(ty, atom) => self.atom(*ty, *atom, span),
             ExprKind::Const(id) => self.const_id(*id, span),
             ExprKind::Local(id) => self.local(*id, span, scope),
@@ -494,7 +544,7 @@ impl<'p> Validator<'p> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 for (pattern, _) in arms {
-                    self.pattern(pattern, span, scope)?;
+                    self.pattern(pattern, scrutinee.ty, span, scope)?;
                 }
                 todo.extend(arms.iter().rev().map(|(_, arm)| arm));
                 todo.push(scrutinee);
@@ -785,7 +835,7 @@ fn collect_ty_consts(p: &Program, ty: Ty, seen: &mut [bool], mut f: impl FnMut(C
         }
         seen[t.index()] = true;
         match p.ty(t) {
-            Type::Bool | Type::Int => {}
+            Type::Bool | Type::Int | Type::BitVec(_) => {}
             Type::Range { lo, hi } => {
                 f(*lo);
                 f(*hi);

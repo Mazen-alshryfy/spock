@@ -164,7 +164,7 @@ impl Mentions {
 
     fn ty(&self, program: &Program, ty: Ty) -> bool {
         match program.ty(ty) {
-            Type::Bool | Type::Int | Type::Range { .. } => false,
+            Type::Bool | Type::Int | Type::Range { .. } | Type::BitVec(_) => false,
             Type::Def(id) => self.defs[id.index()],
             Type::Set(t) | Type::Seq(t) => self.ty(program, *t),
             Type::Map(k, v) => self.ty(program, *k) || self.ty(program, *v),
@@ -276,7 +276,7 @@ impl Renamer {
     /// carry their type, so the value says what to rename.
     fn value(&mut self, heap: &mut Heap, perm: &Perm, k: Option<u32>, w: Word) -> Word {
         match w.tag() {
-            Tag::Bool | Tag::Int | Tag::Big | Tag::Ctor => return w,
+            Tag::Bool | Tag::Int | Tag::Big | Tag::Ctor | Tag::BitVec => return w,
             Tag::Atom => return perm.atom(w),
             _ => {}
         }
@@ -300,7 +300,7 @@ impl Renamer {
                     parts.as_chunks::<2>().0.iter().map(|[k, v]| (*k, *v)).collect();
                 heap.map(&mut pairs).expect("a renaming keeps a map's keys apart")
             }
-            Tag::Bool | Tag::Int | Tag::Big | Tag::Ctor | Tag::Atom => unreachable!(),
+            Tag::Bool | Tag::Int | Tag::Big | Tag::Ctor | Tag::Atom | Tag::BitVec => unreachable!(),
         };
         if let Some(k) = k {
             self.cache.insert((w, k), renamed);

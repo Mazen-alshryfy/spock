@@ -30,6 +30,8 @@ pub enum Value {
     Seq(Vec<Value>),
     /// Each key once: sorted by key when the engine made it, in any order from a trace.
     Map(Vec<(Value, Value)>),
+    /// Never routed through a JSON number or the signed `Int` representation.
+    BitVec(crate::bitvec::BitVec),
 }
 
 impl Value {
@@ -60,6 +62,9 @@ fn write_value(out: &mut String, program: &Program, value: &Value) {
     match value {
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Int(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Value::BitVec(n) => {
             let _ = write!(out, "{n}");
         }
         Value::Atom(ty, index) => {

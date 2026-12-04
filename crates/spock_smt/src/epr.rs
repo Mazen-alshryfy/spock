@@ -48,6 +48,7 @@ pub(crate) enum EprStatus {
 pub(crate) fn try_prove(program: &Program, check_vacuity: bool) -> EprStatus {
     // Temporal properties (liveness/refinement lowering) fall back to SMT for now.
     if !program.model.properties.is_empty()
+        || crate::encode::bitvec_eligibility(program).is_err()
         || crate::encode::probability_eligibility(program).is_err()
     {
         return EprStatus::Fallback;
@@ -185,6 +186,7 @@ fn expr_has_index(e: &Expr) -> bool {
         ExprKind::Index(_, _) => true,
         ExprKind::Bool(_)
         | ExprKind::Int(_)
+        | ExprKind::BitVec(_)
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
         | ExprKind::Local(_) => false,
@@ -258,6 +260,7 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             spock_ir::Pattern::Wild
             | spock_ir::Pattern::Bool(_)
             | spock_ir::Pattern::Int(_)
+            | spock_ir::Pattern::BitVec(_)
             | spock_ir::Pattern::Atom(..) => {}
             spock_ir::Pattern::Bind(lid) => out.push(*lid),
             spock_ir::Pattern::Tuple(ps)
@@ -280,6 +283,7 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             return false;
         }
         match &e.kind {
+            ExprKind::BitVec(_) => false,
             ExprKind::Bool(_)
             | ExprKind::Int(_)
             | ExprKind::Atom(..)
@@ -628,7 +632,7 @@ fn ty_in_epr(
 ) -> bool {
     match &program.tys[ty.index()] {
         Type::Bool => true,
-        Type::Int | Type::Range { .. } | Type::Seq(_) => false,
+        Type::Int | Type::BitVec(_) | Type::Range { .. } | Type::Seq(_) => false,
         Type::Tuple(tys) => tys.iter().all(|&t| ty_in_epr(program, t, forbid_abstract, visiting)),
         Type::Set(et) => key_ty_in_epr(program, *et, visiting),
         Type::Map(kt, vt) => {
@@ -663,7 +667,12 @@ fn ty_in_epr(
 fn key_ty_in_epr(program: &Program, ty: Ty, visiting: &mut FxHashSet<TypeId>) -> bool {
     match &program.tys[ty.index()] {
         Type::Bool => true,
-        Type::Int | Type::Range { .. } | Type::Seq(_) | Type::Set(_) | Type::Map(_, _) => false,
+        Type::Int
+        | Type::BitVec(_)
+        | Type::Range { .. }
+        | Type::Seq(_)
+        | Type::Set(_)
+        | Type::Map(_, _) => false,
         Type::Tuple(tys) => tys.iter().all(|&t| key_ty_in_epr(program, t, visiting)),
         Type::Def(tid) => {
             if !visiting.insert(*tid) {
@@ -725,7 +734,7 @@ fn domain_in_epr(program: &Program, dom: &Domain) -> bool {
 fn pattern_in_epr(p: &Pattern) -> bool {
     match p {
         Pattern::Wild | Pattern::Bind(_) | Pattern::Bool(_) | Pattern::Atom(_, _) => true,
-        Pattern::Int(_) => false,
+        Pattern::Int(_) | Pattern::BitVec(_) => false,
         Pattern::Ctor(_, _, pats) | Pattern::Tuple(pats) | Pattern::Or(pats) => {
             pats.iter().all(pattern_in_epr)
         }
@@ -738,9 +747,11 @@ fn expr_in_epr(program: &Program, e: &Expr) -> bool {
     }
     match &e.kind {
         ExprKind::Bool(_) | ExprKind::Atom(_, _) | ExprKind::Const(_) | ExprKind::Local(_) => true,
-        ExprKind::Int(_) | ExprKind::Seq(_) | ExprKind::Choose { .. } | ExprKind::Enabled(_, _) => {
-            false
-        }
+        ExprKind::Int(_)
+        | ExprKind::BitVec(_)
+        | ExprKind::Seq(_)
+        | ExprKind::Choose { .. }
+        | ExprKind::Enabled(_, _) => false,
         ExprKind::Field(base, _) | ExprKind::Component(base, _) => expr_in_epr(program, base),
         ExprKind::Index(m, k) => expr_in_epr(program, m) && expr_in_epr(program, k),
         ExprKind::Unary(UnOp::Not, x) => expr_in_epr(program, x),
@@ -1327,7 +1338,7 @@ fn domain_has_abstract(program: &Program, dom: &Domain) -> bool {
 
 fn ty_contains_abstract(program: &Program, ty: Ty) -> bool {
     match &program.tys[ty.index()] {
-        Type::Bool | Type::Int | Type::Range { .. } | Type::Seq(_) => false,
+        Type::Bool | Type::Int | Type::BitVec(_) | Type::Range { .. } | Type::Seq(_) => false,
         Type::Tuple(tys) => tys.iter().any(|&t| ty_contains_abstract(program, t)),
         Type::Set(et) => ty_contains_abstract(program, *et),
         Type::Map(kt, vt) => {
@@ -2306,7 +2317,7 @@ impl<'a> EprCtx<'a> {
                 }
                 Some(self.or_all(&hits))
             }
-            Pattern::Int(_) => None,
+            Pattern::Int(_) | Pattern::BitVec(_) => None,
         }
     }
 

@@ -208,6 +208,10 @@ impl<'s> Heap<'s> {
         }
     }
 
+    pub(crate) fn bitvec(&mut self, value: spock_ir::bitvec::BitVec) -> Word {
+        self.writer.intern(Kind::BitVec, &crate::bitvec::entry(value))
+    }
+
     pub fn as_int(&self, w: Word) -> i64 {
         int_of(self.store, w)
     }

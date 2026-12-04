@@ -40,10 +40,13 @@ pub enum Kind {
     Seq = 4,
     /// A map: its keys and values, alternating, sorted by key.
     Map = 5,
+    /// A fixed-width scalar: `[type_code, raw_bits]` (neither is a tagged word).
+    BitVec = 6,
 }
 
 impl Kind {
-    const ALL: [Kind; 6] = [Kind::Big, Kind::Data, Kind::Tuple, Kind::Set, Kind::Seq, Kind::Map];
+    const ALL: [Kind; 7] =
+        [Kind::Big, Kind::Data, Kind::Tuple, Kind::Set, Kind::Seq, Kind::Map, Kind::BitVec];
 
     pub fn tag(self) -> Tag {
         match self {
@@ -53,6 +56,7 @@ impl Kind {
             Kind::Set => Tag::Set,
             Kind::Seq => Tag::Seq,
             Kind::Map => Tag::Map,
+            Kind::BitVec => Tag::BitVec,
         }
     }
 }

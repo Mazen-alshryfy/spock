@@ -94,7 +94,7 @@ fn collect_ty_consts(p: &Program, ty: ir::Ty, seen: &mut [bool], mut f: impl FnM
         }
         seen[t.index()] = true;
         match p.ty(t) {
-            ir::Type::Bool | ir::Type::Int => {}
+            ir::Type::Bool | ir::Type::Int | ir::Type::BitVec(_) => {}
             ir::Type::Range { lo, hi } => {
                 f(*lo);
                 f(*hi);
@@ -234,7 +234,11 @@ fn expr(e: &mut Expr, new: &[ConstId]) {
 fn expr_inner(e: &mut Expr, new: &[ConstId]) {
     match &mut e.kind {
         ExprKind::Const(id) => *id = new[id.index()],
-        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Atom(..) | ExprKind::Local(_) => {}
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::BitVec(_)
+        | ExprKind::Atom(..)
+        | ExprKind::Local(_) => {}
         ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => expr(a, new),
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
             expr(a, new);

@@ -32,6 +32,8 @@ pub enum Tag {
     Seq = 8,
     /// A map: its keys and values, alternating, sorted by key.
     Map = 9,
+    /// A fixed-width scalar, in the store.
+    BitVec = 10,
 }
 
 const TAG_SHIFT: u32 = 56;
@@ -98,6 +100,7 @@ impl Word {
             7 => Tag::Set,
             8 => Tag::Seq,
             9 => Tag::Map,
+            10 => Tag::BitVec,
             tag => unreachable!("a word with tag {tag}"),
         }
     }

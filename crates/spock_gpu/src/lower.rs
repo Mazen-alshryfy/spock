@@ -466,6 +466,7 @@ fn program_may_shrink_maps(program: &Program) -> bool {
             }
             ExprKind::Bool(_)
             | ExprKind::Int(_)
+            | ExprKind::BitVec(_)
             | ExprKind::Atom(..)
             | ExprKind::Const(_)
             | ExprKind::Local(_) => false,
@@ -523,6 +524,13 @@ pub(crate) fn probability_eligibility(program: &Program) -> Result<(), Ineligibl
     Ok(())
 }
 
+pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), Ineligible> {
+    if program.uses_bitvec() {
+        return Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU));
+    }
+    Ok(())
+}
+
 /// Checks eligibility and lowers `program` to a `PackedProgram` with `int_bits` signed width
 /// and `seq_cap` bounded-sequence capacity.
 pub fn lower(
@@ -533,6 +541,7 @@ pub fn lower(
     seq_cap: u32,
     skip_liveness: bool,
 ) -> Result<PackedProgram, Ineligible> {
+    bitvec_eligibility(program)?;
     probability_eligibility(program)?;
     branching_eligibility(program)?;
     if !skip_liveness && !program.model.properties.is_empty() {
@@ -2375,6 +2384,7 @@ impl<'a> LowerCtx<'a> {
         match &expr.kind {
             ExprKind::Bool(b) => Ok(Sym::Const(Value::Bool(*b))),
             ExprKind::Int(n) => Ok(Sym::Const(Value::Int(*n))),
+            ExprKind::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
             ExprKind::Atom(tid, idx) => Ok(Sym::Const(Value::Atom(*tid, *idx))),
             ExprKind::Const(cid) => Ok(Sym::Const(self.consts[cid.index()].clone())),
             ExprKind::Local(lid) => env
@@ -3892,6 +3902,7 @@ impl<'a> LowerCtx<'a> {
         ret_ty: Ty,
     ) -> Result<Sym, Ineligible> {
         match b {
+            Builtin::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
             Builtin::Len => {
                 // Fold (lo..=hi).len() and (lo..hi).len() directly without materializing the range.
                 if let ExprKind::Builtin(rb @ (Builtin::RangeSet | Builtin::RangeSetExcl), rargs) =
@@ -7208,6 +7219,7 @@ impl<'a> LowerCtx<'a> {
                 }),
                 env2,
             )),
+            Pattern::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
             Pattern::Int(n) => Ok((
                 Some(PExpr::Bin {
                     op: PBinOp::Eq,
@@ -7449,6 +7461,7 @@ pub fn program_prefers_unsigned3(program: &Program, init_states: &[Vec<Value>]) 
     fn val_fits_u3(v: &Value) -> bool {
         match v {
             Value::Int(n) => (0..=7).contains(n),
+            Value::BitVec(_) => false,
             Value::Struct(_, fs)
             | Value::Tuple(fs)
             | Value::Ctor(_, _, fs)
@@ -7461,6 +7474,7 @@ pub fn program_prefers_unsigned3(program: &Program, init_states: &[Vec<Value>]) 
     fn expr_has_neg_or_sub(e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Int(n) => *n < 0,
+            ExprKind::BitVec(_) => true,
             ExprKind::Unary(UnOp::Neg, _) | ExprKind::Binary(BinOp::Sub, _, _) => true,
             ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => {
                 expr_has_neg_or_sub(a)

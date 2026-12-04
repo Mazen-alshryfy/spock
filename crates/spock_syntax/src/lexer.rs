@@ -10,6 +10,8 @@ pub enum Tok {
     /// Non-negative magnitude of an integer literal (up to `1u64 << 63` so `-9223372036854775808`
     /// can be folded into `i64::MIN` by the parser).
     Int(u64),
+    /// An unchecked fixed-width literal, retaining the digits and exact suffix.
+    BitVec(String),
     Keyword(Keyword),
     Punct(Punct),
     Eof,
@@ -72,7 +74,7 @@ macro_rules! puncts {
             }
         }
 
-        #[derive(Logos, Clone, Copy, Debug, PartialEq)]
+        #[derive(Logos, Debug, PartialEq)]
         #[logos(error = Problem)]
         #[logos(skip r"[ \t\n\x0C\r]+")]
         // A line comment runs to the end of its line, which is what "greedy" warns of.
@@ -83,6 +85,8 @@ macro_rules! puncts {
             Word,
             #[regex("[0-9][0-9_]*", number)]
             Int(u64),
+            #[regex("[0-9][0-9_]*[iu](8|16|32|64)", bitvec)]
+            BitVec(String),
             #[token("/*", block_comment)]
             BlockComment,
             $(#[token($text, |_| Punct::$variant)])*
@@ -120,6 +124,7 @@ puncts! {
     OrOr = "||",
     Pipe = "|",
     Amp = "&",
+    Caret = "^",
     Plus = "+",
     PlusPlus = "++",
     Minus = "-",
@@ -154,6 +159,14 @@ fn number(lexer: &mut Lexer<Lexeme>) -> Result<u64, Problem> {
         return Err(Problem::NumberRunsIntoName);
     }
     Ok(value)
+}
+
+fn bitvec(lexer: &mut Lexer<Lexeme>) -> Result<String, Problem> {
+    if lexer.remainder().starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        lexer.bump(1);
+        return Err(Problem::NumberRunsIntoName);
+    }
+    Ok(lexer.slice().to_owned())
 }
 
 /// Skips a `/* */` comment, which may hold others. One that never ends is an error at its
@@ -198,6 +211,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 None => Tok::Ident(lexer.slice().to_owned()),
             },
             Ok(Lexeme::Int(value)) => Tok::Int(value),
+            Ok(Lexeme::BitVec(raw)) => Tok::BitVec(raw),
             Ok(Lexeme::Punct(punct)) => Tok::Punct(punct),
             // A block comment is skipped, or is an error.
             Ok(Lexeme::BlockComment) => continue,
@@ -229,6 +243,7 @@ impl Tok {
         match self {
             Tok::Ident(name) => format!("`{name}`"),
             Tok::Int(n) => format!("`{n}`"),
+            Tok::BitVec(raw) => format!("`{raw}`"),
             Tok::Keyword(k) => format!("`{}`", k.text()),
             Tok::Punct(p) => format!("`{}`", p.text()),
             Tok::Eof => "the end of the file".to_owned(),

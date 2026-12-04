@@ -182,6 +182,7 @@ pub struct Encoded<'p> {
 impl Encoded<'_> {
     pub(crate) fn sort(&self, ty: spock_ir::Ty) -> String {
         match &self.program.tys[ty.index()] {
+            spock_ir::Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
             spock_ir::Type::Bool => "Bool".to_owned(),
             spock_ir::Type::Int | spock_ir::Type::Range { .. } => "Int".to_owned(),
             spock_ir::Type::Def(id) => format!("T_{}", id.0),
@@ -270,9 +271,23 @@ impl Encoded<'_> {
 /// When targeting `cvc5`, avoids Z3-only extensions (`(_ map ...)` and `(lambda ...)`) by
 /// emitting standard SMT-LIB2 Skolem arrays with pointwise `forall` axioms.
 pub fn encode_for(program: &Program, solver: crate::Solver) -> Result<Encoded<'_>, EncodeError> {
+    bitvec_eligibility(program)?;
     probability_eligibility(program)?;
     let enc = Encoder::new(program, matches!(solver, crate::Solver::Cvc5));
     enc.run()
+}
+
+const BITVEC_UNSUPPORTED: &str = "SMT does not support fixed-width integers";
+
+fn bitvec_error(span: Option<Span>) -> EncodeError {
+    EncodeError::new(BITVEC_UNSUPPORTED, span)
+}
+
+pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), EncodeError> {
+    if program.uses_bitvec() {
+        return Err(bitvec_error(Some(program.model.span)));
+    }
+    Ok(())
 }
 
 const RANDOM_UNSUPPORTED: &str =
@@ -334,6 +349,7 @@ enum ErasedTy {
 
 fn erase_ty(p: &Program, ty: Ty) -> ErasedTy {
     match &p.tys[ty.index()] {
+        Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
         Type::Bool => ErasedTy::Bool,
         Type::Int | Type::Range { .. } => ErasedTy::Int,
         Type::Def(id) => ErasedTy::Def(*id),
@@ -578,6 +594,7 @@ impl<'p> Encoder<'p> {
 
     pub(crate) fn sort(&self, ty: Ty) -> String {
         match &self.p.tys[ty.index()] {
+            Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
             Type::Bool => "Bool".to_owned(),
             Type::Int | Type::Range { .. } => "Int".to_owned(),
             Type::Def(id) => format!("T_{}", id.0),
@@ -817,6 +834,7 @@ impl<'p> Encoder<'p> {
 
     fn collect_dt_deps(&self, ty: Ty, out: &mut Vec<DtNode>) {
         match &self.p.tys[ty.index()] {
+            Type::BitVec(_) => {}
             Type::Bool | Type::Int | Type::Range { .. } => {}
             Type::Def(id) => {
                 if matches!(
@@ -946,7 +964,7 @@ impl<'p> Encoder<'p> {
                     continue;
                 }
                 let need = match &self.p.tys[i] {
-                    Type::Bool | Type::Int => false,
+                    Type::Bool | Type::Int | Type::BitVec(_) => false,
                     Type::Range { .. } => true,
                     Type::Set(e) | Type::Seq(e) => flags[e.index()],
                     Type::Map(k, v) => flags[k.index()] || flags[v.index()],
@@ -1033,6 +1051,7 @@ impl<'p> Encoder<'p> {
                 }
                 TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
             },
+            Type::BitVec(_) => return Err(bitvec_error(None)),
             Type::Bool | Type::Int | Type::Range { .. } => {}
         }
         let sort = self.sort(ty);
@@ -1045,6 +1064,7 @@ impl<'p> Encoder<'p> {
 
     fn typeok_expr(&self, ty: Ty, var: &str) -> String {
         match &self.p.tys[ty.index()] {
+            Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
             Type::Bool | Type::Int => "true".to_owned(),
             Type::Range { lo, hi } => format!("(and (<= c_{} {var}) (<= {var} c_{}))", lo.0, hi.0),
             Type::Set(e) => {
@@ -1948,6 +1968,7 @@ impl<'p> Encoder<'p> {
                 "true".to_owned()
             }
             Pattern::Bool(b) => format!("(= {scr} {b})"),
+            Pattern::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
             Pattern::Int(n) => format!("(= {scr} {})", smt_int(*n)),
             Pattern::Atom(tid, a) => format!("(= {scr} T_{}_a{a})", tid.0),
             Pattern::Ctor(tid, ci, pats) => {
@@ -2019,7 +2040,7 @@ impl<'p> Encoder<'p> {
     fn enumerate_elements(&self, ty: Ty, limit: usize, allow_range: bool) -> Option<Vec<String>> {
         match &self.p.tys[ty.index()] {
             Type::Bool => Some(vec!["false".to_owned(), "true".to_owned()]),
-            Type::Int | Type::Seq(_) => None,
+            Type::Int | Type::BitVec(_) | Type::Seq(_) => None,
             Type::Range { lo, hi } => {
                 if !allow_range {
                     return None;
@@ -2179,6 +2200,7 @@ impl<'p> Encoder<'p> {
     /// element of a finite set literal `choose x in {e1, ..., ek} { P(x) }`.
     fn smt_value_lt(&self, ty: Ty, a: &str, b: &str) -> Option<String> {
         match &self.p.tys[ty.index()] {
+            Type::BitVec(_) => None,
             Type::Bool => Some(format!("(and (not {a}) {b})")),
             Type::Int | Type::Range { .. } => Some(format!("(< {a} {b})")),
             Type::Tuple(es) => {
@@ -2981,6 +3003,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     fn expr_inner(&mut self, e: &Expr) -> Result<String, EncodeError> {
         match &e.kind {
             ExprKind::Bool(b) => Ok(b.to_string()),
+            ExprKind::BitVec(_) => Err(bitvec_error(Some(e.span))),
             ExprKind::Int(n) => Ok(smt_int(*n)),
             ExprKind::Atom(tid, a) => Ok(format!("T_{}_a{a}", tid.0)),
             ExprKind::Const(id) => Ok(format!("c_{}", id.0)),
@@ -4326,6 +4349,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         span: Span,
     ) -> Result<String, EncodeError> {
         match b {
+            Builtin::BitVec(_) => Err(bitvec_error(args.first().map(|arg| arg.span))),
             Builtin::Len => {
                 let target = &args[0];
                 match &self.enc.p.tys[target.ty.index()] {
@@ -5956,7 +5980,11 @@ fn expr_uses_unbound_const(p: &Program, e: &Expr) -> bool {
                     Some(v) => go(p, v, seen),
                 }
             }
-            ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Atom(..) | ExprKind::Local(_) => false,
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::BitVec(_)
+            | ExprKind::Atom(..)
+            | ExprKind::Local(_) => false,
             ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
                 go(p, x, seen)
             }
@@ -6039,6 +6067,7 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
             ExprKind::Map(ps) if ps.len() >= 2 => true,
             ExprKind::Bool(_)
             | ExprKind::Int(_)
+            | ExprKind::BitVec(_)
             | ExprKind::Atom(..)
             | ExprKind::Const(_)
             | ExprKind::Local(_) => false,
@@ -6135,7 +6164,8 @@ fn expr_needs_skolem(e: &Expr) -> bool {
         | ExprKind::Int(_)
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
-        | ExprKind::Local(_) => false,
+        | ExprKind::Local(_)
+        | ExprKind::BitVec(_) => false,
         ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
             expr_needs_skolem(x)
         }
@@ -6195,7 +6225,8 @@ fn collect_callees(e: &Expr, out: &mut Vec<FnId>) {
         | ExprKind::Int(_)
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
-        | ExprKind::Local(_) => {}
+        | ExprKind::Local(_)
+        | ExprKind::BitVec(_) => {}
         ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
             collect_callees(x, out);
         }
@@ -6323,7 +6354,7 @@ fn ty_abstract_arity(
     visiting: &mut FxHashSet<usize>,
 ) -> SortArity {
     match &p.tys[ty.index()] {
-        Type::Bool | Type::Int | Type::Range { .. } => SortArity::Finite(0),
+        Type::Bool | Type::Int | Type::BitVec(_) | Type::Range { .. } => SortArity::Finite(0),
         Type::Def(tid) => type_def_abstract_arity(p, tid.index(), target_id, visiting),
         Type::Tuple(elems) => {
             let mut acc = SortArity::Finite(0);

@@ -104,6 +104,31 @@ fn values_print_as_spock_writes_them() {
 }
 
 #[test]
+fn a_legacy_inline_integer_range_loads_and_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("legacy-range.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State {
+                require self.x < 2;
+                State { x: self.x + 1 }
+            }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    // This invokes the selected profile's CLI, also in cargo test --release.
+    let run = spock(&["check", spec.to_str().unwrap(), "--no-cache"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.starts_with("m: ok, 3 distinct states, depth 3 ("), "{}", run.stdout);
+}
+
+#[test]
 fn a_range_check_points_at_the_field() {
     let run = spock(&["check", "crates/spock/tests/fixtures/range.spock"]);
     assert_eq!(run.code, 12);

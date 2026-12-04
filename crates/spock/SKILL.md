@@ -213,11 +213,19 @@ other branch of an `if`.
 | `Bool` | `true`, `false` |
 | `Int` | 64-bit integers; overflow is an error in `spock check` (`spock prove` and `--symbolic` use unbounded integers, RFD0009) |
 | `lo..hi`, `lo..=hi` | integers in a range, with constant bounds |
+| `u8`…`u64`, `i8`…`i64` | nominal fixed-width integers: `255u8`, `-128i8`, `18446744073709551615u64` |
 | `Set<T>`, `Map<K, V>`, `Seq<T>` | finite sets, maps and sequences; sequences index from 0 |
 | `(A, B)`, `Option<T>` | tuples, and `None` or `Some(x)` |
 
 A state's field whose type has a range in it is checked on every state reached, as TLC
 checks `TypeOK`. A state where `x: 0..=2` holds 3 violates the invariant `State.x: 0..=2`.
+
+For wrapping rather than checked addition, write `n.wrapping_add(1u8)` on a `u8`;
+`n.saturating_add(1u8)` clamps at 255. Cast explicitly with `.to_u8()` or `.to_int()`.
+Fixed-width operations, bitwise operators and shifts preserve their type; enumerate
+an explicit set, not the full type. The CPU VM and machine-code paths are supported;
+SMT and packed GPU lowering are not. JSON uses `{"type":"u8","value":"255"}` rather
+than a number. Try `spock test specs/packet_sequence.spock`.
 
 ### Functions and actions
 

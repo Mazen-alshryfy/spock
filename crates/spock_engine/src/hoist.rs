@@ -170,6 +170,7 @@ impl<'p> Hoist<'p> {
             fails |= match &e.kind {
                 ExprKind::Bool(_)
                 | ExprKind::Int(_)
+                | ExprKind::BitVec(_)
                 | ExprKind::Atom(..)
                 | ExprKind::Const(_)
                 | ExprKind::Local(_)
@@ -239,7 +240,8 @@ impl<'p> Hoist<'p> {
                     | Builtin::Tail
                     | Builtin::Slice
                     | Builtin::Min
-                    | Builtin::Max => true,
+                    | Builtin::Max
+                    | Builtin::BitVec(_) => true,
                 },
                 ExprKind::Call(f, _) => {
                     calls.push(*f);

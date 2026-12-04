@@ -127,6 +127,8 @@ pub enum Type {
     /// A finite sequence, indexed from 0.
     Seq(Ty),
     Tuple(Vec<Ty>),
+    /// A nominal machine integer, distinct even from an Int or a range with the same bounds.
+    BitVec(bitvec::BitVecType),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -362,6 +364,8 @@ pub enum ExprKind {
     },
     /// Whether `action(args)` has a successor.
     Enabled(ActionId, Vec<Expr>),
+    /// A checked literal including its signedness and width, with all 64 bits intact.
+    BitVec(bitvec::BitVec),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -445,6 +449,8 @@ pub enum Builtin {
     /// `Set<Int> -> Int`, an error if empty.
     Min,
     Max,
+    /// Arithmetic, order, bits or an explicit checked conversion on machine integers.
+    BitVec(bitvec::BvOp),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -459,6 +465,7 @@ pub enum Pattern {
     Tuple(Vec<Pattern>),
     /// Alternatives, which bind the same locals.
     Or(Vec<Pattern>),
+    BitVec(bitvec::BitVec),
 }
 
 /// What a model checks. The functions it names have these shapes, which
@@ -646,6 +653,7 @@ impl Expr {
         match &self.kind {
             ExprKind::Bool(_)
             | ExprKind::Int(_)
+            | ExprKind::BitVec(_)
             | ExprKind::Atom(..)
             | ExprKind::Const(_)
             | ExprKind::Local(_) => {}
@@ -738,12 +746,12 @@ impl Program {
 
     /// Whether the values of `ty` can be listed, as a [`Domain::Type`] needs: it has no `Int`
     /// or `Seq`, also inside sets, maps, tuples and named types, and no named type in it
-    /// contains itself.
+    /// contains itself. Full bit-vector type enumeration is not implemented; use an explicit set.
     pub fn finite(&self, ty: Ty) -> bool {
         fn finite(p: &Program, ty: Ty, open: &mut Vec<TypeId>) -> bool {
             match p.ty(ty) {
                 Type::Bool | Type::Range { .. } => true,
-                Type::Int | Type::Seq(_) => false,
+                Type::Int | Type::Seq(_) | Type::BitVec(_) => false,
                 Type::Set(t) => finite(p, *t, open),
                 Type::Map(k, v) => finite(p, *k, open) && finite(p, *v, open),
                 Type::Tuple(items) => items.iter().all(|t| finite(p, *t, open)),
@@ -774,7 +782,7 @@ impl Program {
     pub fn ty_consts(&self, ty: Ty, f: &mut impl FnMut(ConstId)) {
         fn walk(p: &Program, ty: Ty, f: &mut impl FnMut(ConstId), seen: &mut Vec<TypeId>) {
             match p.ty(ty) {
-                Type::Bool | Type::Int => {}
+                Type::Bool | Type::Int | Type::BitVec(_) => {}
                 Type::Range { lo, hi } => {
                     f(*lo);
                     f(*hi);
@@ -864,6 +872,7 @@ impl Program {
                 match program.ty(ty) {
                     Type::Bool => write!(f, "Bool"),
                     Type::Int => write!(f, "Int"),
+                    Type::BitVec(ty) => write!(f, "{ty}"),
                     Type::Range { lo, hi } => write!(
                         f,
                         "{}..={}",
@@ -912,6 +921,7 @@ fn drain_ir_expr(work: &mut Vec<DropItem>, kind: ExprKind) {
     match kind {
         ExprKind::Bool(_)
         | ExprKind::Int(_)
+        | ExprKind::BitVec(_)
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
         | ExprKind::Local(_) => {}
@@ -1099,6 +1109,7 @@ fn drain(mut work: Vec<DropItem>) {
                 Pattern::Wild
                 | Pattern::Bool(_)
                 | Pattern::Int(_)
+                | Pattern::BitVec(_)
                 | Pattern::Bind(_)
                 | Pattern::Atom(..) => {}
                 Pattern::Ctor(_, _, items) | Pattern::Tuple(items) | Pattern::Or(items) => {

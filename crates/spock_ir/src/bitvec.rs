@@ -1,13 +1,17 @@
 //! Fixed-width integer semantics shared by the front end and execution backends.
 //!
 //! Mirrors `TypedTLA/{Syntax,Eval,Order,BitVec}.lean`. This module defines the numeric
-//! kernel only; it does not add these types or operations to the language or IR.
+//! kernel and the typed operations a backend receives after lowering.
 
 use std::cmp::Ordering;
 use std::fmt;
 
 mod codec;
+mod ir;
 pub use codec::ParseBitVecError;
+pub use ir::BvOp;
+
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntWidth {
@@ -68,27 +72,27 @@ impl fmt::Display for BitVecType {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArithMode {
     Checked,
     Wrapping,
     Saturating,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArithOp {
     Add,
     Sub,
     Mul,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DivRemOp {
     Div,
     Rem,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BitOp {
     And,
     Or,

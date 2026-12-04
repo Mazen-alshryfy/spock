@@ -1140,6 +1140,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let w = self.heap.int(*n);
                 self.konst(w)
             }
+            ExprKind::BitVec(v) => {
+                let w = self.heap.bitvec(*v);
+                self.konst(w)
+            }
             ExprKind::Atom(ty, i) => self.konst(Word::atom(ty.0, *i)),
             ExprKind::Const(id) => self.konst(self.consts[id.index()]),
             ExprKind::Local(l) => match self.bound(scope, *l)? {
@@ -1190,7 +1194,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 )
             }
             ExprKind::Binary(op, a, b) => self.binary(*op, a, b, scope)?,
-            ExprKind::Builtin(b, args) => self.builtin(*b, args, scope)?,
+            ExprKind::Builtin(b, args) => {
+                if let Builtin::BitVec(op) = b {
+                    op.check_types(p, args, e.ty).map_err(|why| self.error(why))?;
+                }
+                self.builtin(*b, args, scope)?
+            }
             ExprKind::Call(f, args) => self.call(*f, args, scope)?,
             ExprKind::If { .. } | ExprKind::Let { .. } => self.chain(e, scope)?,
             ExprKind::Match { scrutinee, arms } => {
@@ -1315,7 +1324,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// `FOLD_MAX` of them. Such a value is built once, when compiling.
     fn is_literal(&self, e: &Expr) -> bool {
         let leaf = |e: &Expr| match &e.kind {
-            ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Atom(..) => true,
+            ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::BitVec(_) | ExprKind::Atom(..) => true,
             ExprKind::Const(id) => id.index() < self.consts.len(),
             ExprKind::Ctor(_, _, fields) => fields.is_empty(),
             _ => false,
@@ -1385,6 +1394,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         };
         match &e.kind {
             ExprKind::Bool(b) => Word::bool(*b),
+            ExprKind::BitVec(v) => self.heap.bitvec(*v),
             ExprKind::Atom(ty, i) => Word::atom(ty.0, *i),
             ExprKind::Const(id) => self.consts[id.index()],
             ExprKind::Int(_) | ExprKind::Unary(..) | ExprKind::Binary(..) => {
@@ -1573,6 +1583,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Builtin::Elements => self.op1(Op1::Elements, arg(0)),
             Builtin::Min => self.op1(Op1::Min, arg(0)),
             Builtin::Max => self.op1(Op1::Max, arg(0)),
+            Builtin::BitVec(op) => {
+                let dst = self.reg();
+                self.emit(Inst::BitVec { op, dst, a: arg(0), b: regs.get(1).copied() });
+                dst
+            }
         })
     }
 
@@ -1793,6 +1808,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let w = self.heap.int(*n);
                 self.test_eq(v, w, fail);
             }
+            Pattern::BitVec(n) => {
+                let w = self.heap.bitvec(*n);
+                self.test_eq(v, w, fail);
+            }
             Pattern::Atom(t, i) => self.test_eq(v, Word::atom(t.0, *i), fail),
             Pattern::Ctor(t, i, fields) => {
                 let ctor = self.op1(Op1::CtorOf, v);
@@ -1865,6 +1884,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let p = self.p;
         let mut values = match p.ty(ty) {
             Type::Bool => vec![Word::FALSE, Word::TRUE],
+            Type::BitVec(_) => {
+                return Err(
+                    self.error(format!("{} can't be enumerated; use an explicit set", p.show(ty)))
+                );
+            }
             Type::Int | Type::Seq(_) => {
                 return Err(self.error(format!(
                     "{} has infinitely many values, so it can't be enumerated",

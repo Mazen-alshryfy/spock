@@ -182,10 +182,14 @@ enum Assoc {
     None,
 }
 
-const PREFIX_LEVEL: u8 = 10;
-/// The level of a binder's domain and a range's bounds: `|` and tighter.
+/// The level of a binder's value domain: `|` and tighter.
 const DOMAIN_LEVEL: u8 = 5;
-const SUM_LEVEL: u8 = 8;
+const RANGE_LEVEL: u8 = 8;
+const SHIFT_LEVEL: u8 = RANGE_LEVEL + 1;
+// Type ranges parse each bound at SUM_LEVEL, which must exclude `..` and `..=`.
+const SUM_LEVEL: u8 = SHIFT_LEVEL + 1;
+const PRODUCT_LEVEL: u8 = SUM_LEVEL + 1;
+const PREFIX_LEVEL: u8 = PRODUCT_LEVEL + 1;
 
 enum Infix {
     Binary(BinaryOp),
@@ -207,15 +211,16 @@ fn infix(tok: &Tok) -> Option<(Infix, u8, Assoc)> {
             Punct::Gt => binary(Gt, 4, Assoc::None),
             Punct::Ge => binary(Ge, 4, Assoc::None),
             Punct::Pipe => binary(Union, 5, Assoc::Left),
-            Punct::Amp => binary(Intersect, 6, Assoc::Left),
-            Punct::DotDot => Some((Infix::Range { inclusive: false }, 7, Assoc::None)),
-            Punct::DotDotEq => Some((Infix::Range { inclusive: true }, 7, Assoc::None)),
-            Punct::Plus => binary(Add, 8, Assoc::Left),
-            Punct::Minus => binary(Sub, 8, Assoc::Left),
-            Punct::PlusPlus => binary(Concat, 8, Assoc::Left),
-            Punct::Star => binary(Mul, 9, Assoc::Left),
-            Punct::Slash => binary(Div, 9, Assoc::Left),
-            Punct::Percent => binary(Rem, 9, Assoc::Left),
+            Punct::Caret => binary(Xor, 6, Assoc::Left),
+            Punct::Amp => binary(Intersect, 7, Assoc::Left),
+            Punct::DotDot => Some((Infix::Range { inclusive: false }, RANGE_LEVEL, Assoc::None)),
+            Punct::DotDotEq => Some((Infix::Range { inclusive: true }, RANGE_LEVEL, Assoc::None)),
+            Punct::Plus => binary(Add, SUM_LEVEL, Assoc::Left),
+            Punct::Minus => binary(Sub, SUM_LEVEL, Assoc::Left),
+            Punct::PlusPlus => binary(Concat, SUM_LEVEL, Assoc::Left),
+            Punct::Star => binary(Mul, PRODUCT_LEVEL, Assoc::Left),
+            Punct::Slash => binary(Div, PRODUCT_LEVEL, Assoc::Left),
+            Punct::Percent => binary(Rem, PRODUCT_LEVEL, Assoc::Left),
             _ => None,
         },
         Tok::Keyword(Keyword::In) => binary(In, 4, Assoc::None),
@@ -866,7 +871,7 @@ impl Parser {
         let res = (|| {
             let mut lhs = self.prefix(r)?;
             let mut last_level = None;
-            while let Some((op, level, assoc)) = infix(self.peek()) {
+            while let Some((op, level, assoc, tokens)) = self.infix() {
                 if level < min_level {
                     break;
                 }
@@ -880,7 +885,9 @@ impl Parser {
                         format!("{what} don't chain: add parentheses"),
                     ));
                 }
-                self.bump();
+                for _ in 0..tokens {
+                    self.bump();
+                }
                 self.depth += COST_CHAIN;
                 let next = if assoc == Assoc::Right { level } else { level + 1 };
                 let rhs = self.binary(next, r)?;
@@ -902,7 +909,32 @@ impl Parser {
         res
     }
 
+    /// Only adjacent angle tokens in infix position make a shift. In a type,
+    /// e.g. `Set<Set<u8>>`, each `>` remains a separate generic closer.
+    fn infix(&self) -> Option<(Infix, u8, Assoc, usize)> {
+        let op = match (self.peek(), self.peek_at(1)) {
+            (Tok::Punct(Punct::Lt), Tok::Punct(Punct::Lt)) => Some(BinaryOp::Shl),
+            (Tok::Punct(Punct::Gt), Tok::Punct(Punct::Gt)) => Some(BinaryOp::Shr),
+            _ => None,
+        };
+        if let Some(op) = op
+            && self.span().hi == self.tokens[self.pos + 1].span.lo
+        {
+            return Some((Infix::Binary(op), SHIFT_LEVEL, Assoc::Left, 2));
+        }
+        infix(self.peek()).map(|(op, level, assoc)| (op, level, assoc, 1))
+    }
+
+    fn negative_bitvec(&self) -> bool {
+        self.at(Punct::Minus)
+            && matches!(self.peek_at(1), Tok::BitVec(_))
+            && self.span().hi == self.tokens[self.pos + 1].span.lo
+    }
+
     fn prefix(&mut self, r: Restrict) -> Result<Expr> {
+        if self.negative_bitvec() {
+            return self.postfix(r);
+        }
         let op = match self.peek() {
             Tok::Punct(Punct::Bang) => UnaryOp::Not,
             Tok::Punct(Punct::Minus) => UnaryOp::Neg,
@@ -1053,6 +1085,14 @@ impl Parser {
             Tok::Int(n) => {
                 let span = self.bump().span;
                 Ok(expr(ExprKind::Int(fit_i64(n, span)?), span))
+            }
+            Tok::BitVec(raw) => Ok(expr(ExprKind::BitVec(raw), self.bump().span)),
+            Tok::Punct(Punct::Minus) if self.negative_bitvec() => {
+                self.bump();
+                let Token { tok: Tok::BitVec(raw), span } = self.bump() else {
+                    unreachable!("a fixed-width literal follows the minus");
+                };
+                Ok(expr(ExprKind::BitVec(format!("-{raw}")), span))
             }
             Tok::Keyword(Keyword::True) => Ok(expr(ExprKind::Bool(true), self.bump().span)),
             Tok::Keyword(Keyword::False) => Ok(expr(ExprKind::Bool(false), self.bump().span)),
@@ -1381,9 +1421,13 @@ impl Parser {
                 let span = self.bump().span;
                 Ok(pattern(PatternKind::Int(fit_i64(n, span)?), span))
             }
+            Tok::BitVec(raw) => Ok(pattern(PatternKind::BitVec(raw), self.bump().span)),
             Tok::Punct(Punct::Minus) => {
                 self.bump();
                 match self.peek().clone() {
+                    Tok::BitVec(raw) => {
+                        Ok(pattern(PatternKind::BitVec(format!("-{raw}")), self.bump().span))
+                    }
                     Tok::Int(n) => {
                         let span = self.bump().span;
                         let value = if n == I64_MIN_MAG { i64::MIN } else { -fit_i64(n, span)? };

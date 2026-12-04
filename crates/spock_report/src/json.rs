@@ -621,7 +621,8 @@ impl Serialize for Fields<'_> {
 
 /// A value as serde writes the Rust type it would be: a struct is an object, a tuple, a set or
 /// a sequence an array, a map an array of `[key, value]`, an atom or a constructor without
-/// fields its name, and a constructor with fields `{ "Name": payload }`.
+/// fields its name, and a constructor with fields `{ "Name": payload }`. Fixed-width
+/// integers use their tagged decimal-string wire format, not a JSON number.
 struct JsonValue<'a> {
     program: &'a Program,
     value: &'a Value,
@@ -633,6 +634,7 @@ impl Serialize for JsonValue<'_> {
         match self.value {
             Value::Bool(b) => s.serialize_bool(*b),
             Value::Int(n) => s.serialize_i64(*n),
+            Value::BitVec(bits) => bits.serialize(s),
             Value::Atom(ty, index) => {
                 let def = program.def(*ty);
                 match &def.kind {

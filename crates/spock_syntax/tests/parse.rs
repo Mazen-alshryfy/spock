@@ -2,12 +2,32 @@
 
 use spock_syntax::{ast::*, parse, parse_changes, parse_expr, parse_path};
 
+#[test]
+fn shifts_do_not_consume_generic_closers_and_bind_between_addition_and_bitwise() {
+    let e = parse_expr("!0u8 | 1u8 ^ 2u8 & 3u8 << 4u8 + 5u8 >> 6u8").unwrap();
+    assert_eq!(sexp(&e), "(| (! 0u8) (^ 1u8 (& 2u8 (>> (<< 3u8 (+ 4u8 5u8)) 6u8))))");
+    assert!(parse("const nested: Set<Set<u8>> = {{0u8}};").is_ok());
+    assert!(parse_expr("1u8 > > 0u8").is_err());
+    assert!(parse_expr("1u80").is_err());
+    assert!(parse_expr("1u8bad").is_err());
+    assert!(
+        matches!(&parse_expr("-128i8").unwrap().kind, ExprKind::BitVec(raw) if raw == "-128i8")
+    );
+}
+
+#[test]
+fn inline_range_fields_keep_the_range_delimiter_out_of_the_bounds() {
+    assert!(parse("struct State { x: 0..=2, y: (1 + 2)..9 * 2, n: u8 }").is_ok());
+    assert!(parse("const limits: Set<0..=2> = {1};").is_ok());
+}
+
 /// An expression as an s-expression, to test its shape.
 fn sexp(e: &Expr) -> String {
     let list = |items: &[Expr]| items.iter().map(sexp).collect::<Vec<_>>().join(" ");
     match &e.kind {
         ExprKind::Bool(b) => b.to_string(),
         ExprKind::Int(n) => n.to_string(),
+        ExprKind::BitVec(raw) => raw.clone(),
         ExprKind::Path(p) => p.text(),
         ExprKind::SelfValue => "self".into(),
         ExprKind::Hole => "_".into(),

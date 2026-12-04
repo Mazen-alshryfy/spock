@@ -30,7 +30,9 @@
 
 use std::fmt::Write as _;
 
-use spock_ir::{ActionId, Event, Program, Seen, Trace, Ty, Type, TypeDefKind, TypeId, Value};
+use spock_ir::{
+    ActionId, Event, Program, Seen, Trace, Ty, Type, TypeDefKind, TypeId, Value, bitvec::BitVec,
+};
 use spock_syntax::{
     Diagnostic, Span,
     ast::{Expr, ExprKind, PathStep, UnaryOp},
@@ -439,6 +441,14 @@ impl Reader<'_> {
             (ExprKind::Hole, _) => Ok(Seen::Unknown),
             (ExprKind::Bool(b), Type::Bool) => whole(Value::Bool(*b)),
             (ExprKind::Int(n), Type::Int | Type::Range { .. }) => whole(Value::Int(*n)),
+            (ExprKind::BitVec(raw), Type::BitVec(width)) => {
+                let bits =
+                    raw.parse::<BitVec>().map_err(|err| at.error(e.span, err.to_string()))?;
+                if bits.ty() != *width {
+                    return Err(expected(&format!("`{raw}` of type {}", bits.ty())));
+                }
+                whole(Value::BitVec(bits))
+            }
             (ExprKind::Unary { op: UnaryOp::Neg, operand }, Type::Int | Type::Range { .. }) => {
                 match operand.kind {
                     ExprKind::Int(n) => whole(Value::Int(-n)),
@@ -612,6 +622,7 @@ impl Reader<'_> {
     fn text_of(&self, e: &Expr) -> String {
         match &e.kind {
             ExprKind::Int(n) => n.to_string(),
+            ExprKind::BitVec(raw) => raw.clone(),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Path(p) => p.last().text.clone(),
             ExprKind::Set(_) | ExprKind::Map(_) => "a set or a map".to_owned(),
@@ -737,6 +748,14 @@ impl Reader<'_> {
                 "{path}: expected {}, found null (leave the field out to say it wasn't seen)",
                 self.describe(ty)
             )),
+            (_, Type::BitVec(width)) => {
+                let bits = serde_json::from_value::<BitVec>(j.clone())
+                    .map_err(|err| format!("{path}: expected a tagged {width} value: {err}"))?;
+                if bits.ty() != *width {
+                    return Err(format!("{path}: expected {width}, found {}", bits.ty()));
+                }
+                whole(Value::BitVec(bits))
+            }
             (J::Bool(b), Type::Bool) => whole(Value::Bool(*b)),
             (J::Number(n), Type::Int | Type::Range { .. }) => match n.as_i64() {
                 Some(n) => whole(Value::Int(n)),

@@ -30,3 +30,12 @@ test("a random retry is not a scheduler choice to idle", () => {
   assert.equal(report.outcome.name, "State::has_a_chance");
   assert.equal(report.trace_kind, "probability_initial");
 });
+
+test("fixed-width values make the wasm round trip without a JS number", () => {
+  const packets = source("packet_sequence");
+  assert.equal(check(packets, { model: "wrapped" }).outcome.kind, "ok");
+  const failure = check(packets, { model: "no_reuse" });
+  assert.equal(failure.outcome.name, "State::never_zero");
+  assert.deepEqual(failure.trace[0].state.stream, { type: "u64", value: "18446744073709551615" });
+  assert.deepEqual(failure.trace.at(-1).state.number, { type: "u8", value: "0" });
+});
