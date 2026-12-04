@@ -31,8 +31,13 @@ type R<T> = std::result::Result<T, Error>;
 
 /// The most instructions a model compiles to.
 const MAX_INSTS: usize = 1 << 23;
-/// The most calls inlined inside one another: deeper means a cycle through `enabled`.
+/// The most calls inlined inside one another before emitting a subroutine call (`CallFn`)
+/// instead. Keeps non-recursive call chains from exhausting the compiler's call stack —
+/// especially in wasm, where the stack is the JavaScript engine's (P2-BB, RFD0011).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_INLINED: usize = 256;
+#[cfg(target_arch = "wasm32")]
+const MAX_INLINED: usize = 16;
 /// The most elements of a finite type whose sets `Domain::Type` enumerates.
 const MAX_SET_ELEMENTS: usize = 20;
 
@@ -614,7 +619,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
     }
 
-    /// Compiles the recursive functions called so far, each into registers of its own.
+    /// Compiles the subroutine functions called so far (recursive, or past `MAX_INLINED`),
+    /// each into registers of its own.
     fn functions(&mut self) -> R<()> {
         let p = self.p;
         while let Some(f) = self.pending.pop() {
@@ -1560,7 +1566,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn call(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         let func = &p.fns[f.index()];
-        if func.recursive {
+        if func.recursive || self.inlined >= MAX_INLINED {
             let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
             let func = self.function_index(f);
             let start = self.code.args.len() as u32;
@@ -1568,12 +1574,6 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let dst = self.reg();
             self.emit(Inst::CallFn { func, args: start, dst });
             return Ok(dst);
-        }
-        if self.inlined >= MAX_INLINED {
-            return Err(self.error(format!(
-                "calls inlined more than {MAX_INLINED} deep: {} calls itself through enabled",
-                func.name
-            )));
         }
         let mut inner = Scope::new(func.locals.len());
         for (i, arg) in args.iter().enumerate() {
@@ -1586,7 +1586,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         r
     }
 
-    /// The index of a recursive function's code, which is compiled after the entries.
+    /// The index of a subroutine function's code, which is compiled after the entries.
     fn function_index(&mut self, f: FnId) -> u32 {
         if let Some(i) = self.fns.get(&f) {
             return *i;
