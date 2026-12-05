@@ -36,3 +36,14 @@ node npm/e2e/run.mjs --cli dist/npm-tarballs/spock-cli.tgz --matcher dist/npm-ta
 ```
 
 In that mode the npm consumer checks the installed lockfile entries' SHA-512 integrity against the supplied files. The CLI-only consumer must get the same native checker with Bun. Nothing in this test publishes packages or deploys a service.
+
+## Verify the public release
+
+Once both npm packages are tagged `latest` and the crates are published, run the [read-only verifier](../../.github/scripts/verify_release.py) on an Apple Silicon Mac with Python 3.11 or newer. Supply the peeled tag commit, the ID of its successful Release workflow run, and the **original ZIP** of that run's `npm-tested-tarballs` artifact. An extracted and re-zipped directory will not match the Actions digest.
+
+```sh
+python3 .github/scripts/verify_release.py --go --tag "$TAG" --commit "$COMMIT" \
+  --run-id "$RUN_ID" --tested-zip "$TESTED_ZIP"
+```
+
+The verifier compares both public npm tarballs to the exact files tested by CI, checks all five GitHub archives against the published checksums and npm binaries, and checks each published crate's checksum and source commit. It runs the tagged recovery example with the verified macOS ARM64 binary; it does not execute the other four targets. Run it while the Actions artifact is available and this version is still npm's `latest`. It needs no publishing credentials and does not replace the fresh installed-project tests.
