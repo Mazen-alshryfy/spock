@@ -112,19 +112,43 @@ spock prove specs/protocol.spock --model any_n --triage-depth 6
 spock check specs/protocol.spock --model any_n --symbolic --depth 8
 \`\`\`
 
-4. Tie the spec to your real implementation's tests:
+4. Instrument the real implementation, then connect its logs to the test plugin.
+
+   Map the state fields in the model to the code that owns them. Always extend the existing
+   structured logs or spans there to include all safely observable state relevant to the model,
+   including fields a step should leave unchanged. Record the initial state, then each modeled
+   step in order for that run: its \`action\`, actual \`args\` (without \`self\`), and resulting
+   \`state\`. Take the snapshot at the update so another operation cannot change what you report.
+
+   For example, in the warehouse cancellation code, log the counts from the committed stock
+   record. Logging just \`cancel\` cannot tell the plugin whether the reserved unit came back:
+
+\`\`\`js
+console.info({ action: "cancel", args: [], state: { free: stock.free, held: stock.held } });
+\`\`\`
+
+   Have the test drive the real system and capture those events. Never fill in missing values
+   from the spec or the test’s expected state. Keep secrets and private payloads out of logs.
+   If a field cannot be observed safely, omit it and say what the test therefore cannot check.
+   Assert that the exercised step emitted the required fields: aggregate field coverage alone
+   can pass because a field appeared on a different step.
+
+5. Check the captured trace against the model:
 
 - **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.12", features = ["tracing"] }\`
   under \`[dev-dependencies]\` (zero production dependency). Hook existing \`tracing\` / \`log\`
   events, OTLP/JSON spans, or JSON logs and enforce coverage with
   \`Coverage::new().require_all_actions().require_all_fields()\`.
 - **TypeScript / Vitest / Cloudflare Workers:** install \`vitest-spock\` and \`spock-cli\` as
-  devDependencies; enable \`spock({ spec, model, captureConsole: true, requireAllActions: true })\`,
-  \`createOtelSpanProcessor()\`, or \`createSpockTailHandler({ session })\`.
+  devDependencies. For structured console logs, use \`spock({ spec, model, captureConsole: true,
+  requireAllActions: true, requireAllFields: true })\`. If only part of the model is observable,
+  use \`requireFields\` to name the fields the test must see. Spans and Workers Tail logs can
+  be mapped with \`createOtelSpanProcessor()\` or \`createSpockTailHandler({ session })\`.
 
 ## Keep verifying
 
 Run \`spock test specs/\` whenever a protocol, state machine, or implementation changes. If a
 trace diverges from the spec, fix the code or update and re-prove the spec first—never weaken
-an invariant to hide a bug. Add this rule to the project's \`AGENTS.md\`.
+an invariant to hide a bug. When a modeled action or field changes, update its instrumentation
+and trace test in the same change. Add this rule to the project's \`AGENTS.md\`.
 `;

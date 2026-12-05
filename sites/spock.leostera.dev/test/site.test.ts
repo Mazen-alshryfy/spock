@@ -32,6 +32,10 @@ describe('spock.leostera.dev worker', () => {
     expect(txt).toContain('spock skill');
     expect(txt).toContain('spock_trace');
     expect(txt).toContain('vitest-spock');
+    // The example reads the post-state from the system rather than scripting the expected trace.
+    expect(txt).toContain('action: "cancel", args: [], state: { free: stock.free, held: stock.held }');
+    expect(txt).toContain('requireAllFields: true');
+    expect(txt).toContain('requireFields');
     // Agents install or upgrade to the latest release, never keep whatever is installed.
     expect(txt).toContain('releases/latest');
     expect(txt).toContain('install.sh | sh');
