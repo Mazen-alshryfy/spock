@@ -12,7 +12,7 @@
 //! it starts, and two interned values are equal exactly when their words are, so a state
 //! matches an event without being decoded.
 
-use std::time::Duration;
+use std::{mem::ManuallyDrop, time::Duration};
 
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
@@ -295,8 +295,7 @@ fn run(
         Ok(opened) => opened,
         Err(outcome) => return failure(started, outcome),
     };
-    // One heap and one pair of machines for the whole trace, where a session's `push` makes
-    // them for each event.
+    // One heap and one pair of machines for the whole trace, as a session keeps across pushes.
     let mut machines = Machines::new(model);
     // Every event is read before any is matched: an event the check can't read is reported
     // whatever comes before it.
@@ -327,8 +326,44 @@ fn run(
 /// in the engine, is resumed on the caller, where [`validate`] reports it as an error, and
 /// leaves the session of no use.
 pub struct Session {
-    model: Model,
+    model: SessionModel,
     progress: Progress,
+}
+
+/// Owns a heap-allocated `Model` alongside the `Machines` that borrow it across pushes.
+struct SessionModel {
+    model: *mut Model,
+    machines: ManuallyDrop<Machines<'static>>,
+}
+
+// SAFETY: `model` is uniquely owned by `SessionModel` and only immutably aliased by `machines`;
+// `Model` is `Send + Sync` and `machines` holds single-session buffers for that model.
+unsafe impl Send for SessionModel {}
+
+impl SessionModel {
+    fn new(model: Model) -> Self {
+        let model = Box::into_raw(Box::new(model));
+        // SAFETY: `model` stays at its heap allocation and outlives `machines`, which drops first
+        // in `SessionModel::drop`.
+        let model_ref: &'static Model = unsafe { &*model };
+        let machines = ManuallyDrop::new(Machines::new(model_ref));
+        SessionModel { model, machines }
+    }
+
+    fn as_ref(&self) -> &Model {
+        // SAFETY: `model` was allocated via `Box::into_raw` and remains valid until `Drop`.
+        unsafe { &*self.model }
+    }
+}
+
+impl Drop for SessionModel {
+    fn drop(&mut self) {
+        // SAFETY: `machines` borrows `model` and must be dropped before freeing the `Model`.
+        unsafe {
+            ManuallyDrop::drop(&mut self.machines);
+            drop(Box::from_raw(self.model));
+        }
+    }
 }
 
 /// What a session checks events against: the model, compiled.
@@ -419,7 +454,7 @@ impl Session {
     ) -> Result<Session, Outcome> {
         let opened = threads::on_session_stack(|| Session::open_here(program, options, backend));
         let (model, progress) = opened.unwrap_or_else(|no| Err(no_stack(no, None)))?;
-        Ok(Session { model, progress })
+        Ok(Session { model: SessionModel::new(model), progress })
     }
 
     /// [`Session::open_on`]'s model and progress, on the caller's stack.
@@ -519,9 +554,13 @@ impl Session {
     /// report of why not, its `at` the event's index, and the session is as it was before.
     pub fn push(&mut self, event: &Event) -> Result<usize, Report> {
         let Session { model, progress } = self;
+        // SAFETY: `model.model` stays valid and immutable until `SessionModel::drop` runs,
+        // after `model.machines` has dropped.
+        let model_ref: &'static Model = unsafe { &*model.model };
+        let machines: &mut Machines<'static> = &mut model.machines;
         let started = Instant::now();
         let pushed =
-            threads::on_session_stack(|| progress.push(model, &mut Machines::new(model), event));
+            threads::on_session_stack(|| progress.push(model_ref, machines, event));
         pushed.unwrap_or_else(|no| {
             let outcome = no_stack(no, Some(progress.events.len()));
             Err(progress.report(started, outcome))
@@ -538,7 +577,8 @@ impl Session {
     /// there was no stack to find it on.
     pub fn behavior(&mut self) -> Result<Vec<Matched>, Outcome> {
         let Session { model, progress } = self;
-        threads::on_session_stack(|| progress.behavior(model)).map_err(|no| no_stack(no, None))
+        let model_ref = model.as_ref();
+        threads::on_session_stack(|| progress.behavior(model_ref)).map_err(|no| no_stack(no, None))
     }
 }
 
