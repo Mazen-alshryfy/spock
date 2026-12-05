@@ -61,10 +61,10 @@ $ bun add -D spock-cli && bun run spock
 Start with [a two-place museum](examples/museum_capacity.spock): what happens if someone skips the ticket check?
 The [example catalogue](examples/README.md) pairs each design with a model that is *supposed* to fail. It also
 covers recovery routes, deadlines measured in state changes, review history, random retries and wrapping packet
-numbers. For the full catalogue use a checkout of `main` (the v0.12.0 release predates those five features):
+numbers. Run the full catalogue with Spock 0.13.0 from the [v0.13.0 checkout](https://github.com/leostera/spock/tree/v0.13.0):
 
 ```sh
-cargo run --locked --release -p spock-cli -- test --workers 1 examples/
+spock test --workers 1 examples/
 ```
 
 ## Your first spec

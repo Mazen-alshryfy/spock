@@ -8,7 +8,7 @@ spock check examples/museum_capacity.spock --model ticketed_entry
 spock check examples/museum_capacity.spock --model open_door
 ```
 
-`spock test` passes when each model matches its `expect`, including intentional failures. `spock check` reports the actual verdict and shows the counterexample or diagnostic; it doesn't use `expect` to turn a failure into a success. For the whole catalogue, use a binary built from `main`; the v0.12.0 release and its hosted playground predate the five new features.
+`spock test` passes when each model matches its `expect`, including intentional failures. `spock check` reports the actual verdict and shows the counterexample or diagnostic; it doesn't use `expect` to turn a failure into a success. For the whole catalogue at v0.13.0, use the Spock 0.13.0 CLI. If you’re reading a newer checkout, use a binary built from that checkout. The hosted playground has its own build and example list.
 
 | Example | Question | Working model | Intentional failure |
 | --- | --- | --- | --- |

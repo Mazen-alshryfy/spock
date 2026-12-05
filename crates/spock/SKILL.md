@@ -310,7 +310,7 @@ remains possible at every reachable state, not that every run recovers. `possibl
 requires one step that actually changes the state. `within(2) { inevitably(P) }` allows at
 most two state changes, not two seconds or two checks. A deadlock outside `P` fails even
 with a large bound. Try `spock test specs/recovery_choices.spock`. For the supported
-fragment and restrictions see RFD0012. These operators are on main, not in v0.12.
+fragment and restrictions see RFD0012. These operators are available starting in v0.13.0.
 
 To check a history, write `always(State::shipped ==> once(State::signed))`. The sign-off
 must have happened on the very path that shipped the item. `since(P, Q)` starts at Q;
@@ -481,7 +481,7 @@ still pass the recorded lines to `spock trace`.
   `--triage-depth N` (default 6; 0 disables) to tell you whether a pre-state is reachable
   (real bug, with witness trace) or unreachable within N steps (strengthen `inductive`).
 
-In a Rust test, with `spock_trace = "0.12"` and `serde_json = "1"`:
+In a Rust test, with `spock_trace = "0.13"` and `serde_json = "1"`:
 
 ```rust
 use serde_json::json;

@@ -5,11 +5,11 @@
  */
 import { esc } from './html.ts';
 import { onboardPrompt } from './onboarding.ts';
-import { EXAMPLES_CATALOGUE, PREVIEW_EXAMPLES, previewSource } from './preview.ts';
+import { EXAMPLES_CATALOGUE, EXAMPLES_VERSION, FEATURE_EXAMPLES, exampleSource } from './preview.ts';
 import { compareCard, gpuTable, gpuVsCpuTable, proveTable } from './results.ts';
 import { GPU_RUN, paintCode, paintTerminal, STEPS } from './sessions.ts';
 
-const VERSION = '0.12.0';
+const WALKTHROUGH_VERSION = '0.12.0';
 const AGENTS = ['claude', 'codex', 'opencode', 'pi'];
 
 /** Trace hooks, one per language. Add a language by adding an entry. */
@@ -22,7 +22,7 @@ const HOOKS = [
     summary: 'reads tracing, log and OpenTelemetry events in cargo test.',
     code: `// Cargo.toml
 // [dev-dependencies]
-// spock_trace = { version = "0.12", features = ["tracing"] }
+// spock_trace = { version = "0.13", features = ["tracing"] }
 
 // The coordinator logs each step with plain tracing events:
 tracing::info!(target: "spock", action = "prepare", arg = rm.name());
@@ -111,17 +111,17 @@ function hooks(): string {
     </div>`;
 }
 
-function previewExamples(): string {
-  const examples = PREVIEW_EXAMPLES.map(({ topic, question, file, chapter, chapterTitle }) => `
+function featureExamples(): string {
+  const examples = FEATURE_EXAMPLES.map(({ topic, question, file, chapter, chapterTitle }) => `
       <li>
         <p><strong>${esc(topic)}.</strong> ${esc(question)}</p>
-        <p class="example-links"><a href="${previewSource(file)}"><code>${esc(file)}</code></a>
+        <p class="example-links"><a href="${exampleSource(file)}"><code>${esc(file)}</code></a>
           <span aria-hidden="true"> · </span><a href="${chapter}">Read ${esc(chapterTitle)}</a></p>
       </li>`).join('');
   return `
   <section class="results" aria-labelledby="examples">
     <h2 id="examples">Five questions to ask of a model</h2>
-    <p>These examples preview what’s on <code>main</code>. Read them online or check them with a CLI built from the same checkout. The <a href="/try">browser playground</a> still runs release examples; don’t assume your installed CLI supports preview syntax.</p>
+    <p>Read the examples online or run them with the Spock ${EXAMPLES_VERSION} CLI. The <a href="/try">browser playground</a> has its own build and example list.</p>
     <ul class="preview-examples">${examples}
     </ul>
     <p><a href="${EXAMPLES_CATALOGUE}">Browse the examples catalogue on GitHub</a></p>
@@ -172,11 +172,11 @@ export function landing(): string {
 <main>
   <section class="results" aria-labelledby="walkthrough">
     <h2 id="walkthrough">From a draft spec to a proof</h2>
-    <p>TLA+’s two-phase commit, ported to spock with one guard missing. Every panel is verbatim output from spock ${VERSION}. New to formal specs? <a href="/book">The Little Checker</a> teaches spock from zero.</p>
+    <p>TLA+’s two-phase commit, ported to spock with one guard missing. Every panel is verbatim output from spock ${WALKTHROUGH_VERSION}. New to formal specs? <a href="/book">The Little Checker</a> teaches spock from zero.</p>
     ${walkthrough()}
   </section>
 
-  ${previewExamples()}
+  ${featureExamples()}
 
   <section class="results" aria-labelledby="speed">
     <h2 id="speed">Every state, exactly, fast</h2>
@@ -209,7 +209,7 @@ export function landing(): string {
 </main>
 
 <footer>
-  <p>made with &lt;3 by <a href="https://github.com/leostera">@leostera</a> at <a href="https://cloudflare.com">@cloudflare</a> · v${VERSION}</p>
+  <p>made with &lt;3 by <a href="https://github.com/leostera">@leostera</a> at <a href="https://cloudflare.com">@cloudflare</a> · v${EXAMPLES_VERSION}</p>
   <p class="links"><a href="https://github.com/leostera/spock">GitHub</a> · <a href="https://crates.io/crates/spock-cli">crates.io</a> · <a href="https://www.npmjs.com/package/spock-cli">npm</a> · <a href="/book">The Little Checker</a> · <a href="/paper.pdf">Paper</a> · <a href="/typed-tla.pdf">Typed TLA</a> · <a href="/llms.txt">llms.txt</a></p>
 </footer>
 </div>

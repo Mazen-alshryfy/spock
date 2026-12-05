@@ -3,7 +3,7 @@
  * prints the built-in language reference (`spock skill`), and walks through CPU/GPU checking,
  * unbounded proving with CTI triage, and coverage-gated production trace validation.
  */
-import { EXAMPLES_CATALOGUE, PREVIEW_EXAMPLES, previewSource } from './preview.ts';
+import { EXAMPLES_CATALOGUE, EXAMPLES_VERSION, FEATURE_EXAMPLES, exampleSource } from './preview.ts';
 
 export const ORIGIN = 'https://spock.leostera.dev';
 
@@ -33,7 +33,7 @@ For normal project onboarding, use the latest release. The workflow below uses r
 features, and \`spock skill\` describes the binary that prints it. Compare the installed version with the latest one:
 
 \`\`\`sh
-spock --version   # prints e.g. "spock 0.12.0", or fails if spock isn't installed
+spock --version   # prints e.g. "spock ${EXAMPLES_VERSION}", or fails if spock isn't installed
 curl -fsSL https://api.github.com/repos/leostera/spock/releases/latest | grep '"tag_name"'
 # or: npm view spock-cli version
 \`\`\`
@@ -77,16 +77,16 @@ Read the output of \`spock skill\` before writing your first \`.spock\` file. It
 structs, tagged sums, sets/maps/sequences, actions, invariants, liveness/fairness, inductive
 proofs, GPU checking, and trace validation in full.
 
-## Preview examples on main
+## Examples from Spock ${EXAMPLES_VERSION}
 
-The [examples catalogue](${EXAMPLES_CATALOGUE}) is on \`main\`. The following examples
-use preview syntax: read them online, or use a CLI built from the same checkout if asked
-to try them. Don't assume the installed release or the [browser playground](${ORIGIN}/try)
-supports them. For project specs, use only syntax described by the installed binary's
-\`spock skill\`, unless the project explicitly targets a preview checkout.
+The [examples catalogue](${EXAMPLES_CATALOGUE}) points to the v${EXAMPLES_VERSION} tag.
+Read these examples online or check them with the installed CLI. The
+[browser playground](${ORIGIN}/try) has its own build and example list. For project specs, use
+only syntax described by the installed binary's \`spock skill\`, unless the project explicitly
+targets a preview checkout.
 
-${PREVIEW_EXAMPLES.map(({ topic, question, file, chapter, chapterTitle }) =>
-  `- **${topic}:** ${question} [${file}](${previewSource(file)}) · [${chapterTitle}](${ORIGIN}${chapter})`,
+${FEATURE_EXAMPLES.map(({ topic, question, file, chapter, chapterTitle }) =>
+  `- **${topic}:** ${question} [${file}](${exampleSource(file)}) · [${chapterTitle}](${ORIGIN}${chapter})`,
 ).join('\n')}
 
 ## Workflow in a project
@@ -135,7 +135,7 @@ console.info({ action: "cancel", args: [], state: { free: stock.free, held: stoc
 
 5. Check the captured trace against the model:
 
-- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.12", features = ["tracing"] }\`
+- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.13", features = ["tracing"] }\`
   under \`[dev-dependencies]\` (zero production dependency). Hook existing \`tracing\` / \`log\`
   events, OTLP/JSON spans, or JSON logs and enforce coverage with
   \`Coverage::new().require_all_actions().require_all_fields()\`.

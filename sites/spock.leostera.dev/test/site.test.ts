@@ -69,15 +69,15 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('href="/try"');
   });
 
-  test('main preview links lead to source files and book chapters, not playground inputs', async () => {
+  test('release example links lead to source files and book chapters, not playground inputs', async () => {
     const origin = 'https://spock.leostera.dev';
     const repo = 'https://github.com/leostera/spock';
     const html = await handle(new Request(origin))!.text();
     const guide = await handle(new Request(`${origin}/llms.txt`))!.text();
-    expect(html).toContain('same checkout');
-    expect(guide).toContain('installed release');
-    expect(html).toContain(`href="${repo}/tree/main/examples"`);
-    expect(guide).toContain(`${repo}/tree/main/examples`);
+    expect(html).toContain('Spock 0.13.0 CLI');
+    expect(guide).toContain('## Examples from Spock 0.13.0');
+    expect(html).toContain(`href="${repo}/tree/v0.13.0/examples"`);
+    expect(guide).toContain(`${repo}/tree/v0.13.0/examples`);
 
     for (const [file, chapter] of [
       ['recovery_routes.spock', 'paths-and-deadlines'],
@@ -86,7 +86,7 @@ describe('spock.leostera.dev worker', () => {
       ['retry_delivery.spock', 'chance-and-schedulers'],
       ['sequence_window.spock', 'machine-arithmetic'],
     ] as const) {
-      const source = `${repo}/blob/main/examples/${file}`;
+      const source = `${repo}/blob/v0.13.0/examples/${file}`;
       expect(html).toContain(`href="${source}"`);
       expect(guide).toContain(source);
       expect(readFileSync(resolve(import.meta.dir, '../../../examples', file), 'utf8').trim()).not.toBe('');

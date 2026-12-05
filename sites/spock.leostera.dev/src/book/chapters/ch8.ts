@@ -532,12 +532,12 @@ the spec's State::enter(p2) isn't enabled`,
       id: 'f11',
       q: ['Do Rust services that already emit suitable `tracing` events need to link Spock into production?'],
       a: [
-        'No. With v0.12, add the collector to the test crate’s dev dependencies. The application can continue emitting ordinary `tracing` events.',
+        'No. Add the collector to the test crate’s dev dependencies. The application can continue emitting ordinary `tracing` events.',
       ],
       aCode: {
         look: 'editor',
         text: `[dev-dependencies]
-spock_trace = { version = "0.12", features = ["tracing"] }`,
+spock_trace = { version = "0.13", features = ["tracing"] }`,
       },
     },
     {

@@ -1,8 +1,9 @@
-// The preview points at repository sources, not the release playground's examples.
+// These examples link to release-tagged sources, not playground inputs.
 const REPO = 'https://github.com/leostera/spock';
-export const EXAMPLES_CATALOGUE = `${REPO}/tree/main/examples`;
+export const EXAMPLES_VERSION = '0.13.0';
+export const EXAMPLES_CATALOGUE = `${REPO}/tree/v${EXAMPLES_VERSION}/examples`;
 
-export const PREVIEW_EXAMPLES = [
+export const FEATURE_EXAMPLES = [
   {
     chapterTitle: 'Paths and Deadlines',
     topic: 'Branching time',
@@ -40,6 +41,6 @@ export const PREVIEW_EXAMPLES = [
   },
 ] as const;
 
-export function previewSource(file: (typeof PREVIEW_EXAMPLES)[number]['file']): string {
-  return `${REPO}/blob/main/examples/${file}`;
+export function exampleSource(file: (typeof FEATURE_EXAMPLES)[number]['file']): string {
+  return `${REPO}/blob/v${EXAMPLES_VERSION}/examples/${file}`;
 }
