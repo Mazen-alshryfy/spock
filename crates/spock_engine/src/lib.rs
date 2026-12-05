@@ -45,13 +45,21 @@ pub enum Backend {
 }
 
 impl Default for Backend {
-    /// Machine code where it can be made, unless `SPOCK_VM` is set: then, and in wasm, the
-    /// VM's loop.
+    /// In wasm, always the VM. Natively, `SPOCK_VM=1` selects the VM; unset, empty,
+    /// or exactly `0` selects machine code. Other nonempty values also select the VM.
     fn default() -> Backend {
-        if cfg!(target_family = "wasm") || std::env::var_os("SPOCK_VM").is_some() {
-            Backend::Vm
+        let wasm = cfg!(target_family = "wasm");
+        let flag = if wasm { None } else { std::env::var_os("SPOCK_VM") };
+        Self::automatic(wasm, flag.as_deref())
+    }
+}
+
+impl Backend {
+    fn automatic(wasm: bool, flag: Option<&std::ffi::OsStr>) -> Self {
+        if wasm || flag.is_some_and(|value| !value.is_empty() && value != "0") {
+            Self::Vm
         } else {
-            Backend::MachineCode
+            Self::MachineCode
         }
     }
 }
@@ -95,4 +103,32 @@ pub fn validate_on(
     backend: Backend,
 ) -> trace::Report {
     crate::trace::validate(program, trace, options, backend)
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use std::ffi::OsStr;
+
+    use super::Backend;
+
+    #[test]
+    fn native_vm_flag_is_off_when_unset_empty_or_zero() {
+        for flag in [None, Some(""), Some("0")] {
+            assert_eq!(Backend::automatic(false, flag.map(OsStr::new)), Backend::MachineCode);
+        }
+    }
+
+    #[test]
+    fn native_vm_flag_accepts_nonempty_values_other_than_zero() {
+        for flag in ["1", "true", "legacy", "00"] {
+            assert_eq!(Backend::automatic(false, Some(OsStr::new(flag))), Backend::Vm);
+        }
+    }
+
+    #[test]
+    fn wasm_always_selects_vm() {
+        for flag in [None, Some(""), Some("0"), Some("1")] {
+            assert_eq!(Backend::automatic(true, flag.map(OsStr::new)), Backend::Vm);
+        }
+    }
 }

@@ -130,8 +130,10 @@ A step the spec allows is accepted, and the session keeps the states that match 
 so far. A step it doesn't allow is rejected with RFD0008's explanation, and the session is
 left as it was before the step.
 
-Natively nothing changes. Machine code runs everything, and `SPOCK_VM=1` runs the loop
-instead, for comparing the two.
+On native builds, Spock uses machine code by default. Set `SPOCK_VM=1` to use the VM loop
+instead, for example `SPOCK_VM=1 spock check model.spock --no-cache`. An unset or empty
+`SPOCK_VM`, or exactly `SPOCK_VM=0`, uses machine code; any other nonempty value uses the VM.
+Wasm always uses the VM, regardless of the flag.
 
 `check` and `trace` are the crate's wrapper's, `spock.js` (The crate). `TraceSession` is
 this RFD's design, and its names may change while it is written.
@@ -153,7 +155,8 @@ pub enum Backend {
 
 `check_on(program, options, backend)` and `validate_on(program, trace, options, backend)`
 choose it. `check`, `seed` and `validate` keep their signatures. They take
-`Backend::default()`, which is machine code, or the loop in wasm or under `SPOCK_VM=1`.
+`Backend::default()`, which uses the VM in wasm or when the native `SPOCK_VM` override
+above is enabled.
 
 The compiler is the same for both. It makes the same bytecode, `code::Inst`, and with
 machine code it also gives that bytecode to Cranelift (`compile::machine_code`). In wasm,
