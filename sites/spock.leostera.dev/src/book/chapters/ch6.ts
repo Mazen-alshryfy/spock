@@ -54,206 +54,364 @@ export const ch6: Chapter = {
   title: 'Climbing Past Infinity',
   subtitle: 'infinite worlds, mathematical induction, inductive invariants, CTIs, and triage',
   summary:
-    'Step off the finite map: learn initiation, consecution, safety, why true invariants fail induction, how to read a Counterexample to Induction (CTI), and how triage separates real bugs from missing facts.',
+    'A counter that climbs by two shows why a finite check, an inductive proof, and a bounded search for a proof witness answer different questions.',
   blocks: [
-    // --- Part 1: Infinite Worlds ---
+    // --- The ladder ---
     {
       kind: 'qa',
       id: 'f1',
-      q: [
-        'Picture a ladder whose rung is an unbounded `x: Int`. It starts at `x = 0`, and each step climbs by two: `Self { ..self, x: self.x + 2 }`.',
-        'What are the first five states this ladder reaches?',
-      ],
+      q: ['A ladder starts at rung `0`. Each move adds `2`. Which rungs come first?'],
       a: ['`0 → 2 → 4 → 6 → 8`.'],
     },
     {
       kind: 'qa',
       id: 'f2',
-      q: ['Does this ladder ever reach `7`?'],
-      a: ['No,', 'every rung it visits is even, and `7` is odd.'],
+      q: ['Can the ladder land on `7`?'],
+      a: ['No, it goes from `6` straight to `8` and never comes back.'],
     },
     {
       kind: 'qa',
       id: 'f3',
-      q: ['Does it ever stop finding new states?'],
-      a: ['No,', '`10, 12, 14, ...` continues forever.'],
+      q: ['Does the mathematical ladder eventually revisit a rung?'],
+      a: ['No. Every move increases the rung number.'],
     },
     {
       kind: 'qa',
       id: 'f4',
-      q: ['Can breadth-first search explore every reachable rung of this ladder?'],
-      a: [
-        'No,',
-        'BFS can only finish on a **finite** slice — for instance by adding a constraint `self.x <= 20` (`11` distinct states). It can never finish counting to infinity, nor can it check every cluster size `N = 1, 2, 3, ...` one by one.',
-      ],
+      q: ['What state does `evens.spock` store for the ladder?'],
+      a: ['Just the rung number, `x`. In the mathematical argument we treat `x` as an integer with no fixed upper bound.'],
     },
-
-    // --- Part 2: Induction (Initiation, Consecution, Safety) ---
     {
       kind: 'qa',
       id: 'f5',
-      q: ['Then how can we prove a property `Ind` holds on **every** reachable state without enumerating them all?'],
-      a: [
-        'By **induction** — three finite checks (plus well-definedness `wd` on every expression):',
-        '1. **Initiation:** every initial state satisfies `Ind`.',
-        '2. **Consecution:** from *any* state `s` satisfying `Ind`, every `next` step lands in a state `s\'` that still satisfies `Ind`.',
-        '3. **Safety:** every state satisfying `Ind` also satisfies our target `invariant`.',
-      ],
+      q: ['How does the next action climb?'],
+      a: ['It returns a new state with `x` increased by `2`.'],
+      aCode: {
+        look: 'editor',
+        text: `action next(self) -> State {
+    Self { ..self, x: self.x + 2 }
+}`,
+      },
     },
     {
       kind: 'qa',
       id: 'f6',
-      q: ['In the consecution check, does the prover remember all the steps taken since `init`?'],
-      a: [
-        'No,',
-        'consecution looks at **one single step** `s → s\'`, starting from *any* state `s` in the entire universe where `Ind(s)` is `true`.',
-      ],
+      q: ['What target does `never_seven` ask us to establish?'],
+      a: ['That the current rung is not `7`.'],
+      aCode: {
+        look: 'editor',
+        text: `fn never_seven(self) -> Bool {
+    self.x != 7
+}`,
+      },
     },
-    {
-      kind: 'law',
-      title: 'The Law of Induction',
-      body: [
-        'If `Ind` holds on every initial state, and every `next` step preserves `Ind`, then `Ind` holds on every reachable state — even across infinity.',
-      ],
-    },
-
-    // --- Part 3: Trying Ind = (x != 7) and Meeting a CTI ---
     {
       kind: 'qa',
       id: 'f7',
-      q: ['Can we prove `never_seven` (`self.x != 7`) using `Ind = (self.x != 7)` itself? First check initiation: does `x = 0` satisfy `x != 7`?'],
-      a: ['Yes,', '`0 != 7` is `true`.'],
+      q: ['Could breadth-first search finish visiting the whole mathematical ladder?'],
+      a: ['No. Even after visiting the first million rungs, there is another one.'],
     },
     {
       kind: 'qa',
       id: 'f8',
-      q: ['Now test consecution on a few values! If `x = 0`, does `x != 7` hold, and does `x + 2 != 7` hold?'],
-      a: ['Yes,', '`0 != 7` and `2 != 7`.'],
+      q: ['How can we give `spock check` a finite piece of this model?'],
+      a: ['Put a state predicate in `constraints` to limit which states the checker explores onward from. In `ten_steps`, `State::small` admits `x <= 20`.'],
     },
     {
       kind: 'qa',
       id: 'f9',
-      q: ['If `x = 4`, does `x != 7` hold, and does `x + 2 != 7` hold?'],
-      a: ['Yes,', '`4 != 7` and `6 != 7`.'],
+      q: ['Does that constraint change what the next action computes at `20`?'],
+      a: ['No. The action still computes `22`. The checker can check the excluded successor for violations, but it does not explore onward from `22`. This is not a guard in the action.'],
     },
     {
       kind: 'qa',
       id: 'f10',
-      q: ['Now try `x = 5`. Does `x = 5` satisfy `x != 7`?'],
-      a: ['Yes,', '`5 != 7` is `true`.'],
+      q: ['How many rungs does `ten_steps` admit from `init`?'],
+      a: ['Eleven: the initial rung `0` and a new rung after each of ten moves.'],
     },
     {
       kind: 'qa',
       id: 'f11',
-      q: ['Take one `next` step from `x = 5`. Does `x + 2 != 7` still hold?'],
-      a: [
-        'No,',
-        '`5 + 2` is `7`, which breaks `never_seven`! Consecution **fails** at `x = 5 → x = 7`.',
-      ],
+      q: ['How do we check just that model in the file?'],
+      a: ['Use `spock check` with `--model` followed by its name. From `0` through `20` there are eleven distinct states. The report counts twelve generated: it also had to try `22` to find the boundary.'],
+      aCode: {
+        look: 'terminal',
+        text: `$ spock check evens.spock --model ten_steps`,
+      },
     },
     {
       kind: 'qa',
       id: 'f12',
-      q: ['What do we call that two-state witness (`pre-state: x = 5`, `step: next`, `post-state: x = 7`)?'],
-      a: [
-        'A **Counterexample to Induction (CTI)**.',
-        'It is a state where `Ind` holds, followed by a single legal step that breaks `Ind`.',
-      ],
+      q: ['Does that check settle whether the ladder visits `7` at some later depth in the unconstrained model?'],
+      a: ['Not by itself. It checks the finite exploration and its boundary, not arbitrary later rungs. The arithmetic argument is what lets us drop the bound.'],
     },
     {
       kind: 'qa',
       id: 'f13',
-      q: ['Wait — can our ladder ever actually reach `x = 5` starting from `x = 0`?'],
-      a: [
-        'No,',
-        '`x = 5` is **unreachable**! Yet `x != 7` failed induction anyway because `x != 7` forgot to rule out `5`.',
-      ],
-    },
-    {
-      kind: 'law',
-      title: 'The Law of CTIs',
-      body: [
-        'A property can be true on every reachable state and still fail induction if it allows an unreachable pre-state to step into a bad state.',
-      ],
+      q: ['Is `Int` unbounded in ordinary `spock check`?'],
+      a: ['No. Explicit checking uses signed 64-bit integers and reports overflow. `spock prove` reasons about `Int` in state expressions and actions as mathematical integers.'],
     },
 
-    // --- Part 4: Strengthening the Inductive Invariant ---
+    // --- Find the counterexample to the argument ---
     {
       kind: 'qa',
       id: 'f14',
-      q: ['What if we try strengthening `Ind` to `self.x >= 0 && self.x != 7`? Does that rule out `x = 5`?'],
-      a: ['No,', '`5 >= 0 && 5 != 7` is still `true`, so `5 → 7` is still a CTI.'],
+      q: ['Suppose that on some rung we know only `x != 7`. Can we rule out `x = 5`?'],
+      a: ['No. Five is not seven.'],
     },
     {
       kind: 'qa',
       id: 'f15',
-      q: ['What property of `x` *does* rule out `x = 5`?'],
-      a: ['Being **even**: `fn even(self) -> Bool { self.x % 2 == 0 }`.'],
+      q: ['Where does the next action take `5`?'],
+      a: ['To `7`. So one legal move can break the claim if that is all we know about its starting state.'],
     },
     {
       kind: 'qa',
       id: 'f16',
-      q: ['Check initiation for `even`: does `x = 0` satisfy `0 % 2 == 0`?'],
-      a: ['Yes,', '`0` is even.'],
+      q: ['Did we just show a run from the bottom to `7`?'],
+      a: ['No. We started the argument at `5`, not at `0`.'],
     },
     {
       kind: 'qa',
       id: 'f17',
-      q: ['Check consecution for `even`: if *any* integer `x` satisfies `x % 2 == 0`, must `(x + 2) % 2 == 0` hold?'],
-      a: ['Yes,', 'adding `2` to any even integer always produces an even integer.'],
+      q: ['What part of the ladder did the claim `x != 7` forget?'],
+      a: ['It allowed odd starting rungs such as `5`, although this ladder starts even and never changes parity.'],
     },
     {
       kind: 'qa',
       id: 'f18',
-      q: ['Check safety: if `x % 2 == 0`, must `x != 7` hold?'],
-      a: ['Yes,', 'because `7 % 2` is `1`, not `0`.'],
+      q: ['What fact would let us predict the parity of the next rung from the current one?'],
+      a: ['The rung is even: dividing by `2` leaves remainder zero. Spock writes the remainder as `%`.'],
+      aCode: {
+        look: 'editor',
+        text: `fn even(self) -> Bool {
+    self.x % 2 == 0
+}`,
+      },
     },
     {
       kind: 'qa',
       id: 'f19',
-      q: ['And check well-definedness: is `self.x % 2` always well-defined?'],
-      a: [
-        'Yes,',
-        'because the divisor `2` is never `0`. Every piece of the proof holds — we just proved `self.x != 7` for **every** step to infinity!',
-      ],
+      q: ['Does knowing that `x` is nonnegative fix the argument instead?'],
+      a: ['No. The troublesome pair `5 → 7` contains only nonnegative numbers.'],
     },
-    {
-      kind: 'rule',
-      title: 'The Rule of Strengthening',
-      body: [
-        'When a CTI’s pre-state is unreachable, add a fact to `inductive` that rules that pre-state out and is itself preserved by every step.',
-      ],
-    },
-
-    // --- Part 5: CTI Triage ---
     {
       kind: 'qa',
       id: 'f20',
-      q: ['When an inductive proof hands you a CTI (`pre-state → step → bad post-state`), what are the only two things it can mean?'],
-      a: [
-        '1. The pre-state is **reachable** from `init` — meaning you found a **real bug** in the protocol.',
-        '2. The pre-state is **unreachable** from `init` — meaning your `inductive` invariant is too weak and needs another fact.',
-      ],
+      q: ['If `x` is even, how can we write it without the remainder operator?'],
+      a: ['As `2k` for some integer `k`.'],
     },
     {
       kind: 'qa',
       id: 'f21',
-      q: ['How can a prover help you tell (1) and (2) apart right away?'],
-      a: [
-        'By running **CTI triage**: automatically searching from `init` to see whether the CTI’s pre-state can be reached, and printing the full witness trace if it can!',
-      ],
+      q: ['What does adding `2` to `2k` give us?'],
+      a: ['`2(k + 1)`, another even number. That argument covers every even integer, not just ones we tried.'],
     },
     {
-      kind: 'rule',
-      title: 'The First Rule of Triage',
-      body: [
-        'For any CTI, ask one question first: can its pre-state be reached from `init`? If yes, repair the protocol; if no, strengthen `inductive`.',
-      ],
+      kind: 'qa',
+      id: 'f22',
+      q: ['Why is it harmless that `even` also allows `-2`?'],
+      a: ['The fact is not meant to describe exactly the reachable rungs. It can include extra states, provided every step preserves it and it implies the target.'],
+    },
+
+    // --- Turn the argument into obligations ---
+    {
+      kind: 'qa',
+      id: 'f23',
+      q: ['What do we call the fact we hope to carry from rung to rung?'],
+      a: ['An **inductive invariant** once we establish both that it starts true and that each allowed step preserves it. Call the candidate `Ind`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f24',
+      q: ['Where must `Ind` first hold?'],
+      a: ['In every initial state. That obligation is called **initiation**. Here `0 % 2 == 0`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f25',
+      q: ['What single move must preserve `Ind`?'],
+      a: ['Every allowed `next` move from a state satisfying it. That obligation is called **consecution**. Here adding `2` preserves `even`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f26',
+      q: ['In consecution, may we assume the current state came from `init`?'],
+      a: ['No. We assume the candidate fact, not reachability. That is why `5` was a legitimate challenge to `never_seven`.'],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Induction',
+      body: ['If a fact holds in every initial state and every allowed step preserves it, the fact holds after any finite number of steps.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f27',
+      q: ['Why does this help with infinitely many rungs?'],
+      a: ['Pick any rung on any run: it appears after some finite number of moves. The same start-and-step argument applies no matter how large that number is.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f28',
+      q: ['Does proving `even` prove `never_seven` yet?'],
+      a: ['We still need the **safety implication**: `even` implies `never_seven` because `7 % 2` is `1`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f29',
+      q: ['Could a fact pass initiation and consecution but tell us nothing about `7`?'],
+      a: ['Yes. The fact `true` is always preserved, but it does not rule out `7`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f30',
+      q: ['What if the candidate used `self.x % self.x` at rung `0`?'],
+      a: ['It would not have a value there. Remainder by zero is an error, not evidence that the predicate is true or false.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f31',
+      q: ['What is the name for the obligation to avoid errors like that?'],
+      a: ['**Well-definedness**. Relevant predicates and action expressions must be safe to evaluate in the contexts where the proof uses them.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f32',
+      q: ['Why does the actual `even` predicate avoid that problem?'],
+      a: ['Its divisor is the literal `2`, never zero.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f33',
+      q: ['Does proving “never seven” also prove “eventually twenty”?'],
+      a: ['No. The safety implication excludes a bad state. It does not prove that a particular good state eventually occurs.'],
+    },
+
+    // --- Ask Spock ---
+    {
+      kind: 'qa',
+      id: 'f34',
+      q: ['Which model keeps `never_seven` as the target but removes the search constraint?'],
+      a: ['`forever` in `evens.spock`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f35',
+      q: ['How do we ask for an inductive proof of `forever`?'],
+      a: ['Use `spock prove` instead of `spock check`.'],
+      aCode: {
+        look: 'terminal',
+        text: `$ spock prove evens.spock --model forever`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f36',
+      q: ['Which candidate will the prover use if we omit `inductive` in this model?'],
+      a: ['The listed invariant itself, `State::never_seven`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f37',
+      q: ['What does the failing `next` obligation show, in outline?'],
+      a: ['The pre-state satisfies the candidate but the post-state does not. The report calls this a **counterexample to induction**, or **CTI**.'],
+      aCode: {
+        look: 'terminal',
+        text: `counterexample to induction:
+  pre-state: x = 5
+  step: State::next
+  post-state: x = 7`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f38',
+      q: ['What does the triage line “pre-state is unreachable within 6 steps” limit?'],
+      a: ['The search for a run from `init` to the CTI’s pre-state. It found no such run within the bound.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f39',
+      q: ['If the report finds no prefix within six steps, can we conclude there is none at seven?'],
+      a: ['No. The bounded result says nothing about longer prefixes. Here we can exclude `5` independently, by the parity argument.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f40',
+      q: ['What would count as positive evidence that the CTI pre-state is reachable?'],
+      a: ['A concrete sequence of allowed steps from `init` to that state. Triage prints a prefix when it finds one.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f41',
+      q: ['If a CTI starts in a reachable state, does it always refute the target invariant?'],
+      a: ['No. With a separate candidate in `inductive`, it may refute only an auxiliary fact. Look at the failed obligation and ask what is false in the witness.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f42',
+      q: ['What do we learn from a triage timeout?'],
+      a: ['That this triage attempt did not settle reachability. It is not a failed bounded search with a proved absence of witnesses.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f43',
+      q: ['Where can we supply the stronger fact without replacing the original target?'],
+      a: ['In the model’s `inductive` list. `invariants` still specifies what we want guaranteed.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f44',
+      q: ['Do we need to repeat `forever` to add the candidate?'],
+      a: ['No. Inside a model, `..forever;` inherits its settings, including its invariant. Then the new model supplies `inductive`.'],
+      aCode: {
+        look: 'editor',
+        text: `model forever_even {
+    ..forever;
+    inductive = [State::even];
+}`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f45',
+      q: ['If we supply two predicates in that list, what may a preservation check assume about the current state?'],
+      a: ['That both are true. The candidate is their conjunction; preservation must establish both again in the next state.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f46',
+      q: ['What does `spock prove evens.spock --model forever_even` report for this file?'],
+      a: ['`forever_even: proved 7/7 obligations`. That count is proof obligations, not visited rungs.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f47',
+      q: ['Could a timed-out proof count as passing because it found no CTI?'],
+      a: ['No. A proof that reports `unknown` has not discharged all its obligations.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f48',
+      q: ['What did `ten_steps` and `forever_even` each establish?'],
+      a: ['The first checked a finite constrained graph. The second established the target by induction for the unconstrained mathematical-integer model. Neither is an execution test of a machine counter.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f49',
+      q: ['If the solver shows a failed initiation, what should you inspect first?'],
+      a: ['The initial state in the witness. Either change what starts the system or change the candidate; strengthening a step guard cannot fix a bad start.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f50',
+      q: ['If the safety implication fails, must the witness include a step?'],
+      a: ['No. One state that satisfies the candidate but violates the target is enough to refute the implication. That state need not be reachable.'],
     },
     {
       kind: 'interlude',
       heading: 'Take a deep breath.',
-      note: 'You now know the entire mental model of Typed TLA — from atoms and type sizes all the way to fairness and induction across infinity. Time to put Spock to work.',
+      note: 'The next chapter uses the same start-and-step argument when the unknown is the number of participants, not the height of a ladder.',
       reserve: 'This space reserved for Plomeek soup stains.',
     },
   ],

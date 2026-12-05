@@ -148,76 +148,200 @@ export const ch7: Chapter = {
   title: 'All Together, or Not at All',
   subtitle: 'meeting Spock: models, Two-Phase Commit, EPR proofs, and CTI triage',
   summary:
-    'Meet Spock on a real distributed protocol: build tcommit.spock, run spock check on three_rms, prove unbounded for all N in 0.00 s via EPR, then break a guard on purpose and watch CTI triage hunt down the bug.',
+    'Follow one transaction across several shards. Check agreement for three shards, prove it without fixing the population size, then remove a guard to see how a proof witness differs from a reachable bug.',
   blocks: [
-    // --- Part 1: Designing Two-Phase Commit ---
+    // --- One transaction, three shards ---
     {
       kind: 'qa',
       id: 'f1',
-      q: [
-        'Now we meet **Spock** — the checker and prover that executes everything we learned in Chapters 1 through 6.',
-        'Suppose a set of database shards (`type RM;`) is running one shared transaction, and each shard moves through `| Working | Prepared | Committed | Aborted`.',
-        'By the Third Rule of Type Sizes, how big is `Map<RM, RMState>` for `3` shards?',
-      ],
-      a: ['`4³ = 64` possible snapshots — tiny and fast to check!'],
+      q: ['Ada buys the last ticket. The ticket shard reserves it, but the payment shard cannot charge her. Should the ticket sale commit on its own?'],
+      a: ['No. The reservation and the charge belong to one transaction; the shards must not make opposite final decisions.'],
     },
     {
       kind: 'qa',
       id: 'f2',
-      q: ['What is the agreement invariant `consistent` of Two-Phase Commit?'],
-      a: ['Never one shard `Aborted` while another is `Committed`:'],
-      aCode: {
-        look: 'editor',
-        text: `fn consistent(self) -> Bool {
-    all rm1: RM, rm2: RM {
-        !(self.rm_state[rm1] == Aborted
-          && self.rm_state[rm2] == Committed)
-    }
-}`,
-      },
+      q: ['If the payment shard finishes committing before the ticket shard, has agreement already failed?'],
+      a: ['Not if the ticket shard is still waiting to decide. Agreement forbids one abort and one commit, not different finishing times.'],
     },
     {
       kind: 'qa',
       id: 'f3',
-      q: ['Is `{r1 -> Prepared, r2 -> Committed, r3 -> Prepared}` consistent?'],
-      a: ['Yes,', 'nobody is `Aborted`. One shard is allowed to commit before the others finish committing.'],
+      q: ['What does each shard manage in this story?'],
+      a: ['Its own part of the transaction. We call it a **resource manager**, or `RM`.'],
     },
     {
       kind: 'qa',
       id: 'f4',
-      q: ['Is `{r1 -> Aborted, r2 -> Committed, r3 -> Prepared}` consistent?'],
-      a: ['No,', '`r1` aborted while `r2` committed — a split decision.'],
+      q: ['How does `tcommit.spock` name the kind of atom used for shard identities?'],
+      a: ['`type RM;` declares the type. A concrete model can supply its members later.'],
     },
     {
       kind: 'qa',
       id: 'f5',
-      q: ['Look at `can_commit` in `tcommit.spock`: why does it allow every `rm` to be `Prepared || Committed`, instead of only `Prepared`?'],
-      qCode: {
+      q: ['What are a shard’s four possible local states?'],
+      a: ['`Working` (not ready yet), `Prepared` (ready, but not decided), `Committed`, and `Aborted`. The last two are final in this model.'],
+      aCode: {
         look: 'editor',
-        text: `fn can_commit(self) -> Bool {
-    all rm: RM {
-        self.rm_state[rm] == Prepared
-        || self.rm_state[rm] == Committed
-    }
-}`,
+        text: `type RMState = | Working | Prepared | Committed | Aborted`,
       },
-      a: [
-        'Because as soon as `r1` commits, `rm_state[r1]` becomes `Committed`. If `can_commit` required `Prepared` only, `r2` and `r3` could never commit after `r1`!',
-      ],
     },
     {
       kind: 'qa',
       id: 'f6',
-      q: ['And what guard stops a shard from aborting after another shard has already committed?'],
-      a: ['`self.not_committed()`, which checks `all rm: RM { self.rm_state[rm] != Committed }`.'],
+      q: ['Does `Prepared` mean the sale is final?'],
+      a: ['No. It means the shard is ready to commit if commit becomes the decision. It may still abort if no shard has committed.'],
     },
-
-    // --- Part 2: Models & spock check ---
     {
       kind: 'qa',
       id: 'f7',
-      q: ['How do we tell Spock which concrete atoms to use, where to start, how to step, and what invariants to check?'],
-      a: ['With a `model` block:'],
+      q: ['How do we store one local state per shard?'],
+      a: ['Use `rm_state: Map<RM, RMState>`. Indexing it with `rm_state[rm]` reads the local state for `rm`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f8',
+      q: ['How does an initial snapshot give every shard the same state?'],
+      a: ['The map comprehension `{ rm -> Working for rm: RM }` loops over the `RM` atoms and gives each key the value `Working`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f9',
+      q: ['How many snapshots assign one of the four states to each of three shards, before we ask which are reachable?'],
+      a: ['`4 × 4 × 4 = 64`. Each shard can separately occupy one of four local states.'],
+    },
+
+    // --- A step at a time ---
+    {
+      kind: 'qa',
+      id: 'f10',
+      q: ['Which step moves the ticket shard from `Working` to `Prepared`?'],
+      a: ['`prepare(rm)`. Its guard requires that the chosen shard is still `Working`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f11',
+      q: ['Does preparing the ticket shard also prepare the payment shard?'],
+      a: ['No. `rm_state.update(rm, Prepared)` returns a map with just the chosen key updated.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f12',
+      q: ['Which shard can take a step next?'],
+      a: ['`any rm: RM { ... }` lets the model choose any shard. An inner `any { ... }` offers `prepare(rm)` and `decide(rm)`, the action that can commit or abort. Guards determine which branches can actually take a step.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f13',
+      q: ['If the ticket shard is prepared but payment is still working, may the ticket shard commit?'],
+      a: ['No. Being prepared locally is necessary but not enough. Every shard must have reached `Prepared` or already be `Committed`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f14',
+      q: ['How do we spell that “every shard” check?'],
+      a: ['`all rm: RM { ... }` asks whether the expression holds for each shard. In the body, `||` means either local state is enough.'],
+      aCode: {
+        look: 'editor',
+        text: `fn can_commit(self) -> Bool {
+    all rm: RM {
+        self.rm_state[rm] == Prepared || self.rm_state[rm] == Committed
+    }
+}`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f15',
+      q: ['If three shards are prepared and `r1` commits, does `can_commit` stay true?'],
+      a: ['Yes. `r1` is now `Committed`, and the other two are still `Prepared`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f16',
+      q: ['What would go wrong if `can_commit` required every shard to be exactly `Prepared`?'],
+      a: ['The first commit would disable every subsequent commit. The other shards could no longer follow the decision.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f17',
+      q: ['Can a working shard abort before anybody commits?'],
+      a: ['Yes. The abort branch accepts a local state in `{Working, Prepared}`, provided nobody has committed. In a guard, `in` tests membership in that set.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f18',
+      q: ['How does the abort branch find out whether somebody committed?'],
+      a: ['The helper `not_committed` is true only if no shard is `Committed`. The branch requires it along with local eligibility.'],
+      aCode: {
+        look: 'editor',
+        text: `fn not_committed(self) -> Bool {
+    all rm: RM { self.rm_state[rm] != Committed }
+}`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f19',
+      q: ['After one shard aborts, can a different shard commit later?'],
+      a: ['No. The aborted shard never leaves `Aborted`, so `can_commit` remains false.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f20',
+      q: ['After one shard commits, can a different shard abort later?'],
+      a: ['No. The committed shard never leaves `Committed`, so `not_committed` remains false.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f21',
+      q: ['Does this spec describe how one shard learns every other shard’s state?'],
+      a: ['No. Its guards read the whole state directly. This is an abstract transaction-commit model, not the message protocol of a coordinator and participants.'],
+    },
+
+    // --- Write and check the claim ---
+    {
+      kind: 'qa',
+      id: 'f22',
+      q: ['With `{r1 -> Prepared, r2 -> Committed, r3 -> Prepared}`, is there a split decision?'],
+      a: ['No. A commit exists, but no abort does.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f23',
+      q: ['What changes if `r1` is `Aborted` instead?'],
+      a: ['Now `r1` and `r2` disagree. This snapshot must never be reached.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f24',
+      q: ['How can one predicate forbid that snapshot no matter which two shards disagree?'],
+      a: ['Name all ordered pairs with `all rm1: RM, rm2: RM`. For each pair, use `!` to forbid the first being `Aborted` and the second `Committed` at the same time.'],
+      aCode: {
+        look: 'editor',
+        text: `fn consistent(self) -> Bool {
+    all rm1: RM, rm2: RM {
+        !(self.rm_state[rm1] == Aborted && self.rm_state[rm2] == Committed)
+    }
+}`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f25',
+      q: ['Does the quantifier need a separate restriction that `rm1` and `rm2` are distinct?'],
+      a: ['No. A single shard cannot be both `Aborted` and `Committed`, so the same-shard pairs cannot trigger a violation.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f26',
+      q: ['Where do we tell the checker to use exactly three shards?'],
+      a: ['In `model three_rms`, bind `RM` to `{r1, r2, r3}`. The model also points to the initial action, next action, and agreement invariant.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f27',
+      q: ['Why does that model set `deadlock = false`?'],
+      a: ['It disables deadlock reporting. Once all shards decide they have no further moves; this check is about agreement, not whether the run stops at the right time.'],
       aCode: {
         look: 'editor',
         text: `model three_rms {
@@ -231,191 +355,210 @@ export const ch7: Chapter = {
     },
     {
       kind: 'qa',
-      id: 'f8',
-      q: ['Why did `three_rms` set `deadlock = false;`?'],
-      a: [
-        'Because once every shard has decided (`Committed` or `Aborted`), no further action is enabled — stopping when the transaction is over is expected.',
-      ],
-    },
-    {
-      kind: 'qa',
-      id: 'f9',
-      q: ['What happens when we run `spock check tcommit.spock --model three_rms`?'],
-      a: [
-        'Spock compiles the spec to native machine code and explores all `34` distinct reachable states (`94` transitions generated, depth `7`) in `0.01 s`, storing exact states with zero fingerprint collisions:',
-      ],
+      id: 'f28',
+      q: ['What does `spock check` find for this model?'],
+      a: ['It checks the invariant on 34 reachable states. The report also shows depth 7 and 94 generated states; “generated” need not mean distinct.'],
       aCode: {
         look: 'terminal',
-        text: `$ spock check tcommit.spock --model three_rms --no-cache
-three_rms: ok, 34 distinct states, depth 7 (94 generated in 0.01 s) 🖖`,
+        text: `$ spock check tcommit.spock --model three_rms
+three_rms: ok, 34 distinct states, depth 7 (94 generated …)`,
       },
     },
     {
-      kind: 'rule',
-      title: 'The Rule of Finite Checking',
-      body: [
-        'Bind abstract atom sorts to `2` or `3` names first and run `spock check` — small finite models catch most design flaws in milliseconds.',
-      ],
+      kind: 'qa',
+      id: 'f29',
+      q: ['Why is that only 34 of the 64 possible snapshots?'],
+      a: ['Before anyone commits, each of the three shards can be working, prepared, or aborted: `3 × 3 × 3 = 27`. Once someone commits, each shard is prepared or committed. That adds `2 × 2 × 2 − 1 = 7` snapshots; all-prepared was already counted. Together that makes `34`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f30',
+      q: ['Does this prove that four shards agree?'],
+      a: ['Not from the three-shard check alone. Four shards are a different model binding.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f31',
+      q: ['Does the agreement check prove that a prepared shard eventually decides?'],
+      a: ['No. That asks about progress across a run. We checked only the safety predicate about mixed outcomes.'],
     },
 
-    // --- Part 3: Unbounded Models & spock prove ---
+    // --- Leave the population open ---
     {
       kind: 'qa',
-      id: 'f10',
-      q: ['Now `three_rms` proved `consistent` for `N = 3` shards. How do we write a model that asks Spock to prove `consistent` for **every** `N >= 1`?'],
-      a: [
-        'Simply leave `type RM;` unbound in the model!',
-      ],
-      aCode: {
-        look: 'editor',
-        text: `model unbounded {
-    init = State::init;
-    next = State::next;
-    invariants = [State::consistent];
-    deadlock = false;
-}`,
-      },
+      id: 'f32',
+      q: ['How does the `unbounded` model avoid choosing a specific shard count?'],
+      a: ['It leaves `RM` unbound. The shard identities can come from any population rather than the three named atoms.'],
     },
     {
       kind: 'qa',
-      id: 'f11',
-      q: ['What happens when we run `spock prove tcommit.spock --model unbounded`?'],
-      a: [
-        'Spock splits initiation, consecution, safety, and well-definedness into `5` obligations and discharges all `5/5` in `0.00 s` inside its built-in pure-Rust EPR solver — without even spawning an external solver:',
-      ],
+      id: 'f33',
+      q: ['How do we check agreement without enumerating every population?'],
+      a: ['Use `spock prove` on the unbound model. It asks whether the proof obligations hold without committing to a particular number of shards.'],
       aCode: {
         look: 'terminal',
-        text: `$ spock prove tcommit.spock --model unbounded --no-cache
-unbounded: proved 5/5 obligations in 0.00 s 🖖`,
+        text: `$ spock prove tcommit.spock --model unbounded`,
       },
     },
     {
       kind: 'qa',
-      id: 'f12',
-      q: ['Why did `consistent` succeed directly without needing an extra `inductive` list here?'],
-      a: [
-        'Check consecution in your head: nobody can commit while anyone is `Aborted` (blocked by `can_commit`), and nobody can abort while anyone is `Committed` (blocked by `not_committed`). So `consistent` is *already* inductive on its own.',
-      ],
+      id: 'f34',
+      q: ['Does `consistent` hold in the initial snapshot for any shard population?'],
+      a: ['Yes. Every shard is working, so no shard has made either final decision.'],
     },
     {
-      kind: 'rule',
-      title: 'The Rule of Unbounded Proofs',
-      body: [
-        'Leave abstract atom sorts and constants unbound in a model and run `spock prove` to verify safety for every size `N` at once.',
-      ],
+      kind: 'qa',
+      id: 'f35',
+      q: ['Could `prepare` spoil agreement starting from a consistent snapshot?'],
+      a: ['No. It adds neither a commit nor an abort.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f36',
+      q: ['Could a commit branch add the first mixed decision?'],
+      a: ['No. It requires `can_commit`, which rules out any pre-existing abort.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f37',
+      q: ['Could an abort branch add the first mixed decision?'],
+      a: ['No. It requires `not_committed`, which rules out any pre-existing commit.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f38',
+      q: ['Why did we not need an extra fact in `inductive`?'],
+      a: ['The target itself survives each branch from any consistent state. Spock can use `consistent` as its induction candidate.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f39',
+      q: ['What does a successful run report for this file?'],
+      a: ['`unbounded: proved 5/5 obligations`. These obligations establish agreement for every positive number of shards in this abstract model, not just five tested populations.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f40',
+      q: ['What makes an unbounded-size proof tractable here?'],
+      a: ['The proof obligations fit the prover’s built-in **effectively propositional (EPR)** fragment. For obligations in this fragment it can reduce the search for a logical counterexample to a finite problem, without fixing the model to three shards.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f41',
+      q: ['Will leaving a sort unbound put every model in that fragment?'],
+      a: ['No. It depends on the formulas and operations. An unbound type is not a promise of an automatic proof, much less a proof of the behavior of a deployed system.'],
     },
 
-    // --- Part 4: Breaking It on Purpose & CTI Triage ---
+    // --- Remove a guard ---
     {
       kind: 'qa',
-      id: 'f13',
-      q: ['Suppose we test our invariant by breaking the protocol on purpose: we delete `&& self.not_committed()` from the abort branch (`tcommit_bug.spock`). What does `spock check --model three_rms` report?'],
-      a: ['A shortest `6`-state counterexample showing all three shards preparing, `r1` committing, and `r2` aborting:'],
+      id: 'f42',
+      q: ['In `tcommit_bug.spock`, which guard did we deliberately remove?'],
+      a: ['The abort branch no longer requires `self.not_committed()`. It still requires the local shard to be `Working` or `Prepared`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f43',
+      q: ['With three shards, how soon can the broken model disagree?'],
+      a: ['After five moves: prepare all three, commit one, then abort a different prepared shard. The initial snapshot makes six states in the witness.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f44',
+      q: ['Why cannot the witness have fewer moves?'],
+      a: ['Before any commit, each of the three shards must have prepared. Then a commit and a separate abort are needed.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f45',
+      q: ['What does Spock report when it checks the broken three-shard model?'],
+      a: ['A shortest behavior violating `State::consistent`. This is a run from the initial state, not just an arbitrarily chosen pre-state.'],
       aCode: {
         look: 'terminal',
-        text: `$ spock check tcommit_bug.spock --model three_rms --no-cache
+        text: `$ spock check tcommit_bug.spock --model three_rms
 error: invariant State::consistent is violated
-a shortest behavior to a state that violates it, 6 states:
-  1  State::init
-       rm_state = {r1 -> Working, r2 -> Working, r3 -> Working}
-  2  State::prepare(r1)  rm_state[r1] = Prepared
-  3  State::prepare(r2)  rm_state[r2] = Prepared
-  4  State::prepare(r3)  rm_state[r3] = Prepared
-  5  State::decide(r1)   rm_state[r1] = Committed
-  6  State::decide(r2)   rm_state[r2] = Aborted
-three_rms: 32 distinct states, depth 6 (87 generated in 0.00 s)`,
-      },
-    },
-    {
-      kind: 'law',
-      title: 'The Law of Breaking Things',
-      body: [
-        'Never trust a green check until you have broken a guard on purpose and watched it turn red.',
-      ],
-    },
-    {
-      kind: 'qa',
-      id: 'f14',
-      q: ['Now what happens when we run `spock prove tcommit_bug.spock --model unbounded`?'],
-      a: [
-        'Consecution fails and hands back a CTI — **and** notice what triage says right beneath it:',
-      ],
-      aCode: {
-        look: 'terminal',
-        text: `$ spock prove tcommit_bug.spock --model unbounded --no-cache
-error: State::decide doesn't preserve State::consistent
-counterexample to induction:
-  pre-state:
-    rm_state = {r0 -> Committed, r1 -> Working}
-  step: State::decide(r1)
-    rm_state[r1] = Aborted
-triage: pre-state is unreachable within 6 steps (strengthen \`inductive\`)`,
+a shortest behavior to a state that violates it, 6 states:`,
       },
     },
     {
       kind: 'qa',
-      id: 'f15',
-      q: ['Look at the pre-state the solver chose: `{r0 -> Committed, r1 -> Working}`. Can you ever reach a state where `r0` is `Committed` while `r1` is still `Working`?'],
-      a: [
-        'No,',
-        'because `can_commit` required `r1` to be `Prepared` before `r0` could commit. Triage told the exact truth about *that* specific pre-state.',
-      ],
+      id: 'f46',
+      q: ['What witness does the unbound proof show for failed preservation?'],
+      a: ['In this run, `r0` is committed and `r1` is working. Let `r1` abort and agreement fails. That pair of states is a counterexample to induction (CTI); swapping the shard names gives another.'],
     },
     {
       kind: 'qa',
-      id: 'f16',
-      q: ['How do we rule out `{r0 -> Committed, r1 -> Working}` without repeating the whole `unbounded` model?'],
-      a: [
-        'Inherit from `..unbounded;` and add `no_working_after_commit` to `inductive = [...]`:',
-      ],
+      id: 'f47',
+      q: ['Can that particular pre-state actually occur in the broken model?'],
+      a: ['No. The commit guard still requires every other shard to have prepared or committed before the first commit, and no step returns a shard to `Working`.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f48',
+      q: ['What does the triage line add in that run?'],
+      a: ['It says the pre-state is unreachable **within 6 steps**. Our separate reasoning explains why that pre-state is impossible at any depth. The bounded result alone cannot.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f49',
+      q: ['Does an impossible CTI explain away the reachable six-state counterexample?'],
+      a: ['No. The solver picked a state that broke its proof obligation, not necessarily the first or only way the protocol can go wrong.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f50',
+      q: ['Which auxiliary fact excludes the solver’s first pre-state?'],
+      a: ['If any shard has committed, none is still working. In the predicate below, `==>` means “if the left side holds, the right side must hold.”'],
       aCode: {
         look: 'editor',
         text: `fn no_working_after_commit(self) -> Bool {
     all rm1: RM, rm2: RM {
-        self.rm_state[rm1] == Committed
-            ==> self.rm_state[rm2] != Working
+        self.rm_state[rm1] == Committed ==> self.rm_state[rm2] != Working
     }
-}
-
-model strengthened {
-    ..unbounded;
-    inductive = [
-        State::consistent,
-        State::no_working_after_commit,
-    ];
 }`,
       },
     },
     {
       kind: 'qa',
-      id: 'f17',
-      q: ['Now run `spock prove tcommit_bug.spock --model strengthened`. Where is the solver cornered?'],
-      a: [
-        'Onto `{r0 -> Committed, r1 -> Prepared}` — and triage immediately constructs the exact **3-step witness from `State::init` (`real bug`)**:',
-      ],
+      id: 'f51',
+      q: ['Why can we add that fact without changing the allowed steps?'],
+      a: ['Put it in `inductive` in a model that inherits `unbounded`. It changes the proposed proof, not the transaction actions. Keep `consistent` in the candidate too.'],
       aCode: {
-        look: 'terminal',
-        text: `$ spock prove tcommit_bug.spock --model strengthened --no-cache
-error: State::decide doesn't preserve State::consistent
-counterexample to induction:
-  pre-state:
-    rm_state = {r0 -> Committed, r1 -> Prepared}
-  step: State::decide(r1)
-    rm_state[r1] = Aborted
-triage: pre-state is reachable in 3 steps (real bug):
-  1  State::init
-       rm_state = {r0 -> Working, r1 -> Working}
-  2  State::prepare(r1)  rm_state[r1] = Prepared
-  3  State::prepare(r0)  rm_state[r0] = Prepared
-  4  State::decide(r0)   rm_state[r0] = Committed`,
+        look: 'editor',
+        text: `model strengthened {
+    ..unbounded;
+    inductive = [State::consistent, State::no_working_after_commit];
+}`,
       },
     },
     {
-      kind: 'rule',
-      title: 'The Second Rule of Triage',
-      body: [
-        'Follow triage one step at a time: strengthening `inductive` either completes the proof, or corners the solver onto a genuine reachable bug.',
-      ],
+      kind: 'qa',
+      id: 'f52',
+      q: ['Will this extra fact rule out one shard committed and one prepared?'],
+      a: ['No, a prepared shard is not working. One committed and one prepared is exactly the pre-state in this run’s CTI.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f53',
+      q: ['How does triage reach it in the reported two-shard witness?'],
+      a: ['Starting with both working, this witness prepares `r1`, prepares `r0`, then commits `r0`. The order of the first two preparations need not be unique.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f54',
+      q: ['Which step finishes that reachable violation?'],
+      a: ['The CTI’s own step, `decide(r1)` taking the broken abort branch. The triage prefix ends before that last step.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f55',
+      q: ['What actually repairs the model?'],
+      a: ['Restore `self.not_committed()` on the abort branch. Strengthening a proof candidate changes what the prover can assume and must establish; it does not remove a single allowed transition.'],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of Breaking Things',
+      body: ['Keep the property and change one rule. If the rule was keeping the system safe, the checker should show a run that the old rule forbade.'],
     },
   ],
   files: [

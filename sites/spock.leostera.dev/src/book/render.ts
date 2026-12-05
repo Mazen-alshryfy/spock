@@ -70,7 +70,6 @@ function shell(opts: {
 <title>${esc(opts.title)}</title>
 </head>
 <body ${attrs}>
-<div class="draft-ribbon" aria-label="Draft edition"><span>DRAFT</span></div>
 <main class="book">
 ${opts.body}
 </main>

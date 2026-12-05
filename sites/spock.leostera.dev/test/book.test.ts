@@ -28,7 +28,8 @@ describe('The Little Checker — structure and routing', () => {
       expect(ch.number).toBe(i + 1);
       expect(slugs.has(ch.slug)).toBe(false);
       slugs.add(ch.slug);
-      expect(qaCount(ch)).toBeGreaterThanOrEqual(5);
+      // The first eight chapters teach the core course; the remaining four are shorter labs.
+      expect(qaCount(ch)).toBeGreaterThanOrEqual(ch.number <= 8 ? 50 : 5);
       const laws = ch.blocks.filter((b) => b.kind === 'law');
       expect(laws.length).toBeGreaterThanOrEqual(1);
       expect(laws.length).toBeLessThanOrEqual(2);
@@ -71,6 +72,7 @@ describe('The Little Checker — structure and routing', () => {
     expect(res!.headers.get('content-security-policy')).toContain("script-src 'self'");
     const html = await res!.text();
     expect(html).toContain('<h1>The Little Checker</h1>');
+    expect(html).not.toContain('draft-ribbon');
     expect(html).toContain('humans');
     expect(html).toContain('agents');
     expect(html).toContain('Contents');
@@ -88,6 +90,7 @@ describe('The Little Checker — structure and routing', () => {
       expect(res?.status).toBe(200);
       const html = await res!.text();
       expect(html).toContain(`<h1 class="chapter-title">${ch.number}. ${ch.title}</h1>`);
+      expect(html).not.toContain('draft-ribbon');
       expect(html).toContain('/book.css');
       expect(html).toContain('/book.js');
       expect(html).not.toMatch(/\sstyle="/);

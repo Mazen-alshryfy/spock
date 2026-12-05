@@ -457,8 +457,8 @@ Self { ..self, light, presses: self.presses + 1 }`,
     {
       kind: 'qa',
       id: 'f35',
-      q: ['And what is the whole sequence of states starting from `init` called?'],
-      a: ['A **behavior**.', 'A specification simply defines which behaviors are allowed.'],
+      q: ['We wrote down four states starting from `init`. Have we described the lamp for all time?'],
+      a: ['No, those four states form a **behavior prefix**. A whole behavior goes on forever. After the last press, the lamp can stay in that same state.'],
     },
     {
       kind: 'qa',

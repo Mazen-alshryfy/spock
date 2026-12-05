@@ -186,7 +186,7 @@ export const ch1: Chapter = {
       id: 'f8b',
       q: ['Why not?'],
       a: [
-        'Because so far we have only seen `Bool` and `Int`, and `bread` is neither a truth value nor a whole number.',
+        'We have not introduced the name `bread`. Spock does not guess what a name stands for.',
       ],
     },
     {
@@ -202,22 +202,22 @@ export const ch1: Chapter = {
     {
       kind: 'qa',
       id: 'f8d',
-      q: ['Is `bread` of type `Food`?'],
-      a: ['It can be.'],
+      q: ['Does `type Food;` by itself make `bread` a food?'],
+      a: ['No, it gives us the type name, but no foods yet.'],
     },
     {
       kind: 'qa',
       id: 'f8e',
-      q: ['Then what *is* `bread`?'],
+      q: ['How could a model give `bread` that type?'],
       a: [
-        '`bread` is a value — an **atom** — and it can be of type `Food`. We just have not said yet which atoms live inside `Food`.',
+        'Inside the model, write `type Food = {bread, butter, jam};`. Each name between the braces is now a distinct value of `Food`, called an **atom**.',
       ],
     },
     {
       kind: 'qa',
       id: 'f8f',
-      q: ['Could `butter` and `jam` also be of type `Food`?'],
-      a: ['Yes,', 'any distinct names we choose later — such as `bread`, `butter`, and `jam` — can live in `Food`.'],
+      q: ['Does that make `butter` another name for `jam`?'],
+      a: ['No, they have the same type, but they name different foods.'],
     },
     {
       kind: 'qa',

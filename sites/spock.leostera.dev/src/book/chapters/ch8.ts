@@ -68,26 +68,65 @@ export const ch8: Chapter = {
   number: 8,
   slug: '8-when-the-rubber-meets-the-spec',
   title: 'When the Rubber Meets the Spec',
-  subtitle: 'trace conformance, partial observation, coverage gates, fail-fast values, and hooks',
+  subtitle: 'trace conformance, partial observations, coverage, and test hooks',
   summary:
-    'Tie specifications back to real Rust and TypeScript code: NDJSON traces, frontier simulation, coverage gates, rejecting NaN/null fast, and zero-instrumentation test hooks.',
+    'Replay a lock’s recorded steps against its model, find the first line it cannot explain, and learn what a passing trace does and does not tell you.',
   blocks: [
-    // --- Part 1: Traces & Partial Observation ---
+    // --- Read a lock trace ---
     {
       kind: 'qa',
       id: 'f1',
-      q: ['Your specification passed `spock check` and `spock prove`. Months later, someone refactors the Rust or TypeScript implementation. Does `spock prove` know whether the code still matches the spec?'],
+      q: ['Ada asks for the lock, then enters. What would we want her implementation to record?'],
       a: [
-        'No,',
-        '`spock prove` verified the design, not the application code. To keep code and spec connected, we record a trace of the real program’s steps and check it with `spock trace`.',
+        'That the lock started free, that Ada asked for it, and that it was held when she entered. Call Ada `p1` and Bob `p2`.',
       ],
     },
     {
       kind: 'qa',
-      id: 'f2',
-      q: ['What does one line of a trace look like?'],
+      id: 'f12',
+      q: ['What does the starting observation look like on disk?'],
       a: [
-        'One line of JSON (NDJSON): line 1 gives the initial state, and each later line names the action, its arguments, and whatever slice of state the code can observe right after the step — logged while holding the lock that makes the step atomic:',
+        'Save a JSON object on its own line. The `state` object holds the fields we saw at the start.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `{"state":{"locked":false}}`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f13',
+      q: ['How do we say that `p1` asked for the lock?'],
+      a: [
+        'Name the step with `action`, and put its arguments, excluding `self`, in the `args` array. Here `"p1"` is JSON for the model atom `p1`.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f14',
+      q: ['When is the `state` on a step line observed?'],
+      a: [
+        'After the step. On the `want` line, we want to see Ada waiting, not the `Idle` state she just left.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f4',
+      q: ['How do we record only Ada’s entry in the `pc` map?'],
+      a: [
+        'Use `"pc[p1]"` as a key inside `state`. `pc` holds each process’s place in the protocol; `"Waiting"` names the model case we observed.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `{"action":"want","args":["p1"],"state":{"pc[p1]":"Waiting"}}`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f2',
+      q: ['What do all three observations look like together?'],
+      a: [
+        'This is `good.jsonl`. JSON Lines means one JSON object per line, not one array around the file.',
       ],
       aCode: {
         look: 'editor',
@@ -97,153 +136,489 @@ export const ch8: Chapter = {
     {
       kind: 'qa',
       id: 'f3',
-      q: ['Look at line 1 of `good.jsonl`: `{"state":{"locked":false}}`. It never mentions `pc`! Does `spock trace` reject it for leaving `pc` out?'],
+      q: ['The first line never mentions `pc`. Does it say the map is empty?'],
       a: [
-        'No,',
-        'omitted fields act as wildcards. Real distributed processes rarely see the whole global state at once.',
+        'No. It makes no claim about `pc`. The model still initializes both processes to `Idle`.',
       ],
     },
     {
       kind: 'qa',
-      id: 'f4',
-      q: ['Look at line 2: `"pc[p1]": "Waiting"`. Do you have to log the entire `pc` map just to check one process?'],
+      id: 'f15',
+      q: ['Does observing `pc[p1]` also tell us Bob’s place in the protocol?'],
       a: [
-        'No,',
-        'a map path like `"pc[p1]"` constrains just that single entry while leaving every other key open.',
+        'No. It constrains Ada’s entry, not the rest of the map.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f16',
+      q: ['Why doesn’t the `enter` line have to repeat that Ada was waiting?'],
+      a: [
+        'The model carries its state forward across the lines. The previous `want` step put Ada in `Waiting`; `enter` can now move her to `Critical`.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f17',
+      q: ['How do we check these lines against the lock spec?'],
+      a: [
+        'Run `spock trace` with the spec file first and the trace file second. `--model two` selects the model with Ada and Bob.',
+      ],
+      aCode: {
+        look: 'terminal',
+        text: `$ spock trace lock_trace.spock good.jsonl --model two`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f18',
+      q: ['What does the native checker say about this file?'],
+      a: [
+        'It finds a behavior matching all three observations.',
+      ],
+      aCode: {
+        look: 'terminal',
+        title: 'Native output, excerpt',
+        text: `two: ok, a behavior matches all 3 states of good.jsonl`,
+      },
+    },
+
+    // --- Find the first line the model cannot explain ---
+    {
+      kind: 'qa',
+      id: 'f6',
+      q: ['Now both Ada and Bob ask for the lock. Ada enters first. What must be true before Bob can enter?'],
+      a: [
+        'Bob must be waiting, and the lock must be free. In `bad.jsonl`, Ada has not left by the time Bob enters.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: BAD_TRACE,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f19',
+      q: ['Why isn’t Bob’s `want` on line 3 the problem?'],
+      a: [
+        'Asking puts Bob in `Waiting`; it does not acquire the lock. Both processes may wait at once.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f20',
+      q: ['Where does the native checker stop matching?'],
+      a: [
+        'At line 5. Bob is waiting, but Ada’s `enter` left `locked` true. Matching the Boolean alone does not make Bob’s action legal.',
+      ],
+      aCode: {
+        look: 'terminal',
+        title: 'Native output, excerpt',
+        text: `error: no behavior of two matches line 5 of bad.jsonl
+the spec's State::enter(p2) isn't enabled`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f21',
+      q: ['What does the checker show for lines 1–4?'],
+      a: [
+        'A behavior that matches them. It is a witness for the prefix, not a claim that every unlogged field was measured.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f22',
+      q: ['What does exit status `14` tell a CI job?'],
+      a: [
+        'The trace diverged: no permitted model behavior matches through the reported line. It does not identify whether the application, the model, or the recording is wrong.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f23',
+      q: ['What would you check before fixing the implementation?'],
+      a: [
+        'Look for Ada’s missing `leave`, a mislabelled action, or events recorded out of order. If the log and model are right, investigate how Bob entered while the lock was held.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f24',
+      q: ['Would logging Ada’s step after releasing the lock preserve the order?'],
+      a: [
+        'Not necessarily. Another thread can take its step and log first. Capture the observation at the boundary that orders the steps, under the same lock in this example.',
+      ],
+    },
+
+    // --- Ask what the observations leave open ---
+    {
+      kind: 'qa',
+      id: 'f25',
+      q: ['If an unnamed line after the initial state only says `locked: false`, must nobody have moved?'],
+      a: [
+        'No. Ada or Bob could have asked for the lock without acquiring it. If nothing moved, the unchanged state fits too.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f26',
+      q: ['What do we call an unchanged step?'],
+      a: [
+        'A **stutter**. An observation with no action name can match a permitted step or a stutter.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f27',
+      q: ['Could that line be a stutter if it explicitly named `want`?'],
+      a: [
+        'No. Once the line names an action, it must match a step with that name.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f28',
+      q: ['What if that `want` line has no `args`?'],
+      a: [
+        'Then the line does not tell us which process asked. If both can ask, either step can match. This differs from an explicit empty array, which supplies the wrong number of arguments for `want`.',
       ],
     },
     {
       kind: 'qa',
       id: 'f5',
-      q: ['How does `spock trace` check a trace when some fields are omitted?'],
+      q: ['What must the checker carry forward after an ambiguous line?'],
       a: [
-        'It tracks the **frontier** of all spec states consistent with the lines seen so far, advancing every candidate through the logged action (and also allowing stuttering when `"action"` is omitted, or unlogged internal steps listed in `hidden = [...]`):',
-      ],
-      aCode: {
-        look: 'terminal',
-        text: `$ spock trace lock_trace.spock good.jsonl --model two
-two: ok, a behavior matches all 3 states of good.jsonl (at most 1 candidate state, 5 generated in 0.00 s) 🖖`,
-      },
-    },
-    {
-      kind: 'rule',
-      title: 'The Rule of Partial Traces',
-      body: [
-        'Log only what the code can genuinely observe while holding its lock; frontier simulation fills in every consistent hidden state.',
+        'Every possible current model state consistent with the prefix. That set is called the **frontier**. Picking just one could throw away the state that explains the next line.',
       ],
     },
-
-    // --- Part 2: Catching Real Code Divergences ---
     {
       kind: 'qa',
-      id: 'f6',
-      q: ['Suppose a buggy implementation lets `p2` enter the critical section on line 5 while `p1` still holds the lock (`bad.jsonl`). What happens?'],
-      qCode: {
-        look: 'editor',
-        text: BAD_TRACE,
-      },
+      id: 'f29',
+      q: ['Suppose the unnamed line could have been Ada’s `want`, Bob’s `want`, or a stutter. The next line names `enter(p1)`. Which possibility remains?'],
       a: [
-        'The frontier becomes empty on line 5! `spock trace` exits `14`, points straight at line 5, explains `the spec\'s State::enter(p2) isn\'t enabled`, and prints the exact spec state reconstructed up through line 4:',
+        'Only Ada’s `want` put `p1` in `Waiting`. The next line rules out the other explanations.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f30',
+      q: ['Does a successful match tell us which explanation occurred when two still fit?'],
+      a: [
+        'No. A matching behavior shows one explanation is possible. It cannot recover a fact the trace did not distinguish.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f31',
+      q: ['A sensor records its initial state and a publication, but not the internal `sample` that fills its buffer. How can its model allow this?'],
+      a: [
+        'List the internal action in the model’s `hidden` setting. Between observations, the checker can take zero or more steps from that list.',
       ],
       aCode: {
-        look: 'terminal',
-        text: `$ spock trace lock_trace.spock bad.jsonl --model two
-error: no behavior of two matches line 5 of bad.jsonl
-the spec's State::enter(p2) isn't enabled`,
+        look: 'editor',
+        text: `hidden = [State::sample];`,
       },
     },
+    {
+      kind: 'qa',
+      id: 'f32',
+      q: ['Should you put `leave` in `hidden` to make the bad lock trace pass?'],
+      a: [
+        'Not just to make the test pass. That changes the question: the model could now explain Bob’s entry by inserting a departure the log did not show.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f33',
+      q: ['Does `hidden` automatically account for dropped or sampled log lines?'],
+      a: [
+        'No. It names model steps that may go unobserved by design. A lost required observation leaves missing evidence; do not use `hidden` to disguise it.',
+      ],
+    },
+    {
+      kind: 'law',
+      title: 'The Law of the Witness',
+      body: [
+        'A match says that some finite model behavior fits the observations in order. It does not say which behavior occurred, what happened beyond the log, or what every run will do.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f34',
+      q: ['If `good.jsonl` ends while Ada is still inside, should trace checking require her to leave?'],
+      a: [
+        'No. End of file ends our observations. It is not a claim that the application terminated, released the lock, or will ever release it.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f35',
+      q: ['Does checking these three lines replace `spock check` on the lock model?'],
+      a: [
+        'No. Model checking asks about the model’s reachable behaviors; trace checking asks about this recorded history. Neither checks the unobserved runs of the implementation.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f36',
+      q: ['What if the trace checker finds an invariant violation on a candidate consistent with partial observations?'],
+      a: [
+        'Read the witness as a compatible unsafe prefix. The omitted fields may keep you from knowing whether the application itself took that prefix.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f37',
+      q: ['Can a search limit count as a divergence?'],
+      a: [
+        'No. For example, `--max-states` can stop a check whose frontier is too large. An unfinished check does not show that every candidate failed.',
+      ],
+    },
 
-    // --- Part 3: Coverage Gates ---
+    // --- Choose what a test must exercise ---
     {
       kind: 'qa',
       id: 'f7',
-      q: ['Look back at `good.jsonl`: it passed with exit `0`, even though `p1` never called `leave(p1)`. Could an almost-empty test trace falsely look green?'],
-      a: ['Yes,', 'a trace that only logs `init` conforms trivially without exercising any actions at all.'],
+      q: ['Could a test that records only the initial state pass trace conformance?'],
+      a: [
+        'Yes, if the initial observation matches. It need not exercise a single step.',
+      ],
     },
     {
       kind: 'qa',
       id: 'f8',
-      q: ['How do we force CI to verify that our tests actually exercised every action in the spec?'],
+      q: ['How do we make this lock test require all three step actions?'],
       a: [
-        'Pass `--require-all-actions` (and `--require-all-fields` or `--max-stutters`). On `good.jsonl`, Spock exits `16` (`missing State::leave`); add `leave(p1)` (`full.jsonl`) and all `3/3` actions pass:',
+        'Add `--require-all-actions`. A conforming trace can now fail the separate coverage gate.',
       ],
       aCode: {
         look: 'terminal',
-        text: `$ spock trace lock_trace.spock good.jsonl --model two --require-all-actions
-error: trace coverage failed:
-  actions covered 2/3: missing State::leave
-
-$ spock trace lock_trace.spock full.jsonl --model two --require-all-actions
-two: ok, a behavior matches all 4 states of full.jsonl (at most 1 candidate state, 7 generated in 0.00 s) 🖖`,
+        text: `$ spock trace lock_trace.spock good.jsonl --model two --require-all-actions`,
       },
     },
     {
-      kind: 'rule',
-      title: 'The Rule of Coverage',
-      body: [
-        'Silence must never pass: pair trace conformance with `--require-all-actions` and `--require-all-fields` so under-exercised tests fail loudly.',
+      kind: 'qa',
+      id: 'f38',
+      q: ['Which action does `good.jsonl` miss?'],
+      a: [
+        '`State::leave`. The checker can match every line and still exit `16` for coverage.',
+      ],
+      aCode: {
+        look: 'terminal',
+        title: 'Native output, excerpt',
+        text: `error: trace coverage failed:
+  actions covered 2/3: missing State::leave`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f39',
+      q: ['What observation makes `full.jsonl` satisfy that gate?'],
+      a: [
+        'It adds `leave(p1)` with `locked: false`. Ada’s entry enabled her departure; now the witness includes all three actions.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: FULL_TRACE,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f40',
+      q: ['What does checking the longer file look like?'],
+      a: [
+        'Use the same gate on `full.jsonl`; trace conformance and coverage both pass.',
+      ],
+      aCode: {
+        look: 'terminal',
+        text: `$ spock trace lock_trace.spock full.jsonl --model two --require-all-actions`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f41',
+      q: ['Why isn’t `State::next` a fourth action we need to cover?'],
+      a: [
+        'It chooses among steps. This model’s step names are the leaf actions `want`, `enter`, and `leave`.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f42',
+      q: ['Must a covered action have been named in the input?'],
+      a: [
+        'No. The native action gate counts steps in the matching behavior the checker returns. To know what the implementation reported taking, record the action and its arguments.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f43',
+      q: ['Does `want(p1)` plus the action gate require that Bob also ask?'],
+      a: [
+        'No. Coverage counts action names, not all argument values or schedules. Add a separate test where Bob asks or contends.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f44',
+      q: ['How do we require that observations mention the model’s fields?'],
+      a: [
+        'Use `--require-all-fields`. It checks that each reported field path was observed at least once across the input, not that it appeared on every line.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f45',
+      q: ['If the field gate counts `pc` as observed, did we see the whole map?'],
+      a: [
+        'Not necessarily. `pc[p1]` is an observation of `pc` and leaves `pc[p2]` open. Look at the recorded values before inferring what the test measured.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f46',
+      q: ['What does `--max-stutters 0` require?'],
+      a: [
+        'After the initial state, each step in the matching behavior must have an action. An unnamed observation can still match a named action. A named action that leaves the state unchanged counts as that action, not as a stutter for this gate.',
       ],
     },
 
-    // --- Part 4: Fail-Fast Values ---
+    // --- Keep missing and broken values apart ---
     {
       kind: 'qa',
       id: 'f9',
-      q: ['In JavaScript, what does `JSON.stringify({ count: NaN, locked: undefined })` silently return?'],
+      q: ['What JSON does `JSON.stringify({ count: NaN, locked: undefined })` produce?'],
       a: [
-        '`"{\\"count\\":null}"` — it turns `NaN` (and `±Infinity`) into `null`, and quietly deletes the `undefined` key!',
+        '`{"count":null}`. `NaN` becomes `null`, and the `locked` key disappears.',
       ],
     },
     {
       kind: 'qa',
       id: 'f10',
-      q: ['Why would that be dangerous in a trace checker?'],
+      q: ['Can we fix a broken Boolean by writing `{"state":{"locked":null}}`?'],
       a: [
-        'Because if `null` or a dropped key were silently treated as *"unobserved"*, a broken `NaN` or typo’d `undefined` field in your code would turn into a wildcard and make a failing test pass!',
-        'That is why `vitest-spock` rejects `NaN`, `±Infinity`, and `undefined` *before* serialization, and `spock trace` rejects JSON `null` on any non-`Option` state field.',
+        'No. The native reader rejects `null` for a field of type `Bool`. Omit `locked` only if the test really did not observe it.',
       ],
     },
     {
-      kind: 'rule',
-      title: 'The Rule of Fail-Fast Values',
-      body: [
-        'A broken runtime value (`NaN`, `±Infinity`, `undefined`, or stray `null`) must fail immediately — never silently degrade into a wildcard.',
+      kind: 'qa',
+      id: 'f47',
+      q: ['When can a state field legitimately be `null`?'],
+      a: [
+        'When its type is `Option<T>`, which allows either a value of type `T` or `None`. In that field, JSON `null` means `None`, not an unknown value.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f48',
+      q: ['Can Spock spot an `undefined` key after `JSON.stringify` has removed it?'],
+      a: [
+        'No. It receives the same bytes as an intentionally omitted key. Validate runtime values before turning them into JSON.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f49',
+      q: ['What does the `vitest-spock` recorder reject before serializing observed values?'],
+      a: [
+        'It rejects values such as `undefined`, `NaN`, and infinities in supplied state fields. Deliberately omit a field to leave it unobserved.',
       ],
     },
 
-    // --- Part 5: Zero-Instrumentation Hooks ---
+    // --- Bring one application run into the test ---
     {
       kind: 'qa',
       id: 'f11',
-      q: ['Do you have to link `spock_trace` or Cranelift into your production binary to collect traces?'],
+      q: ['Do Rust services that already emit suitable `tracing` events need to link Spock into production?'],
       a: [
-        'No — zero production runtime dependency.',
-        'Production code emits ordinary `tracing` events, `log` records, `console` JSON, or OpenTelemetry spans; your tests attach `spock_trace::tracing::capture()` (Rust) or `vitest-spock` (TypeScript / Cloudflare Workers) as dev-only hooks:',
+        'No. With v0.12, add the collector to the test crate’s dev dependencies. The application can continue emitting ordinary `tracing` events.',
       ],
       aCode: {
         look: 'editor',
-        text: `// Rust cargo test (spock_trace = { version = "0.12", features = ["tracing"] })
-let run = spock_trace::tracing::capture();
-exercise_lock_scenario();
-run.check("specs/lock.spock", Some("two")).unwrap();
-
-// TypeScript / Vitest (vitest-spock)
-const trace = createTrace({ locked: false });
-trace.step("want", ["p1"], { "pc[p1]": "Waiting" });
-trace.step("enter", ["p1"], { locked: true });
-trace.step("leave", ["p1"], { locked: false });
-await expect(trace).toConformTo("specs/lock.spock", {
-  model: "two",
-  requireAllActions: true,
-});`,
+        text: `[dev-dependencies]
+spock_trace = { version = "0.12", features = ["tracing"] }`,
       },
     },
     {
-      kind: 'law',
-      title: 'The Law of Reality',
-      body: [
-        'A specification that never meets your code is a bedtime story.',
-        'Replay real traces against your spec in CI so design and implementation stay honest together.',
+      kind: 'qa',
+      id: 'f50',
+      q: ['What makes an existing application log suitable for this test?'],
+      a: [
+        'It must supply an initial observation and correctly ordered semantic steps. Configure the collector or a mapping for your event fields; it cannot infer step boundaries from arbitrary log messages.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f51',
+      q: ['How do you capture matching `tracing` events on the Rust test thread?'],
+      a: [
+        '`capture()` installs a scoped collector. Run your application scenario between capture and `check`; `Some("two")` selects the same model as `--model two`.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `let run = spock_trace::tracing::capture();
+exercise_lock_scenario(); // Your application test driver.
+run.check("lock_trace.spock", Some("two")).unwrap();`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f52',
+      q: ['Will a thread-local capture include events emitted on a spawned worker thread?'],
+      a: [
+        'Not by default. Use `capture_global()` for a scenario that emits across threads and isolate or filter test traffic so it cannot be mistaken for steps of this run.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f53',
+      q: ['Where can you see a native Rust test that actually records a race?'],
+      a: [
+        'In `crates/spock_trace/tests/counter.rs`, two workers read `0` before either writes. Both then record `x = 1`; the spec’s second increment would have produced `2`.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f54',
+      q: ['How do you record states directly in a TypeScript test?'],
+      a: [
+        'Import `createTrace` from `vitest-spock` and pass it the observed initial state. Its `step` method takes an action name, an argument array, and the observed post-state.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `import { createTrace } from "vitest-spock";
+
+const trace = createTrace({ locked: false });
+trace.step("want", ["p1"], { "pc[p1]": "Waiting" });`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f55',
+      q: ['How do you ask Vitest to check those observations?'],
+      a: [
+        'In the Vitest config, import `spock` from `vitest-spock/node` and put `spock()` in `plugins`. In the test, import `expect` from `vitest` and await `toConformTo`. It checks the recorded prefix.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `await expect(trace).toConformTo("lock_trace.spock", { model: "two" });`,
+      },
+    },
+    {
+      kind: 'qa',
+      id: 'f56',
+      q: ['Do those literal TypeScript observations exercise a real lock?'],
+      a: [
+        'No. They illustrate the recorder API. In an application test, obtain these values from operations on the lock and its captured state; do not copy expected post-states into the observation log.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f57',
+      q: ['What belongs in CI after the first matching trace?'],
+      a: [
+        'Keep the matching case and the rejected case. Add schedules that exercise the behavior you care about, and use coverage gates for the steps or observations you require.',
       ],
     },
     {
