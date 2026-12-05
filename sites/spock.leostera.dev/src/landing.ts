@@ -4,7 +4,7 @@
  * on a real spec, measured numbers, the trace hooks, and the tables behind the numbers.
  */
 import { esc } from './html.ts';
-import { onboardPrompt } from './onboarding.ts';
+import { INSTALL_GUIDE_PATH, onboardPrompt } from './onboarding.ts';
 import { EXAMPLES_CATALOGUE, EXAMPLES_VERSION, FEATURE_EXAMPLES, exampleSource } from './preview.ts';
 import { compareCard, gpuTable, gpuVsCpuTable, proveTable } from './results.ts';
 import { GPU_RUN, paintCode, paintTerminal, STEPS } from './sessions.ts';
@@ -210,7 +210,7 @@ export function landing(): string {
 
 <footer>
   <p>made with &lt;3 by <a href="https://github.com/leostera">@leostera</a> at <a href="https://cloudflare.com">@cloudflare</a> · v${EXAMPLES_VERSION}</p>
-  <p class="links"><a href="https://github.com/leostera/spock">GitHub</a> · <a href="https://crates.io/crates/spock-cli">crates.io</a> · <a href="https://www.npmjs.com/package/spock-cli">npm</a> · <a href="/book">The Little Checker</a> · <a href="/paper.pdf">Paper</a> · <a href="/typed-tla.pdf">Typed TLA</a> · <a href="/llms.txt">llms.txt</a></p>
+  <p class="links"><a href="https://github.com/leostera/spock">GitHub</a> · <a href="https://crates.io/crates/spock-cli">crates.io</a> · <a href="https://www.npmjs.com/package/spock-cli">npm</a> · <a href="/book">The Little Checker</a> · <a href="/paper.pdf">Paper</a> · <a href="/typed-tla.pdf">Typed TLA</a> · <a href="${INSTALL_GUIDE_PATH}">install.md</a></p>
 </footer>
 </div>
 </body>

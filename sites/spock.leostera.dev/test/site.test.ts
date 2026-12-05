@@ -18,16 +18,19 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('176/176');
     expect(html).toContain('179/179');
     expect(html).toContain('href="/book"');
-    expect(html).toContain('spock.leostera.dev/llms.txt');
+    expect(html).toContain('href="/install.md">install.md</a>');
+    expect(html).toContain('data-copy="Fetch and follow the instructions at https://spock.leostera.dev/install.md to set up spock in this project."');
+    expect(html).not.toContain('/llms.txt');
     expect(html).toContain('/paper.pdf');
     expect(html).toContain('/typed-tla.pdf');
   });
 
-  test('serves /llms.txt as plain text', async () => {
-    const res = handle(new Request('https://spock.leostera.dev/llms.txt'));
+  test('serves the install guide as Markdown', async () => {
+    const res = handle(new Request('https://spock.leostera.dev/install.md'));
     expect(res).not.toBeNull();
     expect(res!.status).toBe(200);
-    expect(res!.headers.get('content-type')).toContain('text/plain');
+    expect(res!.headers.get('content-type')).toBe('text/markdown; charset=utf-8');
+    expect(res!.headers.get('x-content-type-options')).toBe('nosniff');
     const txt = await res!.text();
     expect(txt).toContain('spock skill');
     expect(txt).toContain('spock_trace');
@@ -41,6 +44,25 @@ describe('spock.leostera.dev worker', () => {
     expect(txt).toContain('install.sh | sh');
     expect(txt).toContain('spock-cli@latest');
     expect(txt).not.toMatch(/\(v0\.\d+\)/);
+  });
+
+  test('old setup prompts redirect to the read-only install guide', async () => {
+    const origin = 'https://spock.leostera.dev';
+    for (const method of ['GET', 'HEAD']) {
+      const moved = handle(new Request(origin + '/llms.txt', { method }))!;
+      expect(moved.status).toBe(308);
+      expect(moved.headers.get('location')).toBe('/install.md');
+      expect(await moved.text()).toBe('');
+    }
+    const head = handle(new Request(origin + '/install.md', { method: 'HEAD' }))!;
+    expect(head.status).toBe(200);
+    expect(head.headers.get('content-type')).toBe('text/markdown; charset=utf-8');
+    expect(await head.text()).toBe('');
+    for (const path of ['/install.md', '/llms.txt']) {
+      const post = handle(new Request(origin + path, { method: 'POST' }))!;
+      expect(post.status).toBe(405);
+      expect(post.headers.get('allow')).toBe('GET, HEAD');
+    }
   });
 
   test('serves the playground at /try, which may compile wasm and start a worker', async () => {
@@ -73,7 +95,7 @@ describe('spock.leostera.dev worker', () => {
     const origin = 'https://spock.leostera.dev';
     const repo = 'https://github.com/leostera/spock';
     const html = await handle(new Request(origin))!.text();
-    const guide = await handle(new Request(`${origin}/llms.txt`))!.text();
+    const guide = await handle(new Request(`${origin}/install.md`))!.text();
     expect(html).toContain('Spock 0.13.0 CLI');
     expect(guide).toContain('## Examples from Spock 0.13.0');
     expect(html).toContain(`href="${repo}/tree/v0.13.0/examples"`);

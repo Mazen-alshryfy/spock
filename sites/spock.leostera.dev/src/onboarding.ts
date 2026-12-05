@@ -1,5 +1,5 @@
 /**
- * /llms.txt: what an agent reads when someone pastes the onboarding prompt. Installs spock,
+ * /install.md: what an agent reads when someone pastes the onboarding prompt. Installs spock,
  * prints the built-in language reference (`spock skill`), and walks through CPU/GPU checking,
  * unbounded proving with CTI triage, and coverage-gated production trace validation.
  */
@@ -7,7 +7,8 @@ import { EXAMPLES_CATALOGUE, EXAMPLES_VERSION, FEATURE_EXAMPLES, exampleSource }
 
 export const ORIGIN = 'https://spock.leostera.dev';
 
-export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/llms.txt to set up spock in this project.`;
+export const INSTALL_GUIDE_PATH = '/install.md';
+export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}${INSTALL_GUIDE_PATH} to set up spock in this project.`;
 
 export const onboarding = `# spock: statically typed, natively compiled model checking and proofs
 

@@ -1,11 +1,11 @@
 /**
- * The spock website at spock.leostera.dev: the page, the playground at /try, /llms.txt for
- * agents, and the mark, logos, install script, styles and spock's wasm build from static
+ * The spock website at spock.leostera.dev: the page, the playground at /try, the guide at
+ * /install.md, and the mark, logos, install script, styles and spock's wasm build from static
  * assets.
  */
 import { resolveBook } from './book/index.ts';
 import { landing } from './landing.ts';
-import { onboarding } from './onboarding.ts';
+import { INSTALL_GUIDE_PATH, onboarding } from './onboarding.ts';
 import { playground } from './try/page.ts';
 
 const HTML = {
@@ -27,8 +27,8 @@ const TRY = {
     "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
-const TEXT = {
-  'content-type': 'text/plain; charset=utf-8',
+const MARKDOWN = {
+  'content-type': 'text/markdown; charset=utf-8',
   'cache-control': 'public, max-age=300',
   'x-content-type-options': 'nosniff',
 };
@@ -38,14 +38,16 @@ export function handle(request: Request): Response | null {
   const { pathname } = new URL(request.url);
   const pages: Record<string, { body: () => string; headers: Record<string, string> }> = {
     '/': { body: landing, headers: HTML },
-    '/llms.txt': { body: () => onboarding, headers: TEXT },
+    [INSTALL_GUIDE_PATH]: { body: () => onboarding, headers: MARKDOWN },
     '/try': { body: playground, headers: TRY },
   };
   if (pathname === '/try/') return Response.redirect(new URL('/try', request.url).toString(), 301);
   const page = pages[pathname];
-  if (page) {
+  if (page || pathname === '/llms.txt') {
     if (request.method !== 'GET' && request.method !== 'HEAD')
       return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
+    // Prompts copied before the rename should still reach the guide.
+    if (!page) return new Response(null, { status: 308, headers: { location: INSTALL_GUIDE_PATH } });
     return new Response(request.method === 'HEAD' ? null : page.body(), { headers: page.headers });
   }
   const book = resolveBook(pathname);
