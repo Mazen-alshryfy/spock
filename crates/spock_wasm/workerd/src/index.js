@@ -18,18 +18,37 @@ export default {
     const { pathname } = new URL(request.url);
     const [, what, name, action] = pathname.split("/");
     if (what === "account") {
-      const account = env.ACCOUNT.getByName(name);
-      if (request.method === "GET") return Response.json(await account.read());
+      if (request.method === "GET") return Response.json(await env.ACCOUNT.getByName(name).read());
       if (!Object.hasOwn(ACTIONS, action)) return new Response("no such action", { status: 404 });
-      const { amount } = await request.json();
-      return Response.json(await account.take(action, amount));
+      return withJsonObject(request, async ({ amount }) => {
+        const account = env.ACCOUNT.getByName(name);
+        return Response.json(await account.take(action, amount));
+      });
     }
-    const body = await request.json();
-    if (what === "check") return answer(() => check(body.source, body.options));
-    if (what === "trace") return answer(() => trace(body.source, body.trace, body.options));
+    if (what === "check") {
+      return withJsonObject(request, ({ source, options }) => answer(() => check(source, options)));
+    }
+    if (what === "trace") {
+      return withJsonObject(request, (body) => answer(() => trace(body.source, body.trace, body.options)));
+    }
     return new Response("no such route", { status: 404 });
   },
 };
+
+/** Read the HTTP envelope without catching exceptions from the route itself. */
+async function withJsonObject(request, run) {
+  let body;
+  try {
+    body = await request.json();
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return Response.json({ error: "Expected a valid JSON request body" }, { status: 400 });
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return Response.json({ error: "Expected a JSON object as the request body" }, { status: 400 });
+  }
+  return run(body);
+}
 
 /** The report `run` gives, or the name and message of what it threw. */
 function answer(run) {

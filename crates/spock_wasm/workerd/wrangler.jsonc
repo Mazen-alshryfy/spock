@@ -3,6 +3,8 @@
 // `nodejs_compat`, but neither the module nor spock.js imports one: a browser has none.
 {
   "name": "spock-workers",
+  "workers_dev": false,
+  "preview_urls": false,
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
   // The account's spec, imported as text.
