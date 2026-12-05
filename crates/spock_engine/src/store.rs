@@ -153,9 +153,13 @@ unsafe fn zeroed<T>(len: usize, of: &'static str) -> Result<Box<[T]>, NoMemory> 
     Ok(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) })
 }
 
-pub(crate) fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
+pub(crate) fn try_zeroed_slots(log2: u32) -> Result<Box<[AtomicU64]>, NoMemory> {
     // SAFETY: zero is a valid AtomicU64, which has 8 bytes, and 2^log2 isn't 0.
-    unsafe { zeroed(1 << log2, "slots") }.unwrap_or_else(|no| panic!("{no}"))
+    unsafe { zeroed(1 << log2, "slots") }
+}
+
+pub(crate) fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
+    try_zeroed_slots(log2).unwrap_or_else(|no| panic!("{no}"))
 }
 
 impl Store {
@@ -279,10 +283,20 @@ impl Store {
     ///
     /// No other thread may use the store while this runs.
     pub unsafe fn grow(&self, log2: u32, threads: usize) {
+        // SAFETY: forwarded to `try_grow` with the same caller invariant.
+        unsafe { self.try_grow(log2, threads) }.unwrap_or_else(|no| panic!("{no}"));
+    }
+
+    /// [`Store::grow`], or the table there was no memory for, leaving the store unchanged.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may use the store while this runs.
+    pub unsafe fn try_grow(&self, log2: u32, threads: usize) -> Result<(), NoMemory> {
         if self.slots().len() >= 1 << log2 {
-            return;
+            return Ok(());
         }
-        let new = zeroed_slots(log2);
+        let new = try_zeroed_slots(log2)?;
         let mask = new.len() - 1;
         let old = self.slots();
         in_parallel(threads, old.len().div_ceil(REHASH_RUN), |run| {
@@ -299,6 +313,7 @@ impl Store {
         // SAFETY: the caller guarantees nothing else reads the slots meanwhile.
         unsafe { *self.slots.get() = new };
         self.capacity.store(new_len, Ordering::Release);
+        Ok(())
     }
 
     /// Blocks while another thread is running [`Self::grow_live`].

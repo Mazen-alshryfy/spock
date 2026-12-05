@@ -29,7 +29,7 @@ use crate::{
     report::{State, Value, decode, decode_fields},
     rt::{Error, Heap},
     search::{failing, panic_message},
-    store::{FIRST_LOG2, Store},
+    store::{FIRST_LOG2, NoMemory, Store},
     threads::{self, NoStack},
     vm::Vm,
     word::Word,
@@ -422,11 +422,34 @@ impl Session {
         Ok(Session { model, progress })
     }
 
+    #[cfg(test)]
+    fn open_with_log2(
+        program: &Program,
+        options: &Options,
+        backend: Backend,
+        log2: u32,
+    ) -> Result<Session, Outcome> {
+        let opened = threads::on_session_stack(|| {
+            Session::open_here_with_log2(program, options, backend, log2)
+        });
+        let (model, progress) = opened.unwrap_or_else(|no| Err(no_stack(no, None)))?;
+        Ok(Session { model, progress })
+    }
+
     /// [`Session::open_on`]'s model and progress, on the caller's stack.
     fn open_here(
         program: &Program,
         options: &Options,
         backend: Backend,
+    ) -> Result<(Model, Progress), Outcome> {
+        Session::open_here_with_log2(program, options, backend, FIRST_LOG2)
+    }
+
+    fn open_here_with_log2(
+        program: &Program,
+        options: &Options,
+        backend: Backend,
+        log2: u32,
     ) -> Result<(Model, Progress), Outcome> {
         let error = |message: String, span: Option<Span>| Outcome::Error {
             message,
@@ -445,7 +468,7 @@ impl Session {
         }
         // A system that keeps many sessions may have no memory left for a new one's store:
         // that is an error, as no stack is.
-        let store = Store::try_new(FIRST_LOG2, 1).map_err(|no| error(no.to_string(), None))?;
+        let store = Store::try_new(log2, 1).map_err(|no| error(no.to_string(), None))?;
         let lowered = properties::lower(program).map_err(|err| error(err.message, err.span))?;
         if !lowered.branch.formulas.is_empty() {
             return Err(error(
@@ -580,7 +603,7 @@ impl Progress {
     /// can't.
     fn read(&mut self, model: &Model, heap: &mut Heap<'_>, event: &Event) -> Result<(), String> {
         // The values the events saw are interned, and may be many.
-        grow(&model.store);
+        try_grow(&model.store).map_err(|no| no.to_string())?;
         let first = self.events.is_empty();
         let (program, compiled, steps) = (&model.program, &model.compiled, &model.steps[..]);
         let mut reader = Reader { program, compiled, heap, steps };
@@ -1001,13 +1024,15 @@ fn args_of(site: &Site, regs: &[Word], out: &mut Vec<Word>) {
     }));
 }
 
-/// Grows the store's table while it is more than half full, as the search does.
-fn grow(store: &Store) {
+/// Grows the store's table while it is more than half full, as the search does, or returns
+/// why it could not.
+fn try_grow(store: &Store) -> Result<(), NoMemory> {
     while store.len() * 2 > store.capacity() {
         let log2 = store.capacity().trailing_zeros() + 1;
         // SAFETY: the check runs on one thread, which isn't using the store.
-        unsafe { store.grow(log2, 1) };
+        unsafe { store.try_grow(log2, 1)? };
     }
+    Ok(())
 }
 
 /// The lines, and how to match states with them.
@@ -1254,6 +1279,8 @@ enum Stop {
     TooMany { from: Option<u32> },
     /// The spec failed, running from `from`.
     Spec { error: Error, from: Option<u32> },
+    /// Not enough memory to grow the store's slot table.
+    Memory { no: NoMemory, from: Option<u32> },
 }
 
 /// Where an event leaves the run.
@@ -1290,7 +1317,7 @@ impl<'s> Check<'_, 's> {
         let (line, nodes, generated) = (&m.lines[0], &mut self.nodes, &mut self.generated);
         let (mut states, mut stop) = (Vec::new(), None);
         let mut seen = FxHashSet::<Box<[Word]>>::default();
-        grow(m.store);
+        try_grow(m.store).map_err(|no| Stop::Memory { no, from: None })?;
         let run = vm.run(heap, &m.compiled.init, &[], &mut |heap, state, emitted| {
             *generated += 1;
             if !m.state_matches(state, emitted.overflow, &line.state) {
@@ -1379,7 +1406,7 @@ impl<'s> Check<'_, 's> {
             }
             let (nodes, generated) = (&mut self.nodes, &mut self.generated);
             let mut stop = None;
-            grow(m.store);
+            try_grow(m.store).map_err(|no| Stop::Memory { no, from: Some(from) })?;
             let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
                 *generated += 1;
                 let site = m.site(emitted.site);
@@ -1483,7 +1510,9 @@ impl<'s> Check<'_, 's> {
     fn diverges_initially(&mut self, heap: &mut Heap<'s>, vm: &mut Vm<'_, 's>) -> Outcome {
         let m = &self.m;
         let mut states = Vec::new();
-        grow(m.store);
+        if let Err(no) = try_grow(m.store) {
+            return self.stopped(0, Stop::Memory { no, from: None });
+        }
         let run = vm.run(heap, &m.compiled.init, &[], &mut |_, state, emitted| {
             if emitted.overflow.is_none() {
                 states.push(state.to_vec());
@@ -1538,7 +1567,7 @@ impl<'s> Check<'_, 's> {
         let m = &self.m;
         let cur = self.nodes.slots(from).to_vec();
         let mut succs = Vec::new();
-        grow(m.store);
+        try_grow(m.store).map_err(|no| Stop::Memory { no, from: Some(from) })?;
         let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
             if emitted.overflow.is_none() {
                 let mut args = Vec::new();
@@ -1624,6 +1653,7 @@ impl<'s> Check<'_, 's> {
                 (message, None, from)
             }
             Stop::Spec { error, from } => (error.message, error.span, from),
+            Stop::Memory { no, from } => (no.to_string(), None, from),
         };
         let behavior = from.map(|id| self.behavior(id)).unwrap_or_default();
         Outcome::Error { message, span, at: Some(i), behavior }
@@ -1773,5 +1803,63 @@ model m { init = State::init; next = State::tick; deadlock = false; }
         assert_eq!(message, slots);
         let mut session = Session::open(&program, &options).expect("a session");
         assert_eq!(session.push(&event(tick, 0)), Ok(1));
+    }
+
+    #[test]
+    fn a_push_with_no_memory_to_grow_is_an_error_that_leaves_the_session_as_it_was() {
+        let source = "struct State { x: Int, xs: Set<Int> }
+impl State {
+    action init() -> State { State { x: 0, xs: {0} } }
+    action tick(self) -> State {
+        let next = self.x + 1;
+        Self { x: next, xs: {next} }
+    }
+}
+model m { init = State::init; next = State::tick; deadlock = false; }
+";
+        let program = spock_types::load("set_counter.spock", source, Some("m")).expect("the spec");
+        let tick = ActionId(
+            program
+                .actions
+                .iter()
+                .position(|a| a.name == "State::tick")
+                .expect("State::tick") as u32,
+        );
+        let set_event = |i: u32| Event {
+            action: (i > 0).then(|| (tick, Vec::new())),
+            state: Seen::Fields(vec![
+                Seen::Is(Value::Int(i64::from(i))),
+                Seen::Is(Value::Set(vec![Value::Int(i64::from(i))])),
+            ]),
+            line: i + 1,
+        };
+
+        let options = Options::default();
+        // Start with a 4-slot table so filling past half capacity triggers growth on the next push.
+        let mut session =
+            Session::open_with_log2(&program, &options, crate::Backend::default(), 2)
+                .expect("a small session");
+        let mut next = 0u32;
+        while session.model.store.len() * 2 < session.model.store.capacity() {
+            assert_eq!(session.push(&set_event(next)), Ok(1));
+            next += 1;
+        }
+        assert!(next > 0, "expected at least one event before half capacity");
+
+        NO_MEMORY.set(Some("slots"));
+        let report = session
+            .push(&set_event(next))
+            .expect_err("grow with no memory must refuse the push");
+        NO_MEMORY.set(None);
+
+        let Outcome::Error { message, at, .. } = report.outcome else {
+            panic!("expected Outcome::Error, got {:?}", report.outcome);
+        };
+        assert_eq!(at, Some(next as usize));
+        assert!(message.starts_with("out of memory for a table of "), "{message}");
+        assert_eq!(report.matched, next as usize);
+        assert_eq!(session.matched(), next as usize);
+        assert_eq!(session.push(&set_event(next)), Ok(1));
+        assert_eq!(session.matched(), (next + 1) as usize);
     }
 }
