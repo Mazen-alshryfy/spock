@@ -3,8 +3,9 @@
 #
 #   install.sh [VERSION] [DIR]
 #
-# VERSION is a release tag (`v0.10.0`) or `latest` (the default); DIR is where `spock`
-# goes (default `~/.local/bin`). `SPOCK_VERSION`, `SPOCK_INSTALL_DIR` and `SPOCK_REPO`
+# VERSION is a bare version (`0.10.0`), a release tag (`v0.10.0`), or `latest`
+# (the default). DIR is where `spock` goes (default `~/.local/bin`).
+# `SPOCK_VERSION`, `SPOCK_INSTALL_DIR` and `SPOCK_REPO`
 # say the same. With `gh` and a token (`GH_TOKEN`), the release is downloaded through
 # GitHub's API; else from its public URL.
 
@@ -13,6 +14,10 @@ set -eu
 repo="${SPOCK_REPO:-leostera/spock}"
 version="${1:-${SPOCK_VERSION:-latest}}"
 dir="${2:-${SPOCK_INSTALL_DIR:-$HOME/.local/bin}}"
+
+case "$version" in
+  [0-9]*) version="v$version" ;;
+esac
 
 fail() {
   echo "install.sh: $*" >&2
@@ -67,3 +72,25 @@ tar -xzf "$work/$archive" -C "$work"
 mkdir -p "$dir"
 install -m 0755 "$work/spock" "$dir/spock"
 echo "Installed $("$dir/spock" --version) to $dir/spock"
+
+on_path() {
+  [ "${PATH+x}" = x ] || return 1
+  installed="$(CDPATH= cd -P -- "$dir" && pwd -P)" || return 1
+  remaining="$PATH"
+  while :; do
+    entry="${remaining%%:*}"
+    # An empty PATH entry denotes the working directory.
+    if resolved="$(CDPATH= cd -P -- "${entry:-.}" 2>/dev/null && pwd -P)" &&
+      [ "$resolved" = "$installed" ]; then
+      return 0
+    fi
+    case "$remaining" in
+      *:*) remaining="${remaining#*:}" ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+if ! on_path; then
+  printf 'Add %s to your PATH to run spock by name.\n' "$dir"
+fi
