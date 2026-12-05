@@ -639,8 +639,15 @@ impl Reader<'_> {
     fn json_line(&self, line: &Line, first: bool) -> R<Event> {
         let span = line.span();
         let fail = |m: String| Diagnostic::new(span, m);
-        let object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(line.text)
-            .map_err(|e| fail(format!("expected a JSON object on each line: {e}")))?;
+        let object: serde_json::Map<String, serde_json::Value> = crate::grow_stack(|| {
+            use serde::Deserialize as _;
+            let mut de = serde_json::Deserializer::from_str(line.text);
+            de.disable_recursion_limit();
+            let map = serde_json::Map::<String, serde_json::Value>::deserialize(&mut de)?;
+            de.end()?;
+            Ok::<_, serde_json::Error>(map)
+        })
+        .map_err(|e| fail(format!("expected a JSON object on each line: {e}")))?;
         check_no_duplicate_json_keys(line.text).map_err(fail)?;
         for key in object.keys() {
             if !["action", "args", "state"].contains(&key.as_str()) {
@@ -718,6 +725,18 @@ impl Reader<'_> {
     /// is true (positional action arguments), and an error for non-`Option` state fields so
     /// upstream `NaN`/`Infinity` -> `null` serialization can never silently pass as a wildcard.
     fn seen_json(
+        &self,
+        j: &serde_json::Value,
+        ty: Ty,
+        path: &str,
+        allow_null_unknown: bool,
+    ) -> Result<Seen, String> {
+        crate::grow_stack(|| {
+            self.seen_json_inner(j, ty, path, allow_null_unknown)
+        })
+    }
+
+    fn seen_json_inner(
         &self,
         j: &serde_json::Value,
         ty: Ty,

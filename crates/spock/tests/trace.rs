@@ -621,3 +621,41 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
 }
+
+#[test]
+fn trace_reads_deeply_nested_values_past_serde_json_recursion_limit() {
+    let depth = 150usize;
+    let mut spec = String::new();
+    for i in 0..depth {
+        if i + 1 == depth {
+            spec.push_str(&format!("struct S{i} {{ v: 0..=1 }}\n"));
+        } else {
+            spec.push_str(&format!("struct S{i} {{ next: S{} }}\n", i + 1));
+        }
+    }
+    let mut ctor = "S149 { v: 1 }".to_string();
+    for i in (0..depth - 1).rev() {
+        ctor = format!("S{i} {{ next: {ctor} }}");
+    }
+    spec.push_str(&format!(
+        "struct State {{ x: S0 }}\n\
+         impl State {{\n\
+           action init() -> State {{ State {{ x: {ctor} }} }}\n\
+           action step(self) -> State {{ self }}\n\
+         }}\n\
+         model m {{ init = State::init; next = State::step; deadlock = false; }}\n"
+    ));
+
+    let mut json_val = "{\"v\":1}".to_string();
+    for _ in 0..(depth - 1) {
+        json_val = format!("{{\"next\":{json_val}}}");
+    }
+    let line = format!("{{\"state\":{{\"x\":{json_val}}}}}\n");
+
+    let d = dir(&[("deep.spock", &spec), ("deep.jsonl", &line)]);
+    let plain = spock(d.path(), &["trace", "deep.spock", "deep.jsonl"]);
+    assert_eq!(plain.code, 0, "stdout:\n{}\nstderr:\n{}", plain.stdout, plain.stderr);
+    let json_run = spock(d.path(), &["trace", "--json", "deep.spock", "deep.jsonl"]);
+    assert_eq!(json_run.code, 0, "stdout:\n{}\nstderr:\n{}", json_run.stdout, json_run.stderr);
+    assert!(json_run.stdout.contains("\"kind\":\"matches\""), "{}", json_run.stdout);
+}
