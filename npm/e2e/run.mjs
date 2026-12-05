@@ -98,6 +98,8 @@ function makeProject(root, kind, artifacts, env) {
 
 function checkModel(cwd, env, installer) {
   const cli = join(cwd, "node_modules/.bin/spock");
+  assert.equal(realpathSync(cli), realpathSync(join(cwd, "node_modules/spock-cli/bin/spock")),
+    "expected this project's installed spock-cli launcher");
   const version = json(join(cwd, "node_modules/spock-cli/package.json")).version;
   assert.equal(run(cwd, env, cli, ["--version"]).stdout.trim(), "spock " + version);
   const report = JSON.parse(run(cwd, env, cli, ["check", "specs/warehouse.spock", "--model", "warehouse",
@@ -168,6 +170,17 @@ function exercise(cwd, env, runner) {
   }
 }
 
+function checkGeneratedTraceTypes(cwd, env) {
+  const cli = join(cwd, "node_modules/.bin/spock");
+  const { stdout } = run(cwd, env, cli, ["types", "specs/warehouse.spock", "--model", "warehouse"]);
+  writeFileSync(join(cwd, "generated-trace.ts"), stdout);
+  for (const file of ["generated-trace.probe.ts", "tsconfig.trace.json"]) {
+    copyFileSync(join(fixture, file), join(cwd, file));
+  }
+  run(cwd, env, join(cwd, "node_modules/.bin/tsc"), ["--project", "tsconfig.trace.json"]);
+  console.log("  installed spock types: valid observations compile and invalid shapes are rejected");
+}
+
 function main() {
   const { values } = parseArgs({ options: { cli: { type: "string" }, matcher: { type: "string" }, typecheck: { type: "boolean" } } });
   if (Boolean(values.cli) !== Boolean(values.matcher)) throw Error("supply both --cli and --matcher tarballs, or neither for the registry");
@@ -193,6 +206,8 @@ function main() {
     } else {
       console.log("  public-package runtime gate passed; use --typecheck to test declarations too");
     }
+    // The v0.12.0 control predates the types subcommand; every release candidate must have it.
+    if (values.cli) checkGeneratedTraceTypes(vitest, env);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
