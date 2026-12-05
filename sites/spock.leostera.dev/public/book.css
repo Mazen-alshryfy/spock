@@ -57,6 +57,32 @@ code {
   font-size: 0.83em;
 }
 
+/* The entire book, including the feature labs, is a draft edition. */
+.draft-ribbon {
+  position: fixed;
+  top: 0;
+  right: 0;
+  width: 120px;
+  height: 120px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 10;
+}
+
+.draft-ribbon span {
+  position: absolute;
+  top: 24px;
+  right: -34px;
+  width: 140px;
+  padding: 5px 0;
+  transform: rotate(45deg);
+  text-align: center;
+  font: 700 11px/1 var(--mono);
+  letter-spacing: 0.18em;
+  background: var(--warn);
+  color: var(--paper);
+}
+
 /* Centered e-reader page */
 .book {
   margin: 0 auto;

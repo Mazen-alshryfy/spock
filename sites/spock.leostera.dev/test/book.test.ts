@@ -72,7 +72,7 @@ describe('The Little Checker — structure and routing', () => {
     expect(res!.headers.get('content-security-policy')).toContain("script-src 'self'");
     const html = await res!.text();
     expect(html).toContain('<h1>The Little Checker</h1>');
-    expect(html).not.toContain('draft-ribbon');
+    expect(html).toContain('<div class="draft-ribbon"><span>DRAFT</span></div>');
     expect(html).toContain('humans');
     expect(html).toContain('agents');
     expect(html).toContain('Contents');
@@ -90,7 +90,7 @@ describe('The Little Checker — structure and routing', () => {
       expect(res?.status).toBe(200);
       const html = await res!.text();
       expect(html).toContain(`<h1 class="chapter-title">${ch.number}. ${ch.title}</h1>`);
-      expect(html).not.toContain('draft-ribbon');
+      expect(html).toContain('<div class="draft-ribbon"><span>DRAFT</span></div>');
       expect(html).toContain('/book.css');
       expect(html).toContain('/book.js');
       expect(html).not.toMatch(/\sstyle="/);
