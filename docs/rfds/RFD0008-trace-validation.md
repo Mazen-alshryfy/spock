@@ -97,6 +97,33 @@ The research behind this RFD, with sources, is in ai-research,
 
 ## Guide-level explanation
 
+### Catch shape mistakes in TypeScript
+
+Generate declarations from the model the test will run. For the repository's
+[warehouse fixture](../../npm/e2e/consumer/specs/warehouse.spock):
+
+```sh
+spock types npm/e2e/consumer/specs/warehouse.spock --model warehouse > warehouse-trace.ts
+```
+
+```ts
+import type { InitEvent, StepEvent } from './warehouse-trace.js';
+
+const opened = { state: { free: 2, held: 0 } } satisfies InitEvent;
+const reserved = { action: 'reserve', args: [], state: { held: 1 } } satisfies StepEvent;
+```
+
+`State` has every field; an event can report only the fields observed. A named
+event takes the action's argument tuple, without `self`. Fixed-width values use
+`{type: "u64", value: "18446744073709551615"}`, not a JavaScript number. The
+declarations describe nested state objects and maps as arrays of pairs; the reader
+also accepts other spellings, such as flattened field paths. `tsc` can catch a
+misspelled action but cannot say whether `reserve` was enabled, whether an integer
+was in range, or whether a value was rounded before it was recorded. Run `spock
+trace` on the observations for the behavioral check.
+
+### Check a counter trace
+
 A spec of a counter that two processes increment, each once:
 
 ```rust

@@ -387,6 +387,7 @@ A model picks the values to check with and what must hold. A file may have sever
 | `spock prove FILE [--model NAME]` | automatic inductive proof (pure-Rust EPR + Z3/cvc5) |
 | `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect` |
 | `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) against a model |
+| `spock types FILE [--model NAME]` | writes TypeScript declarations for that model's JSON trace events to stdout |
 | `--filter SUBSTR` | `spock test`: run only models whose `FILE MODEL` contains SUBSTR |
 | `--workers N` | uses N threads, one per core by default |
 | `--max-distinct N` | stops with an error after N distinct states |
@@ -455,6 +456,12 @@ finishes: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate sta
 The worker `w1` took a second job while it was busy, which the spec doesn't allow. `spock
 trace` also checks the model's range types, `invariants` and `step_properties` on every
 initial, hidden and logged state or step along the trace (exiting 12 or 13 on a violation).
+
+To catch misspelled actions and wrong argument tuples in TypeScript, generate the types
+with `spock types jobs.spock --model finishes > jobs-trace.ts`. Use `satisfies InitEvent`
+for the first line and `satisfies StepEvent` for later lines, importing the types from
+that file. This checks the shape of an observation, not whether the step is possible;
+still pass the recorded lines to `spock trace`.
 
 - A line without an action is any step, or none. Leave a field out to say it wasn't
   observed; `null` is `None` in an `Option` (and an unknown positional argument in `args`),

@@ -26,6 +26,7 @@
 mod prove;
 mod test_cmd;
 mod trace;
+mod types_cmd;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -83,6 +84,8 @@ enum Command {
     /// none does, 16 when it matches but misses a coverage gate, and 150 for an error in the
     /// spec or the trace, or while checking it.
     Trace(trace::TraceArgs),
+    /// Emit TypeScript types for the JSON trace of a model of a `.spock` file.
+    Types(types_cmd::TypesArgs),
     /// Check every model in `.spock` files and directories against its `expect` setting.
     ///
     /// Models run in parallel, with the cache. Without `expect = ..;`, a model expects `ok`;
@@ -148,6 +151,7 @@ fn main() -> ExitCode {
         Some(Command::Check(args)) => check(args),
         Some(Command::Prove(args)) => prove::run(args),
         Some(Command::Trace(args)) => trace::run(args),
+        Some(Command::Types(args)) => types_cmd::run(args),
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
