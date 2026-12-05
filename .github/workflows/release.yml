@@ -192,7 +192,7 @@ jobs:
 
       - name: Test installed npm packages with Vitest, Bun, and Node
         run: |
-          node npm/e2e/run.mjs \
+          node npm/e2e/run.mjs --pin-actions \
             --cli dist/npm-tarballs/spock-cli.tgz \
             --matcher dist/npm-tarballs/vitest-spock.tgz
 

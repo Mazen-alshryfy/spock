@@ -23,10 +23,13 @@
     "tlaplus"
   ],
   "bin": {
-    "spock": "bin/spock"
+    "spock": "bin/spock",
+    "spock-pin": "bin/spock-pin.mjs"
   },
   "files": [
     "bin",
+    "pin-actions.mjs",
+    "pin-actions.d.mts",
     "vendor",
     "README.md",
     "LICENSE"

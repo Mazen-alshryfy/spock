@@ -32,10 +32,10 @@ The release workflow always runs the runtime and config-first checks before publ
 To run the same checks on two exact tarballs:
 
 ```sh
-node npm/e2e/run.mjs --cli dist/npm-tarballs/spock-cli.tgz --matcher dist/npm-tarballs/vitest-spock.tgz
+node npm/e2e/run.mjs --pin-actions --cli dist/npm-tarballs/spock-cli.tgz --matcher dist/npm-tarballs/vitest-spock.tgz
 ```
 
-In that mode the npm consumer checks the installed lockfile entries' SHA-512 integrity against the supplied files. The CLI-only consumer must get the same native checker with Bun. Nothing in this test publishes packages or deploys a service.
+The release workflow includes `--pin-actions` to test the installed `spock-pin` command and `pinActions` API in the plain project. State and transition goals must produce action-only inputs; a branching diagnostic with the same exit code must not. Pinning inputs does not guarantee the real application reaches the goal: a different initial state or nondeterministic transition can still conform. Assert the relevant goal against actual observations if the test requires it. Omit that flag to reproduce the original gate for older tarballs that predate the helper. In tarball mode the npm consumer checks the installed lockfile entries' SHA-512 integrity against the supplied files. The CLI-only consumer must get the same native checker with Bun. Nothing in this test publishes packages or deploys a service.
 
 ## Verify the public release
 

@@ -1,0 +1,27 @@
+// Name the state to discover without adding the search invariant to the replay model.
+const ARG: Int;
+struct State { value: Int }
+impl State {
+    action init() -> State { State { value: 0 } }
+    action put(self, n: Int) -> State { State { value: n } }
+    action next(self) -> State { self.put(ARG) }
+    action increment(self) -> State {
+        require self.value < 4;
+        self.put(self.value + 2)
+    }
+    fn not_four(self) -> Bool { self.value != 4 }
+    fn unchanged(self, next: State) -> Bool { self.value == next.value }
+    fn negative(self) -> Bool { self.value < 0 }
+    fn reaches_negative() -> Temporal { possibly(State::negative) }
+    fn empty(self) -> Bool { self.value == 0 }
+    fn filled(self) -> Bool { !self.empty() }
+    fn eventually_filled() -> Temporal { eventually(State::filled) }
+}
+model plant { const ARG = 2; init = State::init; next = State::next; deadlock = false; }
+model seek_edge { ..plant; step_properties = [State::unchanged]; expect = step_property(State::unchanged); }
+model distant { ..plant; next = State::increment; invariants = [State::not_four]; expect = invariant(State::not_four); }
+model no_path { ..plant; properties = [State::reaches_negative]; expect = property(State::reaches_negative); }
+model seek { ..plant; invariants = [State::empty]; expect = invariant(State::empty); }
+model at_init { ..plant; invariants = [State::filled]; expect = invariant(State::filled); }
+model wide_int { ..seek; const ARG = 9007199254740993; }
+model unfinished { ..seek; properties = [State::eventually_filled]; }

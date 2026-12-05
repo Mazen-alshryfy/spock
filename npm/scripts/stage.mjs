@@ -106,9 +106,13 @@ function stageMain({ out, version }) {
   delete pkgJson.optionalDependencies;
 
   writeFileSync(join(pkgDir, "package.json"), JSON.stringify(pkgJson, null, 2) + "\n");
-  copyFileSync(join(srcDir, "bin/spock"), join(binDir, "spock"));
-  chmodSync(join(binDir, "spock"), 0o755);
-  copyFileSync(join(srcDir, "README.md"), join(pkgDir, "README.md"));
+  for (const file of Object.values(pkgJson.bin)) {
+    copyFileSync(join(srcDir, file), join(pkgDir, file));
+    chmodSync(join(pkgDir, file), 0o755);
+  }
+  for (const file of ["bin/bundled.cjs", "pin-actions.mjs", "pin-actions.d.mts", "README.md"]) {
+    copyFileSync(join(srcDir, file), join(pkgDir, file));
+  }
   copyFileSync(join(REPO_ROOT, "LICENSE"), join(pkgDir, "LICENSE"));
 
   console.log(`staged bundled spock-cli@${version} -> ${pkgDir}`);

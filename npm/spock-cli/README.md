@@ -42,6 +42,32 @@ bun run spock prove specs/foo.spock     # unbounded inductive proof via EPR + SM
 bun run spock skill                     # print coding-agent SKILL.md
 ```
 
+## Save a model-selected regression input (next npm release)
+
+When you want an implementation to exercise a particular behavior, keep the search separate from the model used to check the implementation. For example, a stream model can define `late_replay` as “after three publishes and completion, the late subscriber got the last two and then completion.” Only the search model adds `State::no_late_replay` (the negation of that goal) as an invariant. A counterexample to **that exact invariant** supplies the test inputs. An unrelated violation is not a test case.
+
+Pin once from the project root. The command creates plain JSON; the test that consumes it can be Python, Go, TypeScript, or any other language:
+
+```sh
+./node_modules/.bin/spock-pin replay.spock --model seek_late_replay \
+  --invariant State::no_late_replay --out cases/late-replay.json
+```
+
+For a goal about a *transition*, use `--step-property State::name` instead of `--invariant`. Only a matching step-property counterexample is accepted, not an arbitrary temporal failure with the same exit code. Or call the same helper in JavaScript:
+
+```js
+import { pinActions } from "spock-cli/pin-actions.mjs";
+
+pinActions("cases/late-replay.json", {
+  spec: "replay.spock", model: "seek_late_replay", invariant: "State::no_late_replay",
+  maxDistinct: 160,
+});
+```
+
+The file is a JSON array of `{ action, args }` in order, excluding Init. An empty array means the goal already held at Init; still check the application's initial state. This npm helper runs its own bundled native checker on one worker (defaults: 10,000 states, 10 seconds). A pass, a different violation, unchecked obligations, exceeded limits or an unsafe integer argument cannot create a case. An existing file is never replaced. Commit the inputs alongside the spec (including imports), the observation code and the dependency lockfile. **Replay the file; don't regenerate it in the test.**
+
+For each replay, start a fresh implementation, capture its initial state, dispatch each action with its saved arguments, then snapshot the actual post-state immediately (including unchanged fields). Feed those observations to the local `spock trace` against the model *without* the search invariant. Never copy the checker's predicted states into the observation log. A finite match is not proof of liveness or of other executions.
+
 ## Platforms
 
 - macOS arm64 (`darwin-arm64`)

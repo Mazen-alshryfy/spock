@@ -181,8 +181,23 @@ function checkGeneratedTraceTypes(cwd, env) {
   console.log("  installed spock types: valid observations compile and invalid shapes are rejected");
 }
 
+function checkActionPins(plain, typed, env) {
+  for (const file of ["specs/pin-actions.spock", "pin-actions.test.mjs"]) {
+    copyFileSync(join(fixture, file), join(plain, file));
+  }
+  run(plain, env, "node", ["--test", "--test-concurrency=1", "pin-actions.test.mjs"]);
+  const probe = "pin-actions.probe.mts";
+  copyFileSync(join(fixture, probe), join(typed, probe));
+  run(typed, env, join(typed, "node_modules/.bin/tsc"), ["--strict", "--noEmit", "--skipLibCheck",
+    "--module", "NodeNext", "--target", "ES2022", probe]);
+  console.log("  installed spock-pin: state and transition inputs; wrong, incomplete and overwritten cases rejected");
+}
+
 function main() {
-  const { values } = parseArgs({ options: { cli: { type: "string" }, matcher: { type: "string" }, typecheck: { type: "boolean" } } });
+  const { values } = parseArgs({ options: {
+    cli: { type: "string" }, matcher: { type: "string" },
+    typecheck: { type: "boolean" }, "pin-actions": { type: "boolean" },
+  } });
   if (Boolean(values.cli) !== Boolean(values.matcher)) throw Error("supply both --cli and --matcher tarballs, or neither for the registry");
   const artifacts = values.cli ? { "spock-cli": realpathSync(resolve(values.cli)), "vitest-spock": realpathSync(resolve(values.matcher)) } : {};
   if (process.platform !== "linux" && process.platform !== "darwin") throw Error("the installed-consumer gate runs on Linux/macOS");
@@ -198,6 +213,7 @@ function main() {
     assert.equal(checkModel(plain, env, "Bun"), cliDigest, "Bun and npm installed different native checkers");
     exercise(plain, env, "Bun");
     exercise(plain, env, "Node");
+    if (values["pin-actions"]) checkActionPins(plain, vitest, env);
     // The published v0.12.0 runtime works, but its declarations are order-sensitive.
     // Never waive the config-first TypeScript regression on candidate tarballs.
     if (values.cli || values.typecheck) {
