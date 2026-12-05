@@ -22,6 +22,7 @@ spock check examples/museum_capacity.spock --model open_door
 | [Sequence window](sequence_window.spock) | Does a byte sequence roll from `255` to `0` without changing its 64-bit stream ID? Contrast wrapping with saturation. | `wrap_safe` | `clamped_sequence` sticks at `255` on the second send. |
 | [Stock ledger](stock_ledger.spock) | Does reserving or cancelling conserve stock? Strengthen a safety claim with a nonnegativity invariant for induction. | `conserved` | `lost_unit` forgets to return one unit on cancellation. |
 | [Snapshot order](snapshot_order.spock) | Can the same write leave a held reader on either revision? Swap capture and publish; compare a held reader with a fresh read. | `two_views`, `both_orders_reachable` | `seek_capture_first` and `seek_publish_first` deliberately fail search invariants to select inputs, not to report bugs. |
+| [Reset cause](reset_cause.spock) | Two operations close a subscription. Which one should start the last-unsubscribe notifier? | `one_reader`, `same_open_reader` | `seek_completion` and `seek_withdrawal` select the inputs; the real RxJS discrepancy is in trace replay. |
 | [Sensor trace](sensor_trace.spock) | Can a partial log of publications omit internal buffer fills? Match a trace containing only the visible actions. | `hidden_samples` | `stale_at_start` starts with an unexpectedly full buffer. |
 
 ## A bug-hunting pattern: swap the order, read both views
@@ -55,6 +56,40 @@ The held read on line 3 returns 2 instead of 1 (exit 14). Remove `--release-earl
 **Where else to look:** The RocksDB trial read through a held snapshot **and** a fresh reader after an overwrite. The ClickHouse trial delivered the same two revisions in opposite orders and read both the receipts and the `FINAL` row. Both trials caught deliberately injected consumer mistakes, not database defects. To adapt the pattern, pick two operations whose order matters to one observer but not the other; keep the inputs, both reads, and the passing order as a control.
 
 When turning a finding into another example, keep three things: the smallest input that still shows the discrepancy, a nearby input that still passes, and the read that tells them apart. Name the contract rather than the product. If the example came from an upstream defect, link the affected version and reproducer; if it came from a deliberate client mistake, say so.
+
+## A bug-hunting pattern: distinguish who closed the handle
+
+Both the producer completing and the last reader unsubscribing close the reader’s handle. Only the second should invoke the callback for losing the last subscriber. [The model](reset_cause.spock) asks whether both exits are reachable **from the same open subscription**. The two `seek_*` models pick the inputs. The [observer](reset-cause/observe.mjs) replays those inputs against RxJS and records the actual terminal notifications, handle, source connection, callback count and whether the returned notifier has a subscriber.
+
+This one is an upstream discrepancy in **RxJS 7.8.2**, not an injected client mistake. With `share` and a `resetOnRefCountZero` factory that returns a `Subject` with no subscribers, the reader gets the right notification in each case:
+
+| After subscribing one reader | Expected last-unsubscribe calls | Actual calls | Notifier has a subscriber? |
+| --- | ---: | ---: | --- |
+| [Source completes](reset-cause/source_end.json), immediate completion reset | 0 | **1** | **Yes** |
+| [Reader unsubscribes](reset-cause/reader_leaves.json), same configuration | 1 | 1 | Yes |
+| Same source completion, `resetOnComplete: false` | 0 | 0 | No |
+
+The [versioned contract](https://github.com/ReactiveX/rxjs/blob/7.8.2/src/internal/operators/share.ts#L27-L46) separates completion from subscribers choosing to unsubscribe. The [glossary](https://github.com/ReactiveX/rxjs/blob/7.8.2/docs_app/content/guide/glossary-and-semantics.md#finalization) distinguishes finalization from unsubscription. The [upstream tests](https://github.com/ReactiveX/rxjs/blob/7.8.2/spec/operators/share-spec.ts#L890-L942) check that distinction with **delayed** terminal reset. Retaining completion is a passing control here, not a repair: it changes what a later subscriber would see.
+
+Run the [reproducer and controls](reset-cause/reset-cause.test.mjs) with Node.js 22.18+:
+
+```sh
+cd examples/reset-cause
+npm ci --ignore-scripts --no-audit --no-fund
+npm test
+```
+
+To see the raw failure, stay in that directory:
+
+```sh
+node observe.mjs source_end.json > observed.jsonl &&
+  ./node_modules/.bin/spock trace ../reset_cause.spock observed.jsonl \
+    --model one_reader --max-states 8 --max-stutters 0 --require-all-actions --require-all-fields
+```
+
+The trace exits **14 on line 3**: `leave_calls` is 1 instead of 0, and `gate_observed` is true instead of false. The test passes only if it reproduces that discrepancy **and** the neighboring cases still match. It also checks the callback directly with RxJS’s built-in `EMPTY` source, without Spock or the trace adapter. Both observations are made before cleanup; neither asserts a permanent leak.
+
+To transfer the pattern, choose two ways to close the same handle. Watch the side effect that belongs to just one of them. Here, testing only `subscription.closed` or the reader’s completion callback would miss the bug.
 
 ## Try an inductive proof
 
