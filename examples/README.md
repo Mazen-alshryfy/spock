@@ -21,7 +21,40 @@ spock check examples/museum_capacity.spock --model open_door
 | [Retry delivery](retry_delivery.spock) | Does a positive chance on each retry guarantee delivery with probability one? Separate random outcomes from the scheduler's choices. | `fair_coin` | `scheduler_can_refuse` permits a scheduler that never retries. |
 | [Sequence window](sequence_window.spock) | Does a byte sequence roll from `255` to `0` without changing its 64-bit stream ID? Contrast wrapping with saturation. | `wrap_safe` | `clamped_sequence` sticks at `255` on the second send. |
 | [Stock ledger](stock_ledger.spock) | Does reserving or cancelling conserve stock? Strengthen a safety claim with a nonnegativity invariant for induction. | `conserved` | `lost_unit` forgets to return one unit on cancellation. |
+| [Snapshot order](snapshot_order.spock) | Can the same write leave a held reader on either revision? Swap capture and publish; compare a held reader with a fresh read. | `two_views`, `both_orders_reachable` | `seek_capture_first` and `seek_publish_first` deliberately fail search invariants to select inputs, not to report bugs. |
 | [Sensor trace](sensor_trace.spock) | Can a partial log of publications omit internal buffer fills? Match a trace containing only the visible actions. | `hidden_samples` | `stale_at_start` starts with an unexpectedly full buffer. |
+
+## A bug-hunting pattern: swap the order, read both views
+
+Which connection supplies a snapshot read? A test that writes revision 2 and then captures it can't tell: both connections return 2. Reverse the **same two operations** instead of adding more writes:
+
+| Saved input | Latest read | Held read |
+| --- | --- | --- |
+| [Capture, then publish 2](snapshot-order/capture_first.json) | 2 | **1** |
+| [Publish 2, then capture](snapshot-order/publish_first.json) | 2 | **2** |
+
+In [the spec](snapshot_order.spock), `within(2) { possibly(A) && possibly(B) }` checks that **both** outcomes are reachable from Init in at most two state changes, on different paths. The two `seek_*` models select those paths by violating a named search invariant. The saved files contain only actions and arguments. Replay them against `two_views`, which has neither search invariant.
+
+Try it with Python 3.10+ and two connections to a temporary SQLite database. In [WAL mode](https://www.sqlite.org/isolation.html), a read transaction keeps the snapshot established by its first read. From a project containing these example files and a local install of `spock-cli@0.13.0`:
+
+```sh
+python3 examples/snapshot-order/test_snapshot.py -v
+```
+
+To see the discrepancy yourself, end the reader's transaction too soon. Save the observations **only if the client succeeded** before checking them:
+
+```sh
+python3 examples/snapshot-order/observe.py examples/snapshot-order/capture_first.json \
+  --release-early > observed.jsonl &&
+  ./node_modules/.bin/spock trace examples/snapshot_order.spock observed.jsonl \
+    --model two_views --require-all-actions --require-all-fields --max-stutters 0
+```
+
+The held read on line 3 returns 2 instead of 1 (exit 14). Remove `--release-early` and the same case matches. The opposite-order control passes either way. The mistake is in the example client, not SQLite.
+
+**Where else to look:** The RocksDB trial read through a held snapshot **and** a fresh reader after an overwrite. The ClickHouse trial delivered the same two revisions in opposite orders and read both the receipts and the `FINAL` row. Both trials caught deliberately injected consumer mistakes, not database defects. To adapt the pattern, pick two operations whose order matters to one observer but not the other; keep the inputs, both reads, and the passing order as a control.
+
+When turning a finding into another example, keep three things: the smallest input that still shows the discrepancy, a nearby input that still passes, and the read that tells them apart. Name the contract rather than the product. If the example came from an upstream defect, link the affected version and reproducer; if it came from a deliberate client mistake, say so.
 
 ## Try an inductive proof
 
