@@ -63,6 +63,9 @@ impl Kind {
 
 /// Words per chunk. A value longer than a chunk gets a chunk of its own.
 const CHUNK: usize = 1 << OFFSET_BITS;
+/// Words of a writer's first regular chunk; subsequent regular chunks double up to [`CHUNK`].
+const FIRST_CHUNK: usize = 1 << 12;
+const _: () = assert!(FIRST_CHUNK <= CHUNK);
 /// An id is its writer, its chunk and its offset in the chunk, from the high bits down.
 /// Machine code reads entries by them ([`Store::chunk_tables`]). Chunks are smaller in wasm,
 /// where a chunk's memory is taken whole when it is made, not page by page as it is used
@@ -510,9 +513,16 @@ impl<'s> StoreWriter<'s> {
             (self.alloc_chunk(need), 0)
         } else {
             let chunk = match self.chunk {
-                Some(chunk) if self.offset + need <= CHUNK => chunk,
-                _ => {
-                    let chunk = self.alloc_chunk(CHUNK);
+                Some(chunk)
+                    if self.offset + need <= arena.sizes[chunk].load(Ordering::Relaxed) =>
+                {
+                    chunk
+                }
+                prev => {
+                    let prev_words = prev
+                        .map_or(FIRST_CHUNK / 2, |c| arena.sizes[c].load(Ordering::Relaxed));
+                    let words = (prev_words * 2).max(need.next_power_of_two()).min(CHUNK);
+                    let chunk = self.alloc_chunk(words);
                     self.chunk = Some(chunk);
                     self.offset = 0;
                     chunk
@@ -760,6 +770,24 @@ pub(crate) mod tests {
         assert_eq!(store.len(), 2000);
         for other in &words[1..] {
             assert_eq!(other, &words[0], "every writer got the same words");
+        }
+    }
+
+    #[test]
+    fn small_first_chunks_double_up_to_chunk() {
+        let store = Store::new(8, 1);
+        let mut w = store.writer(0);
+        // Each interned slice takes 512 + 1 = 513 words, so 8 entries fill a FIRST_CHUNK (4096)
+        // and force allocation of a 2*FIRST_CHUNK chunk, preserving every interned entry.
+        let mut words = Vec::new();
+        for i in 0..20 {
+            let entry: Vec<Word> = (0..512).map(|j| Word::int(i * 1000 + j)).collect();
+            words.push((w.intern(Kind::Seq, &entry), entry));
+        }
+        assert_eq!(store.arenas[0].sizes[0].load(Ordering::Relaxed), FIRST_CHUNK);
+        assert_eq!(store.arenas[0].sizes[1].load(Ordering::Relaxed), (FIRST_CHUNK * 2).min(CHUNK));
+        for (word, entry) in &words {
+            assert_eq!(store.get(*word), (Kind::Seq, entry.as_slice()));
         }
     }
 }

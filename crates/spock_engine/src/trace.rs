@@ -29,11 +29,14 @@ use crate::{
     report::{State, Value, decode, decode_fields},
     rt::{Error, Heap},
     search::{failing, panic_message},
-    store::{FIRST_LOG2, Store},
+    store::Store,
     threads::{self, NoStack},
     vm::Vm,
     word::Word,
 };
+
+/// Log2 of the slots a trace session's store starts with (16384 slots / 128 KiB), growing as needed.
+const SESSION_FIRST_LOG2: u32 = 14;
 
 /// How to check a trace. The actions the system doesn't log are the model's `hidden`: any
 /// number of their steps may come between two events.
@@ -445,7 +448,8 @@ impl Session {
         }
         // A system that keeps many sessions may have no memory left for a new one's store:
         // that is an error, as no stack is.
-        let store = Store::try_new(FIRST_LOG2, 1).map_err(|no| error(no.to_string(), None))?;
+        let store =
+            Store::try_new(SESSION_FIRST_LOG2, 1).map_err(|no| error(no.to_string(), None))?;
         let lowered = properties::lower(program).map_err(|err| error(err.message, err.span))?;
         if !lowered.branch.formulas.is_empty() {
             return Err(error(
@@ -1682,8 +1686,8 @@ fn outside(
 
 #[cfg(test)]
 mod tests {
-    use super::{Options, Outcome, Session};
-    use crate::store::{FIRST_LOG2, tests::NO_MEMORY};
+    use super::{Options, Outcome, SESSION_FIRST_LOG2, Session};
+    use crate::store::tests::NO_MEMORY;
     use crate::threads::tests::{KEPT_STACK, MAPPED, NO_STACK};
     use spock_ir::{ActionId, Event, Program, Seen, Value};
     use std::sync::{PoisonError, atomic::Ordering::Relaxed};
@@ -1766,12 +1770,13 @@ model m { init = State::init; next = State::tick; deadlock = false; }
         NO_MEMORY.set(Some("slots"));
         let opened = Session::open(&program, &options);
         NO_MEMORY.set(None);
-        let slots = format!("out of memory for a table of {} slots", 1u64 << FIRST_LOG2);
+        let slots = format!("out of memory for a table of {} slots", 1u64 << SESSION_FIRST_LOG2);
         let Some(Outcome::Error { message, at: None, .. }) = opened.err() else {
             panic!("the open isn't an error");
         };
         assert_eq!(message, slots);
         let mut session = Session::open(&program, &options).expect("a session");
+        assert_eq!(session.model.store.capacity(), 1usize << SESSION_FIRST_LOG2);
         assert_eq!(session.push(&event(tick, 0)), Ok(1));
     }
 }
