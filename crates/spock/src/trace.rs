@@ -88,11 +88,17 @@ pub fn run(args: TraceArgs) -> ExitCode {
         Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
     let report = spock_engine::validate(&program, &trace, &options);
     let coverage = match &report.outcome {
-        Outcome::Matches { behavior } => Some(TraceCoverage::of(&program, &trace, behavior)),
-        _ => None,
+        Outcome::Matches { behavior }
+        | Outcome::InvariantViolated { behavior, .. }
+        | Outcome::PropertyViolated { behavior, .. }
+        | Outcome::Diverges { behavior, .. }
+        | Outcome::Error { behavior, .. } => TraceCoverage::of(&program, &trace, behavior),
     };
-    let coverage_errors =
-        coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, &args));
+    let coverage_errors = if matches!(report.outcome, Outcome::Matches { .. }) {
+        check_coverage_gates(&coverage, &args)
+    } else {
+        Vec::new()
+    };
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
@@ -115,7 +121,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
                 &lines,
                 &report,
                 location,
-                coverage.as_ref(),
+                Some(&coverage),
                 &coverage_errors,
             )
         );

@@ -186,6 +186,11 @@ two: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate state, "
     let lines: Vec<&Value> =
         report["behavior"].as_array().unwrap().iter().map(|s| &s["line"]).collect();
     assert_eq!(lines, [1, 2]);
+    let cov = &report["coverage"];
+    assert_eq!(cov["actions"], serde_json::json!(["State::incr"]));
+    assert_eq!(cov["missing_actions"], serde_json::json!([]));
+    assert_eq!(cov["observed_fields"], serde_json::json!(["done", "x"]));
+    assert_eq!(cov["stutters"], 0);
 }
 
 #[test]
